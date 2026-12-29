@@ -6,7 +6,8 @@ runtime's limit (the Codex seat from the app-server's turn errors, the Claude Co
 pane's limit banner) and hands it here. One card when the limit hits, then one more for every owner
 message that arrives while it lasts (`tasks`), so no message waits silently behind the limit; a
 message is carded once. A new episode starts after the limit cleared (a turn that answered, the banner
-gone, or the reset time given has passed) and came back.
+gone, or the reset time given has passed) and came back; the same reset time on the same account is the
+same limit, gone from the screen only while a turn ran against it.
 The episode lives in `<workspace>/state/core-quota-card.json`, so a restart does not send it again.
 
 The card is sent by a command the adapter injects (the account card's `post --owner-dm --lead`), which
@@ -171,6 +172,7 @@ class AutoSwitch:
         self.memo = {}
 
 
+SAME_RESET_S = 60.0
 NO_RESET_S = 900.0  # a limit that named no reset time is over this long after it was last seen
 
 
@@ -257,12 +259,25 @@ class QuotaNotice:
 
     def __init__(self, workspace, name: str, send: Callable[[str], bool], log: Callable[..., None] = print,
                  now: Callable[[], float] = time.time, runtime: str = "",
-                 account: Optional[Callable[[], str]] = None):
+                 account: Optional[Callable[[], str]] = None, signin: Optional[Callable[[], Optional[str]]] = None):
         self.path = Path(workspace).joinpath(*FILE)
         self.workspace = Path(workspace)
         self.name, self.send, self.log, self.now = name, send, log, now
         # With `runtime` ("codex" | "claude"), the limit is also recorded in core_account_health.
         self.runtime, self.account = runtime, account
+        self.signin = signin        # a digest of the account in use, to tell its limit from another account's
+
+    def _on(self) -> str:
+        try:
+            return (self.signin() if self.signin else "") or ""
+        except Exception:  # noqa: BLE001 - unread: the reset time alone tells the limits apart
+            return ""
+
+    def _same(self, rec: dict, reset_at) -> bool:
+        """Whether a limit that resets at `reset_at` is the one `rec` tells of."""
+        until, on = rec.get("reset_at"), self._on()
+        return (reset_at is not None and until is not None and abs(float(reset_at) - float(until)) <= SAME_RESET_S
+                and (not on or not rec.get("on") or on == rec["on"]))
 
     def health(self, state: str, resets_at=None) -> None:
         if not self.runtime:
@@ -309,11 +324,13 @@ class QuotaNotice:
         if rec.get("since") and not rec.get("told"):
             self.save(dict(rec, told=True, via="notice"))
 
-    def cleared(self) -> str:
-        """The core answered (or the limit screen is gone): a later limit is a new card."""
-        if not self.load().get("since"):
+    def cleared(self, by_screen: bool = False) -> str:
+        """The core answered: a later limit is a new card. `by_screen`: only the limit screen is gone, as while
+        a turn runs into the same limit again, so what was told is kept under `last` for that one."""
+        rec = self.load()
+        if not rec.get("since"):
             return ""
-        self.save({})
+        self.save({"last": rec} if by_screen and rec.get("reset_at") is not None else {})
         self.health("ok")
         return "quota-cleared"
 
@@ -334,10 +351,17 @@ class QuotaNotice:
         if rec.get("since") and (rec.get("why") or "quota") != why:
             rec = {}                     # signed out after a limit, or the other way: a new episode
         until = rec.get("reset_at")
-        if rec.get("told") and until is not None and at >= float(until):
+        if rec.get("told") and until is not None and at >= float(until) and not self._same(rec, reset_at):
             rec = {}                     # the earlier limit reset and this is a new one
+        last = rec.get("last")
+        if isinstance(last, dict) and last.get("since") and last.get("name") == self.name and last.get("why") == why \
+                and self._same(last, reset_at):
+            rec = last                   # a turn ran against the limit already told
         if not rec.get("since"):
             rec = {"since": at}
+            on = self._on()
+            if on:
+                rec["on"] = on
         rec["name"] = self.name
         rec["why"] = why
         rec["seen"] = at                 # a limit with no reset time is dated from when it was last seen

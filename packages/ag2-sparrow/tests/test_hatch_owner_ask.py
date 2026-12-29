@@ -446,7 +446,7 @@ class Asking(Base):
                 self.assertIsNone(task_hold.read_ask(self.results, tid), "a repeat looks the chat up afresh")
 
     def test_a_room_id_that_is_a_secret_or_a_piece_of_one_is_never_taken(self):
-        from ag2_sparrow import diagnostics, gateway_instance
+        from ag2_sparrow import diagnostics, gateway_instance, proactive_routing
         # Only these stand for the registered secrets: the real registry is shared by every test here.
         secret = "sk7" * 16
         with mock.patch.object(diagnostics, "REGISTRY", type(diagnostics.REGISTRY)()):
@@ -454,7 +454,7 @@ class Asking(Base):
             diagnostics.register_secret("Qw9" * 8)
             for room in ("!" + secret[:43], "!" + "Qw9" * 8 + "a" * 19):
                 with self.subTest(room):
-                    self.assertRegex(room, gateway_instance.SERVERLESS_ROOM_RE)
+                    self.assertTrue(proactive_routing.is_bare_room(room))
                     self.assertEqual(gateway_instance.owner_room_candidate(room, AGENT), "")
             whole = "!" + "Ab3_-" * 8 + "xyz"
             # A whole id that only holds a secret somewhere is refused too.

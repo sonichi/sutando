@@ -78,6 +78,7 @@ BACKOFF_BASE_S = 5 * 60
 BACKOFF_CAP_S = 60 * 60
 RESET_GRACE_S = 60
 MAX_RESET_WAIT_S = 8 * 24 * 3600
+JUST_PASSED_S = 3600
 STRIKE_MEMORY_S = 2 * BACKOFF_CAP_S
 HELD_TASKS_MAX = 256
 # A pause with no reset to read keeps its card this long, renewed by the try it would lapse in.
@@ -166,7 +167,8 @@ def _zone(name: Optional[str]):
 
 
 def parse_reset(text: str, at: float) -> Optional[float]:
-    """The lift time a refusal message states, as epoch seconds after `at`, else None."""
+    """The lift time a refusal message states, as epoch seconds, else None. It lies after `at`, or, for a
+    clock time with no date, less than JUST_PASSED_S before it: a screen outlives the reset it names."""
     m = _RESET_EPOCH.search(text)
     if m:
         return float(m.group(1))
@@ -184,8 +186,10 @@ def parse_reset(text: str, at: float) -> Optional[float]:
                 return None
             if when.timestamp() <= at:
                 when = when.replace(year=when.year + 1)
-        elif when.timestamp() <= at:
+        elif at - when.timestamp() >= JUST_PASSED_S:
             when += timedelta(days=1)  # an hour off across a DST change; the grace absorbs it
+        elif at - (when - timedelta(days=1)).timestamp() < JUST_PASSED_S:
+            when -= timedelta(days=1)  # read after midnight: last night's
         return when.timestamp()
     m = _RESET_IN.search(text)
     if m:
@@ -629,8 +633,8 @@ def _seat_inputs(repo) -> Optional[tuple]:
 
 def _resolve_seat(repo) -> tuple:
     """(seat, whether the resolver answered): one that could not run, timed out, failed or was killed did not."""
-    import signal
     import subprocess
+    from session_config_hooks import kill_group
     try:
         proc = subprocess.Popen(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -640,14 +644,12 @@ def _resolve_seat(repo) -> tuple:
     try:
         out, _err = proc.communicate(timeout=_RESOLVE_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        kill_group(proc)
         with contextlib.suppress(Exception):
             proc.communicate(timeout=1)
         return None, False
     except (OSError, subprocess.SubprocessError):
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        kill_group(proc)
         return None, False
     # Command substitution drops trailing newlines only; a seat name may end in spaces.
     seat = (out or "").rstrip("\n")

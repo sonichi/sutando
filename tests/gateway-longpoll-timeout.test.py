@@ -86,6 +86,7 @@ class _Loop:
         gw = self.gw
         for n in self._PATCH:
             self._saved[n] = getattr(gw, n)
+        gw._ACKS_LANDED.clear()             # each loop is a listener that has just started
         gw.TOKEN, gw.URL = "secret", "http://relay.invalid"
         gw.time = self.clock
         gw._acquire_singleton = lambda *a, **k: True

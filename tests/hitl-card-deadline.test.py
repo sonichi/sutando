@@ -143,9 +143,10 @@ class Sweep(Store):
     def listings(self, at):
         """How often one `pending_ids` pass at `at` lists the store, and what it found owed."""
         self.now, store = at, self.manager.store
-        with patch.object(store, "all", wraps=store.all) as listed:
+        with patch.object(store, "all", wraps=store.all) as listed, \
+                patch.object(store, "entries", wraps=store.entries) as read:
             owed = pending_ids(self.manager, clock=lambda: self.now, monotonic=lambda: self.now)
-        return listed.call_count, owed
+        return listed.call_count + read.call_count, owed
 
     def test_one_pass_lists_the_store_once(self):
         reqs = [self.card(f"guard-{i}") for i in range(3)]

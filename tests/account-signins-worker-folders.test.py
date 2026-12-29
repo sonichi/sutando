@@ -504,6 +504,29 @@ class FreshReader(Folders):
         self.assertIs(cs.switch(self.ws, self.core, KA)[0], True)
         self.assertEqual(self.token(self.core), signin("new")["accessToken"])
 
+    def test_a_working_sign_in_is_saved_over_a_later_one_that_was_refused(self):
+        works, refused = signin("old"), dict(signin("new"), expiresAt=1000)   # run out, so a switch must renew it
+        for name, folder in (("the core", self.core), ("a worker", self.w1)):
+            with self.subTest(name):
+                self.save(B, "b")
+                for oauth in (works, refused):
+                    cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), oauth)
+                self.live(folder, A, "old")
+                with mock.patch.object(cs, "_token_post", return_value=(400, b'{"error":"invalid_grant"}')) as post:
+                    ok, words = cs.switch(self.ws, folder, KA)       # the later copy is tried, and refused
+                self.assertEqual((ok, "has expired" in words, post.call_count), (False, True, 1), words)
+                self.assertIs(cs._index(self.ws)[KA].get("dead"), True)
+                self.assertEqual(self.token(folder), works["accessToken"], "the one in use stays")
+                ok, words = cs.switch(self.ws, folder, KB)
+                self.assertIs(ok, True, words)
+                self.assertNotIn("wasn't saved", words)
+                self.assertEqual(json.loads(cs._read(cs.SAVED_SERVICE, KA))["accessToken"], works["accessToken"])
+                self.assertIsNone(cs._index(self.ws)[KA].get("dead"))
+                self.assertIs(cs.switch(self.ws, folder, KA)[0], True, "and the way back works")
+                self.assertEqual(self.token(folder), works["accessToken"])
+                cs._delete(cs.keychain_service(str(folder)), cs._account_attr(cs.keychain_service(str(folder))))
+                (folder / ".claude.json").write_text("{}")
+
     def test_a_refused_sign_in_stays_marked_until_another_is_saved(self):
         same = signin("a")
         for oauth, dead in ((same, True), (signin("a-new"), None)):

@@ -56,7 +56,7 @@ from proactive_routing import (BRIDGE_CHANNELS, body_target_channel, is_expired,
                                should_claim_proactive)
 from workspace_default import resolve_workspace  # noqa: E402
 import worker_lane  # noqa: E402
-from util_paths import claude_home_path, shared_personal_path  # noqa: E402
+from util_paths import claude_home_path  # noqa: E402
 from voice_room_membership import (CHECK_DIR_NAME, VERDICT_TTL_S,  # noqa: E402
                                    RoomMembershipVerifier, members_from_room_op)
 
@@ -75,20 +75,15 @@ os.environ.setdefault("REMOTE_MEDIA_DIR", str(WS / "data" / "remote-media"))
 
 from ag2_sparrow import send_allowlist as _send_allowlist  # noqa: E402
 
-# Same roots the pre-switch monolith allowed via src/send_allowlist.py
-# (result_dir is the transport's own base root — not repeated here).
-# Membership guard: the test harness loads this file several times in one
-# process; the package module is cached, so unguarded registration would
-# stack duplicates.
-for _root in (
-    WS / "notes",
-    shared_personal_path("notes", WS),
-    WS / "docs",
-    Path.home() / "Desktop" / "iclr-backups",
-    Path.home() / "Documents" / "sutando-launch-assets",
-):
+from policy.egress import attachment as _attachment_policy  # noqa: E402
+
+# The transport ships only its result dir; the rest of the policy comes from its one owner.
+# Membership guard: the test harness loads this file several times in one process.
+for _root in _attachment_policy.gateway_send_roots(WS):
     if str(_root) not in _send_allowlist._EXTRA_ROOTS:
         _send_allowlist.register_extra_roots(_root)
+# Module-qualified: the transport exec'd below defines its own is_owner_dm_sendable.
+_send_allowlist.set_owner_dm_admit(lambda p, _ws=WS: _attachment_policy.is_owner_dm_sendable(p, _ws))
 
 # Run the canonical client source in-place. exec (not import) is deliberate:
 # module-level config (tier fail-closed parsing, URL/TOKEN, dirs) must
@@ -813,12 +808,14 @@ if _LANE_WORKER:
     _install_worker_lane(_LANE_WORKER)
 
 
-def _ag2space_card_claim(req) -> bool:
+def _ag2space_card_claim(req, primary: "bool | None" = None) -> bool:
     """A card a worker's session asked is its own lane's to post (one lane of a worker with agents on
-    several servers: `worker_lane.is_worker_card_lane`); any other card the primary's."""
+    several servers: `worker_lane.is_worker_card_lane`); any other card the primary's. `primary`: whether
+    this lane is it, already read for the pass (asking reads the connection record from disk)."""
+    primary = owns_unaddressed() if primary is None else primary  # noqa: F821
     subject = getattr(req, "subject", None)
     by_worker = subject.get("by_worker") if isinstance(subject, dict) else None
-    if not lane_claims_card(by_worker, _LANE_WORKER, primary=owns_unaddressed()):  # noqa: F821
+    if not lane_claims_card(by_worker, _LANE_WORKER, primary=primary):
         return False
     if not _LANE_WORKER:
         return True

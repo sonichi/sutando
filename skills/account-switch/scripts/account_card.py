@@ -167,6 +167,7 @@ NO_CODE = "Never send sign-in codes or tokens here."
 SIGNED_OUT = "Codex isn't signed in anymore."
 CONTROLS = "account_controls"  # the desktop draws the core's account controls in a card carrying it
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
+NOT_STARTED = "I couldn't start on that tap. Nothing changed. Ask me for the account card to try again."
 GONE = "That account is no longer on my list. Ask me for the account card again."
 STALE_LEAD = "That card was out of date, so I didn't act on that tap. This is the current one."
 NO_FRESH_CARD = "Nothing changed. Open the account card again to see what you can do with its sign-in."
@@ -760,6 +761,11 @@ CONTINUES = ("Your open sessions here, workers included, will continue on {to}. 
              "files they read to that account{admins}. This can't be undone. It also applies each time this computer "
              "switches from {was} to {to}, automatic switches included.")
 ADMINS = ", and its organization's admins may be able to read it"
+# Two accounts a session's screen would draw alike: no approval could name them, so the yes covers this switch only.
+ALIKE = ("The account in use now, {was}, and the one you picked, {to}, are saved as two different accounts. {why} Your yes "
+         "covers this switch only, and I ask again next time. If an open session asks whether to continue on the other "
+         "account, that question comes to you, unless you already said not to ask again: continuing copies its history "
+         "and the files it read there{admins}.")
 # The core's card asks this only for a switch whose words the owner has not approved yet.
 CORE_CONFIRM_ID, CORE = "core-account-switch-confirm", "core"
 SWITCH_WORDS = "Switch"
@@ -854,17 +860,23 @@ def consent(ws: Path, cdir: Optional[Path], key: str) -> tuple:
     """(the words a switch to the saved sign-in `key` must show first, {"left": the key of the account it
     leaves, "pairs": the pairs those words are built from, the only ones the answer approves}), or ("", {}) when
     there is nothing to say: no worker stays on the account it leaves, and its pairs are approved already or cannot
-    be told (an API key in use)."""
+    be told (an API key in use). Two accounts with no pair to tell them apart are said every time, "pairs" empty."""
     left = signins.current_key(cdir)
     if not left or left == key:
         return "", {}
     was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
     words, pairs = signins.no_way_back(was, signins.workers_on(ws, cdir, left)), []
-    drawn = [] if api_keys.in_use(cdir) else signins.pairs_drawn(ws, cdir, key)
-    if drawn and not all(signins.signin_moves.approved(ws, *pair) for pair in drawn):
+    if api_keys.in_use(cdir):
+        return (words, {"left": left, "pairs": pairs}) if words else ("", {})
+    drawn, said = signins.pairs_drawn(ws, cdir, key), ""
+    to = (signins._index(ws).get(key) or {}).get("label") or "that account"
+    if not drawn:
+        why, org = signins.why_alike(ws, cdir, key)
+        said = ALIKE.format(to=to, was=was, why=why, admins=ADMINS if org else "")
+    elif not signins.pairs_approved(ws, cdir, key):
         pairs = drawn
-        words = f"{words} " if words else ""
-        words += CONTINUES.format(to=signins._index(ws)[key]["label"], was=was, admins=ADMINS if pairs[0][2] else "")
+        said = CONTINUES.format(to=to, was=was, admins=ADMINS if pairs[0][2] else "")
+    words = " ".join(w for w in (words, said) if w)
     return (words, {"left": left, "pairs": pairs}) if words else ("", {})
 
 
@@ -1424,6 +1436,15 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
                            codex_read=codex_read)
     if other is not None:
         return _emit(other, 1)
+    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: _act(
+        ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read))
+    if code is not None:
+        return code
+    return _emit({"status": "say", "say": told}) if told else _emit({"status": "failed", "say": NOT_STARTED}, 1)
+
+
+def _act(ws: Path, args, headers: dict, verdict, *, core, execute, popen, now, run, codex_read) -> int:
+    """What the owner's tap on this agent's own card asks for, run once per tap (card_tap_outcome.act)."""
     verb = verdict.command.verb
     if WORKER:
         # A worker's card acts only on the taken confirmation of a switch to a saved sign-in of the shared folder.

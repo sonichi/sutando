@@ -173,7 +173,7 @@ def _is_discord_channel_id(value: str) -> bool:
     """A snowflake, so a Telegram chat id or a Matrix room id can never be
     mistaken for one. Shape only — resolution stays with fetch_channel."""
     return value.isdigit() and 17 <= len(value) <= 20
-from result_markers import parse_markers, has_skip_action  # noqa: E402
+from result_markers import parse_markers, for_asker, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
@@ -185,7 +185,8 @@ from policy.egress.result import (NO_FILE_NAMED, NOT_ALLOWED, collaborator_attac
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
-from dedup_recovery import asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import (asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record,  # noqa: E402
+                            task_text)
 from discord_addressee import is_addressed_in_shared_channel, reference_is_reply  # noqa: E402  # pragma: no cover — bridge not unit-imported; addressee logic is covered in discord_addressee.py
 from reply_chain import format_parent_reference, format_reply_chain, format_reply_chain_ids, format_reply_chain_truncation, should_fetch_reply_context, walk_reply_chain  # noqa: E402  # pragma: no cover — bridge not unit-imported; chain formatting is covered in reply_chain.py
 
@@ -4911,10 +4912,22 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
             to_owner = line
         else:
             to_owner = unsent_message.about_an_answer(what, whose)
+        place = str(getattr(send.place, "id", ""))
+        # In a channel several people read: a line for somebody else begins with whoever asked. An agent would answer to it.
+        asker = None if tier == "owner" or isinstance(send.place, discord.DMChannel) or asked_by_agent(TASKS_DIR, task_id) \
+            else re.match(r"to (<@\d+>)", whose)
+        name = f"{asker[1]} " if asker else ""
+        if what is None and tier != "owner":
+            # Somebody else asked: one line for them, only there.
+            if place and not send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "discord", task_id, place,
+                    unsent_message.message_note(RESULTS_DIR, "discord", f"{task_id}-asker"), lead=f"[channel: {place}]\n{name}",
+                    big=send.a_file and unsent_message.too_big(send.error))):
+                return False
         if what is None or tier == "owner" and isinstance(send.place, discord.DMChannel):
             return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, to_owner)
         return send.once("line", lambda: unsent_message.note_as_message(
-            RESULTS_DIR, "discord", task_id, line, str(getattr(send.place, "id", "")) or None)) and (
+            RESULTS_DIR, "discord", task_id, name + for_asker(line, task_text(TASKS_DIR, task_id)), place or None)) and (
                 tier == "owner" and here or send.error is None or send.once("owner", lambda: unsent_message.note_as_message(
                     RESULTS_DIR, "discord", f"{task_id}-owner", to_owner)))
 
@@ -5339,7 +5352,7 @@ async def poll_results():
                         elif not fpath:
                             # EMPTY target = malformed, not a prose quotation.
                             # Unsurfaced, a file-only result retires with no output.
-                            await _say(channel, NO_FILE_NAMED)
+                            await _say(channel, for_asker(NO_FILE_NAMED, task_text(TASKS_DIR, task_id)))
                             print("  [file marker with EMPTY path — malformed, surfaced]", flush=True)
                         elif not os.path.isfile(fpath):
                             # Prose-quoted `[file:/path]` substrings extract

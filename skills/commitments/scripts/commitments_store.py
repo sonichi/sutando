@@ -176,6 +176,21 @@ def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
     return mutate(workspace, _add)
 
 
+def set_summary(workspace: Path, cid: str, summary: str) -> dict:
+    """Give an open row its one shareable line, or change it. StoreError for an unknown id."""
+    text = _clean(summary, "summary")
+
+    def _set(records):
+        for r in records:
+            if r.get("id") == cid:
+                if r.get("status") not in OPEN:
+                    raise ValueError(f"{cid} is {r.get('status')}; its summary stays as it is")
+                touch(r, summary=text)
+                return dict(r)
+        raise StoreError(f"no commitment {cid}")
+    return mutate(workspace, _set)
+
+
 def close(workspace: Path, cid: str, status: str, reason: Optional[str] = None) -> dict:
     """`done` or `dropped`; a closed record stays as it was. StoreError for an unknown id."""
     def _close(records):
@@ -220,7 +235,7 @@ def overdue(rec: dict, now: datetime) -> bool:
 
 
 def escalation_due(rec: dict, now: datetime, grace_sec: float) -> bool:
-    """Past its deadline, and `grace_sec` past the holder's reminder (the deadline when none was sent);
+    """`grace_sec` past its deadline, and past the holder's reminder when that came later;
     never while a reminder send is still claimed and unsettled."""
     if rec.get("notified_at_claim"):
         return False
@@ -229,7 +244,7 @@ def escalation_due(rec: dict, now: datetime, grace_sec: float) -> bool:
         start = _parse_iso(rec["notified_at"], "notified_at") if rec.get("notified_at") else deadline
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
-    return deadline <= now and start + timedelta(seconds=grace_sec) <= now
+    return max(deadline, start) + timedelta(seconds=grace_sec) <= now
 
 
 def reminder_due(rec: dict, now: datetime, lead_sec: float) -> bool:
@@ -243,19 +258,73 @@ def reminder_due(rec: dict, now: datetime, lead_sec: float) -> bool:
     return deadline - timedelta(seconds=lead_sec) <= now
 
 
-def lead_unreached(rec: dict) -> bool:
-    """The lead notice surely did not go out, and no lead notice is sent or in flight."""
-    return bool(rec.get("lead_unreached_at") and not rec.get("lead_notified_at")
-                and not rec.get("lead_notified_at_claim"))
-
-
-def lead_window_over(rec: dict, now: datetime, window_sec: float) -> bool:
-    """The holder's lead was told at least `window_sec` ago."""
+def _when(rec: dict, key: str) -> Optional[datetime]:
     try:
-        at = _parse_iso(rec["lead_notified_at"], "lead_notified_at")
+        return _parse_iso(rec[key], key)
     except (KeyError, TypeError, ValueError, AttributeError):
-        return False
-    return at + timedelta(seconds=window_sec) <= now
+        return None
+
+
+LEAD_AGAIN_MIN_SEC, LEAD_AGAIN_MAX_SEC = 900, 86400
+
+
+def lead_again_due(rec: dict, now: datetime, first_sec: float) -> bool:
+    """Whether the holder's lead is to be told (again) of an overdue row nobody has proposed anything for:
+    `first_sec` after the last notice (or the escalation), then twice as long each time, a day at most."""
+    last = max(filter(None, (_when(rec, "lead_notified_at"), _when(rec, "escalated_at"))), default=None)
+    if last is None:
+        return True
+    doublings = min(max(int(rec.get("lead_rounds") or 0) - 1, 0), 10)
+    gap = min(max(first_sec, LEAD_AGAIN_MIN_SEC) * 2 ** doublings, LEAD_AGAIN_MAX_SEC)
+    return last + timedelta(seconds=gap) <= now
+
+
+BECAUSE_MAX = 200
+
+
+def set_proposal(records: List[dict], ident: str, option: str, because: str, by: str) -> dict:
+    """Record on `ident` what its lead (or the core) proposes to the owner, and what was found."""
+    text = " ".join((because or "").split())
+    if not text:
+        raise ValueError("--because is required: one plain sentence with what you found")
+    if len(text) > BECAUSE_MAX:
+        raise ValueError(f"--because is over {BECAUSE_MAX} characters; one plain sentence")
+    for r in records:
+        if r.get("id") == ident:
+            touch(r, proposal={"option": option, "because": text, "at": now_iso(), "by": by})
+            return dict(r)
+    raise StoreError(f"no commitment {ident}")
+
+
+def has_summary(rec: dict) -> bool:
+    """Whether the row has words the owner and a room may read."""
+    return bool(str(rec.get("summary") or "").strip())
+
+
+def proposed(rec: dict) -> Optional[dict]:
+    """What the owner may be asked about the row: its proposal, never without a summary to name the row by, and
+    not one from before his Escalate, which answered it."""
+    got = rec.get("proposal")
+    if not has_summary(rec) or not isinstance(got, dict) or not got.get("because"):
+        return None
+    at, escalated = _when(got, "at"), _when(rec, "escalated_at")
+    return got if at and (escalated is None or at > escalated) else None
+
+
+def left_open(rec: dict, now: datetime) -> bool:
+    """Overdue, its last question put to the owner, and in no other list: its trigger has not fired."""
+    asked = "escalation_surfaced_at" if rec.get("escalated_at") else "surfaced_at"
+    return bool(rec.get("status") == "open" and rec.get(asked) and overdue(rec, now))
+
+
+def owner_stage(rec: dict, now: datetime, grace_sec: float, wait_sec: float) -> Optional[str]:
+    """Which question to the owner the row has come to (the key its send is stamped under), or None. It is
+    asked only with a proposal (`proposed`); until then the row is its lead's, and the core's, to look into."""
+    if rec.get("status") not in OPEN:
+        return None
+    if rec.get("escalated_at") or rec.get("escalated_at_claim"):
+        return "escalation_surfaced_at" if escalation_unanswered(rec, now, wait_sec) else None
+    return "surfaced_at" if not rec.get("surfaced_at") and escalation_due(rec, now, grace_sec) else None
 
 
 def escalation_unanswered(rec: dict, now: datetime, wait_sec: float) -> bool:

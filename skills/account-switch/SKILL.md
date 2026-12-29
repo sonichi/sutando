@@ -207,7 +207,8 @@ Keychain item by that text. What differs from the core's folder:
   then need a new sign-in later. There, `save` keeps it by the name in the folder's settings.
 - An account that was signed in again since the worker took it: the later saved copy is never written over with the
   worker's older one, and `switch` to the same account gives the worker the later one. When the worker's own copy is
-  one no saved copy knows, that takes `--unsaved leave`.
+  one no saved copy knows, that takes `--unsaved leave`. A later copy that Anthropic refused is the exception: the one
+  in use, the core's too, is saved over it.
 - An API key set for the folder (`apiKeyHelper`) is not taken out; a `switch` says that its sessions keep using it.
 - `sign-out` (a worker's folder only) takes its sign-in out, for a worker that is being removed: otherwise its account
   stays in use there and no other folder can take it. It asks about an account that is not saved in the same way.
@@ -488,10 +489,10 @@ the current card. The tap is the same from any client the owner uses (the deskto
 carries only the choice, and the saved sign-in never leaves this computer. A tap message acts once (a
 resent one starts no second switch), and each tap's outcome is one line in the owner-action audit
 (`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
-on a self-run Claude core (above). While the core cannot answer (out of usage, signed out, held at a limit),
-the task watcher acts on a tap itself (`src/switch_card_intercept.py`), the quota card's Retry goes to the
-limit hold, and a tap is never answered with a new card, which would replace the one tapped. The watcher
-claims such a tap before it runs the handler (`src/card_tap_outcome.py`): whoever reaches the task later, the
+on a self-run Claude core (above). The task watcher acts on a tap itself, whatever the core is doing
+(`src/switch_card_intercept.py`), the quota card's Retry goes to the limit hold, and a tap is never answered with a new card, which would replace the one tapped. The watcher
+claims such a tap before it runs the handler (`src/card_tap_outcome.py`), and a core that reaches it first acts
+under the same claim: whoever reaches the task later, the
 watcher's retry or the core, answers from that record and never runs the tap again; an outcome that was never
 read (a timeout, lost output) is told as unconfirmed. A claim whose run can still finish holds the task for
 any other watcher, and the task's one result has one writer at a time (a publishing lease, reclaimed

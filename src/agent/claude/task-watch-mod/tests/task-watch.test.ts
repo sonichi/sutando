@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { Announcements, FAILED_STARTS, FAILED_STARTS_AGAIN_MS, FAILED_STARTS_MS, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
+import { Announcements, FAILED_STARTS, FAILED_STARTS_AGAIN_MS, FAILED_STARTS_MS, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, tasksNamed, tasksShown, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
 import type { On } from 'claude-code'
 import type { Child, End, Host, Piece } from '../hooks/register'
 import { MIN_CLAUDE_VERSION } from '../hooks/version'
@@ -63,6 +63,9 @@ function fakeChild() {
   return { state, child, out: (text: string) => { q.push({ stream: 'stdout', text }); pull() }, end: (code: number | null) => { q.push({ end: { code, signal: null } }); pull() } }
 }
 
+// What task_watch_owner.py --which says of a message.
+const WHICH = { says: null as string | null }
+
 // submitDelays: how long each submit call takes to settle, in order; Infinity is a call that never settles.
 // The fake engine starts a main turn with each prompt that enters and ends it at once, as an idle session does.
 // deadTurns: those turns end without a tool call, as one refused for its sign-in does.
@@ -74,13 +77,13 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; checkDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; which?: string; noTmux?: boolean } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; checkDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; which?: string; noTmux?: boolean; kept?: Map<string, boolean>; keeperFails?: boolean | number; keeperSlow?: number } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
   const delays = [...(opts.submitDelays ?? [])]
   const ws = opts.ws ?? '/ws'
-  const engine = { silent: opts.silent ?? false, dead: opts.deadTurns ?? false }
+  const engine = { silent: opts.silent ?? false, dead: opts.deadTurns ?? false, words: false }
   let drops = opts.dropSubmits ?? 0
   const logs: string[] = []
   const trail: string[] = []
@@ -107,6 +110,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
     run: async (argv) => {
       if (hang()) await new Promise<void>(() => undefined)
       runs.push(argv)
+      if (argv.includes('--which') && WHICH.says) return `${WHICH.says}\n`
       if (argv[2] === 'python-bin') return '/py\n'
       if (argv[0] === 'pgrep') {
         const line = `/py /repo/src/core-input-watch.py --out ${ws}/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json --interval 3`
@@ -114,7 +118,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       }
       if (argv[4] === '/repo/scripts/tmux-send-line.sh') {
         expect(argv.slice(5, 7)).toEqual(['/tmp/t.sock', '%3'])
-        expect(argv[2]).toContain('--refuse-if-pending --only-while true')
+        expect(argv[2]).toContain('--refuse-if-pending --only-while "$w"')
         const rc = exits.length ? exits.shift()! : '0'
         typed.push(argv[7])
         if (rc !== '0') return rc === null ? null : `rc=${rc}\n`
@@ -165,6 +169,19 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
         publishes.push(argv.slice(6))
         return outcomes.length ? outcomes.shift()! : 'rc=0\n'
       }
+      if (argv[1] === '/repo/src/half_done.py') {       // as src/half_done.py keeps it, for one session after the other
+        const what = argv.slice(4).find((a) => a !== '--agent')
+        const of = argv.includes('--') ? argv.slice(argv.indexOf('--') + 1) : []
+        if (opts.keeperFails === true || opts.keeperFails && argv[4] === 'started' && opts.keeperFails-- > 0) return null
+        if (opts.keeperSlow && argv[4] === 'cut') await clock.sleep(opts.keeperSlow)
+        const kept = opts.kept ?? new Map<string, boolean>()
+        if (what === 'started') for (const n of kept.keys()) kept.set(n, true)
+        if (what === 'which') return `${of.filter((n) => kept.get(n)).join('\n')}\n`
+        for (const n of of.length ? of : [...kept].filter(([, cut]) => !cut).map(([n]) => n)) {
+          if (what === 'end') { if (!kept.get(n)) kept.delete(n) } else kept.set(n, what === 'cut' || kept.get(n) === true)
+        }
+        return ''
+      }
       if (argv[1] === '/repo/src/task_disposition.py') {
         const name = argv[argv.length - 1]
         checks.push(name)
@@ -193,7 +210,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (engine.silent) return
       w.turnStart(undefined, text)
       if (!engine.dead) { w.toolBegan(); w.toolEnded() }
-      w.turnIdle(undefined, { reason: opts.reason, answer: opts.answer })
+      w.turnIdle(undefined, engine.words ? { reason: 'completed', answer: 'Later.' } : { reason: opts.reason, answer: opts.answer })
       void w.flush()
     },
     record: async (file, lines) => {
@@ -253,8 +270,8 @@ test('the unchanged watcher is spawned with watcher_rearm.py\'s argv after the h
   await h.clock.advance(0)
   expect(h.runs.map((r) => r.slice(0, 3).join(' '))).toEqual([
     'bash /repo/scripts/sutando-config.sh python-bin', 'bash /repo/scripts/sutando-config.sh workspace',
-    '/py /repo/src/watcher_rearm.py watch-argv', '/py /repo/src/watcher_identity.py role-present'])
-  expect(h.runs[3]).toEqual(['/py', '/repo/src/watcher_identity.py', 'role-present', 'session', '--inbox', INBOX])
+    '/py /repo/src/half_done.py --workspace', '/py /repo/src/watcher_rearm.py watch-argv', '/py /repo/src/watcher_identity.py role-present'])
+  expect(h.runs[4]).toEqual(['/py', '/repo/src/watcher_identity.py', 'role-present', 'session', '--inbox', INBOX])
   expect(h.spawns).toEqual([[...WATCH_ARGV, 'cwd=/repo']])
   h.children[0].out('TASK_FILE: task-1.txt\n')
   await h.clock.advance(100)
@@ -1093,6 +1110,7 @@ async function turn(h: ReturnType<typeof setup>, text: string, tool: boolean, or
 }
 const MINUTE = 60_000
 const more = (h: ReturnType<typeof setup>, n: number) => h.children[0].out(`TASK_FILE: task-${n}.txt\nQUEUE: 0 pending after this\n`)
+const AT_LIMIT = JSON.stringify({ state: 'blocked-human', kind: 'usage-limit' })
 const RUNNING = 'My core session is running again and takes messages.'
 
 test('the night it happened: the first submit says ok and starts no turn, every later one stays open; told after ten minutes, after three hours, and when it works again', async () => {
@@ -1172,8 +1190,7 @@ test('turns that start with our message and die without a tool call are failed s
   await turn(h, 'go on', true, 'composer')
   await h.clock.advance(MINUTE)
   expect(bodies(h).slice(1)).toEqual([RUNNING])
-  expect(h.submitted.length).toBe(before + 1)
-  expect(taskNames(h.submitted[before]).sort()).toEqual(['task-1.txt', 'task-2.txt', 'task-3.txt'])
+  expect(h.submitted.slice(before).map((t) => taskNames(t).join()).sort()).toEqual(['task-1.txt', 'task-2.txt', 'task-3.txt'])
   // One message alone: it is sent again twice before the owner hears of it.
   const one = setup({ deadTurns: true })
   await holdOne(one)
@@ -1192,9 +1209,10 @@ test('turns that start with our message and die without a tool call are failed s
 })
 
 test('a turn that gave an answer or that the person stopped is no dead one; an error, an empty answer or the refusal itself is', async () => {
-  for (const [opts, notices] of [[{ answer: 'Nothing to do here.', reason: 'completed' }, 0], [{ answer: 'half a wo', reason: 'error' }, 1],
+  for (const [opts, notices] of [[{ answer: 'half a wo', reason: 'error' }, 1],
     [{ answer: '', reason: 'error' }, 1], [{ answer: '', reason: 'aborted' }, 0], [{ answer: '  ', reason: 'completed' }, 1], [{ answer: OTHER_ACCOUNT, reason: 'completed' }, 1], [{}, 1]] as const) {
-    const h = setup({ deadTurns: true, ...opts })
+    const given: Parameters<typeof setup>[0] = { deadTurns: true, ...opts }
+    const h = setup(given)
     await holdOne(h)
     more(h, 2)
     await h.clock.advance(HOURS)
@@ -1203,41 +1221,44 @@ test('a turn that gave an answer or that the person stopped is no dead one; an e
     else expect(sent).toBe(2)
     expect(bodies(h).length).toBe(notices)
     h.engine.dead = false
+    given.reason = 'completed'
     // Whatever such a turn said, its task still waits: it is announced again once a turn has worked, and then no more.
     await turn(h, 'go on', true, 'composer')
     await h.clock.advance(MINUTE)
-    expect(h.submitted.length).toBe(sent + 1)
-    expect(taskNames(h.submitted[sent])).toEqual(['task-1.txt', 'task-2.txt'])
+    expect(h.submitted.slice(sent).flatMap(taskNames).sort()).toEqual(['task-1.txt', 'task-2.txt'])
+    const all = h.submitted.length
     h.dispositions['task-1.txt'] = h.dispositions['task-2.txt'] = 'answered'
     await turn(h, 'go on', true, 'composer')
     await h.clock.advance(HOURS)
-    expect(h.submitted.length).toBe(sent + 1)
+    expect(h.submitted.length).toBe(all)
   }
 })
 
 test('a task answered in words only is announced again three times and then stays; one whose turns fail is not given up', async () => {
-  for (const [opts, sent] of [[{ answer: 'I see nothing to do.', reason: 'completed' }, 4], [{ answer: '', reason: 'error' }, 41]] as const) {
-    // One that failed also goes out again by itself a minute later.
+  for (const [opts, sent] of [[{ answer: 'I see nothing to do.', reason: 'completed' }, 4], [{ answer: '', reason: 'error' }, 5]] as const) {
+    // One that failed twice while other work goes well has a fault of its own: it waits for its own time.
     const h = setup({ deadTurns: true, ...opts })
     await holdOne(h)
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 90; i++) {
       await turn(h, 'scheduled', true, 'scheduled-trigger')
       await h.clock.advance(MINUTE)
     }
     expect(h.submitted.length).toBe(sent)
     expect(trailOf(h).filter((l) => l.includes('answered in words only 4 times and still waits')).length).toBe(sent === 4 ? 1 : 0)
-    // The owner hears of the one that is given up, once.
-    expect(bodies(h).filter((b) => b.includes('I gave no answer')).length).toBe(sent === 4 ? 1 : 0)
+    // The owner hears of either, once; and whether it is given up.
+    const told = bodies(h).filter((b) => b.includes('I gave no answer'))
+    expect(told.length).toBe(1)
+    expect(told[0]).toContain(sent === 4 ? 'It stays open, and I take it up again' : 'it up 5 times and wrote none. I go on trying a few times a day.')
   }
 })
 
-test('the notice about a message given up says which one, and asks the owner to ask again only when it was theirs', async () => {
-  const rest = "my core session took it up 4 times and wrote none. I'm not trying it again by myself."
-  for (const [which, body] of [['your message from 9:05 AM in "Kitchen"', `I gave no answer to your message from 9:05 AM in "Kitchen": ${rest} If you still need the answer, please ask me again.`],
+test('the notice about a message given up says which one, and that it stays open', async () => {
+  const rest = "my core session took it up 4 times and wrote none. It stays open, and I take it up again when I next finish something else, so there is no need to ask again."
+  for (const [which, body] of [['your message from 9:05 AM in "Kitchen"', `I gave no answer to your message from 9:05 AM in "Kitchen": ${rest}`],
     ['a message from 9:05 AM in "Kitchen"', `I gave no answer to a message from 9:05 AM in "Kitchen": ${rest}`], [undefined, `I gave no answer to a message: ${rest}`]] as const) {
     const h = setup({ deadTurns: true, answer: 'I see nothing to do.', reason: 'completed', which })
     await holdOne(h)
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 60; i++) {
       await turn(h, 'scheduled', true, 'scheduled-trigger')
       await h.clock.advance(MINUTE)
     }
@@ -1292,6 +1313,210 @@ test('a fault that lasts: two tries before the notice, then one every half hour,
   expect([h.submitted.length, bodies(h).length]).toEqual([5, 2])
 })
 
+test('two turns that die at a usage limit are sent again once it has lifted, hours later, without another turn', async () => {
+  const h = setup({ deadTurns: true, screen: JSON.stringify({ state: 'blocked-human', kind: 'usage-limit' }) })
+  await holdOne(h)
+  more(h, 2)
+  await h.clock.advance(170 * MINUTE)
+  expect([h.submitted.length, h.publishes]).toEqual([2, []])
+  h.state.screen = JSON.stringify({ state: 'idle', kind: '' })
+  h.engine.dead = false
+  await h.clock.advance(2 * MINUTE)
+  expect(h.submitted.slice(2).map((t) => taskNames(t).join())).toEqual(['task-1.txt', 'task-2.txt'])
+  h.dispositions['task-1.txt'] = h.dispositions['task-2.txt'] = 'answered'
+  await h.clock.advance(24 * HOURS)
+  expect(h.submitted.length).toBe(4)
+})
+
+test('a message whose turns always die goes out a few times a day, and the owner hears of it twice', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  await h.clock.advance(24 * HOURS)
+  expect(bodies(h).length).toBe(2)
+  expect(h.submitted.length).toBeGreaterThan(8)
+  expect(h.submitted.length).toBeLessThan(20)
+})
+
+test('one dead turn alone is no reason for a notice, however long its message waits', async () => {
+  const h = setup({ deadTurns: true, reason: 'error' })
+  await holdOne(h)
+  h.engine.words = true                     // the next try is answered in words, and its task still waits
+  await h.clock.advance(24 * HOURS)
+  expect(h.submitted.length).toBe(5)        // the dead one, and four with words
+  expect(bodies(h)).toEqual(["I gave no answer to a message: my core session took it up 4 times and wrote none. It stays open, and I take it up again when I next finish something else, so there is no need to ask again."])
+})
+
+test('a message that always kills its turn, with other work every five minutes for 24 hours: fewer than 20 tries, and one word to the owner', async () => {
+  for (const reason of ['error', 'completed']) {
+    const h = setup({ deadTurns: true, reason, answer: '' })
+    await holdOne(h)
+    for (let i = 0; i < 24 * 12; i++) {
+      await turn(h, 'scheduled', true, 'scheduled-trigger')
+      await h.clock.advance(5 * MINUTE)
+    }
+    expect(h.submitted.length).toBeGreaterThan(8)
+    expect(h.submitted.length).toBeLessThan(20)
+    expect(bodies(h)).toEqual(['I gave no answer to a message: my core session took it up 5 times and wrote none. I go on trying a few times a day.'])
+  }
+})
+
+test('one bad message holds no good one: after a turn both died in, each goes alone, and new ones go before them', async () => {
+  const h = setup({ silent: true })
+  // Any turn with task-1 dies; every other answers its tasks.
+  const run = async () => {
+    for (let seen = 0, i = 0; i < 200; i++) {
+      for (; seen < h.submitted.length; seen++) {
+        const names = taskNames(h.submitted[seen])
+        const bad = names.includes('task-1.txt')
+        h.w.turnStart(undefined, h.submitted[seen])
+        if (!bad) { h.w.toolBegan(); h.w.toolEnded(); for (const n of names) h.dispositions[n] = 'answered' }
+        h.w.turnIdle(undefined, bad ? { reason: 'error', answer: '' } : { reason: 'completed', answer: 'Done.' })
+        void h.w.flush()
+        await h.clock.advance(0)
+      }
+      await h.clock.advance(1_000)
+    }
+  }
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'a job')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 1 pending after this\nTASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(2_000)
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+  void h.w.flush()
+  await run()
+  const went = h.submitted.map((t) => taskNames(t).join())
+  expect(went[0]).toBe('task-1.txt,task-2.txt')
+  expect(went.slice(1, 3)).toContain('task-2.txt')
+  expect(went.slice(1).every((t) => !t.includes(','))).toBe(true)
+  h.w.turnStart(undefined, 'a job')
+  h.children[0].out('TASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(20 * MINUTE)
+  const before = h.submitted.length
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+  void h.w.flush()
+  await h.clock.advance(0)
+  expect(h.submitted.slice(before).map((t) => taskNames(t).join())).toEqual(['task-3.txt'])
+})
+
+test('answered in words only, while other turns work: the tries are not used up within a minute', async () => {
+  const h = setup({ deadTurns: true, reason: 'completed', answer: 'Later.' })
+  await holdOne(h)
+  for (let i = 0; i < 6; i++) {
+    await turn(h, 'scheduled', true, 'scheduled-trigger')
+    await h.clock.advance(5_000)
+  }
+  expect(h.submitted.length).toBe(2)
+  await h.clock.advance(HOURS)
+  expect([h.submitted.length, bodies(h).length]).toEqual([4, 1])
+})
+
+test('a message that a background agent works on waits, however its turns ended before; and its owner hears nothing meanwhile', async () => {
+  for (const opts of [{ deadTurns: true, reason: 'error', answer: '' }, { deadTurns: true, reason: 'completed', answer: 'Later.' }]) {
+    const h = setup(opts)
+    await holdOne(h)
+    while (h.submitted.length < 4) await h.clock.advance(MINUTE)
+    const told = h.publishes.length
+    h.dispositions['task-1.txt'] = 'held'
+    await h.clock.advance(12 * HOURS)
+    expect([h.submitted.length, h.publishes.length]).toEqual([4, told])
+    h.dispositions['task-1.txt'] = 'answered'
+    await h.clock.advance(12 * HOURS)
+    expect([h.submitted.length, h.publishes.length]).toEqual([4, told])
+  }
+})
+
+test('cuts are counted on their own: after six deaths before any tool call, a message cut off goes out again after a minute and is given up after the fifth cut', async () => {
+  const given: Parameters<typeof setup>[0] = { deadTurns: true, reason: 'error', answer: '' }
+  const h = setup(given)
+  await holdOne(h)
+  while (h.submitted.length < 6) await h.clock.advance(MINUTE)
+  h.engine.dead = false                     // from now on each turn is cut off after a tool call
+  while (h.submitted.length < 7) await h.clock.advance(1_000)
+  await h.clock.advance(58_000)
+  expect(h.submitted.length).toBe(7)
+  await h.clock.advance(4_000)
+  expect(h.submitted.length).toBe(8)
+  await h.clock.advance(48 * HOURS)
+  expect(h.submitted.length).toBe(11)
+  expect(bodies(h).filter((b) => b.startsWith("I couldn't finish")).map((b) => /of it (\d+) times/.exec(b)?.[1])).toEqual(['5'])
+})
+
+test('five deaths on the owner\'s own message: it says that it goes on, and does not ask them to ask again; answered within that minute, nothing is said', async () => {
+  for (const late of [false, true]) {
+    const h = setup({ deadTurns: true, reason: 'error', answer: '', which: 'your message from 9:05 AM in "Kitchen"' })
+    await holdOne(h)
+    while (h.submitted.length < 5) {
+      await turn(h, 'scheduled', true, 'scheduled-trigger')
+      await h.clock.advance(MINUTE / 2)
+    }
+    expect(bodies(h)).toEqual([])
+    if (late) h.dispositions['task-1.txt'] = 'answered'
+    await turn(h, 'scheduled', true, 'scheduled-trigger')
+    await h.clock.advance(2 * MINUTE)
+    expect(bodies(h)).toEqual(late ? [] : ['I gave no answer to your message from 9:05 AM in "Kitchen": my core session took it up 5 times and wrote none. I go on trying a few times a day.'])
+  }
+})
+
+test('a line typed for the person has no room for the warning: the turn\'s first tool result brings it, once', async () => {
+  const h = setup({ silent: true })
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+  h.w.toolBegan(); h.w.toolEnded()
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn('sub')).toBe(null)
+  expect(h.w.midTurn()).toBe(CUT)
+  expect(h.w.midTurn()).toBe(null)
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.turnStart(undefined, `TASK_FILE: task-1.txt\n${CUT}`)
+  expect(h.w.midTurn()).toBe(null)
+})
+
+test('answered in words only in an idle session: three more tries by the clock, then the owner hears of it', async () => {
+  const h = setup({ deadTurns: true, reason: 'completed', answer: 'Later.' })
+  await holdOne(h)
+  await h.clock.advance(24 * HOURS)
+  expect(h.submitted.length).toBe(4)
+  expect(bodies(h)).toEqual(["I gave no answer to a message: my core session took it up 4 times and wrote none. It stays open, and I take it up again when I next finish something else, so there is no need to ask again."])
+})
+
+test('a limit that shows after two tries is looked at each minute from the start, not after the long wait', async () => {
+  const h = setup({ deadTurns: true, reason: 'error', answer: '' })
+  await holdOne(h)
+  await h.clock.advance(FAILED_STARTS_MS - 20_000)
+  expect(h.submitted.length).toBe(3)
+  h.state.screen = AT_LIMIT
+  await h.clock.advance(5 * MINUTE)
+  expect(h.submitted.length).toBe(3)
+  h.state.screen = JSON.stringify({ state: 'idle', kind: '' })
+  await h.clock.advance(MINUTE)
+  expect(h.submitted.length).toBe(4)
+})
+
+test('a session refused for hours, then mended: what died then goes out at once after the first turn that works', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  await h.clock.advance(5 * HOURS)
+  const before = h.submitted.length
+  expect(before).toBeGreaterThan(5)
+  h.engine.dead = false
+  await turn(h, 'go on', true, 'composer')
+  await h.clock.advance(0)
+  expect(h.submitted.length).toBe(before + 1)
+})
+
+test('a turn that worked settles it: what the dead turn took goes out once after it, and not again by the clock', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  h.engine.dead = false
+  await turn(h, 'go on', true, 'composer')
+  await h.clock.advance(0)
+  expect(h.submitted.length).toBe(2)
+  await h.clock.advance(24 * HOURS)         // its task still waits, as one the session has put off
+  expect([h.submitted.length, h.publishes]).toEqual([2, []])
+})
+
 test('not sent again: at a usage limit, while another turn runs until it ends, or when the task is done meanwhile', async () => {
   const limit = setup({ deadTurns: true, screen: JSON.stringify({ state: 'blocked-human', kind: 'usage-limit' }) })
   await holdOne(limit)
@@ -1314,6 +1539,455 @@ test('not sent again: at a usage limit, while another turn runs until it ends, o
   done.dispositions['task-1.txt'] = 'answered'
   await done.clock.advance(HOURS)
   expect([done.submitted.length, done.publishes]).toEqual([1, []])
+})
+
+const CUT = 'A turn on task-1.txt was cut off in the middle: look at what is already done, and whether it is still running, before you go on, and send or post nothing a second time. If all of it is done, only write its result.'
+
+test('a turn cut off by an error in the middle of its work: the message goes out again after a minute, with the warning, once', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  await h.clock.advance(58_000)
+  expect(h.submitted.length).toBe(1)
+  h.engine.silent = true                    // the next turn is this test's own
+  await h.clock.advance(3_000)
+  expect(h.submitted[1]).toBe(`TASK_FILE: task-1.txt\n${CUT}`)
+  h.w.turnStart(undefined, h.submitted[1])
+  h.w.toolBegan(); h.w.toolEnded()
+  h.dispositions['task-1.txt'] = 'answered'
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+  void h.w.flush()
+  await h.clock.advance(24 * HOURS)
+  expect([h.submitted.length, h.publishes]).toEqual([2, []])
+})
+
+// A turn on something else in which task-1 is named after a tool call; it ends as `reason`.
+async function namedIn(h: ReturnType<typeof setup>, reason: string, text = 'a job') {
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, text)
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(5_000)
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn()).toBe(midTurnNotice(['task-1.txt']))
+  h.w.toolBegan(); h.w.toolEnded()
+  h.w.turnIdle(undefined, { reason, answer: '' })
+  void h.w.flush()
+  await h.clock.advance(0)
+}
+
+test('a message named in a turn that an error then cuts off has the same clock and the same warning as the turn\'s own', async () => {
+  for (const text of ['a job', 'TASK_FILE: task-2.txt']) {
+    const h = setup({ owner: true })          // each message goes out by itself, so the engine has to take them
+    await namedIn(h, 'error', text)
+    await h.clock.advance(58_000)
+    expect(h.submitted).toEqual([])
+    await h.clock.advance(MINUTE)
+    const went = h.submitted.filter((t) => t.includes('TASK_FILE: task-1.txt'))
+    expect(went.length).toBeGreaterThan(0)
+    expect(went.every((t) => /A turn on .*task-1\.txt was cut off in the middle/.test(t))).toBe(true)
+  }
+  // Ended well, it is only checked again; stopped by the person, it goes out with the warning after their next input.
+  const well = setup({ owner: true, silent: true })
+  await namedIn(well, 'completed')
+  expect(well.submitted).toEqual(['TASK_FILE: task-1.txt'])
+  const stopped = setup({ owner: true, dropSubmits: 1 })
+  await namedIn(stopped, 'aborted')
+  expect(stopped.submitted).toEqual([])
+  personResumes(stopped)
+  await stopped.clock.advance(1_000)
+  expect(stopped.submitted).toEqual([`TASK_FILE: task-1.txt\n${CUT}`])
+})
+
+test('once cut off, every later copy has the warning until the task is closed; then it is forgotten', async () => {
+  const h = setup({ silent: true })
+  await h.clock.advance(0)
+  const say = async (reason: string, tool: boolean, answer = '') => {
+    h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+    if (tool) { h.w.toolBegan(); h.w.toolEnded() }
+    h.w.turnIdle(undefined, { reason, answer })
+    void h.w.flush()
+    await h.clock.advance(1_000)
+  }
+  await say('error', true)
+  await say('completed', false, 'All of it is done already.')
+  await turn(h, 'go on', true, 'composer')      // brings back what was answered in words only
+  expect(h.submitted).toEqual([`TASK_FILE: task-1.txt\n${CUT}`])
+  h.dispositions['task-1.txt'] = 'answered'
+  await say('completed', true, 'Done.')
+  h.dispositions['task-1.txt'] = 'pending'      // the same task asks for another turn later
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(HOURS)
+  expect(h.submitted.length).toBeGreaterThan(1)
+  expect(h.submitted.slice(1).some((t) => t.includes(CUT))).toBe(false)
+})
+
+test('what may be half done outlives the process: cut off, or in the middle of a turn when it died, the next one says so', async () => {
+  for (const how of ['error', 'aborted', 'died'] as const) for (const named of [false, true]) {
+    const kept = new Map<string, boolean>()
+    const h = setup({ silent: true, owner: true, kept })
+    await h.clock.advance(0)
+    if (named) {
+      h.w.turnStart(undefined, 'a job')
+      h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+      await h.clock.advance(5_000)
+      expect(h.w.midTurn()).toBe(midTurnNotice(['task-1.txt']))
+    } else h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+    h.w.toolBegan(); h.w.toolEnded()
+    if (how !== 'died') h.w.turnIdle(undefined, { reason: how, answer: '' })
+    await h.clock.advance(1_000)            // before the wait is over
+    expect(kept.get('task-1.txt')).toBe(how !== 'died')
+    h.w.end('exit')
+    const next = setup({ silent: true, kept })
+    await next.clock.advance(0)
+    next.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await next.clock.advance(1_000)
+    expect(next.submitted[0]).toContain(CUT)
+  }
+  // Ended by itself: nothing is kept. A task named mid-turn that an earlier process left half done says so too.
+  const kept = new Map<string, boolean>()
+  const well = setup({ kept })
+  await holdOne(well)
+  await well.clock.advance(1_000)
+  expect(kept.size).toBe(0)
+  const mid = setup({ silent: true, owner: true, kept: new Map([['task-1.txt', true]]) })
+  await mid.clock.advance(0)
+  mid.w.turnStart(undefined, 'a job')
+  mid.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await mid.clock.advance(5_000)
+  expect(mid.w.midTurn()).toBe(`${midTurnNotice(['task-1.txt'])}\n${CUT}`)
+})
+
+test('pure: which tasks a tool call names by their file, and whose text a result shows', () => {
+  expect(tasksNamed({ tool: 'Read', file_path: '/ws/tasks/task-1.txt' })).toEqual(['task-1'])
+  expect(tasksNamed({ tool: 'Bash', command: 'cat tasks/task-1~~2.txt tasks/task-chat-3.txt; ls results/task-1~~2.txt' })).toEqual(['task-1~~2', 'task-chat-3'])
+  for (const none of [undefined, {}, { command: 'ls tasks; cat tasks/*.txt; echo task-1' }]) expect(tasksNamed(none)).toEqual([])
+  expect(tasksShown('1\tid: task-1\n2\tsource: chat\nid: task-2\n')).toEqual(['task-1', 'task-2'])
+  for (const none of [undefined, 'task-1.txt\ntask-2.txt', '{"id": "task-1", "preview": "x"}']) expect(tasksShown(none)).toEqual([])
+})
+
+test('only a task the turn has begun with counts as half done, not the others it was told of', async () => {
+  const LINE = (n: number) => CUT.replace('task-1.txt', `task-${n}.txt`)
+  const begin: Record<string, (h: ReturnType<typeof setup>) => void> = {
+    'its file is read': (h) => { h.w.toolBegan(undefined, { tool: 'Read', file_path: '/ws/tasks/task-3.txt' }); h.w.toolEnded() },
+    'its text is shown': (h) => { h.w.toolBegan(undefined, { tool: 'Bash', command: 'cat tasks/*3.txt' }); h.w.toolEnded(); h.w.begun(tasksShown('id: task-3\ntask: x')) },
+    'a subagent reads it': (h) => h.w.toolBegan('sub', { tool: 'Read', file_path: '/ws/tasks/task-3.txt' }),
+    nothing: () => undefined,
+  }
+  for (const how of Object.keys(begin)) for (const end of ['error', 'died'] as const) {
+    const kept = new Map<string, boolean>()
+    const h = setup({ owner: true, silent: true, kept })
+    await h.clock.advance(0)
+    h.w.turnStart(undefined, 'a start-up turn')
+    for (const n of [1, 2, 3, 4]) more(h, n)
+    await h.clock.advance(5_000)
+    h.w.toolBegan(undefined, { tool: 'Bash', command: 'ls tasks' }); h.w.toolEnded()
+    expect(taskNames(h.w.midTurn() ?? '').length).toBe(4)
+    begin[how](h)
+    if (end === 'error') {
+      h.w.turnIdle(undefined, { reason: 'error', answer: '' })
+      void h.w.flush()
+    }
+    await h.clock.advance(1_000)
+    if (how === 'a subagent reads it') {    // the option before the word, or an older Python refuses it
+      expect(h.runs.filter((r) => r.includes('--agent')).map((r) => r.slice(2))).toEqual([['--workspace', '/ws', '--agent', 'begin', '--', 'task-3.txt']])
+    }
+    expect([how, end, [...kept.keys()]]).toEqual([how, end, how === 'nothing' ? [] : ['task-3.txt']])
+    h.w.end('exit')
+    const next = setup({ silent: true, kept })
+    await next.clock.advance(0)
+    for (const n of [1, 2, 3, 4]) more(next, n)
+    await next.clock.advance(20_000)
+    const said = [...new Set(next.submitted.join('\n').split('\n'))]
+    expect(taskNames(said.join('\n')).length).toBe(4)
+    expect(said.filter((l) => l.includes('cut off'))).toEqual(how === 'nothing' ? [] : [LINE(3)])
+  }
+})
+
+test('a task the cut-off turn was only told of is sent again without the warning, and never called cut off to its owner', async () => {
+  const LINE = CUT.replace('task-1.txt', 'task-2.txt')
+  for (const [how, named] of [['error', true], ['error', false], ['aborted', true]] as const) {
+    const h = setup({ owner: true })
+    await h.clock.advance(0)
+    if (named) {
+      h.w.turnStart(undefined, 'a job')
+      more(h, 1); more(h, 2)
+      await h.clock.advance(5_000)
+      h.w.toolBegan(undefined, { tool: 'Bash', command: 'ls tasks' }); h.w.toolEnded()
+      expect(taskNames(h.w.midTurn() ?? '')).toEqual(['task-1.txt', 'task-2.txt'])
+    } else h.w.turnStart(undefined, 'TASK_FILE: task-1.txt\nTASK_FILE: task-2.txt')
+    h.w.toolBegan(undefined, { tool: 'Read', file_path: '/ws/tasks/task-2.txt' }); h.w.toolEnded()
+    h.w.turnIdle(undefined, { reason: how, answer: '' })
+    void h.w.flush()
+    if (how === 'aborted') await turn(h, 'go on', true, 'composer')
+    await h.clock.advance(5 * MINUTE)
+    const said = new Set(h.submitted.join('\n').split('\n'))
+    expect([how, named, [...said].filter((l) => l.startsWith('TASK_FILE')).sort()]).toEqual([how, named, ['TASK_FILE: task-1.txt', 'TASK_FILE: task-2.txt']])
+    expect([...said].filter((l) => l.includes('cut off'))).toEqual([LINE])
+  }
+  // Turn after turn dies with the task still untouched: it is no work that was cut off.
+  const h = setup({ silent: true })
+  await holdOne(h)
+  for (let seen = 0, i = 0; i < 24 * 60; i++) {
+    for (; seen < h.submitted.length; seen++) {
+      h.w.turnStart(undefined, h.submitted[seen])
+      h.w.toolBegan(undefined, { tool: 'Bash', command: 'ls tasks' }); h.w.toolEnded()
+      h.w.turnIdle(undefined, { reason: 'error', answer: '' })
+      void h.w.flush()
+      await h.clock.advance(0)
+    }
+    await h.clock.advance(MINUTE)
+  }
+  expect(h.submitted.length).toBeGreaterThan(5)
+  expect(h.submitted.length).toBeLessThan(20)
+  expect(h.submitted.some((t) => t.includes('cut off'))).toBe(false)
+  expect(bodies(h)).toEqual(['I gave no answer to a message: my core session took it up 5 times and wrote none. I go on trying a few times a day.'])
+})
+
+test('a line typed for the person asks the record first, so that the turn it starts can say what is half done', async () => {
+  const h = setup({ kept: new Map([['task-1.txt', true]]) })
+  await h.clock.advance(0)
+  h.w.stopStands('test')
+  more(h, 1)                                // while nothing runs, so nothing has asked about it yet
+  await h.clock.advance(5_000)
+  h.w.promptSubmitted('scheduled-trigger')
+  h.w.turnStart(undefined, 'a scheduled turn')
+  h.w.promptSubmitted('composer')
+  await h.clock.advance(5_000)
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+  void h.w.flush()
+  await h.clock.advance(MINUTE)
+  const at = (what: (r: string[]) => boolean) => h.runs.findIndex(what)
+  const asked = at((r) => r[1] === '/repo/src/half_done.py' && r[4] === 'which')
+  const typed = at((r) => r[4] === '/repo/scripts/tmux-send-line.sh')
+  expect([asked >= 0, typed >= 0, asked < typed]).toEqual([true, true, true])
+})
+
+test('the record of a cut is written before the message goes out again', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  let at = -1
+  while (h.submitted.length < 2) {
+    if (at < 0) at = h.runs.some((r) => r[1] === '/repo/src/half_done.py' && r[4] === 'cut') ? h.submitted.length : -1
+    await h.clock.advance(1_000)
+  }
+  expect(at).toBe(1)
+  const slow = setup({ reason: 'error', answer: '', keeperSlow: 90_000 })
+  await holdOne(slow)
+  await slow.clock.advance(120_000)
+  expect(slow.submitted.length).toBe(1)     // the minute begins once it is written
+  await slow.clock.advance(60_000)
+  expect(slow.submitted.length).toBe(2)
+})
+
+test('when the record cannot be asked for, the message still goes out, with the warning', async () => {
+  const h = setup({ silent: true, keeperFails: true })
+  await holdOne(h)
+  expect(h.submitted).toEqual([`TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n${CUT}`])
+})
+
+test('what the last process had under way is marked again until that has worked; a message that had nothing under way then goes out as ever', async () => {
+  for (const [fails, underWay, line] of [[1, true, true], [1, false, false], [2, false, true], [0, true, true], [0, false, false]] as const) {
+    const h = setup({ silent: true, keeperFails: fails, kept: new Map(underWay ? [['task-1.txt', false]] : []) })
+    await holdOne(h)
+    expect([fails, underWay, h.submitted.length, h.submitted[0].includes(CUT)]).toEqual([fails, underWay, 1, line])
+  }
+})
+
+test('a task that a background agent works on is not sent again; once the agent is through without a result it goes out with the warning, and no try was used up', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  h.dispositions['task-1.txt'] = 'held'
+  await h.clock.advance(3 * HOURS)
+  expect([h.submitted.length, h.publishes]).toEqual([1, []])
+  h.dispositions['task-1.txt'] = 'pending'
+  await h.clock.advance(MINUTE)
+  expect(h.submitted[1]).toBe(`TASK_FILE: task-1.txt\n${CUT}`)
+  await h.clock.advance(24 * HOURS)
+  expect([h.submitted.length, bodies(h).length]).toEqual([5, 1])
+})
+
+test('that an agent works on a task is on record as half done, for a process that comes after both', async () => {
+  const kept = new Map<string, boolean>()
+  const h = setup({ kept })
+  await h.clock.advance(0)
+  h.dispositions['task-1.txt'] = 'held'
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  expect(kept.get('task-1.txt')).toBe(true)
+})
+
+test('nor by any other way out: the watcher naming it anew, another turn that works, a person who goes on after a Stop; and never once the agent has answered it', async () => {
+  const h = setup({ owner: true })
+  await h.clock.advance(0)
+  h.dispositions['task-1.txt'] = 'held'
+  const name = () => h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  name()
+  await h.clock.advance(MINUTE)
+  h.w.turnStart(undefined, 'a job')
+  name()
+  await h.clock.advance(5_000)
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn()).toBe(null)
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+  void h.w.flush()
+  await h.clock.advance(MINUTE)
+  h.w.stopStands('test')
+  name()
+  await h.clock.advance(1_000)
+  personResumes(h)
+  await h.clock.advance(HOURS)
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(24 * HOURS)
+  expect(h.submitted.filter((t) => t.includes('task-1.txt'))).toEqual([])
+})
+
+test('one that may be half done, and nothing tells whether it is being worked on: asked about for ten minutes, then sent with the warning', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  h.dispositions['task-1.txt'] = null
+  await h.clock.advance(10 * MINUTE)
+  expect(h.submitted.length).toBe(1)
+  await h.clock.advance(2 * MINUTE)
+  expect(h.submitted.length).toBe(2)
+  expect(h.submitted[1]).toContain(CUT)
+})
+
+test('the owner is told which message it is, once, not while an agent still works on it, and not again when the watcher names it anew', async () => {
+  WHICH.says = 'your message from 9:05 AM in "Kitchen"'
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  while (h.submitted.length < 5) await h.clock.advance(MINUTE)
+  h.dispositions['task-1.txt'] = 'held'
+  await h.clock.advance(HOURS)
+  expect(h.publishes).toEqual([])
+  h.dispositions['task-1.txt'] = 'pending'
+  await h.clock.advance(5 * MINUTE)
+  expect(bodies(h).length).toBe(1)
+  expect(bodies(h)[0]).toMatch(/^I couldn't finish your message from 9:05 AM in "Kitchen", which I was working on at /)
+  WHICH.says = null
+  for (let i = 0; i < 3; i++) {
+    h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await h.clock.advance(HOURS)
+  }
+  expect(bodies(h).length).toBe(1)
+})
+
+test('a message with half done work that is named in the middle of a turn has the warning there too; and what an earlier turn was named does not count for a later one', async () => {
+  const h = setup({ owner: true, reason: 'error', answer: '' })
+  await holdOne(h)
+  h.engine.silent = true
+  h.w.turnStart(undefined, 'a job')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(5_000)
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn()).toBe(`${midTurnNotice(['task-1.txt'])}\n${CUT}`)
+  const later = setup({ owner: true, silent: true })
+  await namedIn(later, 'completed')
+  expect(later.submitted.length).toBe(1)
+  later.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+  later.w.toolBegan(); later.w.toolEnded()
+  later.w.turnIdle(undefined, { reason: 'completed', answer: 'Later.' })
+  later.w.turnStart(undefined, 'another job')
+  later.w.toolBegan(); later.w.toolEnded()
+  later.w.turnIdle(undefined, { reason: 'error', answer: '' })
+  void later.w.flush()
+  await later.clock.advance(HOURS)
+  expect(later.submitted.filter((t) => t.includes('cut off'))).toEqual([])
+})
+
+test('nothing goes out again when the task was answered or claimed meanwhile, the person stopped the turn, or it ended well', async () => {
+  for (const word of ['answered', 'claimed', 'archived', 'missing']) {
+    const h = setup({ reason: 'error', answer: '' })
+    await holdOne(h)
+    h.dispositions['task-1.txt'] = word
+    await h.clock.advance(24 * HOURS)
+    expect([h.submitted.length, h.publishes]).toEqual([1, []])
+  }
+  for (const reason of ['aborted', 'completed']) {
+    const h = setup({ reason, answer: reason === 'aborted' ? '' : 'Later.' })
+    await holdOne(h)
+    await h.clock.advance(24 * HOURS)
+    expect([h.submitted.length, h.publishes]).toEqual([1, []])
+  }
+})
+
+test('one that is always cut off: four more tries in a day and one word to the owner, also with other work every five minutes', async () => {
+  for (const scheduled of [false, true]) for (const worker of [undefined, 'w1234567890']) {
+    const h = setup({ reason: 'error', answer: '', worker })
+    await holdOne(h)
+    for (let i = 0; i < 24 * 12; i++) {
+      if (scheduled) await turn(h, 'scheduled', true, 'scheduled-trigger')
+      await h.clock.advance(5 * MINUTE)
+      if (i === 24) h.engine.dead = true    // later turns die at once: still the same message
+    }
+    expect(h.submitted.length).toBe(5)
+    const said = bodies(h).filter((b) => b.startsWith("I couldn't finish"))
+    expect(said.length).toBe(1)
+    expect(said[0]).toMatch(/^I couldn't finish a message, which I was working on at \d+:\d\d [AP]M: my .*session.* was cut off by an error in the middle of it 5 times\. Part of it may be done\. It stays open, and I take it up again when I next finish something else, so there is no need to ask again\.$/)
+    expect(said[0].includes('worker w1234567')).toBe(worker !== undefined)
+  }
+})
+
+test('the owner is not told when the task was finished some other way, and a notice that failed is tried again', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  while (h.submitted.length < 5) await h.clock.advance(MINUTE)
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(HOURS)
+  expect(h.publishes).toEqual([])
+  const f = setup({ reason: 'error', answer: '', publishOutcomes: ['rc=1\n', 'rc=0\n'] })
+  await holdOne(f)
+  await f.clock.advance(24 * HOURS)
+  expect(f.publishes.length).toBe(2)
+  expect(new Set(f.publishes.map((p) => p[0])).size).toBe(1)
+})
+
+test('cut off at a usage limit: looked at each minute, sent when it lifts, and no try is used up; a limit\'s line that never goes holds it three hours at most', async () => {
+  const h = setup({ reason: 'error', answer: '', screen: AT_LIMIT })
+  await holdOne(h)
+  await h.clock.advance(100 * MINUTE)
+  expect(h.submitted.length).toBe(1)
+  h.state.screen = JSON.stringify({ state: 'idle', kind: '' })
+  await h.clock.advance(MINUTE)
+  expect(h.submitted.length).toBe(2)
+  await h.clock.advance(24 * HOURS)
+  expect([h.submitted.length, bodies(h).length]).toEqual([6, 1])     // four tries of its own after that one
+  const stays = setup({ reason: 'error', answer: '', screen: AT_LIMIT })
+  await holdOne(stays)
+  stays.engine.dead = true                  // refused at once, as at a limit
+  await stays.clock.advance(24 * HOURS)
+  expect(stays.submitted.length).toBeGreaterThan(6)
+  expect(stays.submitted.length).toBeLessThan(10)
+  expect(stays.publishes).toEqual([])
+})
+
+test('a message whose wait ends during another turn goes out when that ends; not after a turn on the message itself, nor once the session is over', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  h.engine.silent = true
+  h.w.turnStart(undefined, 'a long job')
+  await h.clock.advance(5 * MINUTE)
+  expect(h.submitted.length).toBe(1)
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+  void h.w.flush()
+  await h.clock.advance(0)
+  expect(h.submitted.length).toBe(2)
+  expect(h.submitted[1]).toContain(CUT)
+  for (const long of [5 * MINUTE, 1_000]) {
+    const own = setup({ reason: 'error', answer: '' })
+    await holdOne(own)
+    own.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+    own.w.toolBegan(); own.w.toolEnded()
+    await own.clock.advance(long)
+    own.w.turnIdle(undefined, { reason: 'completed', answer: 'Later.' })
+    void own.w.flush()
+    await own.clock.advance(24 * HOURS)
+    expect(own.submitted.length).toBe(1)
+  }
+  const over = setup({ reason: 'error', answer: '' })
+  await holdOne(over)
+  over.w.end('exit')
+  await over.clock.advance(24 * HOURS)
+  expect([over.submitted.length, over.publishes]).toEqual([1, []])
 })
 
 test('a tool call that never came back to its hook does not silence the session once its turn is over', async () => {
@@ -1636,7 +2310,7 @@ test('a disposition check that fails never drops a task: it is announced anyway,
   expect(trailOf(h)).toContain('task_disposition gave no answer for task-1.txt; announced anyway')
   expect(trailOf(h)).toContain('task_disposition gave no answer for task-2.txt; announced anyway')
   expect(h.logs.filter((l) => l.includes('task_disposition.py')).length).toBe(1)
-  expect(h.runs.find((r) => r[1] === '/repo/src/task_disposition.py')).toEqual(['/py', '/repo/src/task_disposition.py', '--workspace', '/ws', '--', 'task-1.txt'])
+  expect(h.runs.find((r) => r[1] === '/repo/src/task_disposition.py')).toEqual(['/py', '/repo/src/task_disposition.py', '--held', '--workspace', '/ws', '--', 'task-1.txt'])
 })
 
 test('a helper that answers nothing at all is asked one round, then everything is announced unchecked', async () => {
@@ -1744,6 +2418,7 @@ test('a task named mid-turn and still pending when the turn ends (deferred) is a
   // The turn that announcement started neither names it again nor announces it a third time.
   h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
   expect(await h.w.midTurn()).toBe(null)
+  h.w.toolBegan(); h.w.toolEnded()
   h.w.turnIdle(undefined, { reason: 'completed', answer: 'Later.' })
   void h.w.flush()
   await h.clock.advance(3_600_000)
@@ -1928,8 +2603,10 @@ test('a task body with instructions is never inlined: only the file name and que
   expect(h.submitted).toEqual(['TASK_FILE: task-evil.txt\nQUEUE: 1 pending after this'])
   expect(h.submitted.join('\n')).not.toContain(INJECTED)
   expect(h.submitted.join('\n')).not.toContain('access_tier')
-  // The one command that is given the name is the disposition check, as a single argument after `--`.
-  expect(h.runs.filter((r) => r.some((a) => a.includes('task-evil')))).toEqual([['/py', '/repo/src/task_disposition.py', '--workspace', '/ws', '--', 'task-evil.txt']])
+  // The commands that are given the name, the disposition check and the record of half-done work, have it as a single argument after `--`.
+  const given = h.runs.filter((r) => r.some((a) => a.includes('task-evil')))
+  expect(new Set(given.map((r) => r[1]))).toEqual(new Set(['/repo/src/task_disposition.py', '/repo/src/half_done.py']))
+  expect(given.every((r) => r.slice(-2).join(' ') === '-- task-evil.txt')).toBe(true)
   expect(h.runs.some((r) => r.some((a) => a.includes(INJECTED)))).toBe(false)
 })
 

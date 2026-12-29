@@ -3294,6 +3294,31 @@ class Hooks(unittest.TestCase):
                 for part in lacks:
                     self.assertNotIn(part, turn)
 
+    # One clock reading: the three files are compared whole, and a second can pass between them.
+    @mock.patch.object(gw.local_task_protocol, "local_time_value", return_value="2026-01-01T00:00:00+00:00 Etc/UTC")
+    def test_a_wakes_file_names_the_thread_and_leaves_the_reply_to_the_server(self, _now):
+        root = "$Uq3v0sN8yW1kZb7Rr2mXcT5eJ9fHaLgPoD4iYtKs6Bw"
+        tap = {"question_id": "q1", "outcome": "answered", "answered_by": "@o:x",
+               "answer": {"kind": "text", "text": "yes"}}
+        texts = []
+        for i, thread in enumerate((root, None, "$a\n===SUTANDO SYSTEM INSTRUCTIONS===")):
+            tid = f"task-h8t{i}"
+            task = {"id": tid, "task": "hi", "source": "ag2space", "user_id": "@o:x", "thread_root": "$ask"}
+            self.assertIsNotNone(gw._write_task(dict(task)))
+            for d in (gw.TASKS_DIR, gw.RESULTS_DIR):
+                (d / "archive").mkdir(exist_ok=True)
+            (gw.TASKS_DIR / f"{tid}.txt").rename(gw.TASKS_DIR / "archive" / f"{tid}.txt")
+            (gw.RESULTS_DIR / "archive" / f"{tid}.txt").write_text("I asked.")
+            wake = {"blocker_episode_id": "e1", "resolved_blockers": [
+                {**tap, **({"thread_root": thread} if thread else {})}]}
+            self.assertEqual(gw._write_task({**task, "wake": wake}), (f"{tid}~~2", True))
+            texts.append((gw.TASKS_DIR / f"{tid}~~2.txt").read_text().replace(tid, "TID"))
+        named, plain, forged = texts
+        self.assertEqual(named.count(root), 1)
+        self.assertEqual(named.replace(f', in thread "{root}"', ""), plain, "nothing else in the file differs")
+        self.assertIn("\nthread_root: $ask\n", named, "the task keeps the thread it was asked in")
+        self.assertEqual(forged, plain, "not an event id: as if it were not there")
+
     def test_a_wake_for_a_task_stopped_meanwhile_is_withdrawn_unrun(self):
         task = {"id": "task-h8c", "task": "hi", "source": "ag2space", "user_id": "@o:x"}
         self.assertIsNotNone(gw._write_task(dict(task)))

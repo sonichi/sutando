@@ -27,15 +27,18 @@ try:
 except ImportError:
     from file_lock import lock_fd_within, unlock_fd     # the repo's src/ on sys.path
 
-from . import renotify
+from . import held, renotify
 from .schema import (
     Action,
     ActionReply,
     HumanRequirement,
+    MalformedActionError,
     STATUS_CANCELLED,
     STATUS_EXPIRED,
     STATUS_IN_PROGRESS,
+    STATUS_PENDING,
     STATUS_RESOLVED,
+    StaleRequirementError,
     TERMINAL_STATUSES,
     validate_action,
 )
@@ -67,6 +70,10 @@ _ARCHIVE_WARNED: Dict[str, set] = {}
 # Ids whose expiry failed on their last try, per store root: each failing spell is warned once.
 _EXPIRY_WARNED: Dict[str, set] = {}
 _ARCHIVE_PUBLISHED: Dict[str, tuple] = {}
+# store root -> {file name: (stat signature, requirement, ledger)}: what the last `entries()` parsed.
+_PARSED: Dict[str, Dict[str, tuple]] = {}
+# A file younger than this is parsed again: a coarse file clock could give two saves one signature.
+_PARSED_MIN_AGE_NS = 2_000_000_000
 # The status is rewritten at least this often, so a reader can tell a stopped
 # writer (older than ARCHIVE_STATUS_STALE_S) from a steady state.
 ARCHIVE_STATUS_REFRESH_S = 300
@@ -305,6 +312,31 @@ class HitlStore:
         raw = self._load_raw(req_id)
         return raw.get("projection") or {"revision": 0, "event_id": None}
 
+    def entries(self) -> List[Tuple[HumanRequirement, Dict]]:
+        """Every live record with its projection ledger, from one read of its file, and from none
+        while the file is unchanged. Shared between calls: a caller only reads them."""
+        before, seen = _PARSED.get(str(self.root), {}), {}
+        out, skipped, now = [], [], time.time_ns()
+        for p in sorted(self.root.glob("hitl_*.json")):
+            try:
+                st = os.stat(p)
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                known = before.get(p.name)
+                if known is None or known[0] != sig:
+                    raw = json.loads(p.read_text())
+                    known = (sig, _req_from_dict(raw["requirement"]),
+                             raw.get("projection") or {"revision": 0, "event_id": None})
+                if now - st.st_mtime_ns > _PARSED_MIN_AGE_NS:
+                    seen[p.name] = known
+                out.append(known[1:])
+            except FileNotFoundError:
+                continue  # archived mid-scan: moved, not unreadable
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                skipped.append(p.name)
+        _PARSED[str(self.root)] = seen
+        self._report_skipped(skipped)
+        return out
+
     def all(self) -> List[HumanRequirement]:
         out, skipped = [], []
         for p in sorted(self.root.glob("hitl_*.json")):
@@ -314,6 +346,10 @@ class HitlStore:
                 continue  # archived mid-scan: moved, not unreadable
             except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                 skipped.append(p.name)
+        self._report_skipped(skipped)
+        return out
+
+    def _report_skipped(self, skipped: List[str]) -> None:
         # An empty store reads as "nothing needs the human", so a dropped
         # record must leave a trace that a quiet day would not.
         self.last_skipped = tuple(skipped)
@@ -321,7 +357,6 @@ class HitlStore:
             logging.getLogger("hitl.store").warning(
                 "hitl: %d unreadable record(s) skipped in %s: %s",
                 len(skipped), self.root, ", ".join(skipped))
-        return out
 
 
 class HitlManager:
@@ -381,8 +416,6 @@ class HitlManager:
         with self.store.locked():
             req = self.store.load(reply.hitl_id)
             if req is None:
-                from .schema import MalformedActionError
-
                 raise MalformedActionError(f"no requirement {reply.hitl_id}")
             if req.overdue(time.time() if now is None else now):
                 req.transition(STATUS_EXPIRED)
@@ -399,6 +432,48 @@ class HitlManager:
                 patch(req)
             self.store.save(req)
             return action
+
+    def hold_action(self, reply: ActionReply, patch) -> None:
+        """Take a tap without answering the card: the same stale gate, then a new revision that still
+        waits, so no driver acts and any tap on the old revision is stale. `patch(req)` as in apply_action."""
+        with self.store.locked():
+            req = self.store.load(reply.hitl_id)
+            if req is None:
+                raise MalformedActionError(f"no requirement {reply.hitl_id}")
+            validate_action(req, reply)
+            if req.status != STATUS_PENDING:
+                raise StaleRequirementError(f"{req.id} already {req.status}")
+            req.reopen()
+            patch(req)
+            self.store.save(req)
+
+    def note_held(self, req_id: str, finding: str = "", code: str = "", late: bool = False) -> Optional[HumanRequirement]:
+        """Put on a card with a held-back tap what the agent found, or that nobody checked, as a
+        new revision, so a tap made before the note is stale. None when the card no longer waits on it,
+        or when the finding is for an earlier check than that of the newest words."""
+        with self.store.locked():
+            req = self.store.load(req_id)
+            if req is None or req.status != STATUS_PENDING or not held.state(req):
+                return None
+            if code != held.state(req).get("code") if finding else held.state(req).get("finding"):
+                return None
+            req.reopen()
+            held.note(req, finding, late)
+            self.store.save(req)
+            return req
+
+    def note_words_after(self, req_id: str) -> None:
+        """Have a card say that the words typed on it came after its Yes was taken."""
+        with self.store.locked():
+            req = self.store.load(req_id)
+            if req is None or held.state(req).get("after"):
+                return
+            if not any(a.id == req.chosen_action and held.approves(req, a) for a in req.actions):
+                return
+            req.subject = {**req.subject, held.KEY: {**held.state(req), "after": True}}
+            req.revision += 1
+            req.updated_at = time.time()
+            self.store.save(req)
 
     def reopen(self, req_id: str, patch=None) -> Optional[HumanRequirement]:
         """Put an open card back to pending as a new revision, in one locked write, so its one
@@ -479,9 +554,13 @@ class HitlManager:
 
     def needs_projection(self, req_id: str) -> bool:
         req = self.store.load(req_id)
-        if req is None or req.decided_by == POLICY_DECIDER:
+        return req is not None and self.behind(req, self.store.projection(req_id))
+
+    @staticmethod
+    def behind(req: HumanRequirement, ledger: Dict) -> bool:
+        """`needs_projection` for a record already read, with its ledger."""
+        if req.decided_by == POLICY_DECIDER:
             return False  # a policy answer is a record, never a card
-        ledger = self.store.projection(req_id)
         if ledger.get("failed_revision") == req.revision:
             return False  # given up on this revision; a later one is tried afresh
         return ledger.get("revision", 0) < req.revision
@@ -521,6 +600,8 @@ class HitlManager:
             if req is None:
                 return
             current = self.store.projection(req_id)
+            if held.state(req):
+                extra = {**(extra or {}), "shown_at": time.time()}
             if revision <= current.get("revision", 0):
                 if replaces and event_id and current.get("event_id") == replaces:
                     self.store.save(req, projection={**current, **(extra or {}),

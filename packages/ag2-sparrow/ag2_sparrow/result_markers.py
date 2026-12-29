@@ -543,7 +543,7 @@ def asker_is_agent(task_text: str | None) -> bool:
     return not (whole and who in re.split(r"[,\s]+", members)) and _AGENT_NAME_RE.fullmatch(who) is not None
 
 
-_REQUEST_RE = re.compile(r" (?:Please|If you)\b[^.]*\.\Z")
+_REQUEST_RE = re.compile(r" (?:Please|If you|Ask me)\b[^.]*\.\Z")
 
 
 def without_request(line: str) -> str:

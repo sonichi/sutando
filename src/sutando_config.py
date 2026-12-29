@@ -581,6 +581,20 @@ def resolve_vault(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     return vault
 
 
+def vault_opted_out(repo_root: Optional[Path] = None) -> bool:
+    """True only when a local config layer says `vault.enabled: false`.
+
+    The tracked defaults ship `false` too, so the merged value cannot tell a choice made on
+    this host from one nobody made."""
+    root = repo_root or _find_repo_root()
+    if root is None:
+        return False
+    overrides = _load_json(root / _LOCAL_FILENAME)
+    repo_cfg = _expand_vars(_deep_merge(_load_json(root / _CONFIG_FILENAME), overrides), root)
+    local = _deep_merge(overrides, _load_workspace_layer(repo_cfg, root))
+    return (local.get("vault") or {}).get("enabled") is False
+
+
 def resolve_progress_stream(repo_root: Optional[Path] = None) -> Optional[bool]:
     """Return ``bridges.progress_stream`` from config, or ``None`` if unset.
 

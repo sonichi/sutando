@@ -201,6 +201,13 @@ class TheGatewayHost(unittest.TestCase):
                     with self.subTest(lane=lane, primary=primary, subject=card.subject):
                         self.assertIs(rgb.CARD_CLAIM(card), mine)
 
+    def test_a_card_claim_given_the_lanes_role_does_not_read_it_again(self):
+        rgb = self.rgb
+        card = mock.Mock(subject={}, room="", id="c0")
+        with mock.patch.object(rgb, "owns_unaddressed", side_effect=AssertionError("read again")):
+            rgb._LANE_WORKER = ""
+            self.assertEqual((rgb.CARD_CLAIM(card, True), rgb.CARD_CLAIM(card, False)), (True, False))
+
     def test_a_workers_card_no_lane_can_reach_is_logged_undeliverable_once(self):
         import connections as C
         rgb = self.rgb

@@ -123,6 +123,7 @@ MAP = {
     # the HITL decision domain and store (the claude-local card's CAS), imports relative-first
     "src/hitl/__init__.py": "hitl/__init__.py",
     "src/hitl/schema.py": "hitl/schema.py",
+    "src/hitl/held.py": "hitl/held.py",
     "src/hitl/host.py": "hitl/host.py",
     "src/hitl/manager.py": "hitl/manager.py",
     "src/hitl/projector.py": "hitl/projector.py",

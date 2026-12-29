@@ -85,6 +85,11 @@ requeue does not make a task look fresh. status-ack's deadline
 (`status_ack_policy.intake_at`) stays on the sender's `timestamp:` on purpose: it
 measures how long the sender has waited, not this inbox.
 
+A row of a task that stays open and is not a worker's also has `half_done` when a
+turn on it was cut off in the middle (src/half_done.py): the sentence to follow
+before working on it, and its `preview` ends in "(may be partly done)" for the
+owner's recovery message. It changes no verdict.
+
 Usage:
   python3 skills/task-orphan-check/scripts/classify.py [--workspace DIR] [--now EPOCH]
 Prints one JSON object: {"workspace", "tasks": [...], "counts": {...}}.
@@ -108,8 +113,10 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
 import core_limit_hold  # noqa: E402
+import half_done  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
 from result_markers import neutralize_markers  # noqa: E402
+from seat_guard import session_seat  # noqa: E402
 
 # The worker-pool skill is optional: without it there is no router, so nobody can
 # hold a task. Any stat failure but ENOENT propagates — unreadable is not absent.
@@ -390,6 +397,18 @@ def classify_task(path: Path, workspace: Path, now: float, held: frozenset | Non
     return row
 
 
+def half_done_line(path: Path, workspace: Path) -> str:
+    """The warning for a task that may be half done, or ''. Where the task-watch Mod runs, it has marked what the last process
+    had under way as cut off, and what is under way now is this very session's: asked as that. Without it, whoever ran a turn
+    on record is gone at a session's start, so that counts too. When it can't be told, the warning."""
+    try:
+        by = session_seat() if os.environ.get("SUTANDO_TASK_WATCH_MOD") == "1" else None
+        cut = bool(half_done.which(workspace, [path.name], by=by))
+    except Exception:  # noqa: BLE001 - rather a warning too many than work done twice
+        cut = True
+    return half_done.line([path.name]) if cut else ""
+
+
 def classify_workspace(workspace: Path, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     tasks_dir = workspace / "tasks"
@@ -409,6 +428,9 @@ def classify_workspace(workspace: Path, now: float | None = None) -> dict:
         except OSError as exc:  # unreadable file: conservative, surface it
             row = {"file": path.name, "id": path.stem, "verdict": "orphan",
                    "reason": f"unreadable task file ({exc}); treated as orphan"}
+        if row["verdict"] not in ("done", "worker-held") and (warning := half_done_line(path, workspace)):
+            row["half_done"] = warning
+            row["preview"] = f"{row.get('preview', '')} (may be partly done)".strip()
         out["tasks"].append(row)
     counts: dict = {}
     for row in out["tasks"]:

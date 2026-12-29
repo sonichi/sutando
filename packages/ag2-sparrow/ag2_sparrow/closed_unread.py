@@ -164,7 +164,7 @@ def _one(i: dict) -> str:
 def _several(kind: str, room: str, items: "list[dict]") -> str:
     name = next((i["room_name"] for i in items if i.get("room_name")), "")
     senders = len({i.get("sender_id") for i in items})
-    first = min((i.get("received") or "" for i in items), default="")
+    first = min((i["received"] for i in items if i.get("received")), default="")
     return (f"- [{kind}] room {_said(room)}{' (' + _said(name) + ')' if name else ''}: {len(items)} message{'' if len(items) == 1 else 's'} "
             f"from {senders} sender{'' if senders == 1 else 's'}, the first received {_said(first)}")
 

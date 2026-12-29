@@ -261,6 +261,54 @@ def main() -> int:
         check("main rejects a crons.json that is not a list with exit 2",
               rc == 2 and out == "" and "expected a JSON list" in err, (rc, out, err))
 
+    # ── a paused entry is not registered ─────────────────────────────────
+    never = "0 0 31 2 *"
+    entries = [{"name": "live", "cron": "0 4 * * *", "prompt": "x"},
+               {"name": "by-field", "cron": "0 4 * * *", "prompt": "x", "disabled": True},
+               {"name": "by-name-DISABLED-2026", "cron": "0 4 * * *", "prompt": "x"},
+               {"name": "said-false", "cron": "0 4 * * *", "prompt": "x", "disabled": False},
+               {"name": "main-loop", "cron": "*/10 * * * *", "prompt_skill": "proactive-loop", "disabled": True},
+               {"name": "worker-job", "cron": "0 4 * * *", "prompt": "x", "owner": "w1", "disabled": True}]
+    names = lambda es, owner=cpg.CORE: [e["name"] for e in cpg.registration_view(es, owner)]
+    check("paused entries are left out, and a marker alone never pauses the core loop",
+          names(entries) == ["live", "said-false", "main-loop"], names(entries))
+    resumed = [{**e, "disabled": False} if e["name"] == "by-field" else e for e in entries]
+    check("resuming one entry brings back that one only",
+          names(resumed) == ["live", "by-field", "said-false", "main-loop"], names(resumed))
+    check("a worker's paused entry is left out too", names(entries, "w1") == [])
+    check("the core loop is paused by the marker with an impossible date",
+          names([{**entries[4], "cron": never}]) == [])
+    for shape in ({"name": "loop", "prompt": "/proactive-loop"}, {"name": "loop", "prompt": "Run /proactive-loop now"},
+                  {"name": "loop", "prompt_skill": "/proactive-loop"}):
+        marked = {**shape, "cron": "*/10 * * * *", "disabled": True}
+        check(f"a marker alone does not pause the core loop: {shape}", names([marked]) == ["loop"])
+        check(f"with an impossible date it is paused: {shape}", names([{**marked, "cron": never}]) == [])
+        check(f"a worker's own loop is paused by the marker: {shape}", names([{**marked, "owner": "w1"}], "w1") == [])
+    check("naming a loop script is not driving the loop", names([{
+        "name": "q", "cron": "0 4 * * *", "disabled": True, "prompt": "Run skills/proactive-loop/scripts/x.py"}]) == [])
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "crons.json"
+        f.write_text(json.dumps(entries))
+        rc, out, err = run_main(str(f))
+        check("main names the paused entries on stderr, and stdout stays JSON",
+              rc == 0 and [e["name"] for e in json.loads(out)] == ["live", "said-false", "main-loop"]
+              and err.count("paused, not registered:") == 2
+              and err.count("NOT paused, still registered: main-loop") == err.count("NOT paused") == 1
+              and "by-field (cron 0 4 * * *)" in err and "by-name-DISABLED-2026 (cron 0 4 * * *)" in err,
+              (rc, out, err))
+        elsewhere = [{"name": n, "cron": "0 4 * * *", "prompt": "x", "disabled": True, **extra} for n, extra in (
+            ("a", {"launchd": True}), ("b", {"execution": "codex-task"}), ("c", {"owner": "w1"}),
+            ("d", {"monitor": {"command": "x"}}), ("e", {"loop": "dynamic"}), ("f", {"cron": None}))]
+        f.write_text(json.dumps(elsewhere))
+        rc, out, err = run_main(str(f))
+        check("a paused entry another runner owns is not named as a session job",
+              (rc, json.loads(out), err) == (0, [], ""), (rc, out, err))
+        busy = {"name": "busy", "cron": "*/20 * * * *", "prompt": "do it", "disabled": True}
+        f.write_text(json.dumps([busy]))
+        rc, out, err = run_main(str(f))
+        check("the line shows the prompt the old job was registered with",
+              repr(cpg.registered_prompt(busy)[:200]) in err and "--check busy" in err, err)
+
     # ── the shipped example behaves as documented ────────────────────────
     example = json.loads((REPO / "skills" / "schedule-crons" / "crons.example.json").read_text())
     view = {e["name"]: e for e in cpg.registration_view(example, cpg.CORE)}
