@@ -24,6 +24,7 @@ import { HEADER_KEYS } from './header_keys.js';
 import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
 import { resolvePython } from './python-binary.js';
+import { isAfterEndLine } from './conversation-store-after-end.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
@@ -1463,7 +1464,7 @@ export function getRecentConversation(count = 10): string {
 	// could replay a stale window. Current-session window is small.
 	if (!existsSync(CONVERSATION_LOG)) return '';
 	try {
-		const allLines = readFileSync(CONVERSATION_LOG, 'utf-8').trim().split('\n');
+		const allLines = readFileSync(CONVERSATION_LOG, 'utf-8').trim().split('\n').filter((l) => !isAfterEndLine(l));
 		// Find the last SESSION_END marker and keep only lines after it
 		let lastBoundary = -1;
 		for (let i = allLines.length - 1; i >= 0; i--) {
