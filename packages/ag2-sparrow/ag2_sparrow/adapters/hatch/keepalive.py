@@ -804,8 +804,8 @@ def install_tasks(cfg: dict, force: bool) -> None:
         print(f"keepalive: {directory / task_file()} (install record), log {log_path(cfg)}")
     if not _cli.instance():
         _remove_old_tasks(directory, force)
-    print(f"REQUIRED keepalive: {task_name()} every {INTERVAL_MIN} minutes: "
-          f"{scheduled_command(cfg)} (register it through your scheduler)")
+    _cli.required(f"REQUIRED keepalive: {task_name()} every {INTERVAL_MIN} minutes: "
+                  f"{scheduled_command(cfg)} (register it through your scheduler)")
 
 
 def uninstall_tasks(cfg: dict) -> int:
