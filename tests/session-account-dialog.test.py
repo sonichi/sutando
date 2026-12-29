@@ -1201,6 +1201,29 @@ class MonitorHook(unittest.TestCase):
         self.assertIn("never pressed", body)
         self.assertNotIn("sutando", body.lower())
 
+    def test_a_question_the_filters_cut_is_read_from_the_pane_itself(self):
+        screen = account_screen(started=STARTED, four=True)
+        drawn = "\n".join(f"\x1b[38;5;246m{ln}\x1b[39m" if "Exit Claude Code" in ln else ln for ln in screen.splitlines())
+        kind, cut = M.classify(M._plain(drawn), drawn)
+        self.assertEqual((kind, sag.parse(cut)), (sag.KIND, None), "the grey caret row is dropped on the way")
+        pane = sag.Pane("%1", 42, "claude")
+        with mock.patch.object(M, "read_with_width", lambda *a, **k: (screen, pane, 110)):
+            acted, _, card = self.step(prompt=cut)
+            self.assertEqual((acted, card["why"], self.answers), (True, sag.ANSWERED, [("sutando-core", EMAIL)]))
+            self.assertEqual(self.pairs[-1], sag.Account(STARTED, EMAIL, ""))
+            self.info = {"status": "none", "why": "no-record"}
+            acted, _, card = self.step(prompt=cut)
+        self.assertEqual((acted, card["why"], card["email"]), (False, "no-record", EMAIL))
+        self.assertEqual(card["account"]["start"], STARTED, "the card's buttons know the pair")
+
+    def test_a_pane_that_does_not_show_the_whole_question_stays_unreadable(self):
+        cut = account_screen(started=STARTED, four=True).replace("Exit Claude Code", "")
+        pane = sag.Pane("%1", 42, "claude")
+        for got in (None, (cut, pane, 110), ("", pane, 110), ("$ ", pane, 110)):
+            with mock.patch.object(M, "read_with_width", lambda *a, **k: got):
+                acted, _, card = self.step(prompt=cut)
+            self.assertEqual((acted, card["why"], card["account"], self.answers), (False, "unreadable", None, []), got)
+
     def test_a_screen_tried_once_is_not_tried_again_when_only_its_drawing_changed(self):
         self.outcome = sag.UNVERIFIED
         _, memo, _ = self.step()
