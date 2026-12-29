@@ -437,7 +437,8 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str], add: Optional[bool] = Non
     refreshes its owner's copy; an unknown one is saved as a new entry, or over the named account's saved
     copy once the profile proves it is that account's (_proven). `add` False makes no new entry: the default
     for a worker's own folder, whose account joins the list only on the owner's word. `newer`: the account's
-    saved copy is a later sign-in than the folder holds, so it is kept and not written over."""
+    saved copy is a later sign-in than the folder holds, so it is kept and not written over, unless the token endpoint
+    refused it: then the folder's may be the one that still works, and is saved over it."""
     add = core_of(cdir) is None if add is None else add
     acct = _identity(oauth_account(str(cdir)))
     named = account_digest(acct) or ""
@@ -448,7 +449,7 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str], add: Optional[bool] = Non
     fp = _fp(oauth)
     owner = _owner(accounts, fp)
     if owner is not None:
-        newer = accounts[owner]["fps"][-1] != fp
+        newer = accounts[owner]["fps"][-1] != fp and accounts[owner].get("dead") is not True
         if not newer:
             _keep(ws, accounts, owner, accounts[owner]["account"], oauth)
         if owner != named:
