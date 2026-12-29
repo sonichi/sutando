@@ -216,11 +216,16 @@ def move_pairs(before: Optional[dict], after: Optional[dict]) -> list:
     return [(f"{was} ({was_org})" if was_org else was, to, org)]
 
 
+def orgs_known(before: Optional[dict], after: Optional[dict]) -> bool:
+    """Whether both accounts' organisations are on record; without one, a pair does not say which account it is."""
+    return all(str((acct or {}).get("organizationName") or "").strip() for acct in (before, after))
+
+
 def approve_move(ws: Path, read, before: Optional[dict], after: Optional[dict], now: Optional[float] = None) -> int:
     """Keep the owner's consent for `read`, the pairs the words the owner confirmed were built from, and only
     while they are exactly what the switch will draw (`move_pairs`); the count kept. Never raises."""
-    if not all(str((acct or {}).get("organizationName") or "").strip() for acct in (before, after)):
-        return 0  # which organisation is not known, so the owner is asked each time
+    if not orgs_known(before, after):
+        return 0  # the owner is asked each time
     pairs = [tuple(p) for p in read]
     return sum(approve_pair(ws, *pair, now=now) for pair in pairs) if pairs == move_pairs(before, after) else 0
 

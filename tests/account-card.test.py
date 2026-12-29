@@ -1811,6 +1811,27 @@ class SelfRunClaude(SelfRunBase):
                 self.assertEqual(self.answer(acc.SWITCH_WORDS, out["event_id"], f"$y{n}")[1]["status"], "done")
                 self.assertEqual(acc.signins.signin_moves.pairs(self.ws), [], "the yes was for this switch only")
 
+    def test_a_kept_approval_is_not_used_once_an_organisation_is_no_longer_on_record(self):
+        def left_unknown():
+            self.put_identity_name("")
+
+        def to_unknown():
+            self.rename("bob@work.io", "")
+        back = ("alice@example.com (Acme)", "bob@work.io", "")
+        for name, there, use, pair, forget in (
+                ("the account left", ACCT_B, self.USE, self.PAIR, left_unknown),
+                ("the account moved to", ACCT_A, "Use bob@work.io", back, to_unknown)):
+            with self.subTest(name):
+                self.both_saved()
+                self.sign_in(there, OAUTH_B if there is ACCT_B else OAUTH_A)
+                self.assertTrue(acc.signins.signin_moves.approve_pair(self.ws, *pair))
+                forget()
+                self.assertTrue(self.approved(*pair), "the approval itself is still kept")
+                self.post()
+                rc, out = self.tap(use, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id=f"$g{name}")
+                self.assertEqual((rc, out["status"]), (0, "asked"), out)
+                self.assertEqual(self.identity()["emailAddress"], there["emailAddress"], "nothing switched yet")
+
     def test_keeping_the_account_switches_nothing_and_approves_nothing(self):
         self.both_saved()
         _, event = self.ask()

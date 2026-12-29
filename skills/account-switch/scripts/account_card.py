@@ -862,7 +862,7 @@ def consent(ws: Path, cdir: Optional[Path], key: str) -> tuple:
     was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
     words, pairs = signins.no_way_back(was, signins.workers_on(ws, cdir, left)), []
     drawn = [] if api_keys.in_use(cdir) else signins.pairs_drawn(ws, cdir, key)
-    if drawn and not all(signins.signin_moves.approved(ws, *pair) for pair in drawn):
+    if drawn and not signins.pairs_approved(ws, cdir, key):
         pairs = drawn
         words = f"{words} " if words else ""
         words += CONTINUES.format(to=signins._index(ws)[key]["label"], was=was, admins=ADMINS if pairs[0][2] else "")

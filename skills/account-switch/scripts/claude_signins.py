@@ -587,6 +587,14 @@ def pairs_drawn(ws: Path, cdir: Optional[Path], key: str) -> list:
     return signin_moves.move_pairs(before, (_index(ws).get(key) or {}).get("account"))
 
 
+def pairs_approved(ws: Path, cdir: Optional[Path], key: str) -> bool:
+    """Whether the owner already approved every pair that switch would draw. Never while an organisation is not
+    on record: the pair is then drawn like the personal account's, and an approval of that one is not its own."""
+    before = _identity(oauth_account(str(cdir))) if cdir else None
+    return (signin_moves.orgs_known(before, (_index(ws).get(key) or {}).get("account"))
+            and all(signin_moves.approved(ws, *pair) for pair in pairs_drawn(ws, cdir, key)))
+
+
 def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_moves.TAP, approve=(),
            unsaved: str = "") -> tuple:
     """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
