@@ -47,7 +47,8 @@ from . import owner_ask
 from .task_fields import item_id, task_fields, valid_mxid
 
 HOOK_ID = "ag2-sparrow-hatch"
-AUTH_RECHECK_SECONDS = 30  # remote_gateway_bridge.AUTH_RECHECK_INTERVAL default
+# Same expression as remote_gateway_bridge.AUTH_RECHECK_INTERVAL (a test compares them); the bridge is too heavy to import.
+AUTH_RECHECK_SECONDS = int(os.environ.get("REMOTE_AUTH_RECHECK_INTERVAL") or "30")
 SCRIPT_NAME = f"{HOOK_ID}.sh"
 # The hook script rewrites this every run: "<epoch seconds> <sha256 of the script>".
 HOOK_RUN_FILE = "hatch-hook-last-run"
@@ -2098,7 +2099,8 @@ def set_token(args) -> int:
               file=sys.stderr)
         return SET_TOKEN_REFUSED
     print(f"saved: the relay token in {device_env} (mode 600). A running Sparrow takes it over by itself, "
-          f"within about {AUTH_RECHECK_SECONDS} seconds after the server refuses the old one. If none is running: "
+          f"within about {AUTH_RECHECK_SECONDS} seconds after the server refuses the old one, unless the new token names another gateway "
+          f"address (then restart it). If none is running: "
           f"{command_line(HOOK_ID, 'keepalive', 'keepawake')}")
     for where, a in other:
         print(f"NOTE: {where} still names {a}; run {HOOK_ID} install --mxid {agent} to move the listener")
