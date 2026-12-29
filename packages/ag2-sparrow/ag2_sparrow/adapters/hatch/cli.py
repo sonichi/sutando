@@ -949,7 +949,7 @@ def _install(args) -> int:
         print(f"error: {problem}", file=sys.stderr)
         return 1
     if not valid_mxid(args.mxid):
-        print(f"error: {args.mxid!r} is not an MXID like @my-agent:ag2.space", file=sys.stderr)
+        print("error: --mxid is not an MXID like @my-agent:ag2.space", file=sys.stderr)
         return 2
     # The bridge's GATEWAY_INSTANCE: the install's own name, or one an older install kept.
     instance = _INSTANCE.get("gateway", "")
@@ -1130,6 +1130,7 @@ def sparrow(args) -> int:
 
 
 WAIT_POLL_S = 5
+VERIFY_WAIT_MAX_S = 600
 WAIT_CLOCK, WAIT_SLEEP = time.monotonic, time.sleep
 # The checks an unregistered hook fails; nothing else is worth waiting for.
 HOOK_CHECKS = ("hook definition", "hook run", "reply command", "heartbeat")
@@ -1139,7 +1140,10 @@ def verify(args) -> int:
     """The checks once; with --wait N, again every WAIT_POLL_S while only the hook's are failing,
     up to N seconds, then one line saying ready or what is missing."""
     wait = getattr(args, "wait", 0) or 0
-    if wait <= 0:
+    if not (math.isfinite(wait) and 0 <= wait <= VERIFY_WAIT_MAX_S):
+        print(f"error: --wait must be 0 to {VERIFY_WAIT_MAX_S} seconds", file=sys.stderr)
+        return 2
+    if wait == 0:
         return _verify_checks()
     deadline = WAIT_CLOCK() + wait
     while True:
@@ -2075,6 +2079,12 @@ def _register_device_secrets() -> None:
 SET_TOKEN_REFUSED = 2
 
 
+def shown_agent(value: str) -> str:
+    """An agent id read from a file or an option, for a message: the id when it is one, else only
+    what it is, since a token pasted into that line would otherwise be printed."""
+    return value if valid_mxid(value) else "something that is not an agent id"
+
+
 def _named_agents(device_env: Path, env_text: str) -> "tuple[list[tuple[str, str]], str]":
     """(where, agent id) for each agent the install config or relay.env text names, and a refusal
     reason when the install config exists but cannot be read: it may be all that names the listener."""
@@ -2105,7 +2115,7 @@ def _set_token_target(device_env: Path, agent: str, replace: bool) -> "tuple[str
         return "", [], f"{why}; nothing was written"
     other = [(where, a) for where, a in named if a.lower() != agent.lower()]
     if other and not replace:
-        return "", other, (f"{other[0][0]} names {other[0][1]}, not {agent}; nothing was written. A listener "
+        return "", other, (f"{other[0][0]} names {shown_agent(other[0][1])}, not {shown_agent(agent)}; nothing was written. A listener "
                            "for that agent may use this token file: pass --replace to give it to this agent")
     return old or "", other, ""
 
@@ -2145,7 +2155,8 @@ def set_token(args) -> int:
           f"address (then restart it). If none is running: "
           f"{command_line(HOOK_ID, 'keepalive', 'keepawake')}")
     for where, a in other:
-        print(f"NOTE: {where} still names {a}; run {HOOK_ID} install --mxid {agent} to move the listener")
+        print(f"NOTE: {where} still names {shown_agent(a)}; run {HOOK_ID} install --mxid {agent} "
+              "to move the listener")
     return 0
 
 
@@ -2168,7 +2179,7 @@ def _token_file_problem(mxid: str) -> str:
         return f"{path} holds no relay token"
     other = [v.strip() for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()
              and v.strip().lower() != mxid.lower()]
-    return f"{path} names {other[0]}, not {mxid}" if other else ""
+    return f"{path} names {shown_agent(other[0])}, not {shown_agent(mxid)}" if other else ""
 
 
 def _hook_facts(registered: "dict | None", staged_text: str) -> None:
@@ -2201,7 +2212,7 @@ def setup(args) -> int:
     read out), the result dir made, install run, the listener started. Facts follow, with the hook
     and scheduled-task definitions in full; only the agent's own tools can register those."""
     if not valid_mxid(args.mxid):
-        print(f"error: {args.mxid!r} is not an MXID like @my-agent:ag2.space", file=sys.stderr)
+        print("error: --mxid is not an MXID like @my-agent:ag2.space", file=sys.stderr)
         return 2
     problem = _token_file_problem(args.mxid)
     if problem:

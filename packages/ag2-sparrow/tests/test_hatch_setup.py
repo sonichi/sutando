@@ -3,6 +3,7 @@ the hook and scheduled-task definitions in full; safe to repeat; a named instanc
 alone; the token never reaches output. Driven in-process; no relay, Sparrow, hooks tool or scheduler. Run:
     python3 packages/ag2-sparrow/tests/test_hatch_setup.py
 """
+import io
 import os
 import sys
 import unittest
@@ -36,14 +37,15 @@ class Common(ha.Base):
         self.addCleanup(hatch_cli.set_instance, "")
         self.state = self.home / "state"
 
-
-class Setup(Common):
     def token(self, name="relay.env", text=None, mode=0o600):
         path = self.home / ".config" / "ag2-sparrow" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text if text is not None else f"REMOTE_TASK_TOKEN={TOKEN}\n")
         path.chmod(mode)
         return path
+
+
+class Setup(Common):
 
     def setup_cmd(self, *args, rc=0):
         r = self.cli("setup", "--mxid", AGENT, "--no-service", *args)
@@ -182,6 +184,63 @@ class Setup(Common):
         self.assertTrue((self.dev_root() / "result_dir").is_dir())
 
 
+class NoValueLeaks(Common):
+    """A token pasted into an agent-id line or option appears in no message, and in no file but its own."""
+    PASTED = "https://relay.example.test/relay|FAKE-SECRET-123"
+    NEW = "https://relay.example.test/relay|NEWTOKEN-456-abcdefghij"
+
+    def token_with(self, agent_line):
+        return self.token(text=f"{agent_line}={self.PASTED}\nREMOTE_TASK_TOKEN={TOKEN}\n")
+
+    def set_token(self, *args):
+        with mock.patch.object(sys, "stdin", io.StringIO(self.NEW + "\n")):
+            return self.cli("set-token", *args)
+
+    def assert_nowhere(self, *results):
+        for r in results:
+            self.assertNotIn("FAKE-SECRET-123", r.stdout + r.stderr)
+            self.assertNotIn("NEWTOKEN-456", r.stdout + r.stderr)
+        for path in self.home.rglob("*"):
+            if path.is_file() and path.parent.name != "ag2-sparrow":
+                self.assertNotIn("FAKE-SECRET-123", path.read_text(errors="replace"), path)
+
+    def test_setup_does_not_print_a_token_pasted_into_the_agent_line(self):
+        for key in ("AGENT_MXID", "AGENT_ID"):
+            self.token_with(key)
+            r = self.cli("setup", "--mxid", AGENT, "--no-service")
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("names something that is not an agent id, not " + AGENT, r.stderr)
+            self.assert_nowhere(r)
+
+    def test_a_valid_other_agent_is_still_named(self):
+        self.token(text=f"AGENT_MXID={DEV_AGENT}\nREMOTE_TASK_TOKEN={TOKEN}\n")
+        r = self.cli("setup", "--mxid", AGENT, "--no-service")
+        self.assertIn(f"names {DEV_AGENT}, not {AGENT}", r.stderr)
+
+    def test_a_token_given_as_the_agent_id_is_never_printed(self):
+        self.token()
+        results = [self.cli("setup", "--mxid", self.PASTED, "--no-service"),
+                   self.cli("install", "--mxid", self.PASTED, "--no-service"),
+                   self.set_token("--agent", self.PASTED)]
+        for r in results:
+            self.assertEqual(r.returncode, 2)
+        self.assertIn("--mxid is not an MXID", results[0].stderr)
+        self.assertIn("--mxid is not an MXID", results[1].stderr)
+        self.assertIn("--agent is not an MXID", results[2].stderr)
+        self.assert_nowhere(*results)
+
+    def test_set_token_does_not_print_a_token_pasted_into_the_agent_line(self):
+        env = self.token_with("AGENT_MXID")
+        refused = self.set_token("--agent", AGENT)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("names something that is not an agent id, not " + AGENT, refused.stderr)
+        replaced = self.set_token("--agent", AGENT, "--replace")
+        self.assertEqual(replaced.returncode, 0, replaced.stderr)
+        self.assertIn("still names something that is not an agent id", replaced.stdout)
+        self.assert_nowhere(refused, replaced)
+        self.assertTrue(env.is_file())
+
+
 class VerifyWait(Common):
     def setUp(self):
         super().setUp()
@@ -228,6 +287,13 @@ class VerifyWait(Common):
         r = self.wait()
         self.assertEqual((r.returncode, self.sleeps), (1, []))
         self.assertIn("missing: hook script", r.stdout)
+
+    def test_a_wait_that_is_not_a_finite_number_in_range_is_refused_at_once(self):
+        for bad in ("nan", "inf", "-inf", "-1", "601"):
+            r = self.cli("verify", f"--wait={bad}")
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("--wait must be 0 to 600 seconds", r.stderr)
+        self.assertEqual(self.sleeps, [])
 
     def test_without_wait_it_is_what_it_was(self):
         r = self.cli("verify")
