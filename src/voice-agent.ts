@@ -70,6 +70,7 @@ import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
+import { sessionLog } from './voice-session-log.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -1078,6 +1079,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	voiceTaskStatus.changed();
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: SESSION_ID,
 		userId: 'user',
 		apiKey: GEMINI_VOICE_API_KEY,
