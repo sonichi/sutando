@@ -1201,6 +1201,32 @@ class MonitorHook(unittest.TestCase):
         self.assertIn("never pressed", body)
         self.assertNotIn("sutando", body.lower())
 
+    def unrecorded(self, info, ref="k:3", **kw):
+        """One step on a first screen after a sign-in change no switch here made."""
+        self.info, self.answers = {"status": "none", "why": "no-record", **info}, []
+        seen = {"key": ref} if ref else None
+        with mock.patch.object(M.core_limit_hold, "observe_session_switch", lambda *a, **k: seen):
+            return self.step(prompt=kw.pop("prompt", account_screen(started=STARTED, four=True)), **kw)
+
+    def test_a_pair_approved_for_good_is_answered_without_a_switch_on_record(self):
+        for why in ("no-record", "stale", "moved", "changed-since"):
+            acted, _, card = self.unrecorded({"approved": True, "via": "pair", "why": why})
+            self.assertEqual((acted, card["why"]), (True, sag.ANSWERED), why)
+            self.assertEqual(self.answers, [("sutando-core", EMAIL)], why)
+        self.assertEqual(self.pairs[-1], sag.Account(STARTED, EMAIL, ""), "asked about the pair on the screen")
+        told = "".join(p.read_text() for p in (self.ws / "results").glob("proactive-*"))
+        self.assertIn(EMAIL, told, "the notice names the account")
+
+    def test_without_a_switch_on_record_only_that_approval_is_enough(self):
+        yes = {"approved": True, "via": "pair"}
+        for info, kw in (({}, {}), ({"approved": False, "via": None}, {}), ({"approved": True, "via": "switch"}, {}),
+                         ({"approved": "true", "via": "pair"}, {}), (yes, {"ref": ""}),
+                         (yes, {"prompt": copy_screen()})):
+            acted, _, card = self.unrecorded(info, **kw)
+            self.assertEqual((acted, card["why"], self.answers), (False, "no-record", []), (info, kw))
+        acted, _, card = self.unrecorded(yes, enabled=False)
+        self.assertEqual((acted, card["why"], self.answers), (False, "off", []))
+
     def test_a_screen_tried_once_is_not_tried_again_when_only_its_drawing_changed(self):
         self.outcome = sag.UNVERIFIED
         _, memo, _ = self.step()

@@ -513,9 +513,9 @@ def record_account_screen(workspace, seen, prompt, decided, now=None):
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
                         enabled=True, lookup=None, answer=None, now=None, readable=True):
     """(answered this tick, memo, what a card for it needs or None). On a settled session-account
-    screen: answer it when the skill expects the account it names and either the owner's confirmed switch
-    covers it (the screen's addresses, never its wording of the organisation) or the owner approved its
-    pair. A second screen is answered too when this seat has a flow open under the switch
+    screen: answer it when the owner approved its pair, or when the skill expects the account it names and the
+    owner's confirmed switch covers it (the screen's addresses, never its wording of the organisation).
+    A second screen is answered too when this seat has a flow open under the switch
     (session_account_gate.open_flow), also after a restart, since the record is on disk. A try that stopped
     short (unverified, unconfirmed) is looked at again every RETRY_S, MAX_TRIES times; its card is held
     back until CARD_AFTER_S after the screen was first seen. An unreadable capture changes nothing."""
@@ -556,13 +556,16 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     seen = read_with_width(socket, session)  # width and text of one read, before any key is pressed
     trace: list = []
     via = info.get("via")
+    # The owner's "don't ask again" for the pair this first screen names needs no switch on record.
+    by_pair = bool(ref) and not second and info.get("approved") is True and via == "pair" \
+        and info.get("status") != "expected"
     if not enabled:
         why = "off"
     elif d is None or account is None:
         why = "unreadable"
-    elif info.get("status") != "expected":
+    elif info.get("status") != "expected" and not by_pair:
         why = str(info.get("why") or "no-record")
-    elif not sag.same_email(d.email, info.get("email")):
+    elif not by_pair and not sag.same_email(d.email, info.get("email")):
         why = sag.MISMATCH
     elif info.get("approved") is not True:
         why = LONE_SECOND if second else NEW_PAIR
@@ -575,7 +578,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         if why is None:
             why = LONE_SECOND
     record_account_screen(workspace, seen, prompt, why if d is not None else f"{why} (not parsed)", now)
-    label = str(info.get("label") or "")
+    label = str(info.get("label") or "") or (d.shown if by_pair else "")
     sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why
     if why in _RETRYABLE and enabled:
