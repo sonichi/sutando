@@ -73,7 +73,7 @@ class AntigravityTest(unittest.TestCase):
         _, shown = page(agy_cli.main, self.w.root)
         self.assertEqual((shown["current"], shown["pending"], shown["refused"]), (OPUS, None, None))
         # A page pick names no DM: nothing is queued for any room, and nothing stays owed.
-        self.assertEqual(list((Path(str(self.w.root) + ".bridge") / "state").rglob("*.json")), [])
+        self.assertEqual(list((Path(str(self.w.root) + ".bridge") / "state" / "agent-cards").rglob("*.json")), [])
         self.assertEqual(json.loads((self.w.root / "state" / "model.json").read_text())["untold"], [])
 
     def test_the_model_in_use_is_still_the_pick_once_a_later_session_opens(self):
@@ -192,7 +192,7 @@ class CodexTest(unittest.TestCase):
         self.assertEqual((shown["current"], shown["pending"]), ("gpt-6-sol", None))
         self.assertIn("model=gpt-6-sol", self.turn("task-t2", codex_t.gateway_mid_task("task-t2", "hi", collaborator=True)),
                       "a collaborator's turn runs on the owner's pick too")
-        self.assertEqual(list((Path(str(self.work) + ".bridge") / "state").rglob("*.json")), [], "no DM card")
+        self.assertEqual(list((Path(str(self.work) + ".bridge") / "state" / "agent-cards").rglob("*.json")), [], "no DM card")
 
 
 class ClaudeLocalTest(unittest.TestCase):
