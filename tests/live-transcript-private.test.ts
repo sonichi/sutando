@@ -56,6 +56,38 @@ test('call end removes the transcript and the current-call link', () => {
 	assert.equal(existsSync(lt.phoneTranscriptPath(sid)), false, 'a late line does not recreate the file');
 });
 
+test('recording starts, call ends, recording stops: the call words stay for the subtitles, then the file is gone', () => {
+	const sid = 'CA' + '2'.repeat(32);
+	const p = lt.phoneTranscriptPath(sid);
+	lt.startLiveTranscript(p, 'h\n');
+	lt.setPhoneCurrent(sid);
+	lt.appendLiveTranscript(p, '[00:00:01] Caller: before the recording\n');
+	lt.markRecordingUses(p); // the recorder (another process) names the file it reads
+	lt.appendLiveTranscript(p, '[00:00:02] Caller: during the recording\n');
+	lt.endPhoneTranscript(sid); // the phone server ends the call
+	assert.equal(lt.readPhoneCurrent(), '');
+	assert.match(readFileSync(p, 'utf8'), /during the recording/, 'the subtitles can still read the call');
+	lt.releaseRecordingFile(p); // the recording stops
+	assert.equal(existsSync(p), false);
+	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
+});
+
+test('recording stops before the call ends: the call end removes the file; a crashed run leaves nothing at next start', () => {
+	const a = 'CA' + '3'.repeat(32), b = 'CA' + '4'.repeat(32);
+	lt.startLiveTranscript(lt.phoneTranscriptPath(a), 'h');
+	lt.markRecordingUses(lt.phoneTranscriptPath(a));
+	lt.releaseRecordingFile(lt.phoneTranscriptPath(a));
+	lt.endPhoneTranscript(a);
+	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
+	lt.startLiveTranscript(lt.phoneTranscriptPath(b), 'h');
+	lt.markRecordingUses(lt.phoneTranscriptPath(b));
+	lt.endPhoneTranscript(b); // the recorder never comes back
+	assert.ok(existsSync(lt.phoneTranscriptPath(b)));
+	lt.removeLeftoverTranscripts('phone', noLegacy);
+	lt.removeLeftoverTranscripts('voice', noLegacy);
+	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
+});
+
 test('ending one call leaves the link of another owner call alone', () => {
 	const a = 'CA' + 'c'.repeat(32), b = 'CA' + 'd'.repeat(32);
 	lt.startLiveTranscript(lt.phoneTranscriptPath(a), 'h');

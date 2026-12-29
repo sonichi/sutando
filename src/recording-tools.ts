@@ -12,7 +12,7 @@ import { writeFileSync, unlinkSync, readFileSync, existsSync, statSync } from 'n
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { PLAYBACK_PATH } from './tmp-paths.js';
-import { voiceTranscriptPath, readPhoneCurrent, subtitleSrtPath, removeLiveFile, ensureLiveTranscriptDir, ffmpegFilterPath } from './live-transcript.js';
+import { voiceTranscriptPath, readPhoneCurrent, subtitleSrtPath, removeLiveFile, ensureLiveTranscriptDir, ffmpegFilterPath, markRecordingUses, releaseRecordingFile } from './live-transcript.js';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { demoStateRef, narrationSpeakingRef, lastSpokenRef, nextDescRef, scrollPausedRef } from './recording-state.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
@@ -195,7 +195,11 @@ let liveTranscriptReleased: () => void = () => {};
 export function liveTranscriptInUse(): boolean { return liveTranscriptRecordingStart > 0; }
 /** The voice agent's callback for when a subtitle recording ends. */
 export function onLiveTranscriptReleased(fn: () => void): void { liveTranscriptReleased = fn; }
-function releaseLiveTranscript(): void { liveTranscriptRecordingStart = 0; liveTranscriptReleased(); }
+function releaseLiveTranscript(): void {
+	liveTranscriptRecordingStart = 0;
+	if (liveTranscriptResolvedPath) releaseRecordingFile(liveTranscriptResolvedPath);
+	liveTranscriptReleased();
+}
 let liveTranscriptBaselineLines = 0;
 
 // Pick the freshest user-speech transcript (voice-agent or phone) and return
@@ -522,6 +526,7 @@ export const scrollAndDescribeTool: ToolDefinition = {
 			}
 			liveTranscriptRecordingStart = Date.now();
 			liveTranscriptBaselineLines = countTranscriptLines();
+			if (liveTranscriptResolvedPath) markRecordingUses(liveTranscriptResolvedPath);
 
 			// Fixed scroll timer — one pass top-to-bottom over the full duration.
 			// Description pushes happen via the narration controller at a separate cadence.
@@ -855,6 +860,7 @@ export const screenRecordTool: ToolDefinition = {
 				// Track transcript baseline for live subtitle generation (only if user wants subtitles)
 				if (subtitle) {
 					liveTranscriptResolvedPath = readPhoneCurrent();
+					if (liveTranscriptResolvedPath) markRecordingUses(liveTranscriptResolvedPath);
 					liveTranscriptRecordingStart = Date.now();
 					liveTranscriptBaselineLines = countTranscriptLines();
 					removeLiveFile(subtitleSrtPath());

@@ -1,14 +1,14 @@
 // Live call transcript files used for recording subtitles and pause/resume gating.
 // One path owner for writers (voice agent, phone server) and readers (recording-tools):
 // a 0700 folder under <workspace>/state, 0600 files, removed when the call ends.
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveWorkspace } from './workspace_default.js';
 
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
-const PHONE_FILE = /^phone-[A-Za-z0-9_-]+\.txt$/;
+const PHONE_FILE = /^phone-[A-Za-z0-9_-]+\.(txt|txt\.ended)$/;
 // Exact names written by earlier versions into the shared temp folders.
 const LEGACY_NAMES = ['sutando-live-transcript.txt', 'sutando-live-transcript-voice.txt', 'sutando-live-transcript-subtitle.srt'];
 const LEGACY_CALL_FILE = /^sutando-live-transcript-CA[0-9a-f]{32}\.txt$/;
@@ -72,9 +72,31 @@ export function readPhoneCurrent(): string {
 	try { return readlinkSync(phoneCurrentLink()); } catch { return ''; }
 }
 
+// The recorder runs in the voice agent, the phone server is another process: the recorder
+// names the file it reads in a marker, and the phone server leaves that file for it.
+function recordingMarkerPath(): string { return join(liveTranscriptDir(), 'recording-active'); }
+
+export function markRecordingUses(path: string): void {
+	try { ensureLiveTranscriptDir(); writeFileSync(recordingMarkerPath(), path, { mode: FILE_MODE }); } catch {}
+}
+
+function recordingUses(): string {
+	try { return readFileSync(recordingMarkerPath(), 'utf8'); } catch { return ''; }
+}
+
+/** A recording stopped: drop its marker, and remove its phone file if the call ended meanwhile. */
+export function releaseRecordingFile(path: string): void {
+	if (recordingUses() === path) removeLiveFile(recordingMarkerPath());
+	const ended = `${path}.ended`;
+	if (path && existsSync(ended)) { removeLiveFile(path); removeLiveFile(ended); }
+}
+
 export function endPhoneTranscript(callSid: string): void {
 	const path = phoneTranscriptPath(callSid);
 	if (readPhoneCurrent() === path) removeLiveFile(phoneCurrentLink());
+	if (recordingUses() === path) {
+		try { writeFileSync(`${path}.ended`, '', { mode: FILE_MODE }); return; } catch {}
+	}
 	removeLiveFile(path);
 }
 
@@ -103,6 +125,7 @@ export function removeLeftoverTranscripts(kind: 'voice' | 'phone', legacyBases?:
 	if (kind === 'voice') {
 		removeOwned(join(dir, 'voice.txt'));
 		removeOwned(subtitleSrtPath());
+		removeOwned(recordingMarkerPath());
 		return;
 	}
 	try {
