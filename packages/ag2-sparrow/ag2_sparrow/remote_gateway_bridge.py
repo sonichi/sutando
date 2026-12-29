@@ -383,7 +383,7 @@ from . import pool_record
 from . import task_attempts
 from . import task_step_publisher
 from . import task_hold
-from .send_allowlist import is_path_sendable
+from .send_allowlist import is_owner_dm_sendable, is_path_sendable
 from .workspace_lock import acquire as _ws_acquire, heartbeat as _ws_heartbeat, release as _ws_release
 from .workspace_lock import DEFAULT_STALE_SECONDS as _WS_STALE_SECONDS
 from .workspace_lock import retain as _ws_retain
@@ -10699,14 +10699,38 @@ def _task_source(tid: str) -> "str | None":
 _CONFINE_UNRESOLVED = object()
 
 
-def _read_attachment(path_str: str, confine_root=None) -> "tuple[str, str, str]":
+# The in-band refusal for an owner-DM-only file bound elsewhere; its notice names no local path.
+OWNER_DM_ONLY = "deliverable only in the owner's DM"
+
+
+def _is_owner_dm_room(room: str) -> bool:
+    """Verify the registry route and both participants for this sensitive upload."""
+    if not room:
+        return False
+    try:
+        # A room id with no server part is taken here: the members are read before every use.
+        identity = _reenroll_identity()
+        row = _registry_row(identity, 10) if identity else {}
+        owner = gateway_instance.owner_mxid(str(row.get("owner") or ""), identity)
+        registered_room = gateway_instance.owner_room_candidate(str(row.get("owner_dm_room") or ""), identity)
+        return room == registered_room and _owner_dm_is_private(room, owner) is True
+    except Exception:  # noqa: BLE001 - an unverified route never gets a project file
+        return False
+
+
+def _read_attachment(path_str: str, confine_root=None, room: str = "") -> "tuple[str, str, str]":
     """(basename, base64 bytes, "") for an allowlisted readable file, or
     ("", "", reason) — the refusals both upload routes report in-band."""
     if confine_root is _CONFINE_UNRESOLVED:
         return "", "", "task provenance unavailable"
     fpath = resolve_attachment_path(path_str)
+    admit = is_path_sendable
     if not is_path_sendable(fpath):
-        return "", "", "path not allowlisted"
+        if not is_owner_dm_sendable(fpath):
+            return "", "", "path not allowlisted"
+        if not _is_owner_dm_room(room):
+            return "", "", OWNER_DM_ONLY
+        admit = is_owner_dm_sendable
     if confine_root is not None:
         confined_path = os.path.abspath(os.path.expanduser(path_str.strip()))
         try:
@@ -10722,7 +10746,7 @@ def _read_attachment(path_str: str, confine_root=None) -> "tuple[str, str, str]"
         finally:
             os.close(fd)
         return "", "", _attachment_refusal(reason)
-    _, data, reason = read_attachment(path_str, is_path_sendable, MAX_MEDIA_BYTES)
+    _, data, reason = read_attachment(path_str, admit, MAX_MEDIA_BYTES)
     if data is None:
         return "", "", _attachment_refusal(reason)
     return os.path.basename(fpath), base64.b64encode(data).decode("ascii"), ""
@@ -10732,7 +10756,7 @@ def _attachment_refusal(reason: str) -> str:
     """The in-band refusal for a shared reader's reason."""
     if reason.startswith("over "):
         return f"file exceeds {MAX_MEDIA_BYTES} bytes"
-    return reason if reason == "path not allowlisted" else f"read failed: {reason}"
+    return reason if reason in ("path not allowlisted", OWNER_DM_ONLY) else f"read failed: {reason}"
 
 
 # The upload got through and its answer did not: sent again on every pass, it would arrive again each time.
@@ -10775,7 +10799,7 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
     media endpoint. Returns (ok, reason): one of `_NOTHING_SENT` when nothing was sent and it can be tried
     again, `_MAYBE_SENT` when the file may be in the room, a 5xx included, else a definite refusal."""
-    name, content_b64, reason = _read_attachment(path_str)
+    name, content_b64, reason = _read_attachment(path_str, room=room)
     if reason:
         return False, reason
     safe_room = urllib.parse.quote(room, safe="")
@@ -10792,7 +10816,7 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
 
 
 def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
-                            confine_root=None) -> "tuple[str, str]":
+                            confine_root=None, room: str = "") -> "tuple[str, str]":
     """Upload one attachment against a Signal task's own lease. Returns
     ("ok"|"note"|"defer", reason).
 
@@ -10800,7 +10824,7 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
     an in-band note: the retry has to re-offer the same wire id, ordinal and
     bytes for the relay to resume the upload it may already have recorded.
     """
-    name, content_b64, reason = _read_attachment(path_str, confine_root)
+    name, content_b64, reason = _read_attachment(path_str, confine_root, room)
     if reason:
         return "note", reason
     safe_tid = urllib.parse.quote(wire_id, safe="")
@@ -12057,7 +12081,7 @@ def _file_prefix(tid: str, digest: str = "") -> str:
     return f"file~{tid}~" + (f"{digest[:16]}~" if digest else "")
 
 
-def _file_item(tid: str, digest: str, path: str, kept: "list[dict]") -> str:
+def _file_item(tid: str, digest: str, path: str, kept: "list[dict]", room: str = "") -> str:
     """One file of one answer, told apart by the answer's words, the path and what is in the file. While an answer
     is not finished, the first item made for that path is the one, whatever the file holds by now: one that may have
     arrived is never followed by another. `kept`: the items there are for the path."""
@@ -12065,7 +12089,7 @@ def _file_item(tid: str, digest: str, path: str, kept: "list[dict]") -> str:
     first = next((i for i in kept if not i.get("done_at")), None)
     if first is not None:
         return first["item_id"]
-    _name, content, _reason = _read_attachment(path)
+    _name, content, _reason = _read_attachment(path, room=room)
     return prefix + hashlib.sha256(content.encode("ascii", "replace")).hexdigest()[:16]
 
 
@@ -12080,7 +12104,7 @@ def _upload_result_file(tid: str, digest: str, room: str, path: str) -> "tuple[s
     kept = items_of(core.backend.root, _file_path_prefix(tid, digest, path))
     if any("item_id" not in i for i in kept):
         return "note", _MAYBE_SENT                      # a record that cannot be read may be of a file that left
-    item_id, payload = _file_item(tid, digest, path, kept), json.dumps({"room_id": room, "path": path}).encode("utf-8")
+    item_id, payload = _file_item(tid, digest, path, kept, room), json.dumps({"room_id": room, "path": path}).encode("utf-8")
     try:
         core.backend.publish(item_id, payload)
     except (OSError, ValueError) as e:
@@ -12145,6 +12169,7 @@ _FILE_REASONS = {
     "origin room unknown": "I don't know which chat it belongs to",
     "its upload could not be recorded first": "something went wrong on my computer",
     "task provenance unavailable": "something went wrong on my computer",
+    OWNER_DM_ONLY: "I couldn't confirm this chat is private to you",
 }
 
 
@@ -14446,7 +14471,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 continue
             if task_media:
                 status, reason = _upload_task_attachment(
-                    _wire, ordinal, fp, confine_root=confine_root)
+                    _wire, ordinal, fp, confine_root=confine_root, room=room)
             elif room and away:
                 # The broker sends this text to the room it names, once the result is accepted:
                 # no file goes to this room.
