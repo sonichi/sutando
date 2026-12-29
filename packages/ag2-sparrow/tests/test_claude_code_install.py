@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1584,6 +1585,37 @@ class LockHelpers(unittest.TestCase):
                     self.assertRaises(task_io.LockRefused):
                 task_io.acquire_lock("/nonexistent-root", "x", retry_s=0.3)
             self.assertEqual(len(calls) > 1, retried, (prior, len(calls)))
+
+    def test_a_taker_meeting_a_holder_between_its_lock_and_its_record_refuses_by_the_published_record(self):
+        """Locked, not yet published: no retry_s is needed to wait for the record, so the refusal names the
+        holder, never 'record is unreadable'."""
+        code = ("import sys; sys.path.insert(0, %r); from ag2_sparrow import holder_lock\n"
+                "r = holder_lock.acquire(%r, install_id=holder_lock.install_id())\n"
+                "print('locked', flush=True); sys.stdin.readline()\n"
+                "holder_lock.publish(r.owner, 'first'); print('published', flush=True); sys.stdin.read()")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve() / "work"
+            root.mkdir()
+            p = subprocess.Popen([sys.executable, "-c", code % (str(PKG), str(root))], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True)
+            self.addCleanup(p.kill)
+            self.assertEqual(p.stdout.readline().strip(), "locked")
+            publisher = threading.Timer(0.3, lambda: (p.stdin.write("go\n"), p.stdin.flush()))
+            publisher.start()
+            self.addCleanup(publisher.cancel)
+            with self.assertRaises(task_io.LockRefused) as got:
+                task_io.acquire_lock(str(root), "second")
+            self.assertEqual(p.stdout.readline().strip(), "published")
+            self.assertIn("is held by first pid %d" % p.pid, got.exception.line)
+
+    def test_a_locked_root_that_never_gets_a_record_is_refused_after_the_grace(self):
+        with mock.patch.object(task_io, "UNPUBLISHED_GRACE_S", 0.2), \
+                mock.patch.object(holder_lock, "acquire", lambda *a, **k: holder_lock.Contended(holder_lock.Missing())):
+            t0 = time.monotonic()
+            with self.assertRaises(task_io.LockRefused) as got:
+                task_io.acquire_lock("/nonexistent-root", "x")
+        self.assertEqual(got.exception.code, 3)
+        self.assertTrue(0.2 <= time.monotonic() - t0 < 5)
 
     def test_lock_held_lock_holder_lock_path_and_lock_holder_pid(self):
         from ag2_sparrow import task_io
