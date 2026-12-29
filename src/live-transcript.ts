@@ -87,8 +87,8 @@ function removeOwned(path: string): void {
 }
 
 /** Remove earlier versions' files by exact name (and exact call-file shape), only those owned by this user. */
-export function removeLegacyTmpTranscripts(): void {
-	for (const base of new Set(['/tmp', tmpdir()])) {
+export function removeLegacyTmpTranscripts(bases: readonly string[] = ['/tmp', tmpdir()]): void {
+	for (const base of new Set(bases)) {
 		for (const n of LEGACY_NAMES) removeOwned(join(base, n));
 		try {
 			for (const n of readdirSync(base)) if (LEGACY_CALL_FILE.test(n)) removeOwned(join(base, n));
@@ -97,8 +97,8 @@ export function removeLegacyTmpTranscripts(): void {
 }
 
 /** At start: remove what a crashed run of this kind left behind, plus old temp-folder files. */
-export function removeLeftoverTranscripts(kind: 'voice' | 'phone'): void {
-	removeLegacyTmpTranscripts();
+export function removeLeftoverTranscripts(kind: 'voice' | 'phone', legacyBases?: readonly string[]): void {
+	removeLegacyTmpTranscripts(legacyBases);
 	const dir = liveTranscriptDir();
 	if (kind === 'voice') {
 		removeOwned(join(dir, 'voice.txt'));

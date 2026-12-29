@@ -1933,6 +1933,7 @@ async function start(): Promise<void> {
 
 process.on('SIGINT', () => beginShutdown('SIGINT'));
 process.on('SIGTERM', () => beginShutdown('SIGTERM'));
+process.on('exit', () => { for (const sid of activeCalls.keys()) endPhoneTranscript(sid); });
 process.on('uncaughtException', (err) => { console.error(`${ts()} [FATAL]`, err); shuttingDown = true; cleanupNgrok(); process.exit(1); });
 process.on('unhandledRejection', (err) => { console.error(`${ts()} [FATAL]`, err); shuttingDown = true; cleanupNgrok(); process.exit(1); });
 

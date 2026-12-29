@@ -40,7 +40,8 @@ import { clearActiveArtifact } from './artifact-cache-tools.js';
 import { injectText, injectSilentContext } from './browser-tools.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { voiceTranscriptPath, startLiveTranscript, appendLiveTranscript, removeLiveFile, removeLeftoverTranscripts } from './live-transcript.js';
+import { liveTranscriptInUse, onLiveTranscriptReleased } from './recording-tools.js';
+import { voiceTranscriptPath,startLiveTranscript, appendLiveTranscript, removeLiveFile, removeLeftoverTranscripts } from './live-transcript.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
@@ -373,6 +374,7 @@ if (CARTESIA_API_KEY) {
 // their own key or routing to `createGoogleGenerativeAI({apiKey:GEMINI_API_KEY})`.
 const google = createGoogleGenerativeAI({ apiKey: GEMINI_VOICE_API_KEY });
 let sessionRef: VoiceSession | null = null;
+let emptyVoiceTranscript: () => void = () => {};
 
 function ts(): string { return new Date().toISOString().slice(11, 23); }
 
@@ -1081,6 +1083,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
+			emptyVoiceTranscript();
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
@@ -1541,7 +1544,16 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// path rebases it with the items array (G-P7-8).
 	removeLeftoverTranscripts('voice');
 	const liveTranscriptPath = voiceTranscriptPath();
-	startLiveTranscript(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\n\n`);
+	const liveTranscriptHeader = () => `--- Live Transcript: ${new Date().toISOString()} ---\n\n`;
+	startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	// A conversation's words leave the file when it ends, unless a subtitle recording still reads it.
+	let emptyAfterRecording = false;
+	emptyVoiceTranscript = () => {
+		if (liveTranscriptInUse()) { emptyAfterRecording = true; return; }
+		emptyAfterRecording = false;
+		startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	};
+	onLiveTranscriptReleased(() => { if (emptyAfterRecording) emptyVoiceTranscript(); });
 	// The bridge reads the live turns when the work tool runs, so a task carries the
 	// owner's verbatim words; conversation.log is only written at turn end (below).
 	// Session-scoped, not client-scoped: the next session's registration replaces it.
@@ -1582,6 +1594,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				// lifecycle entries to stop triple-encoding the same atom.
 				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
+				emptyAfterRecording = false;
 				appendLiveTranscript(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`);
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get

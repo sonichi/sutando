@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -11,7 +11,7 @@ process.env.SUTANDO_WORKSPACE = ws;
 const lt = await import('../src/live-transcript.js');
 const { ffmpegFilterPath } = lt;
 const mode = (p: string) => lstatSync(p).mode & 0o777;
-const listTmp = () => new Set(readdirSync(tmpdir()).filter(n => n.startsWith('sutando-live-transcript')));
+const noLegacy = [join(ws, 'no-legacy-files')];
 
 after(() => rmSync(ws, { recursive: true, force: true }));
 
@@ -40,7 +40,7 @@ test('a symlinked folder is refused', () => {
 	symlinkSync(elsewhere, lt.liveTranscriptDir());
 	assert.equal(lt.startLiveTranscript(lt.voiceTranscriptPath(), 'x'), false);
 	assert.deepEqual(readdirSync(elsewhere), []);
-	rmSync(lt.liveTranscriptDir());
+	unlinkSync(lt.liveTranscriptDir());
 	rmSync(elsewhere, { recursive: true });
 });
 
@@ -72,11 +72,11 @@ test('leftovers of a crashed run are removed at start, per kind', () => {
 	lt.setPhoneCurrent(sid);
 	lt.startLiveTranscript(lt.voiceTranscriptPath(), 'h');
 	writeFileSync(lt.subtitleSrtPath(), 'x');
-	lt.removeLeftoverTranscripts('phone');
+	lt.removeLeftoverTranscripts('phone', noLegacy);
 	assert.equal(existsSync(lt.phoneTranscriptPath(sid)), false);
 	assert.equal(lt.readPhoneCurrent(), '');
 	assert.ok(existsSync(lt.voiceTranscriptPath()), 'the voice file is not the phone server leftover');
-	lt.removeLeftoverTranscripts('voice');
+	lt.removeLeftoverTranscripts('voice', noLegacy);
 	assert.equal(existsSync(lt.voiceTranscriptPath()), false);
 	assert.equal(existsSync(lt.subtitleSrtPath()), false);
 	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
@@ -84,20 +84,19 @@ test('leftovers of a crashed run are removed at start, per kind', () => {
 
 test('old temp-folder files are removed by exact name; other files stay', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'live-tr-legacy-'));
-	const old = join(tmpdir(), 'sutando-live-transcript-voice.txt');
-	const oldCall = join(tmpdir(), 'sutando-live-transcript-CA' + 'f'.repeat(32) + '.txt');
-	const keep = join(tmpdir(), 'sutando-live-transcript-notes.txt');
-	const keepCall = join(tmpdir(), 'sutando-live-transcript-CA' + 'f'.repeat(31) + '.txt');
+	const old = join(dir, 'sutando-live-transcript-voice.txt');
+	const oldCall = join(dir, 'sutando-live-transcript-CA' + 'f'.repeat(32) + '.txt');
+	const keep = join(dir, 'sutando-live-transcript-notes.txt');
+	const keepCall = join(dir, 'sutando-live-transcript-CA' + 'f'.repeat(31) + '.txt');
 	for (const p of [old, oldCall, keep, keepCall]) writeFileSync(p, 'x');
 	try {
-		lt.removeLegacyTmpTranscripts();
+		lt.removeLegacyTmpTranscripts([dir]);
 		assert.equal(existsSync(old), false);
 		assert.equal(existsSync(oldCall), false);
 		assert.ok(existsSync(keep));
 		assert.ok(existsSync(keepCall));
 	} finally {
-		for (const p of [old, oldCall, keep, keepCall]) rmSync(p, { force: true });
-		rmSync(dir, { recursive: true });
+		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
@@ -138,11 +137,21 @@ test('the subtitles filter accepts a workspace path with a space, apostrophe, co
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('nothing is left in the temp folder by the helper', () => {
-	const before = listTmp();
+test('the phone server removes live-call files at exit; the voice agent empties its file when a conversation ends', () => {
+	const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
+	assert.match(read('../skills/phone-conversation/scripts/conversation-server.ts'),
+		/process\.on\('exit', \(\) => \{ for \(const sid of activeCalls\.keys\(\)\) endPhoneTranscript\(sid\); \}\);/);
+	const voice = read('../src/voice-agent.ts');
+	assert.match(voice, /submitVoiceSessionEndTask\([^)]*\);\s*emptyVoiceTranscript\(\);/);
+	assert.match(voice, /if \(liveTranscriptInUse\(\)\) \{ emptyAfterRecording = true; return; \}/);
+	assert.match(voice, /onLiveTranscriptReleased\(/);
+});
+
+test('the helper writes only inside the workspace folder and leaves nothing after the call', () => {
 	const sid = 'CA' + '1'.repeat(32);
 	lt.startLiveTranscript(lt.phoneTranscriptPath(sid), 'h');
 	lt.setPhoneCurrent(sid);
+	assert.ok(lt.phoneTranscriptPath(sid).startsWith(ws + '/'));
 	lt.endPhoneTranscript(sid);
-	assert.deepEqual([...listTmp()].sort(), [...before].sort());
+	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
 });

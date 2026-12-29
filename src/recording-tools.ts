@@ -190,6 +190,12 @@ export function isRecordingMuted(): boolean {
 // and burns it as SRT into the video when recording stops.
 // Symlink points to the active call's transcript (phone or voice agent)
 let liveTranscriptRecordingStart = 0;
+let liveTranscriptReleased: () => void = () => {};
+/** True while a subtitle recording still reads the live transcript. */
+export function liveTranscriptInUse(): boolean { return liveTranscriptRecordingStart > 0; }
+/** The voice agent's callback for when a subtitle recording ends. */
+export function onLiveTranscriptReleased(fn: () => void): void { liveTranscriptReleased = fn; }
+function releaseLiveTranscript(): void { liveTranscriptRecordingStart = 0; liveTranscriptReleased(); }
 let liveTranscriptBaselineLines = 0;
 
 // Pick the freshest user-speech transcript (voice-agent or phone) and return
@@ -570,7 +576,7 @@ export const scrollAndDescribeTool: ToolDefinition = {
 				if (recommended) {
 					try { writeFileSync(PLAYBACK_PATH, recommended); } catch {}
 				}
-				if (liveTranscriptRecordingStart === myRecStart) liveTranscriptRecordingStart = 0;
+				if (liveTranscriptRecordingStart === myRecStart) releaseLiveTranscript();
 				demoStateRef.value = 'done';
 				console.log(`${ts()} [ScrollAndDescribe] auto-stop (playback-path=${recommended || 'none'})`);
 			}, duration_seconds * 1000);
@@ -875,7 +881,7 @@ export const screenRecordTool: ToolDefinition = {
 						}
 					} catch {}
 					demoStateRef.value = 'done';
-					liveTranscriptRecordingStart = 0;
+					releaseLiveTranscript();
 					console.log(`${ts()} [ScreenRecord] auto-stop after ${capped}s (requested ${duration_seconds}s)`);
 				}, capped * 1000);
 			}
@@ -915,7 +921,7 @@ export const screenRecordTool: ToolDefinition = {
 						duration_seconds = Math.round(parseFloat(dur));
 					} catch {}
 				}
-				liveTranscriptRecordingStart = 0;
+				releaseLiveTranscript();
 				console.log(`${ts()} [ScreenRecord] ${action}: ${JSON.stringify({ ...parsed, files, duration_seconds })}`);
 				return {
 					...parsed,
