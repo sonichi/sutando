@@ -409,7 +409,9 @@ class ThreeAlike(suite.WorkerBase):
         self.assertEqual({k: got[k] for k in self.rest}, {k: self.name[k] for k in self.rest})
         self.assertEqual({i["reply"] for i in items[2:4]}, {"Use " + self.name[k] for k in self.rest})
         rc, out = self.tap("Use " + self.name[self.rest[0]], eid)
-        self.assertEqual((rc, out["say"]), (0, acc.WORKER_ASK.format(label=self.name[self.rest[0]])))
+        ask = acc.WORKER_ASK.format(label=self.name[self.rest[0]])
+        self.assertEqual((rc, out["say"][:len(ask)]), (0, ask))
+        self.assertIn(f"in use now, {self.name[self.mine]}, and the one you picked, {self.name[self.rest[0]]},", out["say"])
         self.assertEqual(self.open_asks()[suite.WID]["key"], self.rest[0])
 
     def test_names_are_numbered_over_the_whole_list_not_the_part_shown(self):

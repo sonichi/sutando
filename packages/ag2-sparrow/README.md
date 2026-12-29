@@ -1451,6 +1451,8 @@ The client's filesystem contract is three dirs — set them (or take the default
 
 Point these at the same queue your worker (e.g. agent-connect) watches. Zero third-party runtime dependencies.
 
+`[file:]` attachments are sent only from the result dir and the `/tmp/sutando-*` and `/tmp/echo-*` prefixes. An embedding app can add roots with `send_allowlist.register_extra_roots()`, and can admit more files only when the destination room is the owner DM that the gateway has verified as private, with `send_allowlist.set_owner_dm_admit(fn)`. An engine that sets neither sees no change. A file it refuses for a shared room is noted in-band without its name or path.
+
 For every engine, Sparrow checks the state directory for temporary files left by older
 owner-routing writers. On Windows it cannot verify their owner, so it leaves matching
 files in place and warns without logging their names. A clean scan is silent.

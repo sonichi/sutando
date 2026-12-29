@@ -80,6 +80,8 @@ with tempfile.TemporaryDirectory() as td:
             if payload["room_id"] in refusing:
                 raise forbidden(refusal[0])
             return {"ok": True, "event_id": f"$e{len(sent)}"}
+        if path == "/v1/room" and payload.get("op") == "members":
+            return {"members": [{"user_id": AGENT}, {"user_id": OWNER}]}
         raise AssertionError((method, path, payload))
 
     def scan_for_a_minute(tid):
