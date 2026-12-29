@@ -343,8 +343,9 @@ class TheSmallParts(unittest.TestCase):
         with self.assertRaises(cmr.Indeterminate):
             cmr._parent(2 ** 30)
 
+    @unittest.skipIf(os.name == "nt", "requires a native Unix argv reader")
     def test_the_argv_of_a_real_process_is_read(self):
-        self.assertIn(sys.argv[0], cmr._argv(os.getpid()) or [sys.argv[0]])
+        self.assertIn(sys.argv[0], cmr._argv(os.getpid()) or [])
 
     def test_stop_reads_a_process_already_gone_as_stopped_and_a_refused_signal_as_not(self):
         def gone(pid, sig):
@@ -499,7 +500,8 @@ class ProbesFailClosed(unittest.TestCase):
             cmr._argv(5, exists=refused, read=none)
         with self.assertRaises(cmr.Indeterminate):
             cmr._argv(5, exists=none, read=none, exited=lambda pid: False)
-        self.assertIsNone(cmr._argv(2 ** 30))
+        if os.name != "nt":
+            self.assertIsNone(cmr._argv(2 ** 30))
 
     def test_a_process_with_no_command_line_has_exited_only_if_ps_says_zombie_or_gone(self):
         from unittest import mock

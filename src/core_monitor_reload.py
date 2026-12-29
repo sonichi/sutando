@@ -295,6 +295,8 @@ def _argv(pid: int, exists=None, read=None, exited=_exited) -> Optional[List[str
     argv = read(pid)
     if argv:
         return argv
+    if os.name == "nt" and exists is None:
+        raise Indeterminate(f"the command line of process {pid} could not be read")
     try:
         (exists or (lambda p: os.kill(p, 0)))(pid)
     except ProcessLookupError:
