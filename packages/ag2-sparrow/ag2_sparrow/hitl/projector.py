@@ -290,13 +290,18 @@ def pending_ids(manager: HitlManager, clock: Optional[Clock] = None,
     A caller owning retry cadence needs to tell "nothing to send" from "every
     send was refused"; `project()` returns an empty list for both.
 
-    This WRITES: every terminal record that owes nothing is moved to the
-    archive on the way, so the per-pulse scan stays the size of the live set.
+    This WRITES: a card nobody answered by its `expires_at` is expired first, so
+    this drive projects that update; and every terminal record that owes nothing
+    is moved to the archive, so the per-pulse scan stays the size of the live set.
     A failed move is skipped, warned once per id, and counted in the status
     health-check reads (`archive_health`); cleanup never blocks delivery.
     """
     now, mono = (clock or time.time)(), (monotonic or time.monotonic)()
     entries = manager.store.entries()  # one read of the store: this runs every pulse
+    expired = set(manager.expire_overdue(now, [r for r, _ in entries]))
+    if expired:  # a card just expired is read again by its id
+        fresh = ((manager.store.load(r.id) if r.id in expired else r, ledger) for r, ledger in entries)
+        entries = [(r, ledger) for r, ledger in fresh if r is not None]
     owed = {r.id for n in _notices_of(entries, now) for r, _ in n.members}
     out: List[str] = []
     failed: Dict[str, BaseException] = {}
