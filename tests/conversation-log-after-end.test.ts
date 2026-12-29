@@ -1,7 +1,7 @@
 // Words said while a session closes are kept in conversation.log and the sqlite mirror, after the
 // session-end mark, and no prompt reader takes them as the next session's context.
 // Run: npx tsx --test --test-force-exit tests/conversation-log-after-end.test.ts
-import { describe, it, after, beforeEach } from 'node:test';
+import { describe, it, after, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,6 +28,10 @@ const sqlRows = () => {
 };
 const at = (n: number) => new Date(Date.UTC(2026, 11, 29, 18, 0, n));
 
+// Every store a test made: its boundary timer (20 ms) must not fire into the next test's log.
+const stores: Array<{ drain(): Promise<void> }> = [];
+const settle = async () => { await new Promise((r) => setTimeout(r, 60)); for (const s of stores.splice(0)) await s.drain(); };
+
 // The store as voice-agent wires it: the real async writers, suppress() while the session closes.
 function session() {
 	let closing = false;
@@ -38,10 +42,12 @@ function session() {
 	}, 20);
 	const say = (role: 'user' | 'assistant', content: string, n: number) =>
 		store.addItems('s1', [{ role, content, timestamp: at(n).getTime() } as never]);
+	stores.push(store);
 	return { store, say, reopen: () => { closing = false; }, close: () => { closing = true; store.markBoundary('user_goodbye'); } };
 }
 
 describe('words after a goodbye', () => {
+	afterEach(settle);
 	beforeEach(() => writeFileSync(LOG, ''));
 
 	it('goodbye, two more turns, a new session: the words are in the file and the mirror, not in the new context', async () => {

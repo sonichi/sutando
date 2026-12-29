@@ -8,7 +8,7 @@
 /** How long a goodbye's close waits, at most, for words still being said. */
 export const GOODBYE_SPEECH_WAIT_MS = 2_500;
 /** How long after the next connect a transcript still counts as one of the closed session's. */
-export const LATE_TRANSCRIPT_MS = 30_000;
+export const LATE_TRANSCRIPT_MS = 5_000;
 
 export interface GoodbyeWindow {
 	/** A goodbye was recognized (either path). */

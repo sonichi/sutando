@@ -1,7 +1,7 @@
 // A goodbye closes the client while words said just before it are still untranscribed; their
 // transcript comes only after the next client connected. Replays that order with stand-ins.
 // Run: npx tsx --test --test-force-exit tests/voice-goodbye-late-words.test.ts
-import { describe, it, after, beforeEach } from 'node:test';
+import { describe, it, after, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +20,10 @@ const { ConversationLogStore } = await import('../src/conversation-log-store.js'
 const { createGoodbyeWindow, mayCloseNow, GOODBYE_SPEECH_WAIT_MS, LATE_TRANSCRIPT_MS } = await import('../src/goodbye-window.js');
 
 const at = (s: number) => new Date(Date.UTC(2026, 11, 29, 18, 36, 0) + s * 1000).getTime();
+
+// Every store a test made: its boundary timer (20 ms) must not fire into the next test's log.
+const rigs: Array<{ drain(): Promise<void> }> = [];
+const settle = async () => { await new Promise((r) => setTimeout(r, 60)); for (const s of rigs.splice(0)) await s.drain(); };
 
 // voice-agent's wiring: the store samples the window when a turn ends, the sweep reads it after.
 function rig() {
@@ -48,10 +52,12 @@ function rig() {
 		win.clientClosed();
 	};
 	const connect = () => { win.clientConnected(); win.reset(); };
+	rigs.push(store);
 	return { win, store, turn, goodbyeWithWordsPending, connect, advance: (ms: number) => { now += ms; }, itemsLeft: () => items };
 }
 
 describe('words said while a goodbye closes the client', () => {
+	afterEach(settle);
 	beforeEach(() => writeFileSync(LOG, ''));
 
 	it('the live order: a transcript after the next connect, before new speech, is after-end; the new speech completes first', async () => {
@@ -112,6 +118,18 @@ describe('words said while a goodbye closes the client', () => {
 		assert.equal(r2.turn([['user', 'hello again']], 96), false);
 		await r.store.drain(); await r2.store.drain();
 		assert.match(readFileSync(LOG, 'utf-8'), /\|user\|hello again/);
+	});
+
+	it('the time limit: a transcript 4 s after the connect belongs to the closed session, one at 6 s to the new one', async () => {
+		assert.equal(LATE_TRANSCRIPT_MS, 5_000);
+		for (const [ms, closed] of [[4_000, true], [6_000, false]] as const) {
+			const r = rig();
+			r.goodbyeWithWordsPending();
+			r.connect();
+			r.advance(ms);
+			r.win.transcriptArrived();
+			assert.equal(r.turn([['user', `words at ${ms}`]], 90), closed, `${ms} ms`);
+		}
 	});
 
 	it('words transcribed before the client closes are after-end too (the goodbye path never set the flag)', async () => {
