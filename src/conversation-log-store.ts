@@ -32,9 +32,9 @@ export class ConversationLogStore implements ConversationHistoryStore {
 	async saveSessionReport(_report: SessionReport): Promise<void> {}
 
 	addItems(sessionId: string, items: ConversationItem[]): Promise<void> {
+		const closing = this.deps.suppress(); // as of the turn's end, not of the queued write
 		return this.chain(async () => {
 			for (const item of items) {
-				const closing = this.deps.suppress();
 				if (this.pending && (closing || item.timestamp > this.pending.at)) await this.writeBoundary();
 				if (item.role !== 'user' && item.role !== 'assistant') continue;
 				if (!item.content) continue;

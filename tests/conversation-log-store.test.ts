@@ -88,7 +88,7 @@ describe('conversation log through bodhi\'s history writer', () => {
 		assert.match(src, /conversationHistoryStores: \[conversationLogStore\],/);
 		assert.doesNotMatch(src, /logConversation\(item\.role/);
 		assert.doesNotMatch(src, /logSessionBoundary\('(user|voice)_goodbye'\)/, 'the boundary is ordered by the store');
-		assert.match(src, /suppress: \(\) => sessionEnding,/);
+		assert.match(src, /suppress: \(\) => goodbyeWindow\.ending\(\),/);
 		assert.match(src, /log: \(role, text, sessionId, at\) => logConversationAsync\(role, text, sessionId, at\),/);
 		assert.match(src, /boundary: \(reason\) => logSessionBoundaryAsync\(reason\),/);
 	});
