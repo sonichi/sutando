@@ -90,6 +90,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`conversation-store-after-end.ts`** — Words said while a session closes after a goodbye are logged under a role of their own, after the session-end mark, so no prompt reader takes them as the next session's context.
 - **`conversation-store-migrations.ts`** — Startup-only SQLite migration policy for the conversation store.
 - **`conversation-store.ts`** — SQLite mirror of conversation.log — per-surface tables.
+- **`conversation-write-append.ts`** — Appends one line to conversation.log: the folder is created when missing, and a write that still fails is reported on one console line (at most one a minute), never thrown.
 - **`core-block-hook.sh`** — Hook for Claude Code and Codex: record whether the core is blocked on a dialog (src/core_block_signal.py).
 - **`core-input-watch.py`** — core-input-watch.py — the core supervisor MONITOR (M1).
 - **`core-supervisor-gate.py`** — core-supervisor-gate.py — the RECOVER decision gate (sonichi#2401 prototype).
