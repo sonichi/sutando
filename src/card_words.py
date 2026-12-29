@@ -116,8 +116,10 @@ _ACCOUNT_EN = re.compile(
     r"|\bhow\s+much\s+(?:usage|quota|credits?)\b(?=[^.?!\n]*\b(?:left|remaining|you|u)\b)", re.I)
 # Which or how many accounts a piece of work used ("which accounts did you use?", "你有几个账号"), as a whole
 # sentence: taken out before the search above, so a sign-in question beside it still counts.
-_SEVERAL = re.compile(r"\b(?:what|which)\s+accounts\s+did\s+(?:you|u)\s+(?:use|have|run)\b(?=\s*(?:[,.;:!?]|$))"
-                      r"|(?:你|您)(?:现在|目前|当前)?(?:用了|有)(?:几个|多少个?)(?:账号|账户|帐号|帐户)(?=\s*(?:[，,。.；;！!？?]|$))", re.I)
+_SEVERAL = re.compile(r"\b(?:what|which)\s+accounts\s+did\s+(?:you|u)\s+(?:use|have|run)\b"
+                      r"(?=\s*(?:[,.;:!?~]|$|(?:please|pls|plz|thanks|thank|thx|ty|cheers)\b))"
+                      r"|(?:你|您)(?:现在|目前|当前)?(?:用了|有)(?:几个|多少个?)(?:账号|账户|帐号|帐户)[了吗么呢啊呀吧嘛]*"
+                      r"(?=\s*(?:[，,。.；;：:、！!？?～~]|$|谢谢|麻烦|请))", re.I)
 # Another thing's usage ("how much usage is left on the team plan").
 _FOREIGN = re.compile(r"\b(?:on|for|in|of)\s+(?:the|this|that)\s+(?!agent\b)\w", re.I)
 _YOUR_ACCOUNT = re.compile(r"\b(?:your|ur|you|u)\b", re.I)
