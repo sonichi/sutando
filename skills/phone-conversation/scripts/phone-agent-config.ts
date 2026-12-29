@@ -26,6 +26,7 @@ import { execSync } from 'node:child_process';
 import { resolveWorkspace } from '../../../src/workspace_default.js';
 import { personalPath } from '../../../src/util_paths.js';
 import { agentDisplayName } from '../../../src/agent-display-name.js';
+import { promptLineText } from '../../../src/conversation-line-limit.js';
 
 const WORKSPACE_DIR = resolveWorkspace();
 
@@ -77,8 +78,8 @@ export function getSafeContext(lines = 5): string {
 		return entries.map(line => {
 			const [, role, text] = line.split('|', 3);
 			if (!role || !text) return '';
-			if (role === 'user') return `Owner said: ${text}`;
-			if (role === 'assistant') return `You (Sutando) replied: ${text}`;
+			if (role === 'user') return `Owner said: ${promptLineText(role, text)}`;
+			if (role === 'assistant') return `You (Sutando) replied: ${promptLineText(role, text)}`;
 			return '';
 		}).filter(Boolean).join('\n');
 	} catch { return ''; }
