@@ -535,7 +535,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     if d is None:
         # `prompt` went through the composer filters, which drop a caret row drawn grey: read the pane itself.
         fresh = read_with_width(socket, session)
-        d = sag.parse(fresh[0]) if fresh else None
+        d = sag.parse(_live_tails(fresh[0], None)[0]) if fresh else None
     second = d is not None and d.stage in sag.SECOND
     org = sag.org_of(d) if d else None
     account = sag.Account("", d.email, org) if second and org is not None else sag.account_of(d) if d else None

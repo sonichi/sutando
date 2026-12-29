@@ -1216,6 +1216,15 @@ class MonitorHook(unittest.TestCase):
         self.assertEqual((acted, card["why"], card["email"]), (False, "no-record", EMAIL))
         self.assertEqual(card["account"]["start"], STARTED, "the card's buttons know the pair")
 
+    def test_an_earlier_copy_of_the_question_is_not_taken_for_the_live_one(self):
+        old = account_screen(started=STARTED, four=True)
+        live = old.replace("belongs to another account", "belongs to another\n  account")
+        self.assertIsNone(sag.parse(live))
+        pane = sag.Pane("%1", 42, "claude")
+        with mock.patch.object(M, "read_with_width", lambda *a, **k: (f"{old}\n\u273b Worked for 3s\n{live}", pane, 110)):
+            acted, _, card = self.step(prompt=live)
+        self.assertEqual((acted, card["why"], card["account"], self.answers), (False, "unreadable", None, []))
+
     def test_a_pane_that_does_not_show_the_whole_question_stays_unreadable(self):
         cut = account_screen(started=STARTED, four=True).replace("Exit Claude Code", "")
         pane = sag.Pane("%1", 42, "claude")
