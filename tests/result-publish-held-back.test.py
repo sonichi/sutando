@@ -51,9 +51,9 @@ class HeldBack(unittest.TestCase):
         for path in [*(WS / "results").iterdir(), *(WS / "tasks").rglob("*.txt")]:
             path.unlink()
 
-    def task(self, tier="team", extra="", folder="tasks"):
+    def task(self, tier="team", extra="", folder="tasks", source="ag2space"):
         (WS / folder / "task-1.txt").write_text(
-            "id: task-1\nsource: ag2space\nchannel_id: !room:example.org\nchannel_kind: room\n"
+            f"id: task-1\nsource: {source}\nchannel_id: !room:example.org\nchannel_kind: room\n"
             + (f"access_tier: {tier}\n" if tier else "") + extra + "task: where is the report\n")
 
     def publish(self, body, *flags):
@@ -68,6 +68,7 @@ class HeldBack(unittest.TestCase):
             self.task(tier)
             code, said, written = self.publish(PATH_LINE)
             self.assertEqual((code, written), (4, False), said)
+            self.assertIn("on s.space your owner then decides, elsewhere the reader sees only a notice", said)
             self.assertIn("it shows a full path or an error message from this computer", said)
             self.assertIn("pass --owner-review", said)
             self.assertNotIn("somebody", said)
@@ -121,6 +122,34 @@ class HeldBack(unittest.TestCase):
             self.task(extra=FILTER_OFF)
             self.assertEqual(module.held_back(TARGET, "Here.\n[file: /elsewhere/a.png]\n"), "")
 
+    def test_what_goes_to_the_owners_dm_instead_of_the_room_goes_out(self):
+        for extra in ("owner_mentioned: true\n", "watch_mode: observe\n"):
+            for body in (PATH_LINE, SECRET):
+                with self.subTest(extra=extra, body=body):
+                    self.task(extra=extra)
+                    code, said, written = self.publish(body)
+                    self.assertEqual((code, written), (0, True), said)
+        for module, _ in MODULES:
+            self.assertEqual(module.held_back(TARGET, PATH_LINE), "")
+            self.task(extra="watch_mode: answer\n")          # answered in the room, so checked for the room
+            self.assertTrue(module.held_back(TARGET, PATH_LINE))
+            self.task(extra="watch_mode: observe\n")
+
+    def test_a_discord_collaborators_file_is_the_bridges_to_decide_and_nothing_else_of_it(self):
+        attached = "Here.\n[file: /elsewhere/a.png]\n"
+        for source, extra, body, goes in (
+                ("discord", "collaborator: true\n", attached, True),
+                ("discord", "collaborator: true\n", f"{PATH_LINE}\n[file: /elsewhere/a.png]\n", False),
+                ("discord", "collaborator: true\n", "[channel: 123]\nHello.", False),
+                ("discord", "", attached, False),
+                ("ag2space", "collaborator: true\n", attached, False)):
+            with self.subTest(source=source, extra=extra, body=body):
+                self.task(extra=extra, source=source)
+                code, said, written = self.publish(body)
+                self.assertEqual((code, written), (0, True) if goes else (4, False), said)
+                for module, _ in MODULES:
+                    self.assertEqual(module.held_back(TARGET, body) == "", goes)
+
     def test_an_archived_task_counts_and_a_missing_one_is_left_to_the_bridge(self):
         for module, _ in MODULES:
             self.assertEqual(module.held_back(TARGET, PATH_LINE), "")
@@ -143,13 +172,17 @@ class HeldBack(unittest.TestCase):
             self.assertIn("held-back check not run (RuntimeError)", said.getvalue())
             TARGET.unlink()
 
-    def test_both_copies_refuse(self):
+    def test_both_copies_refuse_and_both_take_the_agents_own_choice(self):
         self.task()
         for module, _ in MODULES:
             said = io.StringIO()
             with mock.patch("sys.stderr", said), mock.patch.object(module, "read_stdin", lambda: PATH_LINE):
                 self.assertEqual(module.main(["result_publish.py", str(TARGET)]), 4)
             self.assertFalse(TARGET.exists())
+            with mock.patch.object(module, "read_stdin", lambda: PATH_LINE):
+                self.assertEqual(module.main(["result_publish.py", "--owner-review", str(TARGET)]), 0)
+            self.assertEqual(TARGET.read_text().strip(), PATH_LINE)
+            TARGET.unlink()
 
 
 if __name__ == "__main__":

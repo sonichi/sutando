@@ -47,9 +47,9 @@ A result read by anyone but the owner that tells which account this install is s
 with the reason (exit 4); a second one for the same task is replaced by one fixed line
 (`policy/egress/account_identity`).
 
-A task's result that the bridge would hold back for the owner's review instead of sending is refused with
-the kind of thing in the way, never its text (exit 4): held afterwards, it would look sent to the agent.
-`--owner-review` publishes it anyway, and the owner decides (`policy/egress/result.py` is the one check).
+A task's result that the bridge would keep from its reader is refused with the kind of thing in the way,
+never its text (exit 4): held afterwards, it would look sent to the agent. `--owner-review` publishes it
+anyway: on s.space the owner then decides (`policy/egress/result.py` is the one check).
 
 The CLI refuses an empty or blank body, and gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
 `STDIN_WAIT_S`; once the first byte is there it waits for the end, however slowly the rest comes.
@@ -507,8 +507,9 @@ def _result_guard():
 def held_back(path, text: str) -> str:
     """Why the bridge would hold this task's result back from its reader, in plain words; "" when it would not.
 
-    The bridge's own check with the bridge's inputs. What only the bridge knows is let through: whether a room
-    with the filter off admits files, and a scanner that does not load here."""
+    The bridge's own check with the bridge's inputs, and after the same first question: what goes to the owner's
+    DM instead of the room is not checked. What only the bridge knows is let through: whether this room or
+    Discord channel admits a collaborator's files, and a scanner that does not load here."""
     guard, secret_filter = _result_guard()
     protocol, _, archive, wsd = _helpers()
     task_id = archive.task_id_from_filename(Path(path).name)
@@ -521,10 +522,15 @@ def held_back(path, text: str) -> str:
     tier = guard.resolve_access_tier(task)
     if tier == guard.TIER_UNREADABLE:
         return ""
+    task_text = guard.task_text_of(tasks, task_id)
+    if guard.result_refused_by_room(task_text, text):
+        return ""
     scan = guard.sensitive_data_filter_enabled(task, tier)
+    headers = protocol.parse_task_headers(task_text).headers
+    discord_collaborator = headers.get("source") == "discord" and headers.get("collaborator") == "true"
     verdict = guard.classify_result_for_tier(
         text, tier, Path(__file__).resolve().parents[1], secret_filter=secret_filter, scan_sensitive_data=scan,
-        allow_attach=not scan, attach_roots=(str(Path(path).parent / task_id),),
+        allow_attach=not scan or discord_collaborator, attach_roots=(str(Path(path).parent / task_id),),
         asked=guard.request_words(tasks, task_id))
     if verdict.kind != guard.VERDICT_LEAK or str(verdict.reason).startswith(guard.SCANNER_UNAVAILABLE):
         return ""
@@ -713,9 +719,10 @@ def _main(argv: list[str]) -> int:
             print(f"result_publish: warning: held-back check not run ({type(exc).__name__})", file=sys.stderr)
             held = ""
         if held:
-            print(f"result_publish: refused, the bridge would hold this back and its reader would hear nothing: {held}; "
-                  "nothing was published. Say it without that and publish again, or pass --owner-review to send it "
-                  "to your owner, who decides", file=sys.stderr)
+            print(f"result_publish: refused, the bridge would not show this answer to its reader: {held}; "
+                  "nothing was published. Say it without that and publish again, or pass --owner-review to publish it "
+                  "as it is: on s.space your owner then decides, elsewhere the reader sees only a notice",
+                  file=sys.stderr)
             return EXIT_RESULT_GATE_REFUSED
     reason = None if allow else undeliverable_reason(path, text)
     if reason:
