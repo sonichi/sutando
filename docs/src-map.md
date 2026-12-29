@@ -209,6 +209,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`morning-briefing.py`** — Morning briefing for Sutando.
 - **`native-pim-consent.ts`** — Native PIM consent — the voice-process client of skills/macos-tools/scripts/native_pim_consent.py.
 - **`notify.sh`** — Sutando: notify the user across available channels
+- **`observer_band.py`** — The one description of the claude-observer band: the line Sutando draws at column 0 over the input box.
 - **`obsidian-mirror.py`** — Obsidian sync — one-shot sweep of agent state into the Sutando vault.
 - **`optional_script.py`** — Dependency-light runner for optional script-backed capabilities.
 - **`orphan_result_routes.py`** — Routes for results whose task a bridge never saw.
