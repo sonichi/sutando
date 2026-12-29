@@ -96,4 +96,4 @@ chunks of at most 20,000 bytes.
   column a page names exists in its schema, and the phone-first CSS contract.
 
 Neither can click a real consent prompt, show a second viewer syncing live, or lay out CSS:
-only a browser and a real room do those. Say so when you report, as GUIDE step 6.4 asks.
+only a browser and a real room do those. Say so when you report, as GUIDE step 6.5 asks.
