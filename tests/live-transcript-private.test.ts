@@ -67,7 +67,7 @@ function startRecording(owner: 'own' | 'other', path: string, n: number): Rec {
 	}
 	const child = spawn('sleep', ['300'], { stdio: 'ignore' });
 	children.push(child);
-	const start = execFileSync('ps', ['-o', 'lstart=', '-p', String(child.pid)], { encoding: 'utf8' }).trim();
+	const start = execFileSync('ps', ['-o', 'lstart=', '-p', String(child.pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).trim();
 	const id = `recording-${child.pid}-${n}`;
 	writeFileSync(join(lt.liveTranscriptDir(), id), JSON.stringify({ pid: child.pid, start, paths: [path] }));
 	return { id, stop: async (mode) => {
@@ -127,6 +127,31 @@ test('a call that ends with a living recording keeps its file; start-up clean-up
 	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
 });
 
+test('process start time does not depend on the caller language or time zone', async () => {
+	const envs = [{ LANG: 'de_DE.UTF-8', LC_ALL: 'de_DE.UTF-8', TZ: 'Asia/Tokyo' }, { LANG: 'C', LC_ALL: 'C', TZ: 'America/Los_Angeles' }];
+	const kids = envs.map(env => spawn('sleep', ['300'], { stdio: 'ignore', env: { ...process.env, ...env } }));
+	const saved = { LANG: process.env.LANG, LC_ALL: process.env.LC_ALL, TZ: process.env.TZ };
+	try {
+		const seen = envs.map(env => { Object.assign(process.env, env); return kids.map(k => lt.startOf(k.pid!)); });
+		assert.deepEqual(seen[0], seen[1]);
+		assert.ok(seen[0].every(s => typeof s === 'string' && s.length > 0));
+		kids.forEach((k, i) => writeFileSync(join(lt.liveTranscriptDir(), `recording-${k.pid}-1`), JSON.stringify({ pid: k.pid, start: seen[0][i], paths: ['/x/phone-none.txt'] })));
+		for (const env of envs) { Object.assign(process.env, env); lt.sweep(); }
+		kids.forEach(k => assert.ok(existsSync(join(lt.liveTranscriptDir(), `recording-${k.pid}-1`)), 'a living owner stays alive under any LANG/TZ'));
+	} finally {
+		for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+		for (const k of kids) { const gone = once(k, 'exit'); k.kill('SIGKILL'); await gone; }
+		lt.sweep();
+	}
+	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
+});
+
+test('the recorder marks each recording and releases its markers', () => {
+	const rec = readFileSync(new URL('../src/recording-tools.ts', import.meta.url), 'utf8');
+	assert.equal(rec.match(/if \(liveTranscriptResolvedPath\) liveMarkerIds\.push\(markRecordingUses\(liveTranscriptResolvedPath\)\);/g)?.length, 2, 'both recording starts mark');
+	assert.match(rec, /for \(const id of liveMarkerIds\.splice\(0\)\) releaseRecordingFile\(id\);/);
+});
+
 test('the phone server wiring: cleanupCall ends the call file, start removes leftovers, voice shutdown removes its file', () => {
 	const read = (f: string) => readFileSync(new URL(f, import.meta.url), 'utf8');
 	const phone = read('../skills/phone-conversation/scripts/conversation-server.ts');
@@ -182,6 +207,16 @@ test('old temp-folder files are removed by exact name; other files stay', () => 
 		assert.equal(existsSync(oldCall), false);
 		assert.ok(existsSync(keep));
 		assert.ok(existsSync(keepCall));
+		// the old link is judged by the age of its target
+		const link = join(dir, 'sutando-live-transcript.txt');
+		const target = join(dir, 'target.txt');
+		writeFileSync(target, 'x');
+		symlinkSync(target, link);
+		lt.removeLegacyTmpTranscripts([dir]);
+		assert.ok(existsSync(target) && lstatSync(link).isSymbolicLink(), 'a link to a fresh file stays');
+		utimesSync(target, longAgo, longAgo);
+		lt.removeLegacyTmpTranscripts([dir]);
+		assert.throws(() => lstatSync(link), 'a link to an old file goes');
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

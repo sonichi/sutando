@@ -1,7 +1,7 @@
 // Live call transcript files used for recording subtitles and pause/resume gating.
 // One path owner for writers (voice agent, phone server) and readers (recording-tools):
 // a 0700 folder under <workspace>/state, 0600 files, removed when the call ends.
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,8 +84,9 @@ let markerSeq = 0;
 let sweepTimer: ReturnType<typeof setInterval> | undefined;
 
 /** Start time of a process: '' when it does not exist, null when `ps` cannot tell. */
-function startOf(pid: number): string | null {
-	try { return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
+export function startOf(pid: number): string | null {
+	const env = { ...process.env, LC_ALL: 'C', TZ: 'UTC' };
+	try { return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
 	catch (e) { return (e as { status?: number }).status === 1 ? '' : null; }
 }
 
@@ -152,7 +153,10 @@ function removeOwned(path: string, minAgeMs = 0): void {
 	try {
 		const st = lstatSync(path);
 		if (st.isDirectory() || (myUid() !== undefined && st.uid !== myUid())) return;
-		if (minAgeMs > 0 && Date.now() - st.mtimeMs < minAgeMs) return;
+		// For a link, the age that counts is the one of the file it points to.
+		let mtime = st.mtimeMs;
+		if (st.isSymbolicLink()) { try { mtime = statSync(path).mtimeMs; } catch {} }
+		if (minAgeMs > 0 && Date.now() - mtime < minAgeMs) return;
 		unlinkSync(path);
 	} catch {}
 }
