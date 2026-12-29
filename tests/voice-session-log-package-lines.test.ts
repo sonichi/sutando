@@ -40,6 +40,14 @@ describe('the package lines that hold words (from node_modules)', () => {
 		assert.match(out, /\[VoiceSession\] Reinforcing directives: …$/);
 	});
 
+	it('"[ShadowSTT] DIVERGENCE" quotes both transcripts (only with shadowStt on)', () => {
+		const line = packageLine('[ShadowSTT] DIVERGENCE', { normalizedLive: 'zqlive words "quoted"', normalizedShadow: 'zqshadow words' });
+		assert.match(line, /DIVERGENCE turn=1 live="zqlive words "quoted"" shadow="zqshadow words"/);
+		const out = written(line);
+		assert.ok(!out.includes('zq'), out);
+		assert.match(out, /\[ShadowSTT\] DIVERGENCE turn=1 live="…" shadow="…"$/);
+	});
+
 	it('a line without words is written as it is', () => {
 		assert.equal(written('00:00:00.000 [VoiceSession] Client connected (geminiActive=true)'), '00:00:00.000 [VoiceSession] Client connected (geminiActive=true)');
 	});
