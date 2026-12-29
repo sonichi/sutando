@@ -160,9 +160,8 @@ class VerifyWait(Common):
                 self.register("ag2-sparrow-hatch")
                 self.hook_ran()
         self.hook_after = 10 ** 6
-        for target, new in ((hatch_cli.time, "sleep"), (hatch_cli.time, "monotonic")):
-            fn = sleep if new == "sleep" else (lambda: clock[0])
-            p = mock.patch.object(target, new, fn)
+        for name, fn in (("WAIT_SLEEP", sleep), ("WAIT_CLOCK", lambda: clock[0])):
+            p = mock.patch.object(hatch_cli, name, fn)
             p.start()
             self.addCleanup(p.stop)
 

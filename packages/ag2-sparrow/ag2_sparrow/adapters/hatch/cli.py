@@ -1130,6 +1130,7 @@ def sparrow(args) -> int:
 
 
 WAIT_POLL_S = 5
+WAIT_CLOCK, WAIT_SLEEP = time.monotonic, time.sleep
 # The checks an unregistered hook fails; nothing else is worth waiting for.
 HOOK_CHECKS = ("hook definition", "hook run", "reply command", "heartbeat")
 
@@ -1140,17 +1141,17 @@ def verify(args) -> int:
     wait = getattr(args, "wait", 0) or 0
     if wait <= 0:
         return _verify_checks()
-    deadline = time.monotonic() + wait
+    deadline = WAIT_CLOCK() + wait
     while True:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = _verify_checks()
         failed = [line.split(":", 1)[0][5:] for line in buf.getvalue().splitlines()
                   if line.startswith("FAIL ")]
-        left = deadline - time.monotonic()
+        left = deadline - WAIT_CLOCK()
         if rc == 0 or left <= 0 or any(name not in HOOK_CHECKS for name in failed):
             break
-        time.sleep(min(WAIT_POLL_S, left))
+        WAIT_SLEEP(min(WAIT_POLL_S, left))
     print(buf.getvalue(), end="")
     if rc == 0:
         print("ready: every check passed")
@@ -2163,7 +2164,7 @@ def _token_file_problem(mxid: str) -> str:
     if why:
         return f"{path} cannot be read ({why})"
     pairs = gateway_credential_sources.parse_env_pairs(text or "")
-    if not any(k in gateway_credential_sources.TOKEN_KEYS and v.strip() for k, v in pairs):
+    if not gateway_credential_sources.token_file_token(text or "").strip():
         return f"{path} holds no relay token"
     other = [v.strip() for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()
              and v.strip().lower() != mxid.lower()]
