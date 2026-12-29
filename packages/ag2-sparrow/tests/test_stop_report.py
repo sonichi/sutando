@@ -68,6 +68,7 @@ class Record(unittest.TestCase):
         self.assertIsNone(self.row(), "a connector that ended vouches for nothing")
         path = Path(self.dir) / stop_report.FILE
         for text in ("", "[]", "{", json.dumps({"reason": None}), json.dumps({"reason": "x y", "at": self.at[0]}),
+                     json.dumps({"at": self.at[0]}), json.dumps({"at": self.at[0], "since": self.at[0]}),
                      json.dumps({"reason": None, "at": True}), json.dumps({"reason": None, "at": self.at[0] + 600})):
             path.write_text(text)
             self.assertIsNone(self.row(), text)

@@ -45,7 +45,7 @@ def row(state_dir, now: "float | None" = None) -> "dict | None":
     if not _epoch(rec.get("at")) or not -5.0 <= now - rec["at"] <= FRESH_S:
         return None
     reason, since, resets_at = rec.get("reason"), rec.get("since"), rec.get("resets_at")
-    if reason is not None and reason not in REASONS:
+    if "reason" not in rec or (reason is not None and reason not in REASONS):
         return None
     out = {"alive": True, "motion": "unknown", "condition": "abnormal" if reason else "healthy",
            "reason": reason, "since": since if _epoch(since) else None}
