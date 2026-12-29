@@ -6,6 +6,7 @@
  * orders the session-end boundary marker against the items by time, so a goodbye said before the
  * marker never lands after it.
  */
+import { afterEndRole } from './conversation-after-end.js';
 import type { ConversationHistoryStore, ConversationItem, SessionRecord, SessionReport, SessionSummary } from 'bodhi-realtime-agent';
 
 export interface ConversationLogStoreDeps {
@@ -13,7 +14,7 @@ export interface ConversationLogStoreDeps {
 	log(role: string, text: string, sessionId: string, at: Date): Promise<void>;
 	/** Appends the session-end boundary marker without blocking. */
 	boundary(reason: string): Promise<void>;
-	/** True while a goodbye is closing the session: its remaining lines are not logged. */
+	/** True while a goodbye is closing the session: its remaining lines are logged as after-end, after the mark. */
 	suppress(): boolean;
 }
 
@@ -33,10 +34,11 @@ export class ConversationLogStore implements ConversationHistoryStore {
 	addItems(sessionId: string, items: ConversationItem[]): Promise<void> {
 		return this.chain(async () => {
 			for (const item of items) {
-				if (this.pending && item.timestamp > this.pending.at) await this.writeBoundary();
+				const closing = this.deps.suppress();
+				if (this.pending && (closing || item.timestamp > this.pending.at)) await this.writeBoundary();
 				if (item.role !== 'user' && item.role !== 'assistant') continue;
-				if (!item.content || this.deps.suppress()) continue;
-				await this.deps.log(item.role, item.content, sessionId, new Date(item.timestamp));
+				if (!item.content) continue;
+				await this.deps.log(closing ? afterEndRole(item.role) : item.role, item.content, sessionId, new Date(item.timestamp));
 			}
 		});
 	}

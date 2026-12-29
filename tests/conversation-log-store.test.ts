@@ -65,17 +65,22 @@ describe('conversation log through bodhi\'s history writer', () => {
 		assert.equal(h.lines.length, 2, 'written once');
 	});
 
-	it('while a goodbye closes the session its remaining lines are not written', async () => {
+	it('while a goodbye closes the session its remaining lines are written after the mark, under after-end roles', async () => {
 		let ending = false;
 		const h = harness({ suppress: () => ending });
 		h.ctx.addUserMessage('please summarize');
 		h.turnEnd();
 		await tick(20);
 		ending = true;
+		h.store.markBoundary('user_goodbye');
 		h.ctx.addAssistantMessage('Farewell. Talk to you next time.');
+		h.ctx.addUserMessage('one more thing');
 		h.turnEnd();
 		await tick(20);
-		assert.deepEqual(h.lines, ['user|please summarize']);
+		assert.deepEqual(h.lines, [
+			'user|please summarize', 'SESSION_END|user_goodbye',
+			'assistant-after-end|Farewell. Talk to you next time.', 'user-after-end|one more thing',
+		]);
 	});
 
 	it('voice-agent hands bodhi the store and logs no turn itself', () => {
