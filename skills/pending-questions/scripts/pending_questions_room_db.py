@@ -303,6 +303,7 @@ def local_close_allowed(ws: Path, ask_id: str) -> tuple:
 HOW_CLOSED = {"chat": "answered in chat, no button pressed", "superseded": "superseded, no answer given",
               "expired": "expired, no answer given"}
 NOTE_IN_DM = "with a note in the DM"
+ANSWERED_IN_CHAT = cards.ANSWERED_IN_CHAT
 
 
 def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
@@ -315,6 +316,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
     if isinstance(answer, str):
         return answer
     how = answer.get("how")
+    if how == "chat" and answer.get("chose"):
+        return f"{ANSWERED_IN_CHAT}{answer['chose']}"
     if not answer.get("label"):
         return HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
     at = answer.get("at")
@@ -341,18 +344,36 @@ def _close_locally(ws: Path, ask_id: str, status: str, why: str, basis: Optional
     return True, f"recorded locally as {status} in {p} ({why}; {basis}); the next reconcile applies it to the row"
 
 
-def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None, how: Optional[str] = None) -> tuple:
+def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None, how: Optional[str] = None,
+            chose: Optional[str] = None) -> tuple:
     """`_close_row`, then the question's decision card is retired once the row is closed (or recorded
     closed) or the room refuses the close, so no later click can read as a decision. The row's Answer
     cell says what closed it: `answer` ({label, at, words, room}: the option pressed), else `how` (chat,
     superseded, expired) or that the asking agent closed it with no button. `chat` is refused while the
-    question's card can still be tapped, or when a tap already answered it."""
+    question's card can still be tapped, or when a tap already answered it. `chose` (an option's id or exact
+    label of the live card; implies `chat`) only records and shows it, as "Answered in chat: <label>" on the
+    row and the closed card: an unknown one is refused with nothing changed, and nothing is carried out."""
+    manager = manager or cards.manager_for(workspace)
+    label = None
+    if chose:
+        if how not in (None, "chat") or answer is not None:
+            return False, "not closed: --chose goes with --how chat only; nothing changed"
+        how = "chat"
     if how == "chat" and (why := _card_decides(Path(workspace), ask_id)):
         return False, why
-    ok, msg = _close_row(workspace, ask_id, status, answer if answer is not None else {"how": how})
+    if chose:
+        # The card closes first, under the store lock, so a tap and these words never both count.
+        label, why = cards.close_with_choice(manager, ask_id, chose)
+        if label is None:
+            return False, f"not closed: {why}"
+    ok, msg = _close_row(workspace, ask_id, status,
+                         answer if answer is not None else {"how": how, **({"chose": label} if label else {})})
+    if label and not ok:
+        return False, (f"the card is closed as “{ANSWERED_IN_CHAT}{label}” but the row was not written: {msg}; "
+                       "run the same command again to finish")
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
-            gone = cards.retire_cards(manager or cards.manager_for(workspace), ask_id)
+            gone = cards.retire_cards(manager, ask_id)
         except Exception as e:  # noqa: BLE001 — the row's close stands; a live card is only reported
             msg += f"; its decision card could not be retired ({type(e).__name__}: {e})"
         else:

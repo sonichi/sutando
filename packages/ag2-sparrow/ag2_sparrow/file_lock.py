@@ -1,4 +1,4 @@
-"""Cross-platform advisory file-lock primitives for shared runtime state."""
+"""Cross-platform advisory file-lock and file-sharing primitives for shared runtime state."""
 
 from __future__ import annotations
 
@@ -66,6 +66,24 @@ def unlock_fd(fd: int) -> None:
         return
     os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def open_movable(path: Path) -> int:
+    """Keep a binary reader open while its file is moved and verified again."""
+    if os.name != "nt":
+        return os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    import _winapi as win
+
+    # Share read, write and delete. The CRT's ordinary open omits delete sharing.
+    share = 0x1 | 0x2 | 0x4
+    open_reparse_point = 0x00200000
+    handle = win.CreateFile(os.fspath(path), win.GENERIC_READ, share, 0,
+                            win.OPEN_EXISTING, open_reparse_point, 0)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        win.CloseHandle(handle)
+        raise
 
 
 class _Flock:

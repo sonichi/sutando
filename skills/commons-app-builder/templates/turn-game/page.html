@@ -120,15 +120,43 @@
     }
   };
 
-  // Seats are room state, not moves.
+  // Seats are page state, not moves. Both live under one key and are saved only if nothing changed
+  // since they were read, so two people can't get one seat and one person can't get both.
   let seats = { X: null, O: null };
+  const toSeats = (v) => {
+    const one = (p) => (p && typeof p.id === 'string' ? { id: p.id, name: String(p.name || p.id) } : null);
+    return { X: one(v && v.X), O: one(v && v.O) };
+  };
   const readSeats = async () => {
-    try {
-      seats = { X: (await art.state.get('seat.X')) || null, O: (await art.state.get('seat.O')) || null };
-    } catch (e) { seats = { X: null, O: null }; }
+    try { seats = toSeats(await art.state.get('seats')); } catch (e) { seats = toSeats(null); }
   };
   await readSeats();
   if (art.state && art.state.on) art.state.on('*', async () => { await readSeats(); if (snapshot) render(snapshot); });
+
+  // edit(current) answers the new seats, or null when there is nothing to save.
+  const changeSeats = async (edit) => {
+    if (!art.state.read) throw new Error('Seats need a newer version of s.space.');
+    for (let tries = 0; tries < 6; tries += 1) {
+      const was = await art.state.read('seats');
+      seats = toSeats(was.exists ? was.value : null);
+      const next = edit(seats);
+      if (!next) return;
+      const options = { expected_revision: was.revision };
+      for (let sends = 0; ; sends += 1) {
+        try {
+          await art.state.set('seats', next, options);
+          seats = next;
+          return;
+        } catch (e) {
+          if (e.code === 'REVISION_CONFLICT') break;                 // somebody was faster: read again
+          if (e.refused === false && e.draft && sends < 3) options.operation_id = e.draft.operation_id;
+          else if (e.code !== 'STATE_NOT_SYNCED' || sends >= 9) throw e;
+          await new Promise((ok) => setTimeout(ok, 1000));
+        }
+      }
+    }
+    throw new Error('The seats keep changing. Try again.');
+  };
 
   const mySeat = () => {
     const me = art.me && art.me.id;
@@ -215,8 +243,9 @@
         [...box.children].forEach((el) => { el.disabled = true; });
         let failed = null;
         try {
-          await art.state.set('seat.' + s, { id: art.me.id, name: (art.me && art.me.name) || s });
-          await readSeats();
+          await changeSeats((now) => (now[s] || mySeat() ? null
+            : Object.assign({}, now, { [s]: { id: art.me.id, name: art.me.name || s } })));
+          if (mySeat() !== s) failed = seats[s] ? seats[s].name + ' took ' + s + ' first.' : 'You have a seat already.';
         } catch (e) { failed = e.message || 'The seat could not be taken.'; }
         busy = false;
         // Re-render first, then report: render() clears the notes, so showing it earlier
@@ -236,7 +265,7 @@
         busy = true;
         [...box.children].forEach((el) => { el.disabled = true; });
         let failed = null;
-        try { await art.state.delete('seat.' + seat); await readSeats(); }
+        try { await changeSeats((now) => (mySeat() ? Object.assign({}, now, { [mySeat()]: null }) : null)); }
         catch (e) { failed = e.message || 'The seat could not be freed.'; }
         busy = false;
         if (snapshot) render(snapshot);

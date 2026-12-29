@@ -117,7 +117,9 @@ is a room question, for the core and every pool worker alike:
   - open, and another task is closing it: the words are an ordinary new message. Its note stands for
     180 seconds; a card still open after that is the next task's to close.
   - closed by this task: the words count; act, then `pq.py resolve <ask id> --answered --how chat`
-    (refused while the card can still be tapped, or once a tap answered it).
+    (refused while the card can still be tapped, or once a tap answered it). When the words pick one
+    of the card's options, add `--chose <option id or exact label>`: the closed card and the row then
+    say `Answered in chat: <label>`. It only records; an unknown option is refused, nothing changed.
   - closed for another task, or for another reason: the words are an ordinary new message ("yes",
     then "no, wait"), never dropped.
   - not to be seen from here (another agent's chat, another computer): the words are not acted on;

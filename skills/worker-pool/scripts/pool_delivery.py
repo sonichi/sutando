@@ -48,13 +48,8 @@ from task_disposition import ANSWERED, ARCHIVED, MISSING, task_disposition  # no
 from pool_record import (RECIPIENT, DONE_STAGE, PENDING_STAGE,  # noqa: E402
                          RecipientAliasError, RecordState, read_record_state, record_path, require_own_dir,
                          require_recipient, workers_root)
+from worker_delivery import ACCEPTED_SUFFIX, LEGACY_ACCEPTED_SUFFIX, PENDING_SUFFIX  # noqa: E402
 
-# `.txt` because the watcher that wakes a worker emits for no other extension.
-PENDING_SUFFIX = ".txt"
-ACCEPTED_SUFFIX = ".accepted"
-# Sentinels written before the rename. Recognised so work already accepted under
-# the old name is never re-delivered; nothing writes this suffix.
-LEGACY_ACCEPTED_SUFFIX = ".claimed"
 # Not a sentinel: the regex below never matches it, so listings skip it.
 LOCK_NAME = ".lock"
 # A folder holding this file takes claims, not deliveries: the core's held-readers count

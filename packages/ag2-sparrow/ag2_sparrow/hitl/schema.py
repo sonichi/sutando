@@ -24,6 +24,8 @@ NOTICE_FIELD = "space.ag2.hitl_notice"
 WIRE_SUBJECT_FIELDS = ("tool", "input", "options", "choices")
 # A recovery card also shows its tap's receipt outcome (hitl.recovery), so a client knows the answer.
 WIRE_RECEIPT_OUTCOMES = ("done", "refused", "stale", "failed")
+# subject key: the line a card closed by an agent's word shows as its result ("Answered in chat: Approve").
+CLOSED_NOTE = "closed_note"
 
 
 # Canonical JSON's integer range; a number outside it is refused like a float.
@@ -186,6 +188,11 @@ class HumanRequirement:
         """The message a reader sees, with where a held-back tap stands (hitl.held)."""
         return held.shown(self)
 
+    def closed_note(self) -> str:
+        """The note a closed card carries, else ""."""
+        note = (self.subject or {}).get(CLOSED_NOTE)
+        return " ".join(note.split()) if self.terminal and isinstance(note, str) else ""
+
     def wire_device(self) -> Optional[Dict[str, str]]:
         """The device as a reader sees it: the producer's dict plus `host` (this
         machine's label) when the producer left it out. Every card, one place.
@@ -214,6 +221,9 @@ class HumanRequirement:
         unpressed = held.closed(self)
         if unpressed:
             return dict(state="closed", text=unpressed)
+        said = self.closed_note()
+        if said:
+            return dict(state="closed", text=held.fit(said))
         if not self.chosen_action or self.decided_by == "policy":
             return None
         subject = self.subject or {}

@@ -540,16 +540,37 @@ def accepts_input(verdict: Verdict) -> bool:
     return verdict.state == "busy" and verdict.reason == "working"
 
 
+_TOOL_CALL = re.compile(r"^\s*[●⏺]\s*[\w.:-]+(?: - [\w.:-]+)*(?: \(MCP\))?\(")
+_YOU = re.compile(r"^You(?:'ve| have|'re) (?=hit |out of )", re.I)
+_SAID = re.compile(r"^\s*(?:[●⏺■]|⎿)[\s\xa0]*")
+
+
+def _refusal_rows(rows: List[str]) -> List[bool]:
+    """Which plain rows are the CLI refusing the turn. A row that quotes a refusal is none: one in a
+    prompt, in the middle of a reply, or in a tool's output (the first `⎿` under its call, and what follows)."""
+    out, call = [], False
+    for ln in rows:
+        said = _SAID.match(ln)
+        text = ln[said.end():] if said else ""
+        result = bool(said) and "⎿" in said.group(0)
+        refused = refusal_line(("⎿ " if result else "") + text) and not (result and call)
+        opens = bool(REFUSAL.match(_YOU.sub("", text)) or REFUSAL.match(text) or needs_login_line(text))
+        out.append(refused and (result or opens))
+        if ln.strip():
+            call = bool(_TOOL_CALL.match(ln)) or (call and not said and not ln.lstrip().startswith("❯"))
+    return out
+
+
 def _turns(capture: str) -> List[Tuple[str, bool]]:
     """(key, ran) per completed turn on screen, oldest first. `ran`: longer than 1s and no
     refusal line in its output. Keyed by `✻ … done <time>` so a changing suffix is one turn."""
     turns, refused = [], False
-    for ln in (capture or "").splitlines():
-        plain = _SGR.sub("", ln)
+    rows = [_SGR.sub("", ln) for ln in (capture or "").splitlines()]
+    for plain, refusal in zip(rows, _refusal_rows(rows)):
         m = TURN_DONE.match(plain)
         if not m:
             # A prompt row starts the next turn; a refusal above it was the last one's.
-            refused = (refused and not plain.lstrip().startswith("❯")) or refusal_line(plain.strip())
+            refused = (refused and not plain.lstrip().startswith("❯")) or refusal
             continue
         ran = bool(m.group("dur")) and not TURN_SHORT.fullmatch(m.group("dur")) and not refused
         turns.append((re.sub(r"(\bdone\s+\S+(?:\s*[AP]M)?).*", r"\1", m.group(0).strip()), ran))
@@ -722,11 +743,11 @@ def _rows_below_refusal(capture: str) -> Optional[List[str]]:
     """The rows under a refusal below the last completed turn, None without one: the turn
     that hit it shows no finished row."""
     below = None
-    for ln in capture.splitlines()[:-len(_below_composer(capture)) or None]:
-        plain = _SGR.sub("", ln)
+    rows = [_SGR.sub("", ln) for ln in capture.splitlines()[:-len(_below_composer(capture)) or None]]
+    for plain, refusal in zip(rows, _refusal_rows(rows)):
         if TURN_DONE.match(plain):
             below = None
-        elif refusal_line(plain.strip()):
+        elif refusal:
             below = []
         elif below is not None:
             below.append(plain)
