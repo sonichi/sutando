@@ -1078,6 +1078,16 @@ def _review_room_is_ours(cached: dict) -> bool:
     return bool(ours) and hmac.compare_digest(str(cached.get("binding") or "").encode("utf-8"), ours.encode("utf-8"))
 
 
+def _review_room_is_private(members: str, why: str) -> bool:
+    """Whether a review may go to the room `_dm_members` said this of. A new room's owner may not have joined yet.
+    Raises while nobody can say who is in it."""
+    if why == AGENT_NOT_IN_ROOM:
+        raise ReviewRoomShut(why)
+    if members in (NOT_READ, ROOM_UNCLEAR):
+        raise RuntimeError(f"who is in the private review room is not known now: {why}")
+    return members != ROOM_ELSE
+
+
 def _known_review_dm(owner: str) -> str:
     """The private room reviews go to now, "" while there is none; it opens none. Each room is read once.
     Raises when nobody can say now who is in the remembered room: the review waits, and is retried. ReviewRoomShut
@@ -1095,11 +1105,7 @@ def _known_review_dm(owner: str) -> str:
         return ""  # an unmarked cache predates the membership check and may name a shared room
     if room != hint:
         members, why = _dm_members(room, agent, owner)
-    if why == AGENT_NOT_IN_ROOM:
-        raise ReviewRoomShut(why)
-    if members in (NOT_READ, ROOM_UNCLEAR):
-        raise RuntimeError(f"who is in the private review room is not known now: {why}")
-    return "" if members == ROOM_ELSE else room  # a new room's owner may not have joined yet
+    return room if _review_room_is_private(members, why) else ""
 
 
 def _owner_review_dm(owner: str) -> str:
@@ -1317,6 +1323,9 @@ def _route_withheld_review(path: Path) -> bool:
                 "space.ag2.a2ui": _review_buttons(str(record["review_id"]))}
         if too_late_to_repeat({"maybe_posted": record["maybe_in_room"]}, time.time()):
             raise ReviewUnconfirmed("the server may not know a repeat of an earlier try any more")
+        # The parts of a long result go one by one; the first message was checked just now, the last holds none of it.
+        if 1 < index < len(messages) and not _review_room_is_private(*_dm_members(room, _reenroll_identity(), owner)):
+            raise ReviewUnconfirmed("someone else is in its room now, and the rest of it was not sent")
         try:
             answer = _post_room_op(payload)
         except Exception as exc:
@@ -11362,8 +11371,11 @@ class OwnerDmFacts(NamedTuple):
 
 def _dm_members(room: str, agent: str, owner: str, timeout: float = 10) -> "tuple[str, str]":
     """(whether only `agent` and `owner` are in `room`, why its list is not whole or ""), from one read. Someone
-    else who is shown counts even in an answer that is otherwise unusable."""
+    else who is shown counts even in an answer that is otherwise unusable. Only a member can read the list, so one
+    without the agent is not whole."""
     ids, why, says = _room_seen(room, timeout)
+    if says and not why and agent not in ids:
+        why = "a list without the agent itself"
     return (ROOM_ELSE if ids - {agent, owner} else NOT_READ if not says else ROOM_UNCLEAR if why
             else ROOM_EXACT if ids == {agent, owner} else ROOM_MISSING), why
 
