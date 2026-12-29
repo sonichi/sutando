@@ -88,6 +88,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`conversation-log-store.ts`** — The voice session's conversation log (conversation.log + the sqlite mirror) as a bodhi ConversationHistoryStore, written like bodhi's own Markdown store: bodhi's history writer calls it asynchronously after each turn, it appends the spoken lines without blocking (fs/promises, sqlite in a worker) on its own serial queue, and a failed write is logged, never thrown.
 - **`conversation-store-migrations.ts`** — Startup-only SQLite migration policy for the conversation store.
 - **`conversation-store.ts`** — SQLite mirror of conversation.log — per-surface tables.
+- **`conversation-write-append.ts`** — Appends one line to conversation.log: the folder is created when missing, and a write that still fails is reported on one console line (at most one a minute), never thrown.
 - **`core-block-hook.sh`** — Hook for Claude Code and Codex: record whether the core is blocked on a dialog (src/core_block_signal.py).
 - **`core-input-watch.py`** — core-input-watch.py — the core supervisor MONITOR (M1).
 - **`core-supervisor-gate.py`** — core-supervisor-gate.py — the RECOVER decision gate (sonichi#2401 prototype).

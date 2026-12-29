@@ -8,8 +8,9 @@
  * injects the result into the Gemini conversation.
  */
 
-import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, appendFileSync, renameSync } from 'node:fs';
-import { appendFile } from 'node:fs/promises';
+import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, renameSync } from 'node:fs';
+// The conversation.log appends below create a missing logs/ folder and report a failed write.
+import { appendLine as appendFileSync, appendLineAsync as appendFile } from './conversation-write-append.js';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
