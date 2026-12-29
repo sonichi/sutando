@@ -1593,7 +1593,6 @@ def _nothing_goes_out(cfg: dict, tid: str, outcome: str) -> bool:
 def wait(args) -> int:
     """Say once in the item's room that it needs a step outside this run. It stays open. Exit 0 only when the room
     was told, by this call or before."""
-    from . import still_open
     cfg = _installed_config()
     found = _wake_item(cfg, Path(args.result_file).expanduser())
     if found is None:

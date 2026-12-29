@@ -83,7 +83,7 @@ class WithoutHolds(unittest.TestCase):
     def test_an_item_that_may_be_held_is_not_to_be_answered_yet(self):
         folder = self.results / task_hold.HOLD_DIR
         folder.mkdir()
-        for name in (f"{TID}.json", f"{TID}.ask"):
+        for name in (f"{TID}.json", f"{TID}.ask", f"{TID}.act", f"{TID}.notice"):
             (folder / name).write_text("{}", encoding="utf-8")
             for command in ("hold", "wait"):
                 with self.subTest(left=name, command=command):
