@@ -267,6 +267,14 @@ class AccountScreenOnRealTmux(unittest.TestCase):
                 "  Claude read, with that account.", "", "  ❯ Continue", "    Go Back", "",
                 "  Enter to confirm · Esc to cancel"]
 
+    def test_the_organization_wording_of_the_title_is_the_account_screen_on_the_server_too(self):
+        rows = [r.replace("another account", "another organization") for r in self.ROWS]
+        self.assertNotEqual(rows, self.ROWS)
+        self.start(rows)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", "=core:0", tmux_pane_keys.ACCOUNT_SCREEN_SHOWN).stdout.strip(), "1")
+        self.start(["  An ordinary prompt"], "plain")
+        self.assertEqual(self.tmux("display-message", "-p", "-t", "=plain:0", tmux_pane_keys.ACCOUNT_SCREEN_SHOWN).stdout.strip(), "0")
+
     def test_the_second_screens_enter_is_bound_to_the_organisation_its_title_drew(self):
         self.start(self.copy_rows("Example Org"), "same")
         self.start(self.copy_rows("Another Org"), "other")

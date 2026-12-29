@@ -101,6 +101,19 @@ IDLE = f"✻ Worked for 3s\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on
 
 
 class Recogniser(unittest.TestCase):
+    def test_two_organisations_of_one_address_are_the_same_screen(self):
+        # The title Claude Code draws when only the organisation differs.
+        for org, started in (("AG2", "me@example.com"), (None, "me@example.com (AG2)")):
+            text = account_screen(email="me@example.com", org=org, started=started, four=True)
+            drawn = text.replace("belongs to another account", "belongs to another organization")
+            self.assertNotEqual(drawn, text)
+            self.assertTrue(sag.shown(drawn), "Escape must be refused here too")
+            got, want = sag.parse(drawn), sag.parse(text)
+            self.assertIsNotNone(got)
+            self.assertEqual((got.stage, got.rows, got.caret, sag.account_of(got)),
+                             (sag.ACCOUNT, want.rows, want.caret, sag.account_of(want)))
+        self.assertFalse(sag.shown("  This session belongs to another room"))
+
     def test_both_screens_parse_with_email_rows_and_selection(self):
         d = sag.parse(account_screen())
         self.assertEqual((d.stage, d.email, d.caret), (sag.ACCOUNT, EMAIL, 0))

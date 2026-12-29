@@ -79,6 +79,13 @@ class Mask(unittest.TestCase):
         self.assertIn("another account", rec.mask(screen(started="another account"))[2])
         self.assertNotIn("Priya", "\n".join(rec.mask(screen(started="Priya Raman's workspace"))))
 
+    def test_the_organization_title_is_kept_and_the_organisations_named_under_it_are_masked(self):
+        text = screen().replace("belongs to another account", "belongs to another organization")
+        masked = "\n".join(rec.mask(text))
+        self.assertIn("  This session belongs to another organization", masked)
+        for secret in SECRETS:
+            self.assertNotIn(secret, masked.lower())
+
     def test_wide_characters_keep_their_display_width_and_colour_codes_are_dropped(self):
         masked = rec.mask(screen(shown=f"{TO} (株式会社テスト)").replace("Logged", "\x1b[1mLogged"))
         self.assertNotIn("\x1b", "\n".join(masked))

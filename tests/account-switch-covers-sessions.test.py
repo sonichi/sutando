@@ -105,6 +105,35 @@ class Covers(Switch):
         self.assertTrue(signin_moves.covers(got, None, "me@personal.example", ""))
         self.assertFalse(signin_moves.covers(got, "me@team.example", "me@personal.example", ""), "a team's account draws its name")
 
+    def test_two_organisations_of_one_address_go_on_only_when_the_screen_is_the_confirmed_switch(self):
+        """The "another organization" title: a clear screen is answered, any other keeps the owner's card."""
+        me, team, own = "me@example.com", "Org A", "me@example.com's Organization"
+        def got(org, from_org):
+            return {"status": "expected", "by": "tap", "confirmed": True, "email": me, "org": org, "ref": "r",
+                    "from_email": me, "from_org": from_org}
+        to_personal, to_team = got(own, team), got(team, own)
+        cases = ((to_personal, f"{me} ({team})", me, True), (to_team, me, f"{me} ({team})", True),
+                 (to_personal, me, f"{me} ({team})", False),   # drawn before the switch: the account left
+                 (to_team, me, me, False), (to_personal, me, me, False),   # which organisation is not said
+                 (to_team, f"{me} ({team})", me, False), (got("", team), f"{me} ({team})", me, False))
+        for info, start, shown, want in cases:
+            text = "\n".join(["  This session belongs to another organization", "", f"  Started as    {start}",
+                              f"  Logged in as  {shown}", "", "  \u276f Exit Claude Code", "    Change login",
+                              f"    Copy to {shown} and continue",
+                              f"    Continue, and don't ask again for {start} \u2192 {shown}", "",
+                              "  Enter to confirm \u00b7 Esc to exit"])
+            def lookup(_script, _ws, _seat, account):
+                return {**info, "approved": signin_moves.covers(info, account.start, account.email, account.org)}
+            sent = []
+            with self.subTest(start=start, shown=shown, org=info["org"]):
+                answered, _memo, card = M.account_dialog_step(
+                    {}, self.ws, "x", "/s", "core", "", "claude", "blocked-human", sag.KIND, text,
+                    lookup=lookup, answer=lambda *a: sent.append(a) or sag.ANSWERED, now=NOW)
+                self.assertEqual((answered, bool(sent)), (want, want))
+                if not want:
+                    self.assertEqual(card["why"], M.NEW_PAIR)
+                    self.assertTrue(card["account"], "the card names both accounts, so it has its buttons")
+
     def test_the_grid_of_start_and_destination_accounts_by_what_the_screen_draws(self):
         """Each account is personal, in a team or not known; the screen draws its own organisation, another or none."""
         def own(kind, email):
