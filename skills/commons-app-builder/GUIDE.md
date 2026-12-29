@@ -153,6 +153,15 @@ board grouped by the status column if there is one.
 
 - **Await `ready`**, then find each database by `artifact.app.database` or its exact name.
   Never hard-code a database id: the page must work in a copy of the room.
+- **`ready` can take well over ten seconds** the first time a page opens on a phone, because the
+  app starts a web view and the room first. Say "Connecting…" from the first paint, in the HTML
+  itself, and keep waiting: no timeout on `ready`, and never "not connected to a room" because
+  some seconds have passed. After half a minute, add "Still connecting. Opening the page again
+  can help." and wait on. The only sign that there is no room is a missing `window.artifact`
+  or `artifact.db`. Never fall back silently to a copy that saves on this device only: people
+  would play or write alone without knowing. If the page can run without the room, say so on the
+  page, with the case it was, such as "Opened outside s.space: nothing you do here is saved to
+  the room".
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
   every viewer converges.

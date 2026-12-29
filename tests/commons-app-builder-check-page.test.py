@@ -122,6 +122,10 @@ no_database = GOOD.replace("db.onChange(id, () => {});", "").replace(
     "const r = await db.createRow(id, {Name: art.me.name});", "const r = {ok: true};")
 check("database-mentioned-only-in-string-needs-no-subscription",
       "live-updates" not in rules(cp.check(no_database), "warnings"))
+raced = cp.check(GOOD.replace("await art.ready;", "await Promise.race([art.ready, new Promise((ok) => setTimeout(ok, 10000))]);"))
+check("warning-ready-timeout", raced["ok"] and "ready-timeout" in rules(raced, "warnings"))
+check("race-of-something-else-no-ready-warning", "ready-timeout" not in rules(cp.check(
+    GOOD.replace("await art.ready;", "await art.ready; await Promise.race([probe(), pause(400)]);")), "warnings"))
 check("body-size-warns", "body-size" in rules(cp.check(GOOD + " " * cp.MAX_BODY_BYTES), "warnings"))
 
 with tempfile.TemporaryDirectory() as tmp:
