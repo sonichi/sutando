@@ -80,10 +80,11 @@ class CliWedgeProbe(unittest.TestCase):
             "    fmt = a[-1]\n"
             f"    print(os.environ.get('FAKE_PANE_ID', '%987654') + ':' + os.environ.get('FAKE_PANE_PID', '{pane_pid}')) if 'pane_id' in fmt else print('{pane_pid}:1788000000'); sys.exit(0)\n"
             f"ff = pathlib.Path({str(self.frames_file)!r}); idx = pathlib.Path({str(self.idx)!r})\n"
-            "frames = ff.read_text().split('\\n===\\n')\n"
+            "frames = ff.read_text(encoding='utf-8').split('\\n===\\n')\n"
             "i = int(idx.read_text()) if idx.exists() else 0\n"
             "idx.write_text(str(i + 1))\n"
-            "sys.stdout.write(frames[min(i, len(frames) - 1)])\n"
+            # UTF-8 bytes, as tmux writes: this child's own locale may be a Windows code page.
+            "sys.stdout.buffer.write(frames[min(i, len(frames) - 1)].encode('utf-8'))\n"
         )
         script.chmod(0o755)
         if os.name == "nt":
@@ -102,7 +103,7 @@ class CliWedgeProbe(unittest.TestCase):
         return p
 
     def _serve(self):
-        self.frames_file.write_text("\n===\n".join(self.frames))
+        self.frames_file.write_text("\n===\n".join(self.frames), encoding="utf-8")
         if self.idx.exists():
             self.idx.unlink()
 
