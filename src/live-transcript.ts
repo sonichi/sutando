@@ -24,7 +24,13 @@ export function phoneTranscriptPath(callSid: string): string {
 export function phoneCurrentLink(): string { return join(liveTranscriptDir(), 'phone-current.txt'); }
 export function subtitleSrtPath(): string { return join(liveTranscriptDir(), 'subtitle.srt'); }
 
-const myUid = (): number | undefined => (typeof process.getuid === 'function' ? process.getuid() : undefined);
+/** Escape a file path for `-vf subtitles=<path>`: once for the option, once for the filtergraph. */
+export function ffmpegFilterPath(path: string): string {
+	const option = path.replace(/[\\':]/g, '\\$&');
+	return option.replace(/[\\'[\],;]/g, '\\$&');
+}
+
+const myUid =(): number | undefined => (typeof process.getuid === 'function' ? process.getuid() : undefined);
 
 /** Create the folder as 0700 and refuse one that is a link or belongs to someone else. */
 export function ensureLiveTranscriptDir(): string {

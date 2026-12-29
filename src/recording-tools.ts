@@ -12,7 +12,7 @@ import { writeFileSync, unlinkSync, readFileSync, existsSync, statSync } from 'n
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { PLAYBACK_PATH } from './tmp-paths.js';
-import { voiceTranscriptPath, readPhoneCurrent, subtitleSrtPath, removeLiveFile, ensureLiveTranscriptDir } from './live-transcript.js';
+import { voiceTranscriptPath, readPhoneCurrent, subtitleSrtPath, removeLiveFile, ensureLiveTranscriptDir, ffmpegFilterPath } from './live-transcript.js';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { demoStateRef, narrationSpeakingRef, lastSpokenRef, nextDescRef, scrollPausedRef } from './recording-state.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
@@ -327,7 +327,7 @@ function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 			[
 				'-y',
 				'-i', videoPath,
-				'-vf', `subtitles=${subtitleSrtPath()}:force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=30'`,
+				'-vf', `subtitles=${ffmpegFilterPath(subtitleSrtPath())}:force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=30'`,
 				'-c:v', 'h264_videotoolbox',
 				'-b:v', '500k',
 				'-c:a', 'aac',

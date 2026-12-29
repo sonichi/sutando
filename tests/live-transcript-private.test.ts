@@ -3,11 +3,13 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 
 const ws = mkdtempSync(join(tmpdir(), 'live-tr-ws-'));
 process.env.SUTANDO_TEST_MODE = '1';
 process.env.SUTANDO_WORKSPACE = ws;
 const lt = await import('../src/live-transcript.js');
+const { ffmpegFilterPath } = lt;
 const mode = (p: string) => lstatSync(p).mode & 0o777;
 const listTmp = () => new Set(readdirSync(tmpdir()).filter(n => n.startsWith('sutando-live-transcript')));
 
@@ -113,6 +115,27 @@ test('writers and readers share the one path helper; no /tmp literal remains', (
 	assert.match(rec, /readPhoneCurrent\(\)/);
 	assert.match(rec, /voiceTranscriptPath\(\)/);
 	assert.match(voice, /voiceTranscriptPath\(\)/);
+});
+
+test('ffmpegFilterPath escapes the characters the filter syntax reads', () => {
+	assert.equal(ffmpegFilterPath("/a b/Some User's App, v1:2/x.srt"), "/a b/Some User\\\\\\'s App\\, v1\\\\:2/x.srt");
+});
+
+test('the subtitles filter accepts a workspace path with a space, apostrophe, comma and colon', (t) => {
+	const probe = spawnSync('ffmpeg', ['-hide_banner', '-filters'], { encoding: 'utf8' });
+	if (probe.error || probe.status !== 0) return t.skip('ffmpeg not installed');
+	if (!/\bsubtitles\b/.test(probe.stdout)) return t.skip('this ffmpeg build has no subtitles filter');
+	const dir = join(mkdtempSync(join(tmpdir(), 'live-tr-ff-')), "Some User's App, v1:2");
+	mkdirSync(dir);
+	const srt = join(dir, 'subtitle.srt');
+	writeFileSync(srt, '1\n00:00:00,000 --> 00:00:00,900\nhello\n\n');
+	const out = join(dir, 'out.mp4');
+	const r = spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=black:s=320x240:d=1', '-vf',
+		`subtitles=${ffmpegFilterPath(srt)}:force_style='FontSize=20,Outline=2'`, '-frames:v', '5', out], { encoding: 'utf8' });
+	try {
+		assert.equal(r.status, 0, r.stderr.slice(-400));
+		assert.ok(existsSync(out));
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('nothing is left in the temp folder by the helper', () => {
