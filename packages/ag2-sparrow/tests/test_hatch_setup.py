@@ -82,6 +82,7 @@ class Setup(Common):
         self.assertIn(f"  command: {command}", out)
         self.assertIn("  every: 15 minutes", out)
         self.assertIn("verify --wait 60", out)
+        self.assertTrue(out.rstrip().splitlines()[-1].startswith("If the owner later asks to check the wake-up"))
         self.assertTrue(Path(cfg["RESULT_DIR"]).is_dir())
 
     def test_the_hook_definition_is_the_one_install_stages(self):

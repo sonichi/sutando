@@ -2237,6 +2237,9 @@ def setup(args) -> int:
     verify_cmd = command_line(cfg.get("REPLY_COMMAND") or HOOK_ID, "verify", "--wait", "60")
     print(f"{verify_cmd} waits up to 60 seconds for the hook's first run, then says ready or "
           "names what is missing.")
+    print(f"If the owner later asks to check the wake-up, that is {verify_cmd}. To finish the setup, "
+          "it is registering again what the host declined, from the definitions above (running "
+          f"setup again prints them), then {verify_cmd}.")
     return rc
 
 
