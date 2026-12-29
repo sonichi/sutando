@@ -1869,6 +1869,7 @@ class RoutingMigration(unittest.TestCase):
 
     def test_no_record_or_a_current_one_is_not_needed(self):
         self.assertEqual(self.run_migration().state, self.rm.NOT_NEEDED)
+        self.assertEqual(self.logs, [])
         self.path.write_text(json.dumps({"identity": AGENT, "gateway": GW, "binding": "c" * 64}))
         self.assertEqual(self.run_migration().state, self.rm.NOT_NEEDED)
         self.assertEqual(self.writes, [])
@@ -1902,7 +1903,49 @@ class RoutingMigration(unittest.TestCase):
         self.assertIn("RuntimeError", " ".join(self.logs))
         with mock.patch.object(self.rm.os, "listdir", side_effect=PermissionError("no")):
             self.assertEqual(self.run_migration().state, self.rm.FAILED)
+        self.assertIn("PermissionError", self.logs[-1])
 
+    def test_without_owner_checks_only_a_clean_scan_finishes(self):
+        # Exercise the same capability boundary on POSIX CI without changing process-wide os.
+        no_uid = mock.Mock(wraps=os)
+        del no_uid.geteuid
+        with mock.patch.object(self.rm, "os", no_uid):
+            self.assertEqual(self.run_migration().state, self.rm.NOT_NEEDED)
+            (self.dir / ".owner-routing.json.11.tmp").mkdir()
+            other = self.temp(".owner-routing.blue.json.12.tmp", 7200)
+            backup = self.temp(".owner-routing.json.13.tmp.bak", 7200)
+            self.assertEqual(self.run_migration().state, self.rm.NOT_NEEDED)
+            self.assertEqual(self.logs, [])
+            self.legacy()
+            for age in (600, 7200):
+                candidate = self.temp(".owner-routing.json.14.tmp", age)
+                result = self.run_migration()
+                self.assertEqual(result, self.rm.Result(self.rm.FAILED))
+                self.assertIn("ownership", self.logs[-1])
+                self.assertNotIn(candidate.name, self.logs[-1])
+                self.assertEqual(candidate.read_text(), "x")
+                self.assertNotIn("tenant", self.path.read_text(), "a held temp does not block rewriting the record")
+                candidate.unlink()
+            self.assertEqual(self.run_migration().state, self.rm.NOT_NEEDED)
+            self.assertTrue(other.exists() and backup.exists())
+            no_uid.unlink.assert_not_called()
+
+    def test_without_owner_checks_a_vanished_temp_is_distinct_from_an_access_error(self):
+        no_uid = mock.Mock(wraps=os)
+        del no_uid.geteuid
+        candidate = self.temp(".owner-routing.json.15.tmp", 7200)
+        with mock.patch.object(self.rm, "os", no_uid):
+            no_uid.stat.side_effect = FileNotFoundError()
+            self.assertEqual(self.run_migration().state, self.rm.NOT_NEEDED)
+            self.assertEqual(self.logs, [])
+            no_uid.stat.assert_called_once_with(candidate, follow_symlinks=False)
+            no_uid.stat.side_effect = PermissionError("private path")
+            self.assertEqual(self.run_migration().state, self.rm.FAILED)
+            self.assertIn("PermissionError", self.logs[-1])
+            self.assertNotIn("private path", self.logs[-1])
+            no_uid.unlink.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "unlink requires a verifiable owner")
     def test_the_sweep_is_by_age_alone_including_this_process_pid(self):
         own_old = self.temp(f".owner-routing.json.{os.getpid()}.tmp", 2 * 3600)
         other_old = self.temp(".owner-routing.json.12.tmp", 2 * 3600)
@@ -1915,6 +1958,7 @@ class RoutingMigration(unittest.TestCase):
         os.utime(own_young, (time.time() - 2 * 3600,) * 2)
         self.assertEqual(self.run_migration().state, self.rm.DONE)
 
+    @unittest.skipUnless(hasattr(os, "geteuid"), "unlink requires a verifiable owner")
     def test_a_sweep_error_does_not_block_the_rewrite_and_the_sweep_is_retried(self):
         self.legacy()
         bad = self.temp(".owner-routing.json.21.tmp", 2 * 3600)
@@ -1958,6 +2002,7 @@ class RoutingMigration(unittest.TestCase):
         with mock.patch.object(self.rm.os, "stat", side_effect=PermissionError("no")):
             self.assertEqual(self.run_migration().state, self.rm.FAILED)
 
+    @unittest.skipUnless(hasattr(os, "geteuid"), "unlink requires a verifiable owner")
     def test_a_temp_vanishing_mid_sweep_is_not_an_error(self):
         self.temp(".owner-routing.json.31.tmp", 2 * 3600)
         with mock.patch.object(self.rm.os, "unlink", side_effect=FileNotFoundError()):
