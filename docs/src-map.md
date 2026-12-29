@@ -161,6 +161,8 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`health_snapshot.py`** — Health snapshot — one read-only answer per agent (core and workers) from existing state files.
 - **`holder_lock.py`** — One-process exclusion per work root: a flock held for the owner's life, and a record of who holds it.
 - **`hook_transcript_path.sh`** — Shared resolver for a Claude Code hook's transcript path.
+- **`host_pressure.py`** — One reading of how hard this computer is working: memory left, the system's own pressure level, swap in use and load.
+- **`host_resources.py`** — Share one computer between jobs of several agents and workspaces: core and memory budgets, and named leases that one job holds at a time.
 - **`http-body-limit.ts`** — Shared request-body cap for the two HTTP surfaces that accept a vision frame: the web-client's /vision/frame proxy and the voice-agent's vision control server.
 - **`inbox-resolve.sh`** — Inbox-entry resolver — sourceable so a test can invoke it in isolation.
 - **`ingress_identity.py`** — Provider-event ingress admission — the shared policy behind Slice 3.
