@@ -67,6 +67,9 @@ class SetToken(unittest.TestCase):
         self.assertEqual(self.env_file.read_text(), f"REMOTE_TASK_TOKEN={TOKEN}\n")
         self.assertEqual(stat.S_IMODE(self.env_file.stat().st_mode), 0o600)
         self.assertIn("saved", out)
+        self.assertIn("takes it over by itself, within about 30 seconds", out)
+        self.assertIn("ag2-sparrow-hatch keepalive keepawake", out)
+        self.assertNotIn("restart", out)
         self.assert_no_secret(out, err)
 
     def test_a_token_that_cannot_be_saved_privately_is_refused_and_the_file_is_as_it_was(self):
