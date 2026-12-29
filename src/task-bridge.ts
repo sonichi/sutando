@@ -29,6 +29,7 @@ import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
 import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
 import { isAfterEndLine } from './conversation-after-end.js';
+import { LOG_WRITE_MAX_CHARS, RESULT_LOG_MAX_CHARS, promptLineText } from './conversation-line-limit.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
 	emitTaskProcessed,
@@ -1380,16 +1381,10 @@ export const submitWorkTask = (args: Record<string, unknown>, at?: WorkOrigin) =
 // and inject them into the conversation via a callback
 // ---------------------------------------------------------------------------
 
-/** Append a message to the persistent conversation log. The text cap
- *  matches Discord's per-message limit (2000 chars) so a single transcript
- *  line never exceeds what could legitimately appear elsewhere in the
- *  conversation. The previous 200-char cap was aggressive — it truncated
- *  ordinary user/assistant turns mid-sentence, especially in CJK where one
- *  character can render as multiple bytes. Lifted to LOG_LINE_MAX_CHARS;
- *  override via SUTANDO_LOG_LINE_MAX_CHARS env if a host wants tighter logs. */
-const LOG_LINE_MAX_CHARS = Number(process.env.SUTANDO_LOG_LINE_MAX_CHARS) || 2000;
-export function logConversation(role: string, text: string, sessionId?: string, at: Date = new Date()): void {
-	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
+/** Append a message to the persistent conversation log, one line per turn, whole. Only
+ *  SUTANDO_LOG_LINE_MAX_CHARS (or `maxChars`, for a written result) cuts it. */
+export function logConversation(role: string, text: string, sessionId?: string, at: Date = new Date(), maxChars: number = LOG_WRITE_MAX_CHARS): void {
+	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, maxChars);
 	const line = `${at.toISOString()}|${role}|${capped}\n`;
 	try { appendFileSync(CONVERSATION_LOG, line); } catch { /* best effort */ }
 	recordConversation(role, capped, sessionId, { tsUnix: at.getTime() / 1000 }); // #603 sqlite mirror — best-effort, swallowed inside
@@ -1398,7 +1393,7 @@ export function logConversation(role: string, text: string, sessionId?: string, 
 /** logConversation without blocking: the log line through fs/promises, the sqlite row through
  *  the store's worker. Resolves when both are written; failures are logged, never thrown. */
 export async function logConversationAsync(role: string, text: string, sessionId?: string, at: Date = new Date()): Promise<void> {
-	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
+	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, LOG_WRITE_MAX_CHARS);
 	try { await appendFile(CONVERSATION_LOG, `${at.toISOString()}|${role}|${capped}\n`); } catch { /* best effort */ }
 	await recordConversationAsync(role, capped, sessionId, { tsUnix: at.getTime() / 1000 });
 }
@@ -1482,7 +1477,7 @@ export function getRecentConversation(count = 10): string {
 		const lines = currentSession.slice(-count);
 		return lines.map(l => {
 			const [, role, text] = l.split('|', 3);
-			return role && text ? `${role}: ${text}` : '';
+			return role && text ? `${role}: ${promptLineText(role, text)}` : '';
 		}).filter(Boolean).join('\n');
 	} catch { return ''; }
 }
@@ -1987,7 +1982,7 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 					if (registersTask) _sendTaskStatus?.(taskId, 'done', result.slice(0, 60), result);
 					_deliveredResults.add(file);
 					_pendingTasks.delete(taskId);
-					logConversation('core-agent', `[task:${taskId}] ${result.slice(0, LOG_LINE_MAX_CHARS)}`);
+					logConversation('core-agent', `[task:${taskId}] ${result.slice(0, RESULT_LOG_MAX_CHARS)}`, undefined, undefined, RESULT_LOG_MAX_CHARS);
 					// An origin-bound voice result is spoken AND written: to its origin, or to the
 					// owner's DM when the core marked it `[dm-only]` — and voice is told which.
 					const taskOrigin = registersTask && !foreignOrigin ? voiceTaskOrigin(taskId) : null;
