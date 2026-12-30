@@ -63,7 +63,7 @@ def panel_text(request=None, before=""):
 
 def _task(tid, **kw):
     t = {"id": tid, "task": panel_text(), "source": "ag2space", "channel_id": DM,
-         "source_room_id": DM, "source_message_id": "$m1", "user_id": OWNER,
+         "source_room_id": DM, "source_message_id": f"$m-{tid}", "user_id": OWNER,
          "room_members": f"{OWNER}, {AGENT}", "room_member_count": "2", "channel_kind": "dm",
          "access_tier": "owner"}
     t.update(kw)

@@ -258,7 +258,7 @@ def main(argv=None) -> None:
             _report(args.report, {"event": "FAIL: the rule never matched"})
     atexit.register(zero_matches)
     mod.__name__ = "__main__"
-    mod.VOICE_ROOM_VERIFIER.start()
+    mod.start_voice_room_checks()
     mod.run()
 
 

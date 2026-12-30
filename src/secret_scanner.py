@@ -21,13 +21,14 @@ suffix exposed in the bridge's task file. `redact_secrets` re-runs the
 per-type pattern against the source line and replaces the full secret span.
 """
 
+import importlib
 import re
 import sys
 from dataclasses import dataclass
 from typing import Iterable
 
 # Slack's token family has one owner; a private copy here missed xapp-/xoxe- tokens.
-from chat_secret_filter import PRIVATE_KEY_PATTERN, SLACK_TOKEN_PATTERN
+from chat_secret_filter import PRIVATE_KEY_PATTERN, SLACK_TOKEN_PATTERN, _RunPattern
 
 # Guarded: a module-scope import let detect-secrets' ABSENCE disable the
 # repo-local rules written to cover its blind spots (issue #3100).
@@ -77,21 +78,112 @@ _PLUGINS_CONFIG = [
 ]
 
 
+class _OnePass:
+    """A rule that reads long text in one pass and finds what `pattern` finds. Subclasses give `matches`."""
+    pattern = ""
+
+    def matches(self, text: str):
+        """(start, end, what re.findall gives) of each match, in order."""
+        raise NotImplementedError
+
+    def findall(self, text: str) -> list:
+        return [found for _start, _end, found in self.matches(text)]
+
+    def sub(self, replacement: str, text: str) -> str:
+        out, at = [], 0
+        for start, end, _found in self.matches(text):
+            out += (text[at:start], replacement)
+            at = end
+        return "".join(out) + text[at:]
+
+
+class _Run(_OnePass):
+    """A run and its tail; see `_RunPattern`."""
+
+    def __init__(self, run: str, tail: str, pattern: str = ""):
+        self._rule, self.pattern = _RunPattern(run, tail), pattern or run + tail
+
+    def matches(self, text: str):
+        return ((m.start(), m.end(), m[0]) for m in self._rule.finditer(text))
+
+
+class _OpenAIKeys(_OnePass):
+    """A key lies inside one run of its letters, from the first `sk-` there to the last marker with 20 on each side."""
+    pattern = r"sk-[A-Za-z0-9-_]*[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}"
+    _RUN = re.compile(r"[A-Za-z0-9_-]+")
+    _MARKER = re.compile(r"(?<=[A-Za-z0-9]{20})T3BlbkFJ(?=[A-Za-z0-9]{20})")
+
+    def matches(self, text: str):
+        for run in self._RUN.finditer(text):
+            start = text.find("sk-", run.start(), run.end())
+            if start < 0:
+                continue
+            markers = [m.end() + 20 for m in self._MARKER.finditer(text, start, run.end()) if m.start() >= start + 23]
+            if markers:
+                yield start, markers[-1], text[start:markers[-1]]
+
+
+class _NpmTokens(_OnePass):
+    """At most one in a line: from its first `//` to its end, by the last setting that holds a token. The scan hands
+    over single lines; in a text with line breaks a token may stand on the line after its setting, so there the
+    pattern itself reads."""
+    pattern = r"\/\/.+\/:_authToken=\s*((npm_.+)|([A-Fa-f0-9-]{36})).*"
+    _SETTING = re.compile(r"(?=\/:_authToken=\s*(?:npm_.|[A-Fa-f0-9-]{36}))")
+    _REST = re.compile(r"\/:_authToken=\s*((npm_.+)|([A-Fa-f0-9-]{36})).*")
+
+    def matches(self, text: str):
+        if "\n" in text:
+            for m in re.finditer(self.pattern, text):
+                yield m.start(), m.end(), m.groups("")
+            return
+        first = text.find("//")
+        settings = [m.start() for m in self._SETTING.finditer(text)] if first >= 0 else []
+        if settings and settings[-1] >= first + 3:
+            rest = self._REST.match(text, settings[-1])
+            yield first, rest.end(), rest.groups("")
+
+
+# The library's rule for each of these detectors, word for word, and the one that takes its place.
+_LIBRARY_RULES = (
+    ("openai", "OpenAIDetector", _OpenAIKeys()),
+    ("npm", "NpmDetector", _NpmTokens()),
+    ("jwt", "JwtTokenDetector", _Run(
+        r"eyJ[A-Za-z0-9-_=]+", r"\.[A-Za-z0-9-_=]+\.?",
+        pattern=r"eyJ[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.?[A-Za-z0-9-_.+/=]*?")),
+)
+
+
+def _read_library_rules_in_one_pass() -> None:
+    """Only a rule that is exactly the known one is replaced: a library that changes a rule, or how it holds its
+    rules, keeps its own."""
+    for module, name, rule in _LIBRARY_RULES:
+        try:
+            detector = getattr(importlib.import_module(f"detect_secrets.plugins.{module}"), name)
+        except (ImportError, AttributeError):
+            continue
+        held = getattr(detector, "denylist", None)
+        if (isinstance(held, list) and len(held) == 1 and isinstance(held[0], re.Pattern)
+                and (held[0].pattern, held[0].flags) == (rule.pattern, re.compile("").flags)):
+            detector.denylist = [rule]
+
+
+if DETECT_SECRETS_ACTIVE:
+    _read_library_rules_in_one_pass()
+
+
 # Per-type fallback regex for whole-secret redaction. detect-secrets' internal
 # patterns aren't all stably exposed, so we keep our own anchored patterns
 # here keyed by `secret_type` strings. Adding a new type means enabling its
 # plugin above AND adding an entry here.
-_FULL_PATTERNS: dict[str, re.Pattern] = {
+_FULL_PATTERNS: "dict[str, re.Pattern | _OnePass]" = {
     "AWS Access Key": re.compile(r"AKIA[A-Z0-9]{16}"),
     "GitHub Token": re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}"),
-    "JSON Web Token": re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+    "JSON Web Token": _Run(r"eyJ[A-Za-z0-9_-]+", r"\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
     "Slack Token": SLACK_TOKEN_PATTERN,
     "Private Key": PRIVATE_KEY_PATTERN,
-    "OpenAI Token": re.compile(r"sk-[A-Za-z0-9_-]*[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}"),  # matches detect-secrets OpenAIDetector pattern
+    "OpenAI Token": _OpenAIKeys(),  # what detect-secrets' OpenAIDetector finds
     "Stripe Access Key": re.compile(r"sk_(?:live|test)_[A-Za-z0-9]{24,}"),
-    "Discord Bot Token": re.compile(
-        r"[MNO][A-Za-z\d_-]{23,}\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{27,}"
-    ),
+    "Discord Bot Token": _Run(r"[MNO][A-Za-z\d_-]{23,}", r"\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{27,}"),
     "Telegram Bot Token": re.compile(r"\d{8,10}:[A-Za-z0-9_-]{35}"),
     "Bare UUID Token": re.compile(
         r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -137,6 +229,10 @@ class SecretHit:
     line_number: int
 
 
+# Longer than any gap a rule counts, so shortening a run of blanks to it hides nothing from one.
+_LONG_BLANKS = re.compile(r"([ \t]{64})[ \t]+")
+
+
 def scan_secrets(text: str) -> list[SecretHit]:
     """Return list of SecretHit for every known-secret-pattern match in `text`.
 
@@ -154,7 +250,7 @@ def scan_secrets(text: str) -> list[SecretHit]:
             hits = [
                 SecretHit(secret_type=secret.type, line_number=secret.line_number)
                 for secret in _process_line_based_plugins(
-                    lines=list(enumerate(text.split("\n"), start=1)),
+                    lines=list(enumerate(_LONG_BLANKS.sub(r"\1", text).split("\n"), start=1)),
                     filename="adhoc-string-scan",
                 )
             ]

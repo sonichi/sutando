@@ -127,12 +127,12 @@ def enclosing_func(text: str, lineno: int) -> "str | None":
     return best[1] if best else None
 
 
-def call_sites(fname: str) -> list:
-    """(file, lineno, gates) for every call to `fname` across src/."""
+def call_sites(fname: str, module: str) -> list:
+    """(file, lineno, gates) for every call across src/ to `module`'s `fname`: a bare call needs the module imported."""
     out = []
     for py in sorted(SRC.glob("*.py")):
         text = py.read_text()
-        if fname not in text:
+        if fname not in text or module not in text:
             continue
         try:
             tree = ast.parse(text)
@@ -163,7 +163,7 @@ for py in sorted(SRC.glob("*.py")):
         label = py.name
         if gates is None:
             fn = enclosing_func(text, lineno)
-            callers = [c for c in call_sites(fn) if c[0] != py.name] if fn else []
+            callers = [c for c in call_sites(fn, py.stem) if c[0] != py.name] if fn else []
             # EVERY caller must be gated; one ungated caller means an ungated claim.
             if callers and all(c[2] for c in callers):
                 gates = [g for c in callers for g in c[2]]

@@ -304,8 +304,8 @@ class TerminalResultMovedOnce(unittest.TestCase):
                     continue
             ino = ino if ino is not None else (st.st_ino if same else 0)
             mtime = mtime if mtime is not None else (st.st_mtime_ns if same else 0)
-        return self.results / (f'.{TID}.disposing-{pid}-{start}-{acquired}-{ino}-{mtime}-{digest}-{nonce}'
-                               + ('.restore' if restore else ''))
+        name = f'.{TID}.disposing-{pid}-{start}-{acquired}-{ino}-{mtime}-{digest}-{nonce}'
+        return disposal._claim_at_any_length(self.results / (name + ('.restore' if restore else '')))
 
     def live_other_owner(self):
         """A process that is alive and is not this one: the parent."""

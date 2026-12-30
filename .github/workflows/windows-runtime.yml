@@ -103,6 +103,14 @@ jobs:
             throw "workspace mismatch: bash=$bashWorkspace pwsh=$pwshWorkspace"
           }
 
+      - name: Verify bash, Python and PowerShell launch-route readers agree
+        shell: pwsh
+        run: |
+          python tests/launch-route.test.py
+          if ($LASTEXITCODE -ne 0) { throw 'launch-route.test.py failed' }
+          pwsh -NoProfile -File tests/windows-launch-route.test.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'windows-launch-route.test.ps1 failed' }
+
       - name: Verify Windows Python launcher fallback
         shell: bash
         run: bash tests/python-binary-windows.test.sh
@@ -173,6 +181,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'windows-dispatcher-collaborator.test.ps1 failed' }
 
       - name: Run Windows process and lock regressions
+        id: regressions
         shell: pwsh
         env:
           PYTHONIOENCODING: utf-8
@@ -181,6 +190,8 @@ jobs:
           $failures = @()
           python tests/notify-ps1-dm-delegation.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'notify-ps1-dm-delegation.test.py failed' }
+          python tests/private-file.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'private-file.test.py failed' }
           python tests/image-resize.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'image-resize.test.py failed' }
           python tests/find-pids.test.py
@@ -231,8 +242,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'single-instance.test.py failed' }
           python tests/file-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'file-lock.test.py failed' }
+          python tests/ack-claim-lock-cleanup.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'ack-claim-lock-cleanup.test.py failed' }
+          python tests/task-delegation-process.test.py DelegationProcessTests.test_two_processes_acquiring_one_marker_have_one_winner
+          if ($LASTEXITCODE -ne 0) { $failures += 'task-delegation-process.test.py failed' }
           python tests/holder-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
+          python tests/long-claim-names.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'long-claim-names.test.py failed' }
+          python tests/gateway-disposal-delegation.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'gateway-disposal-delegation.test.py failed' }
           python tests/outbox-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'outbox-windows.test.py failed' }
           python tests/proactive-recovery-process-probe.test.py
@@ -241,6 +260,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-proactive-explicit-room-without-default.test.py failed' }
           python tests/gateway-destined-proactive-not-claimed.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-destined-proactive-not-claimed.test.py failed' }
+          python tests/hatch-hold-unavailable.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'hatch-hold-unavailable.test.py failed' }
+          python tests/bridge-loads-on-windows.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'bridge-loads-on-windows.test.py failed' }
+          python tests/gateway-untaken-rejection.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'gateway-untaken-rejection.test.py failed' }
           python src/remote-gateway-bridge.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'remote-gateway-bridge.test.py failed' }
           python tests/sparrow-outbox-claim-protocol.test.py
@@ -287,6 +312,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'core-input-watch-chat-escalation.test.py failed' }
           python tests/current-track-rotate.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'current-track-rotate.test.py failed' }
+          python tests/hermetic-env-structural.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'hermetic-env-structural.test.py failed' }
+          python tests/telemetry-test-optout-guard.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'telemetry-test-optout-guard.test.py failed' }
           python tests/workspace-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'workspace-lock.test.py failed' }
           python tests/runtime-api-dispatcher.test.py
@@ -314,6 +343,7 @@ jobs:
           if ($failures.Count) { throw ($failures -join "; ") }
 
       - name: Run Windows TypeScript integrations
+        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
         shell: pwsh
         run: |
           .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\task-bridge-result-scan-error.test.ts
@@ -322,6 +352,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'voice-agent-crash-only.test.ts failed' }
 
       - name: Compile Windows Python entry points
+        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
         run: >-
           python -m py_compile
           src/screen-capture-server.py

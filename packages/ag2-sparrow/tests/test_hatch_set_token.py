@@ -67,6 +67,25 @@ class SetToken(unittest.TestCase):
         self.assertEqual(self.env_file.read_text(), f"REMOTE_TASK_TOKEN={TOKEN}\n")
         self.assertEqual(stat.S_IMODE(self.env_file.stat().st_mode), 0o600)
         self.assertIn("saved", out)
+        self.assertIn("takes it over by itself, within about 30 seconds", out)
+        self.assertIn("ag2-sparrow-hatch keepalive keepawake", out)
+        self.assertNotIn("restart the listener", out)
+        self.assertIn("unless the new token names another gateway address (then restart it)", out)
+        self.assert_no_secret(out, err)
+
+    def test_the_stated_seconds_are_the_bridges_own_default(self):
+        from ag2_sparrow import remote_gateway_bridge
+        self.assertEqual(hatch_cli.AUTH_RECHECK_SECONDS, remote_gateway_bridge.AUTH_RECHECK_INTERVAL)
+
+    def test_a_token_that_cannot_be_saved_privately_is_refused_and_the_file_is_as_it_was(self):
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_text("KEEP=1\n")
+        with mock.patch.object(hatch_cli.gateway_credential_sources.private_file, "open_temp",
+                               side_effect=hatch_cli.gateway_credential_sources.private_file.NotPrivate("no")):
+            rc, out, err = self.run_cli(TOKEN + "\n")
+        self.assertEqual((rc, out, self.env_file.read_text()), (hatch_cli.SET_TOKEN_REFUSED, "", "KEEP=1\n"))
+        self.assertIn("the relay token was not saved", err)
+        self.assertIn("(NotPrivate)", err)
         self.assert_no_secret(out, err)
 
     def test_terminal_asks_without_echo(self):

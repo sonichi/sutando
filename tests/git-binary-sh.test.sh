@@ -102,7 +102,7 @@ check "a symlink to a real non-system git is accepted" "$out" "$lab8b/linkdir/gi
 
 # --- 9. check-pending-tasks.sh sources the resolver, not a bare `git` -- match
 # any command-substitution invoking `git`, not just a -C'd probe.
-if grep -v '^\s*#' "$REPO/src/check-pending-tasks.sh" | grep -qE '\$\(git[[:space:]]'; then
+if grep -qE '\$\(git[[:space:]]' <<<"$(grep -v '^\s*#' "$REPO/src/check-pending-tasks.sh")"; then
   bad "check-pending-tasks.sh must not call a bare git" "found an unresolved git invocation"
 else
   ok "check-pending-tasks.sh has no bare git invocation"

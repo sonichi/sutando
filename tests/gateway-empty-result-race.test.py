@@ -72,7 +72,7 @@ class _Harness:
 
     def archived(self) -> list[Path]:
         adir = self.gw.ARCHIVE_RESULTS_DIR
-        return sorted(adir.glob(f"{TID}-*.txt")) if adir.exists() else []
+        return sorted(adir.glob(f"*/{TID}-*.txt")) if adir.exists() else []
 
 
 class _Outcome:

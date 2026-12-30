@@ -2,7 +2,8 @@
 """flaky-to-author.py: a flaky test goes to the test's author, never to the owner.
 
 - The scenario is located in the file (a Python def/class by indentation, a quoted JS/TS test
-  name by its brackets); a scenario not in the file names no author (exit 3).
+  name by its brackets, a defineSurface() object key to the end of its value); a scenario not in
+  the file names no author (exit 3).
 - The author is the login with the most blamed lines of the scenario; a tie goes to the login
   that wrote its first line; bots and unlinked commits count for nobody (none left: exit 3).
 - The tracker is the open issue whose hidden key names exactly this repo, file and scenario, also
@@ -58,6 +59,23 @@ test("drains the queue", async () => {
 });
 
 test("other", () => {});
+"""
+
+SURFACE_FILE = """import { defineSurface } from '@acceptance/harness';
+
+const makeFlow = (destination) => ({ run: async (t) => t.check('ok', true) });
+
+defineSurface('sample-surface', {
+  byCard: makeFlow('dm'),
+  inline: {
+    desktop: true,
+    run: async (t) => {
+      t.check('x', { nested: 1 });
+    },
+  },
+  shorthand,
+  byInvoice: makeFlow('room'),
+});
 """
 
 RUN = "https://github.com/o/r/actions/runs/123"
@@ -168,6 +186,36 @@ class Locate(unittest.TestCase):
     def test_a_prefix_is_not_the_scenario(self):
         self.assertIsNone(fta.locate(PY_FILE, "test_slow"))
 
+    def test_an_object_key_scenario_runs_until_its_value_ends(self):
+        self.assertEqual(fta.locate(SURFACE_FILE, "byInvoice"), (14, 14))
+        self.assertEqual(fta.locate(SURFACE_FILE, "inline"), (7, 12))
+        self.assertEqual(fta.locate(SURFACE_FILE, "shorthand"), (13, 13))
+        self.assertIsNone(fta.locate(SURFACE_FILE, "nested"))
+        src = "defineSurface('s', {\n  a: {\n    run: () => /x\\/\\//.test(y),\n  },\n  b: run,\n});\n"
+        self.assertEqual(fta.locate(src, "a"), (2, 4))
+        self.assertEqual(fta.locate(src, "b"), (5, 5))
+        src = "defineSurface('s', {\n  a: () => {\n    if (x) /[}]/.test(y);\n  },\n  b: run,\n});\n"
+        self.assertEqual((fta.locate(src, "a"), fta.locate(src, "b")), ((2, 4), (5, 5)))
+        src = "const shared = { byCard: old };\ndefineSurface('s', {\n  ...shared,\n  byCard: replacement,\n});\n"
+        self.assertEqual(fta.locate(src, "byCard"), (4, 4))
+        shadowed = ("const cases = { byCard: old };\nfunction f() {\n  const cases = importedCases;\n"
+                    "  defineSurface('s', cases);\n}\n")
+        self.assertIsNone(fta.locate(shadowed, "byCard"))
+
+    def test_a_key_whose_lines_cant_be_read_is_refused(self):
+        overridable = "defineSurface('s', {\n  byCard: oldFlow,\n  ...imported,\n  byInvoice: run,\n});\n"
+        generic = ("defineSurface('s', {\n  byCard: makeFlow<Context,\n    Extra>({\n      run: () => go(),\n"
+                   "    }),\n  byInvoice: run,\n});\n")
+        for src, why in ((overridable, "may replace it"), (generic, "type arguments")):
+            with self.assertRaises(fta.UncertainScenario) as caught:
+                fta.locate(src, "byCard")
+            self.assertIn(why, str(caught.exception))
+        self.assertEqual(fta.locate(overridable, "byInvoice"), (4, 4))
+        phantom = "defineSurface('s', {\n  byCard: make<A, Phantom, B>({ run }),\n  byInvoice: run,\n});\n"
+        for name in ("Phantom", "byInvoice"):
+            with self.assertRaises(fta.UncertainScenario):
+                fta.locate(phantom, name)
+
 
 class NameAuthor(unittest.TestCase):
     def test_most_lines_wins(self):
@@ -223,6 +271,61 @@ class EndToEnd(unittest.TestCase):
         rc, _, err = run(BASE, not_a_sha)
         self.assertEqual(rc, 1)
         self.assertIn("did not resolve to a commit sha", err)
+
+    def test_a_shell_check_is_filed_and_cited_under_the_title_the_file_gives_it(self):
+        text = ("#!/usr/bin/env bash\n"
+                'check() { if [ "$1" = 0 ]; then echo "  ok  $2"; else echo "  FAIL $2"; fi; }\n\n'
+                'out="$(launch)"\ncheck $? "skips the wait (${s}s elapsed)"\n\ncheck $? "keeps the URL"\n')
+        argv = ["--repo", "o/r", "--test-file", "tests/t.test.sh", "--run", RUN, "--scenario"]
+        title = "skips the wait (…s elapsed)"
+        for name in ("skips the wait (6s elapsed)", title):
+            gh = FakeGh(ranges=[(1, 3, "alice-gh"), (4, 5, "bob"), (6, 9, "alice-gh")])
+            gh.text = text
+            rc, out, err = run([*argv, name], gh, roster={"bob": {**ROSTER["alice"], "github": "bob"}})
+            self.assertIn("scenario: tests/t.test.sh:4-5 on main", out, err)
+            self.assertIn("author: bob (2 of 2 lines", out)
+            self.assertIn(f"cite: flaky: o/r#77 tests/t.test.sh::{title}\n", out)
+            body = dict(a.split("=", 1) for a in gh.writes[0] if "=" in a)["body"]
+            self.assertTrue(fta.key_matches(fta.read_key(body), "o/r", "tests/t.test.sh", title))
+        gh = FakeGh(ranges=[(1, 9, "bob")])
+        gh.text = text
+        rc, _, err = run([*argv, "skips the wait"], gh)
+        self.assertEqual((rc, gh.writes), (3, []), "part of a title names no check")
+        self.assertIn("no scenario 'skips the wait'", err)
+
+    CHECK_PY = ("def check(name: str, cond: bool, detail: str = '') -> None:\n"
+                "    print(('  ok   ' if cond else '  FAIL ') + name + (f' — {detail}' if detail else ''))\n\n\n"
+                "def scenario(h):\n"
+                "    pid = claim(h)\n"
+                '    check("the claim still names the dead watcher",\n'
+                "          pid == str(h.pid), pid)\n\n"
+                '    check(f"stops within {limit}s of the signal", stopped(h))\n')
+
+    def test_a_python_check_is_filed_and_cited_by_its_title(self):
+        argv = ["--repo", "o/r", "--test-file", "tests/t.test.py", "--run", RUN, "--scenario"]
+        for name, title, lines, count in (
+                ("the claim still names the dead watcher",) * 2 + ("5-8", 4),
+                ("stops within 15s of the signal", "stops within …s of the signal", "10-10", 1)):
+            gh = FakeGh(ranges=[(1, 4, "alice-gh"), (5, 10, "bob")])
+            gh.text = self.CHECK_PY
+            rc, out, err = run([*argv, name], gh, roster={"bob": {**ROSTER["alice"], "github": "bob"}})
+            self.assertIn(f"scenario: tests/t.test.py:{lines} on main", out, err)
+            self.assertIn(f"author: bob ({count} of {count} lines", out)
+            self.assertIn(f"cite: flaky: o/r#77 tests/t.test.py::{title}\n", out)
+        gh = FakeGh(ranges=[(1, 9, "bob")])
+        gh.text = self.CHECK_PY
+        rc, _, err = run([*argv, "the claim still names"], gh)
+        self.assertEqual((rc, gh.writes), (3, []), "part of a title names no check")
+
+    def test_a_row_of_a_case_table_is_filed_and_cited_by_its_title(self):
+        gh = FakeGh(ranges=[(1, 2, "alice-gh"), (3, 4, "bob"), (5, 9, "alice-gh")])
+        gh.text = ("CASES = [\n    ('keeps it', 1),\n    ('4) drops it: no tunnel',\n     2),\n]\n"
+                   "for name, n in CASES:\n    status = 'PASS' if run(n) else 'FAIL'\n    print(f'  {status} {name} ({n})')\n")
+        rc, out, err = run(["--repo", "o/r", "--test-file", "tests/t.test.py", "--run", RUN,
+                            "--scenario", "4) drops it: no tunnel"], gh, roster={"bob": {**ROSTER["alice"], "github": "bob"}})
+        self.assertIn("scenario: tests/t.test.py:3-4 on main", out, err)
+        self.assertIn("author: bob (2 of 2 lines", out)
+        self.assertIn("cite: flaky: o/r#77 tests/t.test.py::4) drops it: no tunnel\n", out)
 
     def test_dry_run_writes_nothing(self):
         gh = FakeGh(ranges=[(1, 20, "alice-gh")])
@@ -313,12 +416,59 @@ class EndToEnd(unittest.TestCase):
         rc, _, _ = run(BASE + ["--not-a-duplicate", "unrelated"], gh, dup=(1, "x"))
         self.assertEqual((rc, len(gh.writes)), (0, 1))
 
+    def test_an_object_key_scenario_names_its_author(self):
+        gh = FakeGh(text=SURFACE_FILE, ranges=[(1, 13, "bob"), (14, 14, "alice-gh"), (15, 16, "bob")])
+        rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.jsx", "--scenario",
+                            "byInvoice", "--run", RUN], gh)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("author: alice-gh (1 of 1 lines", out)
+        self.assertIn("cite: flaky: o/r#77 acceptance/s/page.jsx::byInvoice", out)
+
     def test_no_author_exits_3(self):
         rc, _, err = run(BASE, FakeGh(ranges=[(1, 20, "")]))
         self.assertEqual(rc, 3)
         self.assertIn("no author can be named", err)
         rc, _, _ = run(BASE[:-3] + ["missing_one", "--run", RUN], FakeGh())
         self.assertEqual(rc, 3)
+
+    def test_a_key_a_later_spread_may_replace_names_no_author(self):
+        src = "defineSurface('s', {\n  byCard: oldFlow,\n  ...imported,\n  byInvoice: run,\n});\n"
+        gh = FakeGh(text=src, ranges=[(1, 5, "alice-gh")])
+        rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.jsx", "--scenario", "byCard",
+                            "--run", RUN], gh)
+        self.assertEqual((rc, out, gh.writes), (3, "", []))
+        self.assertIn("which may replace it or hide where it ends; no author can be named", err)
+
+    def test_a_key_behind_spaced_type_arguments_names_no_author(self):
+        src = ("defineSurface('s', {\n  byCard: makeFlow <Context, Extra>({\n    run: async (t) => {\n"
+               "      await t.check('ok', true);\n    },\n  }),\n  byInvoice: run,\n});\n")
+        for scenario in ("byCard", "byInvoice"):
+            gh = FakeGh(text=src, ranges=[(1, 1, "bob"), (2, 6, "alice-gh"), (7, 8, "bob")])
+            rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.tsx", "--scenario", scenario,
+                                "--run", RUN], gh)
+            self.assertEqual((rc, out, gh.writes), (3, "", []), scenario)
+            self.assertIn("no author can be named", err)
+            self.assertFalse(any(c[:2] == ["api", "graphql"] for c in gh.calls), "no blame on a guess")
+
+    def test_a_key_behind_nested_spaced_type_arguments_names_no_author(self):
+        src = ("defineSurface('s', {\n  byCard: make <A <B <C>>, Extra>({\n    run: async (t) => {\n"
+               "      await t.check('ok', true);\n    },\n  }),\n  byInvoice: run,\n});\n")
+        for scenario in ("byCard", "byInvoice"):
+            gh = FakeGh(text=src, ranges=[(1, 1, "bob"), (2, 6, "alice-gh"), (7, 8, "bob")])
+            rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.tsx", "--scenario", scenario,
+                                "--run", RUN], gh)
+            self.assertEqual((rc, out, gh.writes), (3, "", []), scenario)
+            self.assertIn("no author can be named", err)
+
+    def test_a_key_after_two_comparisons_names_its_author(self):
+        src = ("defineSurface('s', {\n  first: count < limit,\n  second: total > floor,\n"
+               "  checkout: run,\n});\n")
+        gh = FakeGh(text=src, ranges=[(1, 3, "bob"), (4, 4, "alice-gh"), (5, 5, "bob")])
+        rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.tsx", "--scenario", "checkout",
+                            "--run", RUN], gh)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("author: alice-gh (1 of 1 lines", out)
+        self.assertIn("cite: flaky: o/r#77 acceptance/s/page.tsx::checkout", out)
 
     def test_a_title_two_scenarios_share_names_no_author(self):
         dup = 'test("same", () => {\n  a();\n});\ntest.skip("same", () => {});\n'

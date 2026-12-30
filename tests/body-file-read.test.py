@@ -209,7 +209,7 @@ class PostArgumentErrors(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
             fh.write("body")
         exc = self._main(["claim", "--body-file", fh.name, "extra"])
-        self.assertIn("drop", str(exc))
+        self.assertIn("drop the words after its path", str(exc))
 
     def test_empty_body_file_is_refused_rather_than_posted_blank(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:

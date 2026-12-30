@@ -82,6 +82,10 @@ class ModelSwitch:
         names = {m["id"]: m["name"] for m in self.offered(state)}
         return self.display(names, str(state.get("current") or ""), "")
 
+    def in_use(self, state: dict, names: dict) -> str:
+        """How the card with the buttons opens: the model in use."""
+        return "Now using %s." % self.display(names, str(state.get("current") or ""), "the default model")
+
     def named_in(self, words: str) -> str:
         """The model the owner's own words name for a direct pick ("switch to haiku"), '' for none: the card
         desk then picks it as a tap would. A runtime opts in by overriding this."""
@@ -105,10 +109,26 @@ class ModelSwitch:
         """The models a card offers: what the runtime listed, within the allowlist."""
         return [m for m in state.get("available") or [] if isinstance(m, dict) and self.ok(m.get("id"))]
 
+    def earlier(self) -> list:
+        """Choices of an earlier menu, no longer offered: a card posted with one still picks exactly it."""
+        return []
+
     def pending(self, state: dict) -> str:
         """A pick no turn has applied yet ('' when none): it is coming, not in use, and may yet be refused."""
         wanted = str(state.get("wanted") or "")
         return wanted if wanted and state.get("told") != wanted else ""
+
+    def in_force(self, state: dict) -> str:
+        """The model a pick of which changes nothing: the pick, else the model in use."""
+        return str(state.get("wanted") or state.get("current") or "")
+
+    def settling(self, wanted: str, ran: str) -> dict:
+        """What is saved once a pick is settled; only a confirmed one becomes the model in use."""
+        return {"current": wanted, "confirmed": wanted} if ran == wanted else {"wanted": ""}
+
+    def moved(self, ran: str) -> None:
+        """A settled pick the runtime no longer runs: what it ran on is shown."""
+        self.save(current=ran)
 
     def state(self) -> dict:
         try:
@@ -161,7 +181,7 @@ class ModelSwitch:
             kind, body, text, status = self.parts(state, picked, ran, same, why)
             return agent_card.build(NOTE, kind, title="Model", body=body, text=text, **({"status": status} if status else {}))
         names = {m["id"]: m["name"] for m in self.offered(state)}
-        now, coming = state.get("current") or "", self.pending(state)
+        coming = self.pending(state)
         refused = str(state.get("refused") or "")
         gone = names.pop(refused, refused)      # the account signed in cannot run it: named, not offered
         buttons = [agent_card.button(name, "reply", reply="Use %s" % name,
@@ -169,7 +189,7 @@ class ModelSwitch:
                    for mid, name in list(names.items())[:BUTTONS]]
         more = list(names.values())[BUTTONS:]
         text = "%s isn't available on this account. Pick one it has." % gone if refused else \
-            "Now using %s." % self.display(names, now, "the default model")
+            self.in_use(state, names)
         if coming:
             text += " Pending: %s, on your next message." % self.display(names, coming)
         if more:
@@ -179,6 +199,10 @@ class ModelSwitch:
         return agent_card.build(CARD, "pending", title="Model", body="Pick a model for %s" % self.name,
                                 text=text, buttons=buttons, expires_at_ms=int((time.time() + issued_cards.TTL_S) * 1000),
                                 **waits)
+
+    def stays(self, state, ran) -> str:
+        """The words for the model kept after a pick that did not take."""
+        return "I'm still using %s."
 
     def parts(self, state, picked, ran, same, why=""):
         """(kind, body, text, status) of the card after a pick; `why`, one short clause, says why a pick
@@ -193,8 +217,8 @@ class ModelSwitch:
             return "done", "Model: now %s" % name, "Switched. I'm now using %s." % name, "Switched"
         reason = " (%s)" % why if why else ""
         return ("error", "Model: could not switch to %s" % name,
-                "I could not switch to %s%s. I'm still using %s. Send /model to try again."
-                % (name, reason, self.display(names, ran, "my default model")), "")
+                "I could not switch to %s%s. %s Send /model to try again."
+                % (name, reason, self.stays(state, ran) % self.display(names, ran, "my default model")), "")
 
     def usable(self) -> bool:
         """Whether a card can reach the room: the agent's own bridge keeps a state dir (made at install).
@@ -257,13 +281,13 @@ class ModelSwitch:
             return "model-unlisted"
         keys = (lambda m: (m["id"].lower(), m["name"].lower())) if by_name else (
             (lambda m: (model_verb(m["id"]),)) if by_verb else (lambda m: (m["id"],)))
-        ids = [m["id"] for m in self.offered(state) if picked in keys(m)]
+        ids = [m["id"] for m in self.offered(state) + (self.earlier() if by_verb else []) if picked in keys(m)]
         # One model per button: a verb that names none, or more than one, picks nothing.
         if len(ids) != 1 and (by_verb or not ids):
             self.publish(result_file, self.quoted(NOT_USABLE) + "\n")
             return "model-unknown"
         picked, outcome = ids[0], "model-picked"
-        if picked == str(state.get("wanted") or state.get("current") or ""):
+        if picked == self.in_force(state):
             # Only a model a turn has run on is "in use": a repeated pending pick is still coming.
             outcome = "model-pending" if self.pending(state) == picked else "model-same"
         else:
@@ -321,13 +345,11 @@ class ModelSwitch:
             owed.append({"picked": wanted, "ran": ran, "room": state.get("asked_in"), "key": uuid.uuid4().hex, "at": at,
                          **({"why": why[:120]} if why and outcome == "not-switched" else {}),
                          **({"edit": state["card"]} if state.get("card") else {})})
-            # Only a confirmed pick becomes the model in use: a model the runtime moved the turn to was never picked.
-            self.save(untold=owed, told=wanted, **({"current": wanted, "confirmed": wanted} if outcome == "switched"
-                                                   else {"wanted": ""}))
+            self.save(untold=owed, told=wanted, **self.settling(wanted, ran))
         elif unkeyed:
             self.save(untold=owed)
         if live and ran and wanted and not outcome and ran != state.get("current"):
-            self.save(current=ran)      # a settled pick the runtime no longer runs: what it ran on is shown
+            self.moved(ran)
         told, words = "", []
         while owed:
             first = {"picked": str(owed[0].get("picked") or ""), "ran": str(owed[0].get("ran") or ""),

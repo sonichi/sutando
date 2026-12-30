@@ -12,13 +12,16 @@ a card instead, through the engine's hitl store:
 - a frozen turn: the card offers "Send Escape". Nothing is typed unless the owner
   presses it, and `drive_escapes` re-reads the pane first: a pane that no longer
   shows the same frozen frame is refused and nothing is typed.
+- a session older than the worker's own folders: the card offers "Restart this worker",
+  the one card whose press restarts a session (`drive_restarts`).
 """
 from __future__ import annotations
 
 import importlib.util
-import re
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -42,10 +45,14 @@ import tmux_pane_keys  # noqa: E402
 SOURCE = "pool-wedge"
 ESCAPE_ACTION = "send_escape"
 PROXY_ACTION = "restart_credential_proxy"
+RESTART_ACTION = "restart_worker"
 PROXY_LABEL = "com.sutando.credential-proxy"
 # What src/restart.sh runs for a launchd-supervised proxy; named, never run from here.
 PROXY_REMEDY = f"launchctl kickstart -k gui/$(id -u)/{PROXY_LABEL}"
 _PROXY_CAUSES = ("api-error", "network-error")
+# A restart's word that it changed nothing and may be tried again, and how many failed tries the owner isn't told of.
+NOT_NOW, RESTART_TRIES = "not-now", 3
+WAIT_TOLD_AFTER_S = 1800                        # a pressed restart that waits so long says on its card for what
 REFUSED_NOTE = "The turn is no longer frozen on the frame this card was raised for; nothing was typed."
 
 
@@ -69,9 +76,9 @@ def worker_runtime(workspace, worker_id) -> str | None:
     return runtime if runtime in sup.pane_gate.ADAPTERS else None
 
 
-def capture(socket, session, runner=subprocess.run) -> str | None:
+def capture(socket, session, runner=subprocess.run, colours=False) -> str | None:
     try:
-        done = runner(["tmux", "-S", str(socket), "capture-pane", "-p", "-J", "-t", f"={session}:0"],
+        done = runner(["tmux", "-S", str(socket), "capture-pane", *(["-e"] if colours else []), "-p", "-J", "-t", f"={session}:0"],
                       capture_output=True, text=True, timeout=8)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -122,17 +129,18 @@ def limit_holds(workspace, req, worker_id, runner=None, owes_work=None) -> bool:
     return tui_gate.limit_card_holds(req, text, worker_runtime(workspace, worker_id), outrun)
 
 
-# Claude Code's footer row for a background agent ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens")
-# or workflow ("◯ name  ▰▰▱▱  ↓ 1.7m") still running.
-BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:\d+[ms](?: \d+s)? · |[▰▱]+\s+)[↓↑]", re.MULTILINE)
+BACKGROUND_AGENT_ROW = sup.BACKGROUND_AGENT_ROW
 
 
 def footer(plain: str) -> str:
-    """The rows below the last prompt row, where Claude Code lists work running beside the turn.
-    Rows above it are transcript, which can quote a finished one; with no prompt row, all of it."""
-    lines = plain.splitlines()
+    """The rows below the last prompt row, where Claude Code lists work running beside the turn: from its
+    mode row on when that row is on screen; else every row below the prompt, a draft's too, so an account
+    move waits rather than restart a busy seat. Rows above the prompt are transcript, which can quote a
+    finished one; with no prompt row, all of it. Raw pane text is read as plain."""
+    lines = sup.plain_text(plain).splitlines()
     last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
-    return "\n".join(lines[last + 1:])
+    foot = sup.footer_row(lines, last) if last >= 0 else None
+    return "\n".join(lines[foot if foot is not None else last + 1:])
 
 
 def live_owed_tasks(workspace, worker_id) -> list[str]:
@@ -144,6 +152,27 @@ def live_owed_tasks(workspace, worker_id) -> list[str]:
     ready = td.ready_result_filenames(sup.pd.results_dir(workspace), [f"{t}.txt" for t in owned])
     tasks = Path(workspace) / "tasks"
     return [t for t in owned if f"{t}.txt" not in ready and find_task_file(tasks, t) is not None]
+
+
+def session_inbox(socket, session, runner=None) -> "str | None":
+    """The inbox this session was started with, from tmux; None when tmux doesn't say, asked twice."""
+    from recovery_actions import session_env
+    return next((v for v in (session_env(str(socket), session, "SUTANDO_TASKS_DIR", runner=runner) for _ in range(2)) if v), None)
+
+
+def older_than_its_folders(workspace, worker_id, runner=None) -> "bool | None":
+    """Whether a live session still has another inbox than its worker's own folder; None when it can't be told."""
+    import connections
+    own = connections.worker_dirs(worker_id, Path(workspace))
+    if not own:
+        try:                                    # on the shared folders (again), or a record that can't be read now?
+            connections._read_record(connections.record_path(Path(workspace)))
+        except (connections.ConnectionsError, OSError):
+            return None
+        return False
+    socket, session = sup._open_tmux(workspace, worker_id)
+    inbox = session_inbox(socket, session, runner) if socket else None
+    return None if inbox is None else os.path.realpath(inbox) != os.path.realpath(own[0])
 
 
 def _jump(session):
@@ -193,12 +222,18 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             [_jump(session)], f"{SOURCE}:{session}:human", subject, runtime=runtime,
             title=f"{seat} · needs your decision", device=device, kind="core-blocked",
             turn_on_action=False)
-    elif which == ps.CARD_UNDELIVERED:
-        if pane != ps.PANE_IDLE:
+    elif which == ps.CARD_RESTART:
+        req = choice_request(
+            (f"{seat} (tmux session {session}) has hit its usage limit and owes work, and I can't wake it when the limit "
+             "lifts: its session was started before it got its own folders, so it doesn't see its new inbox. "
+             "A restart fixes that. The work it owes is kept and delivered again. After your press it restarts within five minutes, or, while it is working or has background work, once that has ended."),
+            [Action(id=RESTART_ACTION, kind="confirmation", label="Restart this worker"), _jump(session)],
+            f"{SOURCE}:{session}:restart", subject, runtime=runtime, title=f"{seat} · needs a restart",
+            device=device, kind="confirmation", turn_on_action=False)
+    elif which in (ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND):
+        background = which == ps.CARD_BACKGROUND
+        if pane != ps.PANE_IDLE and not (background and pane == ps.PANE_BACKGROUND):
             return {"worker_id": worker_id, "outcome": "cleared", "pane": pane}
-        if BACKGROUND_AGENT_ROW.search(footer(text)):
-            # The turn ended but a background agent or workflow it started is still running.
-            return {"worker_id": worker_id, "outcome": "cleared", "pane": "background-agent"}
         if not live_owed_tasks(workspace, worker_id):
             # Owed only by sentinels whose task is archived or gone: nothing to deliver.
             return {"worker_id": worker_id, "outcome": "cleared", "pane": "no-live-task"}
@@ -206,6 +241,11 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
         body = [f"{seat} (tmux session {session}) owes work, its watcher is running, and its pane "
                 f"has read idle at the prompt for over {int(ps.UNDELIVERED_AFTER_S // 60)} minutes: "
                 "its task appears not to have been delivered."]
+        if background:
+            body = [f"{seat} (tmux session {session}) owes work, its watcher is running, and its pane "
+                    "has listed background work (a shell or an agent) that has not moved, beside an empty prompt, for over "
+                    f"{int(ps.BACKGROUND_UNDELIVERED_AFTER_S // 60)} minutes: its task may not have been "
+                    "delivered, or that work may never end."]
         if cause == "pane-key-fence":
             body += ["", f"Cause: automated sends on {socket} are blocked by the pane-keys fence "
                      "(docs/codex-core.md). Once no send can still be in flight, clear it with:",
@@ -216,7 +256,8 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
                      "attempt and why it was refused."]
         subject.update(cause=[cause] if cause else [])
         req = choice_request(
-            "\n".join(body), [_jump(session)], f"{SOURCE}:{session}:undelivered:{cause or 'unknown'}",
+            "\n".join(body), [_jump(session)],
+            f"{SOURCE}:{session}:{'background' if background else 'undelivered'}:{cause or 'unknown'}",
             subject, runtime=runtime, title=f"{seat} · tasks not delivered", device=device,
             kind="core-blocked", turn_on_action=False)
     elif which == ps.CARD_FROZEN:
@@ -307,6 +348,118 @@ def drive_escapes(workspace, *, runner=subprocess.run, manager=None) -> dict:
     return out
 
 
+def not_at_rest(workspace, worker_id, runner=None) -> "str | None":
+    """What a restart of this session has to wait for, in words, None when it stands at its usage limit, or idle, with no background work."""
+    if older_than_its_folders(workspace, worker_id, runner) is not True:
+        return "tmux, which does not say which folders the session has"
+    socket, session = sup._open_tmux(workspace, worker_id)
+    run = runner or subprocess.run
+    text = capture(socket, session, run, colours=True) or ""
+    pam = _sibling("pool_account_move")
+    if worker_runtime(workspace, worker_id) == "claude":
+        why, what = pam.unsafe(text, workspace=workspace, socket=socket, session=session,
+                               watcher=lambda: pam.watcher_is_monitor(workspace, worker_id, socket, session, run))
+        return {pam.BUSY: "the end of its turn", pam.DIALOG: "an answer to what its screen asks",
+                pam.UNREAD: "its screen, which can't be read now", pam.BACKGROUND: f"its background work ({what})"}.get(why)
+    kind = sup.classify_pane_text(text, worker_runtime(workspace, worker_id), workspace=workspace, socket=socket, session=session)
+    return None if kind in (ps.PANE_IDLE, ps.PANE_LIMIT) and not pam.background_work(sup.plain_text(text)) else "the end of its work"
+
+
+def _waits(manager, req, what) -> str:
+    """A pressed restart waits for `what` (None: no longer). After WAIT_TOLD_AFTER_S its card says so, as a new revision."""
+    with manager.store.locked():
+        cur = manager.get(req.id)
+        subj = cur.subject
+        text = subj.setdefault("restart_text", cur.message)
+        since = subj.setdefault("restart_waits_since", time.time())
+        if what and time.time() - since >= WAIT_TOLD_AFTER_S:
+            text += f"\n\nIt still waits for {what}. If that doesn't end by itself, please look at its terminal."
+        if cur.message != text:
+            cur.message = text
+            cur.refresh_guard(cur.guard)
+        manager.store.save(cur)
+    return "waiting"
+
+
+def _not_restarted(workspace, manager, req, note, runner) -> str:
+    """The pressed card ends as failed and says why; a new one follows where a restart is still what the worker needs."""
+    with manager.store.locked():
+        _note(manager, req.id, driver_note=note)
+        manager.expire(req.id)
+    w = req.subject.get("worker_id")
+    if not sup.is_paused(workspace, w) and older_than_its_folders(workspace, w, runner):
+        raise_card(workspace, w, ps.CARD_RESTART, runner=runner or subprocess.run, manager=manager)
+    return "failed"
+
+
+def _drive_restart(workspace, repo, manager, req, dispatch, runner) -> str:
+    import detached_action as da
+    w, ws = req.subject.get("worker_id"), Path(workspace)
+    key = f"pool-restart:{req.id}"
+    was = da.status(ws, key)
+    if was.state == da.RUNNING:
+        return "started"
+    # NOT_NOW is the restart's own word that it touched nothing. Any other end is final: one press, one start.
+    ended = was.state is not None and was.reason != NOT_NOW
+    old = older_than_its_folders(workspace, w, runner)
+    if old is False or was.state == da.DONE:
+        with manager.store.locked():
+            _note(manager, req.id, driven_settled=True)
+            manager.resolve(req.id)
+        return "restarted" if ended else "not-needed"
+    if ended:
+        return _not_restarted(workspace, manager, req, was.reason or "Not restarted, as far as I can tell: the restart was started, but nothing came back from it.", runner)
+    if sup.pr.load_roster(workspace) is None:
+        raise LookupError("the list of workers can't be read.")
+    if w not in sup.supervised_workers(workspace) or sup.is_paused(workspace, w):
+        return _not_restarted(workspace, manager, req, "Not restarted: the worker was stopped or retired before the restart began. "
+                              "Once you enable it, it starts with its own folders.", runner)
+    what = not_at_rest(workspace, w, runner)    # also while tmux does not answer: the next sweep decides
+    if what:
+        return _waits(manager, req, what)
+    if req.subject.get("restart_text"):
+        _waits(manager, req, None)
+    da.begin(ws, key)                           # before the start: a sweep that stops here can't start a second one
+    try:
+        out = dispatch(workspace, repo, w, key=key, at_rest=True)
+    except Exception:
+        da.report(ws, key, da.FAILED, reason=NOT_NOW)
+        raise
+    if out.get("result") != "dispatched":
+        why = f"Not restarted: {out.get('why') or 'it could not be started'}."
+        da.report(ws, key, da.FAILED, reason=why)
+        return _not_restarted(workspace, manager, req, why, runner)
+    return "started"
+
+
+def drive_restarts(workspace, repo, *, runner=None, dispatch=None, manager=None) -> dict:
+    """Restart each worker whose card was pressed, once and only at rest, by the owner's own `retry` (owed work kept).
+    The card stays in progress until the restart has reported, so its end is always told on it."""
+    from hitl.schema import STATUS_IN_PROGRESS
+    manager = manager or manager_for(workspace)
+    out = {}
+    for r in manager.active():
+        subj = r.subject or {}
+        if (subj.get("source") != SOURCE or subj.get("wedge") != ps.CARD_RESTART
+                or r.status != STATUS_IN_PROGRESS or r.chosen_action != RESTART_ACTION):
+            continue
+        try:
+            dispatch = dispatch or _sibling("pool_manage").dispatch_retry
+            out[r.id] = _drive_restart(workspace, repo, manager, r, dispatch, runner)
+            if subj.get("restart_errors") and out[r.id] in ("waiting", "started"):
+                _note(manager, r.id, restart_errors=0)      # only tries that fail in a row count
+        except Exception as e:  # noqa: BLE001 - one card of the sweep: the rest still runs, and it is tried again
+            out[r.id] = f"error: {type(e).__name__}"
+            try:
+                tries = int(subj.get("restart_errors") or 0) + 1
+                _note(manager, r.id, restart_errors=tries)
+                if tries >= RESTART_TRIES:
+                    out[r.id] = _not_restarted(workspace, manager, r, f"Not restarted: {e or type(e).__name__}", runner)
+            except Exception:  # noqa: BLE001 - the store itself fails: the next sweep comes back to it
+                pass
+    return out
+
+
 def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observations=None, recovered=None,
                     runner=None) -> list:
     """Close the pending cards of seats that are no longer wedged, and of seats still
@@ -322,6 +475,12 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
     for r in manager.active():
         subj = r.subject or {}
         w = subj.get("worker_id")
+        if subj.get("source") == SOURCE and subj.get("wedge") == ps.CARD_RESTART:
+            # Its pane says nothing about it: it closes once the session has the worker's own inbox, however it got there.
+            if r.status != STATUS_IN_PROGRESS and older_than_its_folders(workspace, w, runner) is False:
+                manager.resolve(r.id)
+                closed.append(r.id)
+            continue
         if subj.get("wedge") == ps.CARD_HUMAN and observations is not None:
             o = observations.get(w, {})
             if (o.get("paused") or o.get("session_alive") is not True
@@ -332,7 +491,7 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
         # The HITL guard can deduplicate a login request onto its older cause card.
         legacy_login = (wedges.get(w) == ps.CARD_LOGIN and subj.get("wedge") == ps.CARD_CAUSE
                         and isinstance(subj.get("cause"), list) and "needs-login" in subj["cause"])
-        stale = w in worker_ids or (w in wedges and subj.get("wedge") != wedges[w]
+        stale = w in worker_ids or (w in wedges and not ps.same_episode(subj.get("wedge"), wedges[w])
                                    and not legacy_login)
         cleared_proxy = (w in worker_ids and w in recovered
                          and subj.get("wedge") == ps.CARD_CAUSE

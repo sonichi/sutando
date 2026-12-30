@@ -44,6 +44,13 @@ If you only run Sutando on one machine, you don't need this.
    bash scripts/install-workspace-sync.sh --uninstall
    ```
 
+   **To stop backups on a computer, stop both routes.** `--uninstall` removes only the installed job. The starter
+   cron list also has a `sync-workspace` entry that runs the same script from the agent's session: remove it from
+   `<workspace>/hosts/<host-label>/crons.json` as well, and it ends when the crons are next registered
+   (`/schedule-crons`, or a new session). `"disabled": true` only marks an entry as paused; it does not stop it. If the
+   entry stays and backups stop, the health check warns once no download was seen for 48 hours, on a computer that
+   backed up before.
+
    > **macOS: prefer launchd, not a hand-written crontab.** The cron spool
    > (`/var/at/tabs`) is TCC-protected — editing a crontab requires the
    > controlling **terminal app** to have **Full Disk Access**, or `crontab`

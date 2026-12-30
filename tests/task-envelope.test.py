@@ -141,6 +141,51 @@ class EnvelopeContract(unittest.TestCase):
         self.assertEqual(mode, 0o600,
                          "key readable beyond owner at creation time")
 
+    def test_key_temp_file_comes_from_the_private_file_helper(self):
+        """The key's bytes are first written to the helper's temp file, asked for owner-only:
+        that is what gives it the protected list on Windows, where a mode protects nothing."""
+        asked = []
+        real = E.private_file.open_temp
+
+        def spy(path, mode=0o600, **kw):
+            asked.append((Path(path), mode))
+            return real(path, mode, **kw)
+        E.private_file.open_temp = spy
+        try:
+            E.load_or_create_key(self.ws)
+        finally:
+            E.private_file.open_temp = real
+        self.assertEqual(asked, [(E.key_path(self.ws), 0o600)])
+        self.assertEqual([f.name for f in E.key_path(self.ws).parent.iterdir()], ["task-hmac.key"])
+
+    def test_no_key_is_written_when_a_private_file_cannot_be_made(self):
+        real = E.private_file.open_temp
+
+        def refuse(path, mode=0o600, **kw):
+            raise E.private_file.NotPrivate(f"{path}: a private file could not be created")
+        E.private_file.open_temp = refuse
+        try:
+            with self.assertRaises(E.private_file.NotPrivate):
+                E.stamp_text(TASK, self.ws)
+        finally:
+            E.private_file.open_temp = real
+        folder = E.key_path(self.ws).parent
+        self.assertEqual(list(folder.iterdir()) if folder.exists() else [], [])
+
+    def test_cli_ensure_key_makes_the_key_and_prints_nothing_of_it(self):
+        run = subprocess.run([sys.executable, str(REPO / "src" / "task_envelope.py"), "ensure-key", str(self.ws)],
+                             capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "", ""))
+        key = E.key_path(self.ws)
+        if os.name == "nt":
+            import private_file
+            layer = private_file._windows()
+            with layer.open_existing(str(key)) as handle:
+                self.assertEqual(private_file.others_with_access(layer.facts(handle)), ())
+        else:
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(E.load_key(self.ws), bytes.fromhex(key.read_text().strip()))
+
     def test_displaced_stamp_reads_unsigned_not_invalid(self):
         """Docstring contract: an edit that pushes the stamp out of its
         canonical slot downgrades to 'unsigned' (tamper is not always

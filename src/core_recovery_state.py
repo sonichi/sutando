@@ -45,6 +45,7 @@ import core_limit_hold
 import worker_auth_state
 import quota_availability as qa
 from delivery.pane_gate import is_usage_limit
+from delivery.session_account_gate import KIND as SESSION_ACCOUNT
 from workspace_default import resolve_workspace, status_path, status_read_path, write_status
 
 RECORD_FILE = "core-recovery.json"
@@ -53,12 +54,18 @@ VERSION = 1
 
 STATES = ("running", "idle", "paused_limit", "out_of_credits", "signed_out",
           "blocked_prompt", "crash_loop", "starting", "disconnected", "unknown")
+#: Which prompt it is, beside `state`: a server drops a whole record whose `state` it does not know.
+REASONS = (SESSION_ACCOUNT,)
+#: The states a record with a reason can have. The screen is Claude Code's, so never on a Codex record.
+REASON_STATES = ("blocked_prompt", "paused_limit", "out_of_credits")
 #: The core runtimes the launcher runs (src/agent/start-cli.sh), each with the CLI it is named for.
 RUNTIMES = ("claude", "codex")
 ACTIONS = ("retry_now", "switch_model", "switch_runtime", "restart_core", "escape_prompt", "refresh_options")
 #: A stored-account switch: never offered before such a store exists, and confirmed by the owner.
 STEP_UP_ACTIONS = frozenset({"switch_account"})
-CLICK_VERBS = ACTIONS + tuple(sorted(STEP_UP_ACTIONS))
+#: A card's own buttons, run on its tap and never published in the record.
+CARD_ONLY_ACTIONS = ("continue_account", "continue_account_always", "leave_account")
+CLICK_VERBS = ACTIONS + CARD_ONLY_ACTIONS + tuple(sorted(STEP_UP_ACTIONS))
 #: Per runtime, what its host side carries out; Codex has no model switch or relaunch hold yet.
 RUNTIME_ACTIONS = {"claude": frozenset(CLICK_VERBS),
                    "codex": frozenset({"switch_runtime", "restart_core", "escape_prompt", "refresh_options"})}
@@ -146,6 +153,8 @@ def coerce(record: Any) -> Optional[dict]:
             out[key] = value
     if record.get("runtime") in RUNTIMES:
         out["runtime"] = record["runtime"]
+    if record.get("reason") in REASONS and out["state"] in REASON_STATES and out.get("runtime") != "codex":
+        out["reason"] = record["reason"]
     for key in ("since", "reset_at", "waiting_tasks", "restarts_10m"):
         value = _int(record.get(key))
         if value is not None:
@@ -166,7 +175,7 @@ def coerce(record: Any) -> Optional[dict]:
     return {k: out[k] for k in _ORDER if k in out}
 
 
-_ORDER = ("v", "incident", "state", "since", "reset_at", "runtime", "model", "account",
+_ORDER = ("v", "incident", "state", "reason", "since", "reset_at", "runtime", "model", "account",
           "waiting_tasks", "restarts_10m", "actions", "switch_models", "model_labels", "switch_runtimes", "menu")
 #: A label is the runtime's own words for a choice: printable, bounded, never a purchase.
 _LABEL_MAX = 80
@@ -307,6 +316,9 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
     # Always derived, never carried: a stored incident names whatever incident wrote it.
     record: dict = {"v": VERSION, "incident": _incident(state, since, hold, hold_active),
                     "state": state, "since": since}
+    # Read from this tick's screen only, so it goes when the screen does.
+    if supervisor.get("state") == "blocked-human" and supervisor.get("kind") == SESSION_ACCOUNT:
+        record["reason"] = SESSION_ACCOUNT
     if limited and hold_active:
         reset = _int(hold.get("reset_at"))
         if reset is not None:
@@ -325,6 +337,9 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
         record["restarts_10m"] = restarts_10m
     can = RUNTIME_ACTIONS.get(runtime, NEUTRAL_ACTIONS)
     actions = [a for a in _ACTIONS_FOR.get(state, ()) if a in can]
+    if supervisor.get("kind") == SESSION_ACCOUNT:
+        # Escape on that screen exits the CLI.
+        actions = [a for a in actions if a != "escape_prompt"]
     if "switch_model" in actions:
         record["switch_models"] = list(models_offered or [])
         if model_labels and len(model_labels) == len(record["switch_models"]):

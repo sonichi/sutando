@@ -26,6 +26,7 @@ Run: python3 tests/model-card.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -42,8 +43,8 @@ from pathlib import Path
 from unittest import mock
 
 # The core's config dir is a scratch one: no test reads a host's settings.
-_CFG = tempfile.TemporaryDirectory()
-os.environ["CLAUDE_CONFIG_DIR"] = _CFG.name
+_CFG, _SEAT_WS = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+os.environ.update(seat_env(_CFG.name, _SEAT_WS.name))
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills" / "model-switch" / "scripts" / "model_card.py"
@@ -499,7 +500,7 @@ class Settle(Base):
     def test_every_documented_failure_posts_the_error_card_with_its_reason(self):
         self.using("opus")
         documented = sorted(mc.REASONS)
-        self.assertEqual(documented, list(range(1, 12)))
+        self.assertEqual(documented, [*range(1, 12), 19])
         switch = mc.SWITCH.read_text()
         for code in documented:
             self.assertTrue(f"exit {code}" in switch, f"switch-model.sh no longer exits {code}")
@@ -852,6 +853,18 @@ class Manifest(Base):
         self.assertEqual((rc, out), (2, {"status": "refused", "why": mc.GONE}))
         self.assertEqual((self.launch.calls, len(self.fake.calls)), ([], 1))
         self.assertEqual(mc.GONE, "That choice is no longer on my list. Ask me for the model card again.")
+
+    def test_a_card_posted_before_a_change_still_does_what_it_said(self):
+        self.run_(["post", "--room", DM])      # offers "Opus", the CLI's own name for it
+        shipped = json.loads((SCRIPT.parents[1] / "manifest.json").read_text())["config"]
+        self.manifest.write_text(json.dumps({"config": {k: shipped[k] for k in (mc.CHOICES_KEY, mc.BEFORE_KEY)}}))
+        self.assertIn(("claude-opus-5-6", "Opus 5.6", "claude-opus-5-6"), mc.choices())
+        self.assertNotIn("opus", [m for m, _, _ in mc.choices()], "not offered any more")
+        rc, out = self.tap("opus")
+        self.assertEqual((rc, out["status"], self.launch.calls[0][0][6]), (0, "started", "opus"))
+        self.assertIn("Opus", out["say"])
+        self.assertNotIn("5.6", out["say"])
+        self.assertEqual((mc.name_of("opus"), mc.name_of("claude-opus-5-6")), ("Opus", "Opus 5.6"))
 
     def test_an_unreadable_or_empty_list_posts_no_menu_and_says_so(self):
         for text in ("not json", "[]", json.dumps({"config": {}}), json.dumps({"config": {mc.CHOICES_KEY: 3}}),

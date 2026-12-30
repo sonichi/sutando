@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""A backlog of held owner-directed proactive files is delivered as: fresh files as today, an open
-question alone whatever its age, and ONE summary for the rest.
+"""A backlog of held owner-directed proactive files is delivered as: everything fresh, answers, open
+questions and private notices as without the rule, and ONE summary per writer for a flood of old plain notices.
 
-  a) the policy: questions come from names, never words; stale, question and lone-stale rules
-  b) three weeks, 40 files: what the owner DM receives, what is archived and why
-  c) results/undelivered/ and results/archive/ are never read, summarised or re-sent
-  d) a crash between the summary and the archiving: no original sent, the summary sent once
-  e) two drains folding the same files: one summary, each file archived once
-  f) an ordinary install with no backlog: files go out as before
+  a) the policy: only plain notices and closed questions fold; per writer; more than five; older than a day
+  b) a flood among other kinds: answers, a task message, owner notices (this owner's and another's), an open
+     question, an attachment, a skip marker and a file in undelivered/ all end exactly as without the rule
+  c) crash halfway through archiving: no original goes out singly, the summary goes out once
+  d) five and six old files; three-hour-old files; the count in the text is the number claimed
+  e) a file an earlier gate would drop or hold is never folded
+  f) 150 old notices in two writers: one summary each, nothing lost, one pass; 40 old answers all arrive whole
+  g) an ordinary install: fresh files go out unchanged, in order
 
 Run: python3 tests/gateway-proactive-backlog.test.py
 """
@@ -15,267 +17,263 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
-isolate_os_environ()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 
-REPO = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
+gb, _IMPORT_READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
+from _helpers import proactive_lane as pl  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
-_ISO = Path(tempfile.mkdtemp(prefix="gw-backlog-"))
-for _k in ("task", "result", "state"):
-    (_ISO / _k).mkdir()
-ROOM = "!SharedTeamRoomAbCd:ag2.space"
-OWNER_DM = "!OwnerDmRoomXyZ:ag2.space"
-os.environ.update({
-    "HOME": str(_ISO / "home"), "CLAUDE_CONFIG_DIR": str(_ISO / "claude"),
-    "REMOTE_TASK_TOKEN": "https://gw.example/relay|test-token", "REMOTE_PROACTIVE_ROOM": ROOM,
-    "AGENT_CONNECT_TASK_DIR": str(_ISO / "task"), "AGENT_CONNECT_RESULT_DIR": str(_ISO / "result"),
-    "AGENT_CONNECT_STATE_DIR": str(_ISO / "state"),
-})
 import proactive_backlog as pb  # noqa: E402
-from ag2_sparrow import remote_gateway_bridge as gb  # noqa: E402
+import proactive_routing  # noqa: E402
 
-FAILS: list[str] = []
-DAY = 86400
+ISO = pl.scratch("gw-backlog-")
+check = pl.Checks()
 NOW = time.time()
+H = 3600
 
 
-def check(cond: bool, msg: str) -> None:
-    print(("  ok   " if cond else "  FAIL ") + msg)
-    if not cond:
-        FAILS.append(msg)
+def nid(i: int, tags: str = "") -> str:
+    return f"proactive-{1700000000000 + i}{tags}.txt"
 
 
-def workspace() -> Path:
-    ws = Path(tempfile.mkdtemp(dir=_ISO, prefix="ws-"))
-    for d in ("results/archive", "results/undelivered", "state"):
-        (ws / d).mkdir(parents=True)
-    return ws
-
-
-def put(ws: Path, name: str, text: str, age_days: float, sub: str = "") -> Path:
-    p = ws / "results" / sub / name
-    p.write_text(text, encoding="utf-8")
-    t = NOW - age_days * DAY
-    os.utime(p, (t, t))
+def put(lane, name: str, text: str, age_h: float) -> Path:
+    p = lane.write(name, text)
+    os.utime(p, (NOW - age_h * H, NOW - age_h * H))
     return p
 
 
-def drain(ws: Path, question_open=None) -> list:
-    posts: list = []
-
-    def _fake_req(method, path, payload=None, timeout=None, **_kw):
-        if method == "POST":
-            posts.append(payload.get("body", ""))
-        return {"ok": True, "event_id": f"$evt{len(posts)}"}
-
-    saved = (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.PROACTIVE_ROOM, gb._req, gb.PROACTIVE_CLAIM_GATE,
-             gb._log, gb.BACKLOG_QUESTION_OPEN)
-    gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = ws / "results", ws / "results" / "archive"
-    gb.PROACTIVE_ROOM, gb._req, gb.PROACTIVE_CLAIM_GATE = ROOM, _fake_req, None
-    gb._log, gb.BACKLOG_QUESTION_OPEN = (lambda line: None), question_open
-    gb._ROUTING.update(owner_dm=OWNER_DM, loaded=True, next=time.time() + 3600)
+def drain(lane, qopen=None, plan_off: bool = False) -> None:
+    saved = gb.BACKLOG_QUESTION_OPEN, gb._backlog_plan
+    gb.BACKLOG_QUESTION_OPEN = qopen
+    if plan_off:
+        gb._backlog_plan = lambda: (set(), set())
     try:
-        gb._post_proactive()
+        lane.drain()
     finally:
-        (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.PROACTIVE_ROOM, gb._req, gb.PROACTIVE_CLAIM_GATE,
-         gb._log, gb.BACKLOG_QUESTION_OPEN) = saved
-        gb._ROUTING.update(owner_dm="", loaded=False, next=0.0)
-    return posts
+        gb.BACKLOG_QUESTION_OPEN, gb._backlog_plan = saved
+
+
+def bodies(lane) -> list:
+    return [p.get("body", "") for p in lane.posts]
+
+
+def archived(lane, marker: str = "") -> list:
+    return sorted(p.name for p in (lane.results / "archive").rglob("*.txt") if marker in p.name)
+
+
+def summaries(lane) -> list:
+    return sorted(p.name for p in lane.results.glob("proactive-backlog-*.txt"))
 
 
 def policy() -> None:
-    old = [(f"proactive-{i}.txt", NOW - 3 * DAY) for i in range(6)]
-    check(pb.plan(old[:5], NOW) == set(), "a) five old files (a normal weekend) are all sent whole")
-    check(pb.plan(old, NOW) == {n for n, _ in old}, "a) six old files fold")
-    mixed = old + [("proactive-9.txt", NOW - 600), ("proactive-backlog-abc.txt", NOW - 5 * DAY)]
+    old = [(nid(i), NOW - 25 * H) for i in range(6)]
+    check(pb.plan(old[:5], NOW) == set(), "a) five old files are all sent whole")
+    check(pb.plan(old, NOW) == {n for n, _ in old}, "a) six files 25 hours old fold")
+    check(pb.plan([(n, NOW - 47 * H) for n, _ in old], NOW) == {n for n, _ in old}, "a) six files 47 hours old fold")
+    check(pb.plan([(n, NOW - 3 * H) for n, _ in old], NOW) == set(), "a) six files 3 hours old are sent whole")
+    mixed = old + [(nid(9), NOW - 600), ("proactive-backlog-abc.txt", NOW - 5 * 24 * H)]
     check(pb.plan(mixed, NOW) == {n for n, _ in old}, "a) a fresh file and an earlier summary never fold")
-    q = [("proactive-ask-1-2-abc.to-ag2space.txt", NOW - 9 * DAY), ("proactive-ask-3-4-def-pointer.txt", NOW - 9 * DAY),
-         ("proactive-ask-5-6-fed.txt", NOW - 9 * DAY)] + [(f"proactive-{i}.txt", NOW - 9 * DAY) for i in range(4)]
-    got = pb.plan(q, NOW, lambda i: i == "ask-5-6-fed")
-    check(len(got) == 6 and "proactive-ask-5-6-fed.txt" not in got,
-          f"a) closed old questions fold with the rest, an open one never, got {sorted(got)}")
-    q += [(f"proactive-x{i}.txt", NOW - 9 * DAY) for i in range(2)]
+    other = [("proactive-result-task-1-1.txt", 0), ("proactive-about-task-1--2.txt", 0),
+             (proactive_routing.owner_notice_filename("tok", "@a:x", "@o:x", "!r:x"), 0), ("proactive-expires-at-0000000001-5.txt", 0),
+             ("proactive-cron-x.txt", 0), ("proactive-5.txt.bak", 0)]
+    check(pb.plan(other * 3 + [(f"proactive-result-task-{i}-1.txt", 0) for i in range(9)], NOW) == set(),
+          "a) answers, task messages, owner notices, expiring and unknown names never fold")
+    core = [(nid(i), NOW - 30 * H) for i in range(6)] + [(nid(10 + i, ".by-w1"), NOW - 30 * H) for i in range(5)]
+    check(pb.plan(core, NOW) == {n for n, _ in core[:6]}, "a) the count of more than five is per writer")
+    q = [(f"proactive-ask-{i}-1-a.to-ag2space.txt", NOW - 30 * H) for i in range(3)] + [(nid(i), NOW - 30 * H) for i in range(3)]
+    check(pb.plan(q, NOW, lambda i: False) == set(), "a) closed questions of one writer and notices of another do not add up")
+    qs = [(f"proactive-ask-{i}-1-a.txt", NOW - 30 * H) for i in range(4)] + [(nid(i), NOW - 30 * H) for i in range(3)]
+    got = pb.plan(qs, NOW, lambda i: i == "ask-0-1-a")  # only the first is still open
+    check(len(got) == 6 and "proactive-ask-0-1-a.txt" not in got, "a) a closed question folds, an open one never")
     for hook in (None, lambda i: None, lambda i: 1 / 0):
-        got = pb.plan(q, NOW, hook)
-        check(len(got) == 6 and not any("ask" in n for n in got),
-              f"a) an unknown or failing store keeps every question ({hook})")
-    check(pb.question_id("proactive-ask-1-2-abc.by-w1.to-ag2space.txt") == "ask-1-2-abc",
-          "a) the ask id survives worker and destination tags")
+        check(not any("ask" in n for n in pb.plan(qs + [(nid(5), NOW - 30 * H)] * 0 + [(nid(7 + k), NOW - 30 * H) for k in range(3)], NOW, hook)),
+              "a) an unknown or failing store keeps every question")
+    check(pb.question_id("proactive-ask-1-2-abc.by-w1.to-ag2space.txt") == "ask-1-2-abc"
+          and pb.question_id("proactive-ask-1-2-abc-pointer.txt") == "ask-1-2-abc", "a) the ask id survives tags and a pointer")
 
 
-def three_weeks() -> None:
-    ws = workspace()
-    for i in range(7):
-        put(ws, f"proactive-update-{i}.txt", f"Update {i} is ready to install.\n", 21 - i * 3 if i < 6 else 0.01)
-    for i in range(25):
-        put(ws, f"proactive-r{i:02d}.txt", f"Reminder {i}: old thing\n", 20 - i * 0.5)
-    put(ws, "proactive-ask-1700000000000-11-aaaaaa.txt", "Question for you: keep A?\n", 15)
-    put(ws, "proactive-ask-1700000000001-11-bbbbbb.to-ag2space.txt", "Question for you: keep B?\n", 14)
-    put(ws, "proactive-ask-1700000000002-11-cccccc.txt", "Question for you: closed one?\n", 13)
-    for i in range(3):
-        put(ws, f"proactive-f{i}.txt", f"Fresh {i}\n", 0.01 * (3 - i))
-    put(ws, "proactive-old-set-aside.txt", "set aside on purpose\n", 40, "undelivered")
-    put(ws, "proactive-already.txt", "already delivered\n", 40, "archive")
-    n = len(list((ws / "results").glob("proactive-*.txt")))
-    open_q = lambda i: False if i == "ask-1700000000002-11-cccccc" else True  # noqa: E731
-    first = drain(ws, open_q)
-    second = drain(ws, open_q)
-    check(n == 38, f"b) {n} files wait in results (40 with the two set aside)")
-    check(first == ["Question for you: keep A?", "Question for you: keep B?", "Fresh 0", "Fresh 1", "Fresh 2",
-                    "Update 6 is ready to install."],
-          f"b) pass 1 sends the two open questions and the fresh files, got {first}")
-    check(len(first) == 6 and len(second) == 1, f"b) pass 1 sends 6, pass 2 sends the one summary, got {len(first)}, {len(second)}")
-    s = second[0] if second else ""
-    print("      summary:\n      " + s.replace("\n", "\n      "))
-    check(s.startswith("32 older messages from me didn't reach you between ") and "The newest 5:" in s
-          and s.count("\n- ") == 6 and "- and 27 earlier ones" in s and s.endswith("I kept them all. Ask me if you want to read one.")
-          and "UTC" not in s and "results" not in s and "/" not in s,
-          "b) the summary counts the 32 folded files, lists five plus a remainder, names no zone or folder")
-    left = sorted(p.name for p in (ws / "results").glob("proactive-*.txt"))
-    check(left == [], f"b) nothing is left waiting, got {left}")
-    arch = sorted(p.name for p in (ws / "results" / "archive").iterdir())
-    check(sum("-summarised-" in a for a in arch) == 32 and len(arch) == 40,
-          f"b) 32 originals archived as summarised; 6 sent, 1 summary and 1 earlier file as before, got {len(arch)}")
-    check([p.name for p in (ws / "results" / "undelivered").iterdir()] == ["proactive-old-set-aside.txt"],
-          "c) the set-aside file is untouched")
-    check("set aside on purpose" not in "".join(first + second) and "already delivered" not in "".join(first + second),
-          "c) neither results/undelivered nor results/archive is read or sent")
+def flood() -> None:
+    def build(lane):
+        with pl.known_owner(gb):
+            agent = gb._reenroll_identity()
+            mine = proactive_routing.owner_notice_filename("n-mine", agent, pl.owner_of(agent), lane.owner_dm)
+            theirs = proactive_routing.owner_notice_filename("n-theirs", agent, "@someone-else:ag2.space", lane.owner_dm)
+        for i in range(8):
+            put(lane, nid(i), f"Reminder {i}\n", 30 + i)
+        for i in range(7):
+            put(lane, nid(20 + i, ".by-w1.to-ag2space"), f"Worker note {i}\n", 30 + i)
+        for i in range(5):  # with the two owner notices below this writer holds seven old files
+            put(lane, nid(40 + i, ".to-ag2space"), f"Destined {i}\n", 30 + i)
+        put(lane, nid(50), "Fresh one\n", 0.1)
+        for i in range(3):
+            put(lane, f"proactive-result-task-aaa{i}-1.txt", f"Answer {i}\n", 30)
+        put(lane, "proactive-about-task-abc--1700000000000.txt", "About a task\n", 30)
+        put(lane, mine, "SECRETNOTICE for this owner\n", 30)
+        put(lane, theirs, "SECRETNOTICE for another owner\n", 30)
+        put(lane, "proactive-ask-1700000000001-11-aaaaaa.txt", "Question open?\n", 30)
+        put(lane, "proactive-ask-1700000000002-11-cccccc.txt", "Question closed?\n", 30)
+        put(lane, nid(60), "Has a file\n[attach: /nonexistent/report.pdf]\n", 30)
+        put(lane, nid(61), "[no-send]\nnothing\n", 30)
+        put(lane, "undelivered/proactive-set-aside.txt", "SETASIDE\n", 90) if (lane.results / "undelivered").mkdir(exist_ok=True) is None else None
+        return [mine, theirs, "proactive-ask-1700000000001-11-aaaaaa.txt", nid(60), nid(61),
+                "proactive-about-task-abc--1700000000000.txt"] + [f"proactive-result-task-aaa{i}-1.txt" for i in range(3)]
+
+    qopen = lambda i: i != "ask-1700000000002-11-cccccc"  # noqa: E731
+    lane, base = pl.Lane(gb, ISO), pl.Lane(gb, ISO)
+    special, _ = build(lane), build(base)
+    drain(lane, qopen)
+    names = summaries(lane)
+    check(len(names) == 2 and sum(n.endswith(".by-w1.to-ag2space.txt") for n in names) == 1,
+          f"b) each summary keeps its writer's tags, got {names}")
+    drain(lane, qopen)
+    drain(base, qopen, plan_off=True), drain(base, qopen, plan_off=True)
+    stems = [Path(n).stem for n in special]
+    check([lane.where(s) for s in stems] == [base.where(s) for s in stems],
+          f"b) answers, task message, notices, open question, attachment and skip marker end as without the rule: "
+          f"{[lane.where(s) for s in stems]}")
+    sent = [b for b in bodies(lane) if "older message" in b]
+    check(len(sent) == 2, f"b) one summary per writer, got {len(sent)}")
+    check(any(b.startswith("9 older messages from me didn't reach you") for b in sent)
+          and any(b.startswith("7 older messages from me didn't reach you") for b in sent),
+          f"b) the counts are 9 (plain notices and the closed question) and 7 (the worker's), got {[b.split(chr(10))[0][:30] for b in sent]}")
+    check(sorted(summaries(lane)) == [] and True, "b) the summaries were delivered")
+    check(not any("SECRETNOTICE" in b for b in sent) and not any("Answer" in b or "About a task" in b for b in sent),
+          "b) no owner notice, answer or task message is in a summary")
+    check(sorted(b for b in bodies(lane) if "SECRETNOTICE" in b) == sorted(b for b in bodies(base) if "SECRETNOTICE" in b),
+          "b) the owner notices are posted exactly as without the rule")
+    text = "\n".join(bodies(lane))
+    check(all(w in text for w in ("Fresh one", "Destined 0", "Destined 1", "Question open?", "Answer 0", "Answer 2")),
+          "b) fresh, five-or-fewer old, open question and answers arrive whole")
+    singles = [b for b in bodies(lane) if "older message" not in b]
+    check(not any("Question closed?" in b or "Reminder 3" in b or "Worker note 3" in b for b in singles),
+          "b) a closed question and the folded notices are not sent singly")
+    check(len(archived(lane, "-summarised-")) == 16, f"b) 16 originals archived as summarised, got {len(archived(lane, '-summarised-'))}")
+    check((lane.results / "undelivered" / "proactive-set-aside.txt").exists() and "SETASIDE" not in "".join(bodies(lane)),
+          "b) a file set aside in undelivered/ is never read, summarised or sent")
+    check(not list(lane.results.glob("proactive-backlog-*.members")), "b) the summary records are archived once done")
 
 
-def crash_and_race() -> None:
-    ws = workspace()
+def crash() -> None:
+    lane = pl.Lane(gb, ISO)
     for i in range(6):
-        put(ws, f"proactive-r{i}.txt", f"Reminder {i}\n", 5 + i)
-    saved_log, saved_dir, saved_arch = gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR
-    gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = (lambda line: None), ws / "results", ws / "results" / "archive"
-    real_rename, calls = Path.rename, []
-    real_noreplace = gb.undelivered_quarantine.rename_noreplace
+        put(lane, nid(i), f"Reminder {i}\n", 30 + i)
+    real, seen = gb.undelivered_quarantine.rename_noreplace, []
 
     def dying(src, target, log=None):
         if "-summarised-" in str(target):
-            raise KeyboardInterrupt("crash")
-        return real_noreplace(src, target, log)
+            seen.append(target)
+            if len(seen) == 2:
+                raise KeyboardInterrupt("crash")
+        return real(src, target, log)
 
     gb.undelivered_quarantine.rename_noreplace = dying
     try:
         try:
-            gb._fold_backlog(sorted((ws / "results").glob("proactive-r*.txt")))
+            drain(lane)
         except KeyboardInterrupt:
-            calls.append("crashed")
+            pass
     finally:
-        gb.undelivered_quarantine.rename_noreplace = real_noreplace
-    summaries = list((ws / "results").glob("proactive-backlog-*.txt"))
-    check(calls == ["crashed"] and len(summaries) == 1, "d) the crash left the summary written")
-    for c in (ws / "results").glob("proactive-r*.sending.*"):
-        real_rename(c, c.with_name(c.name.split(".sending.")[0] + ".sending.999999999.1"))
-    gb._recover_orphan_proactive()
-    gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = saved_log, saved_dir, saved_arch
-    posts = drain(ws)
-    check(len(posts) == 1 and posts[0].startswith("6 older messages"), f"d) after recovery only the summary goes out, got {posts}")
-    check(len([p for p in (ws / "results" / "archive").iterdir() if "-summarised-" in p.name]) == 6,
-          "d) and the originals end archived as summarised")
-
-    ws = workspace()
-    for i in range(3):
-        put(ws, f"proactive-r{i}.txt", f"Reminder {i}\n", 5 + i)
-    gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = (lambda line: None), ws / "results", ws / "results" / "archive"
-    try:
-        files = sorted((ws / "results").glob("proactive-r*.txt"))
-        gb._fold_backlog(files)
-        gb._fold_backlog(files)
-        names = [p.name for p in (ws / "results").glob("proactive-backlog-*.txt")]
-        check(len(names) == 1, f"e) a second drain folding the same files writes no second summary, got {names}")
-        check(len(list((ws / "results" / "archive").iterdir())) == 3, "e) each original is archived once")
-    finally:
-        gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = saved_log, saved_dir, saved_arch
+        gb.undelivered_quarantine.rename_noreplace = real
+    check(len(archived(lane, "-summarised-")) == 1 and len(summaries(lane)) == 1, "c) one original archived, the summary written")
+    for c in lane.results.glob("proactive-1*.sending.*"):
+        c.rename(c.with_name(c.name.split(".sending.")[0] + ".sending.999999999.1"))
+    lane.restart()
+    drain(lane), drain(lane)
+    sent = bodies(lane)
+    check(len(sent) == 1 and sent[0].startswith("6 older messages"), f"c) after the crash only the one summary goes out, got {sent}")
+    check(len(archived(lane, "-summarised-")) == 6 and not list(lane.results.glob("proactive-1*.txt")),
+          "c) all six end archived as summarised, none left waiting")
+    check(not list(lane.results.glob("*.members")), "c) and the record is archived")
 
 
-def weekend_and_claimed_count() -> None:
-    for n, want in ((5, [f"Weekend {i}" for i in range(5)]), (6, None)):
-        ws = workspace()
+def counts() -> None:
+    for n, age, folds in ((5, 30, False), (6, 30, True), (6, 3, False), (6, 47, True)):
+        lane = pl.Lane(gb, ISO)
         for i in range(n):
-            put(ws, f"proactive-w{i}.txt", f"Weekend {i}\n", 2.5 - i * 0.1)
-        got = drain(ws) + drain(ws)
-        if want is not None:
-            check(got == want, f"g) {n} old files are all sent whole, got {got}")
-        else:
-            check(len(got) == 1 and got[0].startswith("6 older messages from me didn't reach you"),
-                  f"g) {n} old files are one summary, got {got}")
-    ws = workspace()
+            put(lane, nid(i), f"Weekend {i}\n", age + i * 0.1)
+        drain(lane), drain(lane)
+        got = bodies(lane)
+        ok = (len(got) == 1 and got[0].startswith(f"{n} older messages from me didn't reach you")) if folds else \
+            (len(got) == n and all(any(f"Weekend {i}" in g for g in got) for i in range(n)) and not summaries(lane))
+        check(ok, f"d) {n} files {age} hours old: {'one summary' if folds else 'all whole'}, got {len(got)} message(s)")
+    lane = pl.Lane(gb, ISO)
     for i in range(6):
-        put(ws, f"proactive-w{i}.txt", f"Weekend {i}\n", 2.5 - i * 0.1)
+        put(lane, nid(i), f"Weekend {i}\n", 30)
     saved = gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR
-    gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = (lambda line: None), ws / "results", ws / "results" / "archive"
+    gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = (lambda line: None), lane.results, lane.results / "archive"
     try:
-        gb._fold_backlog(sorted((ws / "results").glob("proactive-w[01].txt")))  # the other four were taken elsewhere
-        body = next((ws / "results").glob("proactive-backlog-*.txt")).read_text()
+        gb._fold_backlog([lane.results / nid(0), lane.results / nid(1)], set())  # the other four were taken elsewhere
+        text = (lane.results / summaries(lane)[0]).read_text()
     finally:
         gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = saved
-    check(body.startswith("2 older messages from me didn't reach you ") and "The newest 2:" in body,
-          f"h) the count is the number claimed, got {body.splitlines()[0]}")
+    check(text.startswith("2 older messages from me didn't reach you ") and "The newest 2:" in text,
+          f"d) the count in the text is the number claimed, got {text.splitlines()[0]}")
 
 
-def special_files() -> None:
-    """An old skip-marker file, one with an attachment, an empty one and an unreadable one in a flood
-    end exactly as they do with the backlog rule switched off."""
-    def build():
-        ws = workspace()
-        for i in range(8):
-            put(ws, f"proactive-r{i}.txt", f"Reminder {i}\n", 4 + i * 0.1)
-        put(ws, "proactive-s1.txt", "[no-send]\nnothing to show\n", 4)
-        put(ws, "proactive-s2.txt", "Has a file\n[attach: /nonexistent/report.pdf]\n", 4)
-        put(ws, "proactive-s3.txt", "", 4)
-        put(ws, "proactive-s4.txt", "unreadable\n", 4).chmod(0)
-        return ws
-
-    def outcome(ws, posts):
-        arch = [p.name for p in (ws / "results" / "archive").iterdir()]
-        out = []
-        for s in ("s1", "s2", "s3", "s4"):
-            out.append((s, (ws / "results" / f"proactive-{s}.txt").exists(),
-                        sum(a.startswith(f"proactive-{s}-summarised") for a in arch),
-                        sum(a.startswith(f"proactive-{s}-") for a in arch),
-                        sum("Has a file" in p for p in posts) if s == "s2" else 0))
-        return out
-
-    ws = build()
-    with_rule = outcome(ws, drain(ws) + drain(ws))
-    real = gb._backlog_plan
-    gb._backlog_plan = lambda: set()
+def gate_order() -> None:
+    lane = pl.Lane(gb, ISO)
+    for i in range(7):
+        put(lane, nid(i), f"Reminder {i}\n", 30)
+    saved = gb._home_of_unsent
+    gb._home_of_unsent = lambda name: gb._archive_dir() if name == nid(3) else False
     try:
-        ws2 = build()
-        without = outcome(ws2, drain(ws2) + drain(ws2))
+        drain(lane), drain(lane)
     finally:
-        gb._backlog_plan = real
-        for w in (ws, ws2):
-            (w / "results" / "proactive-s4.txt").chmod(0o600)
-    check(with_rule == without, f"i) skip marker, attachment, empty and unreadable files end as without the rule: {with_rule} vs {without}")
-    check(all(r[2] == 0 for r in with_rule), "i) none of them is archived as summarised")
+        gb._home_of_unsent = saved
+    check(len(archived(lane, Path(nid(3)).stem)) == 1 and not archived(lane, Path(nid(3)).stem + "-summarised"),
+          "e) a file an earlier gate sends to the archive is archived by that gate, never folded")
+    check(bodies(lane) and bodies(lane)[0].startswith("6 older messages") and "Reminder 3" not in bodies(lane)[0],
+          f"e) and the summary counts the other six, got {bodies(lane)[:1]}")
+
+
+def stress() -> None:
+    lane = pl.Lane(gb, ISO)
+    for i in range(100):
+        put(lane, nid(i), f"Reminder {i}\n", 25 + i % 400)
+    for i in range(50):
+        put(lane, nid(200 + i, ".by-w1.to-ag2space"), f"Worker note {i}\n", 25 + i)
+    start = time.time()
+    drain(lane)
+    one_pass = time.time() - start
+    drain(lane)
+    got = bodies(lane)
+    check(len(got) == 2 and sorted(g.split(" ")[0] for g in got) == ["100", "50"] and len(archived(lane, "-summarised-")) == 150
+          and not list(lane.results.glob("proactive-1*.txt")) and not list(lane.results.glob("*.sending*")),
+          f"f) 150 old notices: one summary per writer (100 and 50), all 150 archived, none waiting ({[g[:12] for g in got]})")
+    check(one_pass < 30, f"f) one pass over 150 files took {one_pass:.1f} s")
+    lane = pl.Lane(gb, ISO)
+    for i in range(40):
+        put(lane, f"proactive-result-task-b{i:02d}-1.txt", f"Answer {i}\n", 26 + i)
+    start = time.time()
+    drain(lane)
+    took = time.time() - start
+    check(len(bodies(lane)) == 40 and not summaries(lane), f"f) 40 old answers all arrive whole, got {len(bodies(lane))}")
+    print(f"      40 old answers: {len(bodies(lane))} messages in one pass, {took:.1f} s")
 
 
 def ordinary() -> None:
-    ws = workspace()
+    lane = pl.Lane(gb, ISO)
     for i in range(3):
-        put(ws, f"proactive-{i}.txt", f"Note {i}\n", 0.01 * (3 - i))
-    got = drain(ws)
-    check(got == ["Note 0", "Note 1", "Note 2"], f"f) fresh files go out unchanged, in order, got {got}")
-    check(not list((ws / "results").glob("proactive-backlog-*")), "f) and no summary is written")
+        put(lane, nid(i), f"Note {i}\n", 0.01 * (3 - i))
+    drain(lane)
+    check(bodies(lane) == ["Note 0", "Note 1", "Note 2"], f"g) fresh files go out unchanged, in order, got {bodies(lane)}")
+    check(not summaries(lane), "g) and no summary is written")
 
 
 def main() -> int:
     policy()
-    three_weeks()
-    crash_and_race()
-    weekend_and_claimed_count()
-    special_files()
+    flood()
+    crash()
+    counts()
+    gate_order()
+    stress()
     ordinary()
-    print(f"\n{'FAIL' if FAILS else 'PASS'}: {len(FAILS)} failure(s)")
-    return 1 if FAILS else 0
+    return check.exit_code()
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -107,6 +107,36 @@ def _record(ws, ident: str) -> dict:
     return store.mutate_shared(ws, add)
 
 
+def _rec(pilot: Pilot, rid: str, holder: str, deadline, cells: dict, status: str) -> dict:
+    """The notice record for a room row; its summary is the row's own room-visible Action."""
+    name = cells.get("name")
+    return {"id": f"{pilot.room}/{rid}", "room_row": rid, "holder": holder, "status": status,
+            "deadline": deadline.isoformat() if isinstance(deadline, datetime) else None,
+            "summary": name if isinstance(name, str) else None}
+
+
+def open_row(ws, client, pilot: Pilot, rid: str) -> dict:
+    """The notice record for an open, in-scope room row (with its claim record); ValueError otherwise."""
+    row = client.row(store.SCHEMA, rid) if isinstance(rid, str) and _ROW.fullmatch(rid) else None
+    cells = (row or {}).get("cells") or {}
+    if cells.get("status") != "open" or cells.get("host") or cells.get("commitment_id"):
+        raise ValueError(f"shared row {rid} is not an open room-only row")
+    holder, _spec, _created, deadline = _parse(pilot, row)
+    rec = _rec(pilot, rid, holder, deadline, cells, "open")
+    _record(ws, rec["id"])
+    return rec
+
+
+def claim_record(ws, ident: str) -> dict:
+    """The local claim record of a room row (created empty when new)."""
+    return _record(ws, ident)
+
+
+def lead_round(rec: dict) -> dict:
+    """What a notice that reached the lead leaves on the row: one more round, and no failed send."""
+    return {"lead_rounds": int(rec.get("lead_rounds") or 0) + 1, "lead_unreached_at": None}
+
+
 def _fresh(client, row: dict) -> bool:
     cells = row.get("cells") or {}
     live = client.row(store.SCHEMA, row["id"]) or {}
@@ -138,17 +168,20 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
             # No raw cell text or backend exception can become part of tool output.
             out["errors"].append(f"shared row {rid}: trigger skipped ({type(exc).__name__})")
             continue
-        overdue = deadline is not None and deadline <= hooks.env.now()
-        if not (hit or overdue):
+        now = hooks.env.now()
+        early = deadline is not None and deadline - timedelta(seconds=hooks.reminder_lead()) <= now
+        if not (hit or early):
             continue
-        rec = {"id": f"{pilot.room}/{rid}", "room_row": rid, "holder": holder,
-               "deadline": deadline.isoformat() if isinstance(deadline, datetime) else None}
-        _record(ws, rec["id"])
+        rec = _rec(pilot, rid, holder, deadline, fields, "due" if hit else "open")
+        marker = _record(ws, rec["id"])
 
         def notify():
             if _fresh(client, row) and _mark_due(client, row) and _fresh(client, row):
                 return hooks.notify_holder(rec, pilot.room)
             return not_sent
+
+        def remind():
+            return hooks.notify_holder(rec, pilot.room) if _fresh(client, row) else not_sent
 
         def surface():
             if _fresh(client, row):
@@ -160,7 +193,42 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
             if hit:
                 out["shared_due"].append(rid)
                 send(rec, "notified_at", notify, "notified", "shared holder reminder")
-            if overdue:
-                send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder")
+                if marker.get("notified_at") and _fresh(client, row):
+                    _mark_due(client, row)
+            elif early:
+                send(rec, "notified_at", remind, "notified", "shared early holder reminder")
+            if rec["id"] in out["notified"] + out["self_due"]:
+                continue
+            grace, wait = hooks.grace(), hooks.escalation_wait()
+            lead, window = hooks.lead_agent(), hooks.lead_window()
+
+            row_now = dict(rec)
+
+            def stage(m, row_now=row_now):
+                return store.owner_stage({**m, **row_now}, now, grace, wait)
+
+            def unproposed(m):
+                return bool(stage(m)) and not store.proposed({**m, **row_now})
+
+            def tell_lead(rec=rec):
+                return hooks.notify_lead({**rec, **known}, pilot.room, lead) if _fresh(client, row) else not_sent
+            marker = _record(ws, rec["id"])
+            known = {k: v for k, v in marker.items() if k not in rec}
+            if stage(marker) and not unproposed(marker):
+                key = stage(marker)
+                rec.update(known, lead=lead)
+                send(rec, key, surface, "surfaced", "shared overdue question",
+                     lambda m, key=key: stage(m) == key and not unproposed(m))
+            elif unproposed(marker):
+                if lead and lead != holder:
+                    send(rec, "lead_notified_at", tell_lead, "lead_notified", "shared overdue report to the lead",
+                         lambda m: unproposed(m) and store.lead_again_due(m, now, window),
+                         self_bucket="lead_self", unsent={"lead_unreached_at": store.now_iso()},
+                         sent=lead_round(marker), again=True)
+                    marker = _record(ws, rec["id"])
+                out["unproposed"].append({**marker, **rec, "lead": lead})
+            marker = _record(ws, rec["id"])
+            if store.left_open({**marker, **row_now}, now):
+                out["left_open"].append({**marker, **row_now})
         except Exception as exc:  # noqa: BLE001 — a call may have sent before failing
             out["errors"].append(f"shared row {rid}: notice held ({type(exc).__name__})")

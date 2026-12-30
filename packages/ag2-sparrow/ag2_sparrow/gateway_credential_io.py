@@ -57,6 +57,12 @@ def _vault() -> "Optional[Callable[[str], str]]":
     return vault_lookup(monorepo_src("channel_token.py"))
 
 
+def relay_credential(env: Mapping[str, str]) -> "tuple[str, str]":
+    """(relay URL, secret) of the credential a bridge given `env` picks, vault aside; ('', '') for none."""
+    found = gateway_credential_sources.discover(env, channel_env_files(env), read_token_file=read_file)
+    return ("", "") if found.fatal else (found.url, found.token)
+
+
 def register_candidates(env: Mapping[str, str], registry: "gateway_credentials.SecretRegistry") -> None:
     """Register every gateway credential candidate `env` leads to (the environment, the channel
     .env files, the token file, the vault when no earlier tier holds a token), for masking only.

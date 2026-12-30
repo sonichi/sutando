@@ -1,0 +1,16 @@
+17 12
+\x1b[38;5;174m ▐\x1b[48;5;16m▛███▛█\x1b[39m\x1b[49m   \x1b[1mClaude\x1b[0m \x1b[1mCode\x1b[0m \x1b[38;5;248mv2.1.353\x1b[39m
+\x1b[38;5;174m▝▜\x1b[48;5;16m█████\x1b[49m█▀\x1b[39m  \x1b[38;5;248mOpus\x1b[39m \x1b[38;5;248m5.5\x1b[39m \x1b[38;5;248m·\x1b[39m \x1b[38;5;248mClaude\x1b[39m \x1b[38;5;248mMax\x1b[39m
+\x1b[38;5;174m ▝▝\x1b[39m   \x1b[38;5;174m▝▝\x1b[39m   \x1b[38;5;248m/…/demo\x1b[39m
+
+\x1b[2m▎\x1b[0m \x1b[38;5;248mDebug\x1b[39m \x1b[38;5;248mmode\x1b[39m \x1b[38;5;248menabled\x1b[39m \x1b[38;5;248m·\x1b[39m \x1b[38;5;248mlogging\x1b[39m \x1b[38;5;248mto\x1b[39m \x1b[38;5;248m/…/demo\x1b[39m
+
+\x1b[38;5;248m\x1b[48;5;236m❯ \x1b[38;5;231mhello\x1b[39m
+
+\x1b[38;5;211m\x1b[49m✻\x1b[39m \x1b[38;5;211mCouldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy refused the tunnel: check its credentials and that
+\x1b[39m  \x1b[38;5;211mit allows this host\x1b[38;5;248m · retrying in 7s · attempt 5/10\x1b[39m
+
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[38;5;248m❯ \x1b[38;5;153m/schedule-crons\x1b[7m\x1b[39m \x1b[0m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;153m❯ /\x1b[1mschedule-crons\x1b[0m\x1b[38;5;153m                                 Schedule Crons (user)\x1b[39m

@@ -1,9 +1,14 @@
 """Core loop identity and deliberate parking shared by schedule adapters."""
 from __future__ import annotations
 
+import re
 from typing import Optional
 from cron_ownership import CORE, entry_owner
 
+LOOP_NAME = "main-loop"
+LOOP_SKILL = "proactive-loop"
+# The slash command itself, not a path such as skills/proactive-loop/scripts/x.py.
+_LOOP_CALL = re.compile(r"(^|[\s`])/" + re.escape(LOOP_SKILL) + r"(?![\w/-])")
 
 _MONTH_MAX_DAYS = {1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30,
                    7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31}
@@ -62,6 +67,16 @@ def _entry_marked_parked(entry: dict) -> bool:
     return isinstance(name, str) and "DISABLED" in name
 
 
+def is_main_loop(entry: dict) -> bool:
+    skill = entry.get("prompt_skill")
+    if isinstance(skill, str) and skill.strip().lstrip("/") == LOOP_SKILL:
+        return True
+    if entry.get("name") == LOOP_NAME:
+        return True
+    prompt = entry.get("prompt")
+    return isinstance(prompt, str) and _LOOP_CALL.search(prompt) is not None
+
+
 def is_core_main_loop(entry: dict) -> bool:
     return (
         entry_owner(entry) == CORE
@@ -82,6 +97,20 @@ def core_loop_is_parked(entries: list) -> bool:
         _entry_marked_parked(e) and _cron_can_never_fire(str(e.get("cron", "")))
         for e in candidates
     )
+
+
+def entry_is_paused(entry: dict) -> bool:
+    """Whether no session may register the entry. The core loop needs an impossible date as well,
+    so that a marker alone never leaves a core with nothing driving it."""
+    if not _entry_marked_parked(entry):
+        return False
+    return not loop_ignores_pause(entry)
+
+
+def loop_ignores_pause(entry: dict) -> bool:
+    """Whether the entry is marked paused but, driving the core loop, stays registered."""
+    return (_entry_marked_parked(entry) and entry_owner(entry) == CORE and is_main_loop(entry)
+            and not _cron_can_never_fire(str(entry.get("cron", ""))))
 
 
 def main_loop_problem(entries: list, runtime: str) -> Optional[str]:

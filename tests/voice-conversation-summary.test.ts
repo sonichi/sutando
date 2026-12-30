@@ -119,6 +119,6 @@ describe('the earlier conversation a work task carries', () => {
 		const src = readFileSync(join(import.meta.dirname, '..', 'src', 'voice-agent.ts'), 'utf-8');
 		assert.match(src, /summary: session\.conversationContext\.summary,/);
 		assert.match(src, /resetConversationContext\(reason\)\.cleared \?\? 0;\n\t\tconversationSummary\.clear\(\);/);
-		assert.match(src, /subscribe\('turn\.end', \(\) => \{ if \(!sessionEnding\) void conversationSummary\.onTurnEnd\(\); \}\);/);
+		assert.match(src, /subscribe\('turn\.end', \(\) => \{ if \(!goodbyeWindow\.ending\(\)\) void conversationSummary\.onTurnEnd\(\); \}\);/);
 	});
 });

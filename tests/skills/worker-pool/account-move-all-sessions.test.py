@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -32,6 +33,7 @@ import contextlib
 import importlib.util as u
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -65,7 +67,7 @@ import core_limit_hold as clh  # noqa: E402
 import worker_claude_folder  # noqa: E402
 
 from hitl.cards import manager_for  # noqa: E402
-from hitl.projector import WIRE_FIELD, project_pass  # noqa: E402
+from hitl.projector import WIRE_FIELD, pending_ids, project_pass  # noqa: E402
 
 from hitl.schema import ActionReply  # noqa: E402
 
@@ -111,7 +113,7 @@ class Pool(unittest.TestCase):
             (self.ws / d).mkdir(parents=True)
         self.cfg = Path(self.td.name) / "claude"
         self.cfg.mkdir()
-        env = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        env = patch.dict(os.environ, seat_env(self.cfg, self.ws))
         env.start()
         self.addCleanup(env.stop)
         core = patch.object(pam, "core_runs_claude", return_value=True)
@@ -220,10 +222,15 @@ class Pool(unittest.TestCase):
     # The fake pane's id, process, cursor and history size: the same whatever it draws.
     SCREEN = ["4242", "0", "7", "0"]
 
+    WIDTH = 80
+
     def drawn_on(self, name, search, nocase=""):
-        """tmux's `#{C/r:…}` (`ri`: any case): the first screen line the pattern matches (1-based), 0 for none."""
-        lines = sup.plain_text(self.panes.get(name, "")).splitlines()
-        return next((i for i, ln in enumerate(lines, 1) if re.search(search, ln, re.I if nocase else 0)), 0)
+        """tmux's `#{C/r:…}` (`ri`: any case): the first drawn row the pattern matches (1-based), 0 for none.
+        tmux searches each row as drawn, its trailing blanks (no-break spaces too) trimmed, not `-J` lines."""
+        drawn = [ln[i:i + self.WIDTH] for ln in sup.plain_text(self.panes.get(name, "")).splitlines()
+                 for i in range(0, max(len(ln), 1), self.WIDTH)]
+        rows = [r.rstrip(" \t\u00a0") for r in drawn]
+        return next((i for i, ln in enumerate(rows, 1) if re.search(search, ln, re.I if nocase else 0)), 0)
 
     def screen(self, name, fmt=""):
         return [f"%{name}", *self.SCREEN,
@@ -311,7 +318,7 @@ class Pool(unittest.TestCase):
     def press(self, action_id):
         req = self.card()
         self.manager.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision,
-                                              action_id=action_id, guard=req.guard))
+                                              action_id=action_id, guard=req.guard), now=self.now)
 
 
 class Moves(Pool):
@@ -836,6 +843,15 @@ class Edges(Pool):
         self.assertTrue(self.manager.get(live.id).terminal)
         self.assertIn("I stopped tracking this", self.manager.get(live.id).message)
 
+    def test_the_card_carries_its_give_up_time_as_its_deadline(self):
+        self.panes[self.session(W1)] = WORKING
+        self.sign_in("B")
+        self.cycle()
+        card = self.card()
+        self.assertEqual(card.expires_at, float(math.ceil(
+            card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S)))
+        self.assertEqual(card.to_wire()["expires_at"], int(card.expires_at))
+
     def test_follow_and_the_command_line(self):
         clock = [0.0]
 
@@ -892,7 +908,7 @@ class Adoption(Pool):
         self.cycle()
         self.assertEqual(self.continues(), [(self.session(W1), "continue",
                                              ("--refuse-if-pending", "--require-stopped"))])
-        self.assertEqual(self.row(W1), "Mars: sent continue (was stopped at its limit); switching on its next request")
+        self.assertEqual(self.row(W1), "Mars: sent continue, and not seen to go on yet (was stopped at its limit)")
         for _ in range(4):  # still on the banner: it is not typed again
             self.cycle(advance=900.0)
         self.assertEqual(len(self.continues()), 1)
@@ -1013,8 +1029,13 @@ class Adoption(Pool):
         self.sign_in("B")
         self.assertEqual(self.cycle()["result"], "carded")
         self.send_code = None
+        self.assertEqual(self.cycle()["result"], "updated")
+        self.assertFalse(self.card().terminal, "sent, and still standing at its limit: not resolved")
+        self.assertIn("Mars: sent continue, and not seen to go on yet", self.row(W1))
+        self.panes[self.session(W1)] = WORKING
         self.assertEqual(self.cycle()["result"], "closed")
         self.assertTrue(self.card().terminal)
+        self.assertEqual(self.row(W1), "Mars: was stopped at its limit and has gone on")
         asked = len(self.continues())
         for _ in range(3):
             self.assertEqual(self.cycle(advance=900.0)["result"], "settled")
@@ -1077,25 +1098,386 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "sent")
         self.assertEqual(self.go()["result"], "already")
 
-    def test_an_unconfirmed_send_is_never_typed_again_and_never_shown_as_sent(self):
+    def test_an_unconfirmed_send_is_typed_once_more_at_most_and_never_shown_as_sent(self):
         for outcome in (125, 1, 9, 75, 124, 42, -9, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
             with self.subTest(outcome=outcome):
                 self.setUp()
                 self.panes[self.session(W1)] = BANNER
                 self.sign_in("B")
                 self.send_code = outcome
-                self.cycle()
-                self.send_code = None
+                self.cycle(advance=0)
+                self.cycle(advance=clh.CONTINUE_AGAIN_S - 1)
+                self.assertEqual(len(self.typed), 1, "the session gets a moment to answer")
                 for _ in range(3):
                     self.cycle()
-                self.assertEqual(len(self.typed), 1, "an outcome nobody confirmed is not replayed")
+                self.assertEqual(len(self.typed), 2, "still standing there: once more, and that is all")
                 self.assertIn("continue may not have gone through", self.row(W1))
                 self.assertNotIn("sent continue", self.row(W1))
                 self.assertFalse(self.card().terminal, "the card stays while it is still stopped")
                 self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["result"], "skipped")
                 self.panes[self.session(W1)] = IDLE  # it left the limit
                 self.cycle()
-                self.assertEqual(self.row(W1), "Mars: will use the new account from its next request")
+                self.assertEqual(self.row(W1), "Mars: was stopped at its limit and has gone on")
+                self.assertTrue(self.card().terminal)
+
+    def test_a_worker_with_our_unsent_word_in_its_box_still_stands_there(self):
+        """As it happened: the word was typed and its Enter not taken; the box then hid the limit from the card."""
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 125
+        self.cycle(advance=0)
+        self.send_code = None
+        for held in (BANNER, AFTER_MENU, LOGIN_STOPPED):
+            self.panes[self.session(W1)] = held.replace("❯ \n", "❯ continue\n")
+            self.cycle()
+            self.assertIn("still stopped at its limit", self.row(W1))
+            self.assertFalse(self.card().terminal)
+        self.assertEqual(len(self.typed), 1, "nothing is typed beside it")
+        self.panes[self.session(W1)] = LOGIN_STOPPED        # its monitor took the word out
+        self.cycle()
+        self.assertEqual(len(self.typed), 2)
+        self.assertIn("sent continue, and not seen to go on yet", self.row(W1))
+        self.assertFalse(self.card().terminal)
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.assertEqual((self.row(W1), self.card().terminal), ("Mars: was stopped at its limit and has gone on", True))
+
+    def test_a_worker_that_ran_nothing_since_the_change_is_sent_it_once_more_though_it_was_seen_sent(self):
+        self.panes[self.session(W1)] = LOGIN_STOPPED
+        self.sign_in("B")
+        for _ in range(4):
+            self.cycle()
+        self.assertEqual(len(self.typed), 2, "the CLI's own line below its last turn says that none ran since")
+
+    def test_a_dialog_or_an_unread_screen_is_not_taken_for_gone_on(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 5
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W1)] = ""
+        self.cycle()
+        self.assertNotIn("has gone on", self.row(W1))
+        self.assertFalse(self.card().terminal)
+
+    def test_the_card_waits_for_the_core_too(self):
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = BANNER
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        self.sign_in("B")
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.assertIn("The core: stopped at its limit", self.card().message)
+        self.assertFalse(self.card().terminal)
+        self.panes["sutando-core"] = WORKING
+        self.cycle()
+        self.assertTrue(self.card().terminal)
+        self.assertEqual([t for t in self.typed if t[0] == "sutando-core"], [], "its own monitor sends the core's")
+
+    def test_a_dialog_below_the_box_is_named_on_the_card_and_counts_as_not_continued(self):
+        said = "tmux-send-line: not sent: an unknown line stands below its input box: 'Delete it? (yes/no)'"
+        real = self.runner
+
+        def runner(argv, **kw):
+            done = real(argv, **kw)
+            return subprocess.CompletedProcess(argv, 11, "", said + "\n") if argv[1:2] and argv[1].endswith("tmux-send-line.sh") else done
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = AFTER_MENU + "  Delete it? (yes/no)\n"
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        with patch.object(self, "runner", runner):
+            for _ in range(3):
+                self.cycle()
+        why = "stopped at its limit; continue is not typed while an unknown line stands below its input box: 'Delete it? (yes/no)'"
+        self.assertEqual(self.row(W1), f"Mars: {why}")
+        self.assertIn(f"The core: {why}", self.card().message)
+        self.assertEqual(pam.continued_for(self.ws, W1), {}, "its one continue is not spent")
+        self.panes[self.session(W1)] = BANNER
+        self.cycle()
+        self.assertIn("sent continue", self.row(W1))
+
+    # What a session that stood at its limit may turn into without going on: its screen (None: closed), and its row.
+    LEFT_STANDING = (
+        ("closed", None, "closed while it stood at its limit"),
+        ("signed out", f"{DONE}  ⎿  Please run /login · API Error: 401\n{RULE}❯ \n{RULE}{FOOTER}", "signed out while it stood"),
+        ("login menu", "Select login method:\n❯ 1. Claude account with subscription\n  2. Anthropic Console account\n", "signed out while it stood"),
+        ("a shell", "me@mac work % \n", "its window no longer shows Claude Code"),
+        ("their words, limit", BANNER.replace("❯ \n", "❯ could you check\n"), "with unsent words in its input box"),
+        ("their words, sign-in", LOGIN_STOPPED.replace("❯ \n", "❯ could you check\n"), "with unsent words in its input box"),
+        ("their words behind ours", AFTER_MENU.replace("❯ \n", "❯ continue with the\n"), "with unsent words in its input box"),
+        ("a question", "Do you want to proceed?\n❯ 1. Yes\n  2. No\n", "its screen now asks something"),
+        ("no answer", "", "its screen cannot be read now"))
+
+    def carded(self, *stopped):
+        """A card open for the switch to B, with these sessions and Venus stopped at their limit."""
+        self.setUp()
+        self.WORKERS = {W1: "claude", W2: "claude"}
+        self.setUp()
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = IDLE
+        for name in (*stopped, self.session(W2)):
+            self.panes[name] = BANNER
+        self.sign_in("B")
+        self.send_code = 5
+        self.cycle()                    # Venus's send is refused, which raises the card
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W2)] = WORKING
+
+    def becomes(self, name, pane):
+        if pane is None:
+            self.alive.discard(name)
+        else:
+            self.panes[name] = pane
+
+    def test_the_card_is_never_resolved_while_a_worker_that_stood_did_not_go_on(self):
+        for what, pane, row in self.LEFT_STANDING:
+            with self.subTest(what):
+                self.carded(self.session(W1))
+                self.becomes(self.session(W1), pane)
+                for _ in range(2):
+                    self.cycle()
+                    self.assertFalse(self.card().terminal)
+                    self.assertIn(row, self.row(W1))
+                self.assertEqual(self.row(W2), "Venus: was stopped at its limit and has gone on")
+                self.becomes(self.session(W1), WORKING)
+                self.alive.add(self.session(W1))
+                self.cycle()
+                self.assertTrue(self.card().terminal, "at work again")
+                self.assertNotIn("stopped tracking", self.card().message)
+
+    def test_the_card_is_never_resolved_while_the_core_that_stood_did_not_go_on(self):
+        for what, pane, row in self.LEFT_STANDING:
+            with self.subTest(what):
+                self.carded("sutando-core")
+                self.becomes("sutando-core", pane)
+                for _ in range(2):
+                    self.cycle()
+                    self.assertFalse(self.card().terminal)
+                    self.assertIn("The core: ", self.card().message)
+                    self.assertIn(row, next(ln for ln in self.card().message.splitlines() if ln.startswith("The core:")))
+                self.becomes("sutando-core", IDLE)
+                self.alive.add("sutando-core")
+                self.cycle()
+                self.assertTrue(self.card().terminal, "at its prompt with nothing in the way")
+
+    def test_one_that_went_on_and_is_closed_or_asks_later_holds_nothing_open(self):
+        self.carded(self.session(W1), "sutando-core")
+        self.panes[self.session(W2)] = BANNER       # keeps the card open meanwhile
+        self.panes[self.session(W1)] = self.panes["sutando-core"] = WORKING
+        self.cycle()
+        self.alive.discard(self.session(W1))
+        self.panes["sutando-core"] = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n"
+        self.panes[self.session(W2)] = WORKING
+        self.cycle()
+        self.assertTrue(self.card().terminal)
+
+    def test_one_that_stood_and_was_sent_continue_before_the_card_is_remembered_too(self):
+        self.setUp()
+        self.WORKERS = {W1: "claude", W2: "claude"}
+        self.setUp()
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.assertIsNone(self.card())
+        self.alive.discard(self.session(W1))        # closed before the card another session raises
+        self.panes[self.session(W2)] = BANNER
+        self.send_code = 5
+        self.cycle()
+        self.panes[self.session(W2)] = WORKING
+        self.cycle()
+        self.assertFalse(self.card().terminal)
+        self.assertIn("closed while it stood at its limit", self.row(W1))
+
+    def test_one_no_longer_in_the_pool_is_said_as_that(self):
+        self.carded(self.session(W1))
+        roster = self.ws / "state" / "roster.json"
+        kept = json.loads(roster.read_text())
+        kept["workers"][W1]["state"] = "retired"
+        roster.write_text(json.dumps(kept))
+        self.cycle()
+        self.assertIn("no longer one of the sessions", self.row(W1))
+        self.assertFalse(self.card().terminal)
+
+    def test_a_worker_restarted_onto_the_new_account_and_stopped_there_is_not_gone_on(self):
+        self.carded(self.session(W1))
+        sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))
+        self.cycle()
+        self.assertEqual(self.row(W1), "Mars: restarted on the new account, and stopped at a usage limit")
+        self.assertFalse(self.card().terminal)
+        self.panes[self.session(W1)] = IDLE
+        self.cycle()
+        self.assertEqual((self.row(W1), self.card().terminal), ("Mars: on the new account ✓", True))
+
+    def test_the_adoption_card_carries_its_give_up_time_as_its_deadline(self):
+        self.carded(self.session(W1))
+        card = self.card()
+        self.assertEqual(card.expires_at, float(math.ceil(
+            card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S)))
+
+    def swept(self):
+        """The bridge's drive got to the deadline before this script's pass: expired, shown, archived."""
+        card = self.card()
+        self.now = card.expires_at
+        for _ in range(2):
+            if pending_ids(self.manager, clock=lambda: self.now):
+                self.project()
+        self.assertEqual(self.manager.get(card.id).status, "expired")
+        return card
+
+    def test_a_card_its_deadline_closed_first_is_not_raised_again(self):
+        self.carded(self.session(W1))
+        card = self.swept()
+        self.panes[self.session(W1)] = BANNER     # stuck again, where a card would be raised
+        self.assertEqual(self.cycle()["result"], "settled")
+        self.assertEqual(self.cycle()["result"], "settled")
+        self.assertEqual([r.id for r in self.manager.store.all()], [], "no second card")
+        self.assertEqual(self.manager.get(card.id).status, "expired")
+
+    def stuck(self):
+        """Mars on the limit banner with its continue refused: the state a card is raised for."""
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = IDLE
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+
+    def open_card_for(self, which):
+        """The one open card, which is for the account the folder holds now."""
+        card, = [r for r in self.manager.active() if (r.subject or {}).get("source") == pam.SOURCE] or [None]
+        self.assertIsNotNone(card, f"no open card for {which}")
+        self.assertEqual(card.subject["to"], self.digest(), which)
+        return card
+
+    def shown(self):
+        """What the room was sent: ({card id: how often it was posted as a new message}, {card id: its last wire})."""
+        posts, last = {}, {}
+        for p in self.sent:
+            wire = p["extra_content"].get(WIRE_FIELD)
+            if wire:
+                posts[wire["id"]] = posts.get(wire["id"], 0) + (p["op"] != "edit")
+                last[wire["id"]] = wire
+        return posts, last
+
+    def one_card_is_shown(self, new, *old):
+        """In the room: `new` is the one open card, posted once; each of `old` was edited to a closed one."""
+        posts, last = self.shown()
+        self.assertEqual(posts, {r.id: 1 for r in (new, *old)}, "each card is one message")
+        self.assertEqual([i for i, w in last.items() if w["status"] in ("pending", "in_progress")], [new.id])
+        stored = self.manager.get(new.id)
+        self.assertEqual((last[new.id]["revision"], last[new.id]["message"]), (stored.revision, stored.message),
+                         "shown as it is stored")
+        for r in old:
+            self.assertEqual((last[r.id]["status"], self.manager.get(r.id).terminal), (self.manager.get(r.id).status, True))
+
+    def restarted(self):
+        """The card drive and the script after a restart: a manager read from the disk anew."""
+        self.manager = type(self.manager)(type(self.manager.store)(self.manager.store.root))
+        for _ in range(2):
+            if pending_ids(self.manager, clock=lambda: self.now):
+                self.project()
+            self.cycle()
+
+    def test_a_sign_in_that_changes_as_a_pass_starts_still_gets_its_card(self):
+        self.stuck()
+        self.sign_in("B")
+        real, calls = clh.observe_switch, []
+
+        def changes_first(*a, **kw):
+            if not calls:
+                self.sign_in("C")  # after the pass read the account, before the switch is recorded
+            calls.append(1)
+            return real(*a, **kw)
+        with patch.object(clh, "observe_switch", side_effect=changes_first):
+            first = self.cycle()
+        self.assertEqual(first["result"], "carded")
+        early = self.manager.get(first["hitl_id"])
+        self.assertNotEqual(early.subject["to"], self.digest(), "raised for the account read before the change")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(self.manager.get(early.id).status, "cancelled")
+        new = self.open_card_for("the account the folder holds")
+        self.assertNotEqual(new.id, early.id)
+        self.one_card_is_shown(new, early)
+        self.restarted()
+        self.assertEqual(self.open_card_for("the same card after a restart").id, new.id)
+        self.one_card_is_shown(new, early)
+
+    def test_a_switch_history_written_anew_still_gets_its_card(self):
+        self.stuck()
+        seen = []
+        for which in ("B", "C"):  # two switches, each card closed after its day
+            self.sign_in(which)
+            self.cycle()
+            self.cycle(advance=pam.CARD_GIVE_UP_S + 1)
+            seen.append(self.card().id)
+            self.assertTrue(self.card().terminal, which)
+        closed = set(seen)
+        clh.status_read_path(clh.SWITCH_FILE, self.ws).write_text("{broken")
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        new = self.open_card_for("the switch after the history was lost")
+        self.assertNotIn(new.id, closed)
+        old = [self.manager.get(i) for i in seen]
+        self.one_card_is_shown(new, *old)
+        self.restarted()
+        self.assertEqual(self.open_card_for("the same card after a restart").id, new.id)
+        self.one_card_is_shown(new, *old)
+
+    def test_inside_the_grace_this_scripts_pass_closes_the_card_not_its_deadline(self):
+        self.carded(self.session(W1))
+        card = self.card()
+        self.now = card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S - 1
+        self.assertEqual(pending_ids(self.manager, clock=lambda: self.now), [])
+        self.assertEqual(self.manager.get(card.id).status, "pending", "the drive leaves it inside the grace")
+        self.cycle(advance=0)
+        closed = self.manager.get(card.id)
+        self.assertEqual(closed.status, "resolved")
+        self.assertIn("I stopped tracking this", closed.message)
+
+    def test_after_a_day_it_says_that_it_stopped_tracking(self):
+        self.carded(self.session(W1))
+        self.cycle(advance=pam.CARD_GIVE_UP_S - 600)
+        self.assertFalse(self.card().terminal)
+        self.cycle(advance=600)
+        self.assertTrue(self.card().terminal)
+        self.assertIn("I stopped tracking this", self.card().message)
+        self.assertEqual(self.cycle()["result"], "settled", "and no second card")
+
+    def test_an_enter_that_was_never_taken_is_said_as_that_and_typed_once_more(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 10
+        self.cycle()
+        self.assertEqual(len(self.typed), 1)
+        self.assertIn("continue was typed, but its Enter was not taken, so it was removed again", self.row(W1))
+        self.assertFalse(clh.left_continue(self.ws, self.session(W1)), "a continue standing there later is a person's")
+        self.send_code = None
+        for _ in range(3):
+            self.cycle()
+        self.assertEqual(len(self.typed), 2)
+
+    def test_the_record_a_model_switch_reads_is_the_one_written_here(self):
+        self.assertEqual(clh.SEAT_CONTINUE_FILE, pam.CONTINUE_FILE)
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        seat = self.session(W1)
+        self.assertFalse(clh.left_continue(self.ws, seat))
+        self.send_code = 9
+        self.assertEqual(self.go()["result"], "unknown")
+        at = pam.continued_for(self.ws, W1)["at"]
+        self.assertTrue(clh.left_continue(self.ws, seat, now=at + 480))
+        self.assertFalse(clh.left_continue(self.ws, None, now=at + 480), "the core's is its own")
+        self.assertTrue(clh.left_continue(self.ws, seat, now=at + 7 * 3600), "it is ours however long it stands there")
+        self.assertTrue(clh.left_continue(self.ws, seat, removed=True, now=at + 480))
+        self.assertFalse(clh.left_continue(self.ws, seat, now=at + 480))
+        self.assertEqual(clh.main(["left-continue", "--workspace", str(self.ws), "--seat", seat]), 1)
+        self.assertEqual(self.go(now=at + 5)["result"], "already", "its one continue stays spent for now")
 
     def test_an_unconfirmed_send_whose_record_cannot_be_kept_still_reports_unknown(self):
         self.panes[self.session(W1)] = BANNER
@@ -1226,6 +1608,56 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "menu")
         self.assertEqual((self.escapes, pam.continued_for(self.ws, W1)), ([], {}))
 
+    def test_a_menu_panel_under_transcript_with_no_blank_line_gets_its_one_escape(self):
+        long_row = "  " + "transcript text " * 8
+        self.assertGreater(len(long_row), self.WIDTH, "a line the CLI wraps and capture-pane -J joins")
+        screen = ("● Picked up the task.\n  ⎿\u00a0\n" + long_row + "\n  QUEUE: 5 pending after this\n"
+                  "3 background updates waiting while this panel is open\n" + "▔" * self.WIDTH + "\n"
+                  "  What do you want to do?\n"
+                  "  ❯ 1. Stop and wait for limit to reset\n"
+                  "    2. Wait here, then continue automatically at Dec 19 at 1am\n"
+                  "    3. Add funds to continue with usage credits\n"
+                  "  Enter to confirm · Esc to cancel\n")
+        self.assertEqual(pam.stopped_at_limit(screen), "menu")
+        self.assertEqual(pam.menu_context(screen), ["  What do you want to do?", "  Enter to confirm · Esc to cancel"])
+        self.panes[self.session(W1)] = screen
+        self.sign_in("B")
+        self.go()
+        self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
+
+    def test_what_is_drawn_under_the_key_hint_is_not_part_of_the_menu(self):
+        wide = "  " + "status text " * 10
+        for under in (RULE + "❯ \n" + RULE + wide + "\n", wide + "\n"):
+            self.assertEqual(pam.menu_context(MENU + under), pam.menu_context(MENU), under[:20])
+        no_hint = MENU.replace("Enter to confirm · Esc to cancel\n", "")
+        self.assertNotIn(wide, pam.menu_context(no_hint + RULE + wide + "\n"), "a rule ends the panel too")
+        self.panes[self.session(W1)] = MENU + wide + "\n"
+        self.sign_in("B")
+        self.go()
+        self.assertEqual(self.escapes, [], "anything drawn under the hint means the rows are not holding the input")
+
+    def test_an_escape_not_sent_says_why_on_the_card_and_in_each_pass(self):
+        rows, around = ["❯ 1. a", "  2. b"], ["heading", "hint"]
+        ok = ["%1", "9", "0", "0", "0", "3", "4", "2", "5", "0"]
+        for want, args in {
+            "": (rows, around, ok),
+            "the menu was gone when it was read again": ([], [], []),
+            "tmux could not read the pane": (rows, around, []),
+            "choice 2 is not drawn as one screen row": (rows, around, ok[:6] + ["0"] + ok[7:]),
+            "line 1 around the menu is not drawn as one screen row": (rows, around, ok[:7] + ["0"] + ok[8:]),
+            "a running turn's line is on the screen": (rows, around, ok[:-1] + ["7"]),
+        }.items():
+            self.assertEqual(pam._undrawn(*args), want)
+        self.assertEqual(pam._undrawn(rows, [], ok), "", "the rows alone identify the menu")
+        self.panes[self.session(W1)] = MENU
+
+        def cannot_run(argv, **kw):
+            if argv[:1] == ["bash"]:
+                raise OSError("no bash")
+            return self.runner(argv, **kw)
+        self.assertEqual(pam.send_menu_escape(self.socket, self.session(W1), cannot_run),
+                         ("not-sent", "the key sender could not be run"))
+
     def test_a_menu_whose_heading_or_working_state_changed_before_dispatch_gets_no_key(self):
         # The numbered choices stay drawn where they were; only what surrounds them changes.
         heading = MENU.replace("What do you want to do?", "Allow this command to run?")
@@ -1253,7 +1685,6 @@ class AdoptionEdges(Pool):
         self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
 
     def test_a_heading_or_hint_redrawn_between_the_read_and_the_fence_is_never_dispatched(self):
-        # The choices stay drawn; the heading or key hint read is gone when the fence would be built.
         for name, after in (("heading", MENU.replace("What do you want to do?", "Allow this command to run?")),
                             ("key hint", MENU.replace("Enter to confirm · Esc to cancel", "Enter to confirm"))):
             with self.subTest(case=name):
@@ -1262,17 +1693,16 @@ class AdoptionEdges(Pool):
                 self.panes[self.session(W1)] = MENU
                 self.sign_in("B")
                 self.before_screen = lambda: self.panes.__setitem__(self.session(W1), after)
-                self.assertEqual(self.go()["result"], "menu")
-                self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
-                self.assertEqual(pam.continued_for(self.ws, W1), {})
+                self.go()
+                self.assertEqual(self.escapes, [])
 
-    def test_a_menu_read_with_no_heading_or_hint_beside_it_gets_no_key(self):
+    def test_a_menu_read_with_no_heading_or_hint_beside_it_gets_the_key(self):
         bare = "\n".join(pam.menu_rows(MENU)) + "\n"
         self.assertEqual((pam.stopped_at_limit(bare), pam.menu_context(bare)), ("menu", []))
         self.panes[self.session(W1)] = bare
         self.sign_in("B")
-        self.assertEqual(self.go()["result"], "menu")
-        self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
+        self.go()
+        self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
 
     def test_only_a_live_numbered_menu_has_rows_to_fence(self):
         self.assertEqual(pam.menu_rows(""), [])
@@ -1416,7 +1846,7 @@ class AdoptionEdges(Pool):
         pm._continue_instead(self.ws, REPO, W1, self.runner)  # the seat's watcher got there first
         self.panes[self.session(W1)] = IDLE
         self.cycle()
-        self.assertIn("sent continue", self.row(W1))
+        self.assertIn("has gone on", self.row(W1))
         sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))  # restarted since
         self.cycle()
         self.assertEqual(self.row(W1), "Mars: on the new account ✓")
@@ -1485,8 +1915,18 @@ class RealMenuFence(unittest.TestCase):
         return (self.dir / "bytes").read_bytes()
 
     def test_escape_reaches_the_menu_still_drawn(self):
-        self.assertEqual(pam.send_menu_escape(self.sock, "w"), "sent")
+        self.assertEqual(pam.send_menu_escape(self.sock, "w"), ("sent", ""))
         self.wait(lambda: (self.dir / "bytes").read_bytes() == b"\x1b")
+
+    def test_a_line_drawn_under_the_menu_gets_no_key_however_wide(self):
+        # Anything under the key hint (here a line wider than the 120-wide pane) means the rows are not holding the input.
+        shown = MENU + "  " + "status text " * 14 + "\n"
+        (self.dir / "other").write_text(shown)
+        (self.dir / "swap").touch()
+        self.wait(lambda: "status text" in pam.capture(self.sock, "w", subprocess.run))
+        self.assertEqual(pam.stopped_at_limit(pam.capture(self.sock, "w", subprocess.run)), "menu")
+        self.assertEqual(pam.send_menu_escape(self.sock, "w")[0], "not-sent")
+        self.assertEqual((self.dir / "bytes").read_bytes(), b"")
 
     def test_a_screen_redrawn_in_place_with_the_same_metadata_gets_no_key(self):
         self.redrawn_before_the_send("ask again")
@@ -1510,7 +1950,7 @@ class RealMenuFence(unittest.TestCase):
                 self.wait(lambda: shows in pam.capture(self.sock, "w", subprocess.run))
                 seen.append(pam._screen(self.sock, "w", subprocess.run))
             return subprocess.run(argv, **kw)
-        self.assertEqual(pam.send_menu_escape(self.sock, "w", runner), "not-sent")
+        self.assertEqual(pam.send_menu_escape(self.sock, "w", runner), ("not-sent", "the key sender withheld it (exit 1)"))
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen[0], seen[1], "process, cursor and history size did not change with the screen")
         self.assertTrue(seen[0])
@@ -1527,7 +1967,8 @@ class CardWording(unittest.TestCase):
         A = pam.ADOPT
         self.assertEqual(self.rows(A, pam.ADOPTING), "Mars: will use the new account from its next request")
         self.assertEqual(self.rows(A, pam.CONTINUED),
-                         "Mars: sent continue (was stopped at its limit); switching on its next request")
+                         "Mars: sent continue, and not seen to go on yet (was stopped at its limit)")
+        self.assertEqual(self.rows(A, pam.WENT_ON), "Mars: was stopped at its limit and has gone on")
         self.assertEqual(self.rows(A, pam.STOPPED, detail="pending"),
                          "Mars: stopped at its limit; continue not sent yet (pending)")
         self.assertEqual(self.rows(A, pam.ON_NEW), "Mars: on the new account ✓")

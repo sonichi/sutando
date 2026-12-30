@@ -48,16 +48,25 @@ ENV.pop("SUTANDO_SKIP_FILE_MARKER_GUARD", None)
 
 
 REPO = str(Path(__file__).resolve().parent.parent)
+# Under the suite's coverage runner the hook child is measured too.
+PYBASE = [sys.executable]
+if os.environ.get("SUTANDO_TEST_SUBPROCESS_COVERAGE") == "1":
+    PYBASE += ["-m", "coverage", "run", f"--rcfile={Path(REPO) / '.coveragerc'}"]
 
 
-def run(payload, env=None, repo=REPO, argv=True):
-    cmd = [sys.executable, HOOK] + (["--repo", repo] if argv and repo else [])
+def run_full(payload, env=None, repo=REPO, argv=True):
+    cmd = PYBASE + [HOOK] + (["--repo", repo] if argv and repo else [])
     p = subprocess.run(cmd, input=json.dumps(payload),
                        capture_output=True, text=True, env=env or ENV)
     assert p.returncode == 0, f"hook must always exit 0, got {p.returncode}: {p.stderr}"
     if not p.stdout.strip():
         return None
-    return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"]
+    return json.loads(p.stdout)["hookSpecificOutput"]
+
+
+def run(payload, env=None, repo=REPO, argv=True):
+    out = run_full(payload, env, repo, argv)
+    return out and out["permissionDecision"]
 
 
 def write_call(path, content, tool="Write"):
@@ -120,10 +129,7 @@ assert p.returncode == 0 and not p.stdout.strip(), \
 
 # 11. The denial must be ACTIONABLE — naming the file and the fix. A deny the
 #     author can't act on just moves the babysitting one step earlier.
-out = subprocess.run([sys.executable, HOOK, "--repo", REPO],
-                     input=json.dumps(write_call(RESULT, BAD_BODY)),
-                     capture_output=True, text=True, env=ENV).stdout
-reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+reason = run_full(write_call(RESULT, BAD_BODY))["permissionDecisionReason"]
 assert UNSENDABLE.name in reason, "the denial must name the offending file"
 assert "results/" in reason, "the denial must point at the fix (stage into an allowed root)"
 
@@ -224,6 +230,116 @@ p2 = subprocess.run(["/bin/sh", "-c", unquoted], input=json.dumps(write_call(RES
                     capture_output=True, text=True, env=ENV)
 assert "INERT" in p2.stderr, \
     f"the UNQUOTED spaced path must go inert (that is the bug) — stderr {p2.stderr!r}"
+
+# Owner project files pass authoring only for signed, two-member owner DM tasks.
+sys.path.insert(0, str(Path(REPO) / "src"))
+from task_envelope import stamp_text
+
+project = WS / "projects" / "demo" / "share.txt"
+project.parent.mkdir(parents=True)
+project.write_text("harmless fixture")
+project_body = f"here it is\n[file: {project}]\n"
+task = ("id: task-123\nsource: ag2space\nchannel_id: !owner:example.test\n"
+        "channel_kind: dm\nroom_member_count: 2\naccess_tier: owner\ntask: share it\n")
+task_path = tasks / RESULT.name
+task_path.write_text(stamp_text(task, WS))
+assert run(write_call(RESULT, project_body)) is None, "the signed owner DM must pass the hook"
+for attr, other in (("channel_kind: dm", "channel_kind: room"),
+                    ("room_member_count: 2", "room_member_count: 3"),
+                    ("access_tier: owner", "access_tier: guest"),
+                    ("source: ag2space", "source: slack"),
+                    ("id: task-123", "id: task-other")):
+    task_path.write_text(stamp_text(task.replace(attr, other), WS))
+    assert run(write_call(RESULT, project_body)) == "deny", other
+denied = run_full(write_call(RESULT, project_body))["permissionDecisionReason"]
+assert "share.txt  (deliverable only in a verified owner DM)" in denied, denied
+assert str(project) not in denied, "an owner-DM-only denial names the file, never its path"
+# The fix names the owner DM only for a task asked elsewhere, never for one already there.
+ELSEWHERE, UNPROVEN = "reply from the owner DM instead", "could not be verified as one"
+
+
+def fix_text():
+    return run_full(write_call(RESULT, project_body))["permissionDecisionReason"]
+
+
+assert UNPROVEN in denied and ELSEWHERE not in denied, denied
+for attr, other, said, unsaid in (
+        ("channel_kind: dm", "channel_kind: room", ELSEWHERE, UNPROVEN),
+        ("access_tier: owner", "access_tier: guest", ELSEWHERE, UNPROVEN),
+        ("source: ag2space", "source: slack", ELSEWHERE, UNPROVEN),
+        ("room_member_count: 2", "room_member_count: 3", UNPROVEN, ELSEWHERE)):
+    task_path.write_text(stamp_text(task.replace(attr, other), WS))
+    text = fix_text()
+    assert said in text and unsaid not in text, (other, text)
+task_path.write_text(task)
+text = fix_text()
+assert UNPROVEN in text and ELSEWHERE not in text, ("an unsigned owner DM task", text)
+# A room id of room version 12 has no server part: `!` and 43 characters.
+BARE_ROOM = "!" + "Qx7_" * 10 + "k-Z"
+task_path.write_text(stamp_text(task.replace("!owner:example.test", BARE_ROOM), WS))
+assert run(write_call(RESULT, project_body)) is None, "a signed owner DM whose id names no server must pass"
+for bad_room in ("!owner", "owner:example.test", "!owner :example.test",
+                 BARE_ROOM[:-1], BARE_ROOM + "A", BARE_ROOM[1:], BARE_ROOM.replace("_", "/")):
+    task_path.write_text(stamp_text(task.replace("!owner:example.test", bad_room), WS))
+    assert run(write_call(RESULT, project_body)) == "deny", f"malformed room id {bad_room!r}"
+text = fix_text()
+assert UNPROVEN in text and ELSEWHERE not in text, ("a malformed room id", text)
+task_path.unlink()
+assert run(write_call(RESULT, project_body)) == "deny", "no task file is no proof"
+task_path.write_text(task)
+assert run(write_call(RESULT, project_body)) == "deny", "unsigned owner claim is not proof"
+task_path.write_text(stamp_text(task, WS).replace("share it", "send it"))
+assert run(write_call(RESULT, project_body)) == "deny", "tampered task must not grant admission"
+proactive = run_full(write_call(RESULTS / "proactive-123.txt", project_body))
+assert proactive["permissionDecision"] == "deny"
+assert ELSEWHERE in proactive["permissionDecisionReason"], proactive
+task_path.write_text(stamp_text(task, WS))
+# A task that cannot be read or checked is doubt, and doubt denies (never the fail-open path).
+task_path.unlink()
+task_path.mkdir()
+assert run(write_call(RESULT, project_body)) == "deny", "an unreadable task must not grant admission"
+task_path.rmdir()
+task_path.write_bytes(b"\xff\xfe not utf-8")
+assert run(write_call(RESULT, project_body)) == "deny", "an undecodable task must not grant admission"
+task_path.write_text(stamp_text(task, WS))
+from task_envelope import key_path
+os.chmod(key_path(WS), 0)
+try:
+    assert run(write_call(RESULT, project_body)) == "deny", "an unreadable signing key must not grant admission"
+finally:
+    os.chmod(key_path(WS), 0o600)
+assert run(write_call(RESULT, project_body)) is None, "the signed owner DM passes again once readable"
+# A broken dependency of the owner-DM check denies too, and the general guard goes on working.
+# The hook is the real one; only the policy it reads comes from the copied repo.
+def run_copied(content):
+    return run(write_call(RESULT, content), repo=str(spaced))
+
+
+assert run_copied(project_body) is None, "control: the copied repo admits the signed owner DM"
+envelope = spaced / "src" / "task_envelope.py"
+kept = envelope.read_text()
+envelope.write_text("raise ImportError('broken dependency')\n")
+try:
+    assert run_copied(project_body) == "deny", "an attestation module that cannot load must not grant admission"
+finally:
+    envelope.write_text(kept)
+policy = spaced / "src" / "policy" / "egress" / "attachment.py"
+kept = policy.read_text()
+for broken, what in (
+        ("\ndef is_owner_dm_sendable(*a, **k):\n    raise RuntimeError('broken check')\n", "raises"),
+        ("\ndel is_owner_dm_sendable\n", "is missing")):
+    policy.write_text(kept + broken)
+    try:
+        assert run_copied(project_body) == "deny", f"an owner-DM check that {what} must not grant admission"
+        assert run_copied(GOOD_BODY) is None, f"an owner-DM check that {what} must not deny a sendable file"
+        assert run_copied(BAD_BODY) == "deny", f"an owner-DM check that {what} must not switch the guard off"
+    finally:
+        policy.write_text(kept)
+assert run_copied(project_body) is None, "the copied repo admits the signed owner DM again once mended"
+
+escape = project.parent / "escape.txt"
+escape.symlink_to(UNSENDABLE)
+assert run(write_call(RESULT, f"x\n[file: {escape}]\n")) == "deny", "owner DM still denies escapes"
 
 print("PASS: result-file-marker-guard — denies an EXISTING file outside the allowlist "
       "(the 2026-08-04 incident) with a positive control on the same body, gates all three "

@@ -64,6 +64,14 @@ class Grammar(unittest.TestCase):
         self.assertEqual(pr.stamp_worker("proactive-5.txt", ""), "proactive-5.txt")
         self.assertEqual(pr.stamp_worker("/x/results/proactive-5.txt", W), f"proactive-5.by-{W}.txt")
 
+    def test_a_name_whose_time_is_over_is_claimed_by_no_lane_its_own_included(self):
+        import worker_lane
+        gate, until = worker_lane.claim_gate(W), 1_700_000_000
+        name = Path(pr.expiring_filename("x", until, "ag2space", W))
+        for now, claims in ((until - 1, True), (until, False)):
+            with mock.patch.object(pr.time, "time", return_value=now):
+                self.assertEqual(gate(name), claims)
+
     def test_a_malformed_worker_id_is_refused_not_spelled(self):
         for bad in ("Upper", "has space", "a" * 33, "-lead"):
             with self.assertRaises(ValueError):
@@ -192,6 +200,13 @@ class TheGatewayHost(unittest.TestCase):
                 for card, mine in want.items():
                     with self.subTest(lane=lane, primary=primary, subject=card.subject):
                         self.assertIs(rgb.CARD_CLAIM(card), mine)
+
+    def test_a_card_claim_given_the_lanes_role_does_not_read_it_again(self):
+        rgb = self.rgb
+        card = mock.Mock(subject={}, room="", id="c0")
+        with mock.patch.object(rgb, "owns_unaddressed", side_effect=AssertionError("read again")):
+            rgb._LANE_WORKER = ""
+            self.assertEqual((rgb.CARD_CLAIM(card, True), rgb.CARD_CLAIM(card, False)), (True, False))
 
     def test_a_workers_card_no_lane_can_reach_is_logged_undeliverable_once(self):
         import connections as C
