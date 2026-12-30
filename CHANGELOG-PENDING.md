@@ -10,6 +10,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Added
 
+- shell-trap-guard: a third rule for commands Claude Code cannot read, `dollar_brace`: `$$` directly before `{`, also inside a heredoc, is refused with the fix instead of stopping at a permission card.
 - Voice: installs without a `relayCheck` setting use local rules by default, with no turn check; suspected repeats are marked for the core instead of dropped. ([#7045])
 - quota-tracker: when an agent's usage is not sent because its account changed and the new one is not confirmed for its session yet, the gateway heartbeat says so (`health.quota_state`, capability `quota_state.v1`: `{"v": 1, "state": "unconfirmed", "reason": "account_changed"}`) instead of sending nothing. It carries no number and no account, and a client that does not know it behaves as before. ([#7485])
 - Windows: a host that embeds the engine can select the POSIX launchers with `launch.windows_route: "posix"`. The default stays `powershell`; `src/startup.ps1` and `src/startup.sh` each stop with one line when they are not the selected route on a Windows host. macOS and Linux are unchanged.
