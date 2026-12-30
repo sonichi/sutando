@@ -148,8 +148,9 @@ _WITH = r"(?: (?:for|on|in|to|with|as|under)(?: (?:" + _BRAND + r"|this agent))?
 _DO = r"(?:use|have|run|pay|sign in|log in)"
 # "your plan" alone may be a plan of work, and "... and plan with Codex" may be a request.
 _YOURS = r"(?:your|ur) (?!plan\b(?! tier))(?:" + _THING + r"(?: for " + _BRAND + r")?|" + _THINGS + r")" + _WHEN
+_TELL_EN = r"(?:(?:(?:can|could|would) (?:you|u) )?(?:please |pls |plz )?(?:tell|show|give) me )?"
 _ASK_EN = (
-    r"(?:(?:(?:can|could|would) (?:you|u) )?(?:please |pls |plz )?(?:tell|show|give) me )?(?:"
+    _TELL_EN + r"(?:"
     r"(?:what|which|whose) " + _THINGS + r"(?: " + _ARE_U + _WHEN + _DOING + r"| " + _U_ARE + _WHEN + _DOING
     + r"| (?:do|does|did) " + _U + _WHEN + r" " + _DO + r"| " + _U + r" " + _DO
     + r"| is (?:powering|behind|running) " + _U + r")?" + _WITH
@@ -171,8 +172,9 @@ _THINGS_ZH = _THING_ZH + r"(?:[和跟、](?:[你您]的|" + _WHICH_ZH + r"的?)?
 _NOW_ZH = r"(?:现在|目前|当前|还)?"
 _USING_ZH = r"(?:(?:登录|登陆)?(?:在用|在使用|用着|使用|用)|登录|登陆)的?"
 _LEFT_ZH = r"(?:还剩下?|剩下?|还有)"
+_TELL_ZH = r"(?:(?:请|麻烦)?[你您]?(?:能不能|能|可以)?告诉我(?:一下)?|我想知道)?[，,]?"
 _ASK_ZH = (
-    r"(?:(?:请|麻烦)?[你您]?(?:能不能|能|可以)?告诉我(?:一下)?|我想知道)?[，,]?(?:"
+    _TELL_ZH + r"(?:"
     r"[你您]?" + _NOW_ZH + r"是?(?:" + _USING_ZH + r")?(?:是|叫|有)?" + _WHICH_ZH + r"的?" + _THINGS_ZH + r"(?:(?:登录|登陆)的)?"
     + r"|[你您]的" + _THINGS_ZH
     + r"|(?:[你您]的?)?" + _NOW_ZH + r"(?:" + _USING_ZH + r")?" + _THINGS_ZH + _NOW_ZH + r"(?:是|叫|用的是)" + _WHICH_ZH
@@ -192,7 +194,17 @@ _QUESTIONS_ONLY, _REQUEST_ONLY = (
     re.compile(r"(?:" + _POLITE + r")*" + body + _STOP + r"*(?:" + _POLITE + r")*") for body in (
         r"(?:" + _ASK_EN + r"|" + _ASK_ZH + r")(?:" + _STOP + r"+(?:" + _POLITE + r")*(?:" + _ASK_EN + r"|" + _ASK_ZH + r"))*",
         r"(?:" + _REQUEST + r")"))
+# Which or how many accounts a piece of work used ("which accounts did you use?", "你有几个账号"): the agent's to
+# answer, but only as the whole message; beside anything else it counts as a question about the account.
+_SEVERAL_ONLY = re.compile(
+    r"(?:" + _POLITE + r")*(?:" + _TELL_EN + r"(?:what|which) accounts did (?:you|u) (?:use|have|run)" + _WHEN
+    + r"|" + _TELL_ZH + r"[你您]" + _NOW_ZH + r"(?:用了|有)(?:几个|多少个?)(?:账号|账户|帐号|帐户)[了吗么呢啊呀吧嘛]*)"
+    + _STOP + r"*(?:" + _POLITE + r")*")
 _BY_HAN = re.compile(r"\s+(?=[㐀-鿿])|(?<=[㐀-鿿])\s+")
+
+
+def _plain(said: str) -> str:
+    return _BY_HAN.sub("", " ".join((said or "").lower().split()))
 
 
 def only_asks(said: str, request: bool = False) -> bool:
@@ -201,7 +213,7 @@ def only_asks(said: str, request: bool = False) -> bool:
     False past PICK_MAX characters: the patterns' time grows fast with the length."""
     if len(said or "") > PICK_MAX:
         return False
-    plain = _BY_HAN.sub("", " ".join((said or "").lower().split()))
+    plain = _plain(said)
     return bool(_QUESTIONS_ONLY.fullmatch(plain) or (request and _REQUEST_ONLY.fullmatch(plain)))
 
 
@@ -210,7 +222,7 @@ def owner_only_kinds(text) -> frozenset:
     (signed-in user, email, plan, usage) or its model; empty for anything else: a longer message, one that also
     asks or tells something else ("are you signed in? Run Codex."), or a statement that only names them."""
     said = lone_ask(text)
-    if not said or not only_asks(said):
+    if not said or not only_asks(said) or _SEVERAL_ONLY.fullmatch(_plain(said)):
         return frozenset()
     kinds = set()
     if (_ACCOUNT_EN.search(said) and (not _FOREIGN.search(said) or _YOUR_ACCOUNT.search(said))) \
