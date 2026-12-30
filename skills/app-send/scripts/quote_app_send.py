@@ -12,11 +12,11 @@ Usage:
   quote_app_send.py publish --task-file <task> --offer <sentence> [--warning <sentence>] <result path>
   quote_app_send.py skip    --task-file <task> <result path>
 
-`check` prints `deliver` (exit 0), `skip: <why>` (exit 3) or `stop: <why>` (exit 4, a tier other
-than guest: nothing is written and the task is an ordinary message). `publish` publishes
-`[no-send]` for a message it cannot read, an empty text or a repeat, and refuses (exit 2,
-nothing written) an offer that is empty, longer than two sentences, holds a web address or
-repeats the app's text.
+`check` prints `deliver` (exit 0) or `skip: <why>` (exit 3). `publish` publishes `[no-send]` for
+an event type or tier that is not commons.app_send / guest, an empty text or a repeat. A body
+it cannot read gets one fixed sentence (a more exact one for a removed private key). It refuses
+(exit 2, nothing written) an offer that is empty, longer than two sentences, holds a web
+address or repeats the app's text.
 """
 from __future__ import annotations
 
@@ -32,9 +32,12 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 from chat_secret_filter import PRIVATE_KEY_TYPE, redaction_marker  # noqa: E402
 from local_task_protocol import parse_task_headers_by_layout  # noqa: E402
+
 from trigger_result import SKIP_BODY, labels, publish, quote, skip_reason  # noqa: E402
 
 EVENT_TYPE = "commons.app_send"
+EMPTY_TEXT = "the text is empty"
+UNREADABLE_NOTE = "An app sent something, but I couldn't read it, so nothing of it was kept."
 KEY_REMOVED_NOTE = ("An app sent something, but it was removed because it looked like a private key. "
                     "Nothing else was kept.")
 PREFIX = "app_send "
@@ -46,7 +49,6 @@ _URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 _LINK_RE = re.compile(r"https?://\S{1,2040}")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
-EXIT_STOP = 4
 
 
 def _no_duplicates(pairs):
@@ -60,10 +62,7 @@ def _no_duplicates(pairs):
 
 def parse_message(task_text: str):
     """(message, None) or (None, why): one `app_send ` object on the task line and nothing after it."""
-    headers = parse_task_headers_by_layout(task_text)
-    if (headers.get("event_type") or "").strip() != EVENT_TYPE:
-        return None, f"the event type is {(headers.get('event_type') or 'missing').strip()}, not {EVENT_TYPE}"
-    line = headers.body.split("\n", 1)[0]
+    line = parse_task_headers_by_layout(task_text).body.split("\n", 1)[0]
     if not line.startswith(PREFIX):
         return None, "the task text is not an app_send message"
     try:
@@ -81,7 +80,7 @@ def parse_message(task_text: str):
             return None, f"the field {key} is not a string"
     for key in REQUIRED:
         if not obj[key].strip():
-            return None, "the text is empty" if key == "text" else f"the field {key} is empty"
+            return None, EMPTY_TEXT if key == "text" else f"the field {key} is empty"
     try:
         datetime.datetime.strptime(obj["allowed_at"], "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
@@ -168,9 +167,14 @@ def build_note(msg: dict, zone, offer: str, warning: str = "") -> str:
     return quote("\n".join(lines)) + "\n"
 
 
-def _tier_stop(task_text: str) -> str | None:
-    tier = (parse_task_headers_by_layout(task_text).get("access_tier") or "").strip()
-    return None if tier == "guest" else f"the tier is {tier or 'missing'}, not guest; handle it as an ordinary message"
+def marks_problem(task_text: str) -> str | None:
+    """Why the header's event type or tier is not the one this playbook answers, else None."""
+    headers = parse_task_headers_by_layout(task_text)
+    event = (headers.get("event_type") or "").strip()
+    tier = (headers.get("access_tier") or "").strip()
+    if event != EVENT_TYPE:
+        return f"the event type is {event or 'missing'}, not {EVENT_TYPE}"
+    return None if tier == "guest" else f"the tier is {tier or 'missing'}, not guest"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -188,23 +192,27 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--warning", default="")
     args = ap.parse_args(argv)
     task_text = args.task_file.read_text(encoding="utf-8", errors="replace")
-    stop = _tier_stop(task_text)
-    if stop:
-        print(f"stop: {stop}", file=sys.stderr if args.cmd != "check" else sys.stdout)
-        return EXIT_STOP
-    removed = key_removed(task_text)
-    msg, unreadable = (None, None) if removed else parse_message(task_text)
-    reason = unreadable or skip_reason(args.task_file)
+    msg, unreadable = None, None
+    reason = marks_problem(task_text)
+    if not reason:
+        msg, unreadable = parse_message(task_text)
+        reason = EMPTY_TEXT if unreadable == EMPTY_TEXT else skip_reason(args.task_file)
+        if key_removed(task_text):
+            msg, unreadable = None, KEY_REMOVED_NOTE
+        elif unreadable and unreadable != EMPTY_TEXT:
+            unreadable = UNREADABLE_NOTE
+    fixed = unreadable if unreadable != EMPTY_TEXT else None
     if args.cmd == "check":
-        print(f"skip: {reason}" if reason else "deliver (the text was removed as a private key; the script publishes one fixed sentence)"
-              if removed else "deliver")
+        print(f"skip: {reason}" if reason else "deliver (the script publishes one fixed sentence, not a note)"
+              if fixed else "deliver")
         return 3 if reason else 0
     if args.cmd == "skip" or reason:
         if reason:
             print(f"quote_app_send: {reason}; published {SKIP_BODY}", file=sys.stderr)
         return publish(args.result, SKIP_BODY + "\n", labels(args))
-    if removed:
-        return publish(args.result, quote(KEY_REMOVED_NOTE) + "\n", labels(args))
+    if fixed:
+        print(f"quote_app_send: published a fixed sentence: {fixed}", file=sys.stderr)
+        return publish(args.result, quote(fixed) + "\n", labels(args))
     for what, value, count in (("offer", args.offer, 2), ("warning", args.warning, 1)):
         if what == "warning" and not value.strip():
             continue

@@ -20,6 +20,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 from delivery.readiness import read_ready_result  # noqa: E402
 from delivery.task_dispatch import find_ready_result  # noqa: E402
+
 from local_task_protocol import parse_task_headers  # noqa: E402
 from result_markers import neutralize_markers  # noqa: E402
 

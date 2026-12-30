@@ -207,7 +207,7 @@ app_send {"v":1,"app":"Lunch","page":"Orders","room":"Team","link":"https://s.sp
 ```
 
 The `app-send` playbook reads exactly this (one object, version 1, these keys, nothing after it);
-anything else gets no note and `[no-send]`. The host announces `app_send.v1` in the heartbeat's
+a body the script can't read gets a fixed sentence. The host announces `app_send.v1` in the heartbeat's
 `capabilities` only when that playbook is installed.
 
 An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a

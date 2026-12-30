@@ -38,6 +38,7 @@ from ag2_sparrow._dirs import set_dirs  # noqa: E402
 set_dirs(task_dir=TMP / "tasks", result_dir=TMP / "results", state_dir=TMP / "state")
 import ag2_sparrow.remote_gateway_bridge as rgb  # noqa: E402
 from chat_secret_filter import PRIVATE_KEY_TYPE, redaction_marker  # noqa: E402
+
 from result_markers import parse_markers  # noqa: E402
 
 SCRIPT = REPO / "skills/app-send/scripts/quote_app_send.py"
@@ -203,24 +204,43 @@ class Strict(Env):
         self.assertNotIn("Lunch", note)
         self.assertEqual(self.run_script("check", "--task-file", str(task))[1].split(":")[0], "skip")
 
-    def test_anything_but_exactly_one_known_object_gets_no_note(self):
+    def unreadable(self, line, **over):
+        task = self.bridge_task(line, **over)
+        rc, note, err = self.publish(task, offer="")
+        self.assertEqual((rc, note), (0, qa.UNREADABLE_NOTE + "\n"), (line, err))
+        self.assertNotIn("Lunch", note)
+        self.assertEqual(self.run_script("check", "--task-file", str(task))[0], 0)
+
+    def test_a_body_the_script_cannot_read_gets_a_fixed_sentence(self):
         good = server_line()
         data = json.loads(good[len("app_send "):])
-        self.refused(good + " " + good[len("app_send "):], "follows")
-        self.refused(good + " and more", "follows")
-        self.refused("please " + good, "not an app_send message")
-        self.refused("app_send [1]", "exactly the fields")
-        self.refused("app_send {not json", "not one JSON object")
-        self.refused(good.replace('"v":1', '"v":2'), "version is not 1")
-        self.refused(good.replace('"v":1', '"v":true'), "version is not 1")
-        self.refused(good.replace('"v":1', '"v":"1"'), "version is not 1")
-        self.refused("app_send " + json.dumps({k: v for k, v in data.items() if k != "link"}), "exactly the fields")
-        self.refused("app_send " + json.dumps({**data, "extra": "x"}), "exactly the fields")
-        self.refused("app_send " + json.dumps({**data, "page": 3}), "not a string")
-        self.refused("app_send " + json.dumps({**data, "allowed_at": "yesterday"}), "ISO 8601")
-        self.refused(good.replace('"app":"Lunch",', '"app":"Lunch","app":"Other",'), "appears twice")
-        for key in ("app", "link", "allowed_by", "allowed_at"):
-            self.refused("app_send " + json.dumps({**data, key: " "}), f"{key} is empty")
+        for line in (good + " " + good[len("app_send "):], good + " and more", "please " + good, "app_send [1]",
+                     "app_send {not json", good.replace('"v":1', '"v":2'), good.replace('"v":1', '"v":true'),
+                     good.replace('"v":1', '"v":"1"'),
+                     "app_send " + json.dumps({k: v for k, v in data.items() if k != "link"}),
+                     "app_send " + json.dumps({**data, "extra": "x"}), "app_send " + json.dumps({**data, "page": 3}),
+                     "app_send " + json.dumps({**data, "allowed_at": "yesterday"}),
+                     good.replace('"app":"Lunch",', '"app":"Lunch","app":"Other",'),
+                     *("app_send " + json.dumps({**data, key: " "}) for key in ("app", "link", "allowed_by", "allowed_at"))):
+            self.unreadable(line)
+
+    def test_a_body_cut_in_the_middle_of_the_json_gets_the_fixed_sentence(self):
+        good = server_line()
+        for cut in (len("app_send "), len(good) // 2, len(good) - 2):
+            self.unreadable(good[:cut])
+        self.unreadable("")
+
+    def test_a_body_cut_by_the_bridges_own_command_filter_gets_the_fixed_sentence(self):
+        for text in ("vault set API_KEY abc123def", "run vault set TOKEN s3cret and more"):
+            task = self.bridge_task(server_line(text=text))
+            self.assertIn("ignored, with everything after it", task.read_text(encoding="utf-8"))
+            rc, note, err = self.publish(task, offer="")
+            self.assertEqual((rc, note), (0, qa.UNREADABLE_NOTE + "\n"), err)
+
+    def test_a_bridge_redaction_that_keeps_the_json_is_read_and_quoted(self):
+        task = self.bridge_task(server_line(text="key AKIAABCDEFGHIJKLMNOP end"))
+        self.assertEqual(self.publish(task)[0], 0)
+        self.assertIn("> key [REDACTED-AWS Access Key] end", self.result_for(task).read_text(encoding="utf-8"))
 
     def test_an_empty_text_gets_no_note(self):
         self.refused(server_line(text=""), "the text is empty")
@@ -230,24 +250,16 @@ class Strict(Env):
         self.refused(SERVER_LINE, "not commons.app_send", event_type="commons.app_request")
         self.refused(SERVER_LINE, "event type is missing", event_type="")
 
-    def test_a_tier_other_than_guest_stops_before_anything_else(self):
+    def test_a_tier_other_than_guest_quotes_nothing(self):
         for tier in ("owner", "team"):
-            task = self.bridge_task(SERVER_LINE, access_tier=tier)
-            self.assertIn("access_tier: " + tier, task.read_text(encoding="utf-8"))
-            rc, out, _ = self.run_script("check", "--task-file", str(task))
-            self.assertEqual(rc, qa.EXIT_STOP)
-            self.assertTrue(out.startswith("stop: "), out)
-            rc, note, err = self.publish(task)
-            self.assertEqual((rc, note), (qa.EXIT_STOP, None), err)
-            rc, _, _ = self.run_script("skip", "--task-file", str(task), str(self.result_for(task)))
-            self.assertEqual(rc, qa.EXIT_STOP)
-            self.assertFalse(self.result_for(task).exists())
+            for line in (SERVER_LINE, "app_send {broken"):
+                self.refused(line, "not guest", access_tier=tier)
 
     def test_a_removed_private_key_gets_one_fixed_sentence(self):
         key = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
         task = self.bridge_task(server_line(text=key))
         self.assertIn("task: " + redaction_marker(PRIVATE_KEY_TYPE), task.read_text(encoding="utf-8"))
-        self.assertIn("removed as a private key", self.run_script("check", "--task-file", str(task))[1])
+        self.assertIn("fixed sentence", self.run_script("check", "--task-file", str(task))[1])
         rc, note, err = self.publish(task, offer="")
         self.assertEqual((rc, note), (0, "An app sent something, but it was removed because it looked like a "
                                          "private key. Nothing else was kept.\n"), err)
@@ -335,6 +347,7 @@ class Skill(Env):
         self.assertIn("quote_app_send.py publish", text)
         self.assertIn("Never write the result file yourself", flat)
         self.assertIn("This playbook runs only for `guest`", flat)
+        self.assertIn("A body the script can't read gets a fixed sentence", flat)
         self.assertNotIn("No URL, address or phone number", flat)
         self.assertNotIn("Row (data)", text)
         self.assertNotIn("What it sent", text)
