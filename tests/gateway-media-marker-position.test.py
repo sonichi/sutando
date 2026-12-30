@@ -3,8 +3,10 @@
 (after the sender prefix) and the start of the quoted reply record's body; never in a task that carries an event_type."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +15,7 @@ from unittest import mock
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 gw, _READS = isolate_then_import()
 
+REPO = Path(__file__).resolve().parents[1]
 URL = "https://gw.example/relay/v1/media/s.space/"
 PREFIX = "[AG2Space @someone] "
 
@@ -123,6 +126,22 @@ class Position(unittest.TestCase):
                         self.assertTrue(gw._needs_media({"task": text}))
                         self.assertFalse(gw._needs_media({"task": text, "event_type": "commons.app_request"}))
                 self.assertEqual(self.downloads, [])
+
+    def test_the_canonical_protocol_file_finds_the_same_row(self):
+        spec = importlib.util.spec_from_file_location("canonical_protocol", REPO / "src" / "local_task_protocol.py")
+        canonical = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = canonical
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(canonical)
+        one = marker("remote-media", "a")
+        pattern = re.compile(r"\[remote-media:([^\]]*)\]")
+        for text, prefix, count in (("", False, 0), ("words", True, 0), (one, False, 1), (f" {one}\n{one} words {one}", False, 2),
+                                    (PREFIX + one, True, 1), (PREFIX + one, False, 0), (f"words {one}", True, 0)):
+            with self.subTest(text=text, prefix=prefix):
+                got = [m.span() for m in canonical.leading_markers(text, pattern, after_prefix=prefix)]
+                self.assertEqual(len(got), count)
+                self.assertEqual(got, [m.span() for m in gw.local_task_protocol.leading_markers(
+                    text, pattern, after_prefix=prefix)])
 
     def written(self, tag, event_type):
         """The task file's text as the bridge writes it for a picture with a caption."""
