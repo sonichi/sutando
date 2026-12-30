@@ -1,17 +1,17 @@
 """Which held owner-directed proactive files are folded into one summary instead of sent singly.
 
 A file is folded when it is older than STALE_AFTER_S and is not an open question. A question is told
-by its name (`proactive-ask-*`), never by its words. Fewer than MIN_FOLDED old files are not worth a
-summary and go out as they are.
+by its name (`proactive-ask-*`), never by its words. Up to five old files (a normal weekend) go out as
+they are; only a flood is summarised. The originals are archived as `<name>-summarised-<ns>.txt`.
 """
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Callable, Iterable, Optional
 
 STALE_AFTER_S = 24 * 3600
-MIN_FOLDED = 2
+MIN_FOLDED = 6
 MAX_LISTED = 5
 QUESTION_STEM, SUMMARY_STEM = "proactive-ask-", "proactive-backlog-"
 
@@ -55,11 +55,14 @@ def summary(items: list) -> "tuple[str, str]":
     files alone, so a rerun after a crash publishes the same item and the outbox sends it once."""
     items = sorted(items, key=lambda i: (i[1], i[0]))
     key = hashlib.sha256("\n".join(i[0] for i in items).encode()).hexdigest()[:12]
-    day = lambda t: datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d")  # noqa: E731
-    lines = [f"{len(items)} older messages for you were held back, from {day(items[0][1])} to "
-             f"{day(items[-1][1])} (UTC), so they are summarised here instead of sent one by one:"]
-    lines += [f"- {_first_line(text)}" for _, _, text in items[-MAX_LISTED:]]
-    if len(items) > MAX_LISTED:
-        lines.append(f"- and {len(items) - MAX_LISTED} earlier ones")
-    lines.append("The full texts are kept in results/archive/, in files whose names say summarised.")
+    day = lambda t: (lambda d: f"{d:%B} {d.day}")(datetime.fromtimestamp(t))  # noqa: E731 - the computer's own zone
+    first, last, n = day(items[0][1]), day(items[-1][1]), len(items)
+    when = f"on {first}" if first == last else f"between {first} and {last}"
+    shown = items[-MAX_LISTED:]
+    head = (f"{n} older message{'s' if n > 1 else ''} from me didn't reach you {when}. "
+            + (f"The newest {len(shown)}:" if n > 1 else "Here it is:"))
+    lines = [head] + [f"- {_first_line(text)}" for _, _, text in shown]
+    if n > MAX_LISTED:
+        lines.append(f"- and {n - MAX_LISTED} earlier one{'s' if n - MAX_LISTED > 1 else ''}")
+    lines.append("I kept them all. Ask me if you want to read one.")
     return f"{SUMMARY_STEM}{key}.txt", "\n".join(lines) + "\n"

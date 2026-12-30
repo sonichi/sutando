@@ -1033,6 +1033,15 @@ so:
   `withdrawn:<reason>`, nothing posted). The task's result is checked by the bridge; the
   rest by the host's `PROACTIVE_DISPATCH_GATE` (Sutando: `src/proactive_dispatch_gate.py`).
 
+- **A backlog of old owner messages.** When more than five plain-text `proactive-*.txt` files
+  that name no room have waited in `results/` itself for over 24 hours (`proactive_backlog`),
+  the drain sends ONE summary (count, dates in the computer's own zone, the newest five) and
+  archives the originals as `results/archive/<name>-summarised-<ns>.txt`: that is where an
+  agent finds them when the owner asks to read one. An open question (`proactive-ask-*`), a
+  skip-marker file, a file with an attachment, an empty one and every fresh file take the
+  normal path. Nothing in `results/undelivered/` or `results/archive/` is read. The log line
+  `backlog: N old owner messages summarised as ...` names the archive folder.
+
 ### A relay ask's result (no ceiling)
 
 A result posted under the id of a task whose `ack_first` mark is kept (see

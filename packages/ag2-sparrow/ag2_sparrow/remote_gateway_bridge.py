@@ -9768,6 +9768,9 @@ def _fold_backlog(files: "list[Path]") -> None:
         except OSError as e:
             _log(f"backlog file {f.name} not archived ({diagnostics.describe(e)}); handed back")
             _hand_back(claim, f)
+    if claimed:
+        _log(f"backlog: {len(claimed)} old owner messages summarised as {name}; the originals are in "
+             f"{ARCHIVE_RESULTS_DIR} as <name>-summarised-<ns>.txt")
 
 
 def _post_proactive() -> None:
@@ -9794,7 +9797,8 @@ def _post_proactive() -> None:
         # PEEK before claiming: a file explicitly routed to a non-Matrix
         # destination ([channel: <discord/slack id>]) belongs to that bridge —
         try:
-            route, peek_room, _ = _proactive_route(f.read_text(encoding="utf-8"))
+            peek_text = f.read_text(encoding="utf-8")
+            route, peek_room, _ = _proactive_route(peek_text)
         except OSError:
             continue  # racing consumer already claimed it
         if route == "foreign":
@@ -9829,8 +9833,9 @@ def _post_proactive() -> None:
                 if _room_bound_result(f.name, peek_room):
                     _gate_failed(f.name, exc)
                     continue
-        if peek_room is None and f.name in fold:
-            folded.append(f)            # every gate above passed: a summary replaces it
+        if (f.name in fold and route == "send" and peek_room is None and peek_text.strip()
+                and not _proactive_attachments(peek_text)):
+            folded.append(f)            # only a plain text file: skip markers and attachments take the normal path
             continue
         # pid-scoped claim: recovery can tell a live worker's in-flight claim
         # from a dead one's (review blocker: bare .sending was stealable).
