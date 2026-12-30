@@ -169,6 +169,9 @@ class Own(unittest.TestCase):
             'hook': ('Handle the change.', {**no_id, 'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': 'fire_1'}),
             'automation event': ('Handle the event.', {'caused_by': 'task-a', 'event_id': '$marker',
                                                        'automation_event': {'task_id': 'task-a', 'rows': []}}),
+            'a task another agent queued': ('Do this next.', {**no_id, 'source_agent': '@other.agent:hs'}),
+            "the worker picker's new worker": ('Add a worker named', {**no_id, 'source': 'worker-picker',
+                                                                      'source_agent': '@me.agent:hs'}),
             'a system event with a trigger block': ('Handle it.', {**no_id, 'interaction_type': 'system_event',
                                                                     'agent_trigger': {'id': 't1'}}),
         }

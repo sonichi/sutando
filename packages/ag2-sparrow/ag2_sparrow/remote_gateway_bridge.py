@@ -7320,9 +7320,9 @@ _QUESTION_IDENTITY = ("question_id", "expected_revision")
 # Fields and text openings the server sets only on a task it builds itself, never on a person's message.
 _SERVER_BUILT_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook", "automation_event", "summon", "hook",
                         "hook_id", "fire_id", "caused_by", "card_click", "hitl_action", "hitl_click", "asked_by",
-                        "wake")
+                        "wake", "source_agent")
 _SERVER_BUILT_TEXT = re.compile(
-    r"\s*\[(?:AG2 Space|S\.space) (?:answer to your room question|approval outcome|outcome of the Action"
+    r"\s*\[[\w. ]{1,20} (?:answer to your room question|approval outcome|outcome of the Action"
     r"|answer on the screen|Desktop remote action)", re.I)
 
 
@@ -7331,13 +7331,17 @@ _SERVER_BUILT_TEXT = re.compile(
 _MENTION_PATH_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook")
 
 
+def _event_task(task: dict) -> bool:
+    """Whether the task is a trigger's, whatever its event type looks like: room.mention is a person's message."""
+    return task.get("event_type") not in (None, "", "room.mention")
+
+
 def _command_in_own_words_only(task: dict) -> bool:
     """Whether a command in this task's text is never acted on: only a task that is positively a
     person's own message (no event type but room.mention, a message interaction, no server mark) is."""
-    event = task.get("event_type")
-    if event not in (None, "", "room.mention"):
+    if _event_task(task):
         return True
-    mention = event == "room.mention"
+    mention = task.get("event_type") == "room.mention"
     if task.get("interaction_type") not in (None, "", "message", *(("system_event",) if mention else ())):
         return True
     if any(task.get(k) not in (None, "", False, {}, []) for k in _SERVER_BUILT_FIELDS
