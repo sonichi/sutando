@@ -17,13 +17,15 @@ export const LISTEN_FIRST_MS = 700;
 /** Whether a person who was away this long gets the sign. Unknown (null) counts as away. */
 export const signsReturn = (awaySeconds: number | null): boolean => awaySeconds === null || awaySeconds >= RETURN_SIGN_AFTER_S;
 
-/** The parts of bodhi's VoiceSession used here; the generation and the greeting are private there. */
+/** The parts of bodhi's VoiceSession used here; all but the bus, the state and the context are private there. */
 export interface ReturnSession {
 	eventBus: { subscribe(event: string, fn: (e?: never) => void): () => void };
 	sessionManager: { state: string };
 	conversationContext: { items: ReadonlyArray<{ role?: string }> };
 	/** The user's words that arrived but are not an item yet. */
 	transcriptManager?: { inputBuffer?: string };
+	/** The latest turn: marked when the model starts its answer, finalized when that ends or is lost. */
+	turns?: { current?: { _startPublished?: boolean; isFinalized?: boolean } | null };
 	clientConnectionGeneration: number;
 	maybeSendGreetingForClient(generation: number): void;
 }
@@ -74,6 +76,8 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 			timer = setTimeout(() => {
 				if (session.sessionManager.state !== 'ACTIVE') return;
 				if (d.modelIsBusy()) return skip('a result is being said');
+				const turn = session.turns?.current;
+				if (turn?._startPublished && !turn.isFinalized) return skip('an answer is still being said');
 				if (lastItem() !== itemBefore || buffered() !== bufferedBefore) return skip('the user already wrote or spoke');
 				stop();
 				// Does nothing when this client was greeted already or has left.

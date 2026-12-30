@@ -89,6 +89,8 @@ async function rig(o: { recent?: string; gap?: number | null; mode?: 'meeting' |
 		type: (text: string) => (session as unknown as { handleTextInput(t: string): Promise<void> }).handleTextInput(text),
 		hear: (text: string) => (session as unknown as { transport: { handleMessage(m: unknown): void } }).transport.handleMessage({ serverContent: { inputTranscription: { text } } }),
 		modelSpeaks: () => host.eventBus.publish('response.first_audio', { sessionId: 's' }),
+		/** A piece of a spoken answer, as Gemini sends it; `end` closes the turn. */
+		answers: (end = false) => (session as unknown as { transport: { handleMessage(m: unknown): void } }).transport.handleMessage({ serverContent: end ? { turnComplete: true } : { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AAAA' } }] } } }),
 		listened: () => tick(LISTEN * 3),
 	};
 }
@@ -229,6 +231,27 @@ test('after a restart with the upstream lost, the earlier conversation is told a
 test('a new start before the agent is up is greeted at once, as before', async () => {
 	const r = await rig({ early: true, recent: '' }); r.attach(); await r.dialed();
 	assert.equal(r.said().length, 1); await r.listened(); assert.deepEqual(r.said(), []);
+});
+
+test('an answer that began before the person came back is not talked over; one that has ended leaves room for the sign', async () => {
+	for (const ended of [false, true]) {
+		const r = await rig(); await hangUp(r, 20, false);
+		r.answers(); if (ended) r.answers(true); r.sent.length = 0;
+		r.attach(); await r.listened();
+		if (ended) isSign(r.said()); else assert.deepEqual(r.said(), []);
+	}
+});
+
+test('a turn the person began and the model never answered does not keep the assistant silent', async () => {
+	const r = await rig(); await hangUp(r, 20, false);
+	(r.session as unknown as { turns: { ensureCurrent(): unknown } }).turns.ensureCurrent();
+	r.attach(); await r.listened(); isSign(r.said());
+});
+
+test('an answer lost with the upstream does not keep the assistant silent', async () => {
+	const r = await rig(); await hangUp(r, 65, false);
+	r.answers(); await r.park(); r.sent.length = 0;
+	r.attach(); await r.dialed(); await r.listened(); isSign(r.said());
 });
 
 test('voice-agent.ts is wired to it', () => {
