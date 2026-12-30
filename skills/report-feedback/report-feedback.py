@@ -39,7 +39,8 @@ import cloud_auth  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
-from vault_set_grammar import names_the_command  # noqa: E402
+import vault_set_grammar  # noqa: E402
+from vault_set_grammar import NOT_HERE, names_the_command, replace_commands  # noqa: E402
 
 # Hosts /api/feedback may redirect between. Credentials are re-sent ONLY to
 # these; any other target aborts rather than forwarding the owner's token.
@@ -196,6 +197,40 @@ def recovery_report_content(rec: dict) -> tuple[str, dict]:
     return "\n".join(lines), recovery
 
 
+VAULT_LINE = "<line removed: vault command>"
+LOG_LINES, CLEANED_LINES, LONG_LINE = 40, 200, 4000
+_KEY = r"(?:<KEY>|\[name\]|[A-Z][A-Z0-9_]*)"
+# Sutando's own help lines: the command with a fixed text in the value's place, or in a fixed sentence. Never a pattern
+# that a real value could fit. tests/report-feedback.test.py reads the source for such lines.
+_OWN_HELP = re.compile("|".join((
+    rf"vault set {_KEY} <value>(?=`?, then )", rf"vault set {_KEY} <the agent's (?:gateway URL|relay token)>(?=[`)]|\s*$)",
+    rf"`vault set {_KEY} …`", rf"\(`vault set {_KEY}`\)",
+    rf"unquoted `vault set(?: {_KEY})?` (?:is REFUSED|\(can't validate\))", "vault set it to the agent's relay token",
+    r"vault set the token, then bash src/restart\.sh", r"vault set: (?:missing KEY \(value is read from stdin\)|pass the value on stdin, not argv)")))
+
+
+def _line_to_clean(line: str) -> str:
+    """`line` as the cleaning may read it. Our own help line goes alone, but for the first half of a command at its end,
+    which the next line may go on with. A very long one is cut, since the grammar is slow on it; around a command so that
+    no end of the value can be read, and then everything after it goes too."""
+    if names_the_command(line) and not names_the_command(_OWN_HELP.sub(" ", line)):
+        return VAULT_LINE + ("\nvault" if re.search(r"vault[\W_]*$", vault_set_grammar._seen(line), re.IGNORECASE) else "")
+    if len(line) <= LONG_LINE:
+        return line
+    command = vault_set_grammar._COMMAND.search(vault_set_grammar._seen(line))
+    if command:
+        kept = line[max(0, command.start() - 200):]
+        return kept if len(kept) <= LONG_LINE else f"{kept[:LONG_LINE]} … …"
+    # The word at its end may be the first half of a command that goes on in the next line.
+    return VAULT_LINE if names_the_command(line) else f"{line[:LONG_LINE - 200]} … {line.rstrip()[-200:]}"
+
+
+def _without_vault_values(text: str) -> str:
+    """One log without the value of any vault command in it, over lines too; everything after a command whose value
+    cannot be told goes. The line of the command stays, for _redact to drop."""
+    return replace_commands("\n".join(map(_line_to_clean, text.split("\n"))), lambda _command: f"vault set [name] {NOT_HERE}")
+
+
 def _redact(text: str) -> str:
     """Best-effort scrub of secrets/PII before a log excerpt leaves the machine.
 
@@ -207,8 +242,8 @@ def _redact(text: str) -> str:
     """
     if not text:
         return text
-    # A line that names the vault command goes whole.
-    text = "\n".join("<line removed: vault command>" if names_the_command(line) else line for line in text.split("\n"))
+    # A line that names the vault command goes whole; logs_excerpt has taken out what goes on in the next lines.
+    text = "\n".join(VAULT_LINE if names_the_command(line) else line for line in text.split("\n"))
     # Authorization: Bearer <tok>  /  "Bearer abc123"
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer <redacted>", text)
     # token=... / api_key: "..." / key=... / secret=... / password=... / authorization=...
@@ -661,7 +696,9 @@ def logs_excerpt(ws: Path):
         )[:4]
         parts = []
         for f in files:
-            tail = "\n".join(f.read_text(errors="replace").splitlines()[-40:])
+            # More lines are cleaned than shown: a vault command above those may go on in them.
+            recent = _without_vault_values("\n".join(f.read_text(errors="replace").splitlines()[-CLEANED_LINES:]))
+            tail = "\n".join(recent.splitlines()[-LOG_LINES:])
             parts.append(f"===== {f.name} (last 40 lines) =====\n{tail}")
         return _redact("\n\n".join(parts))[-8000:], [f.name for f in files]
     except Exception:
