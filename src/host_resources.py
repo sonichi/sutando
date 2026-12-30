@@ -82,6 +82,17 @@ def default_folder() -> Path:
     return Path(given) if given else Path.home() / ".local" / "state" / "sutando" / "host-resources"
 
 
+def volume_of(path: str) -> tuple[list[int], int]:
+    """The volume a folder is on, as [device, total bytes], and its free MB."""
+    usage = shutil.disk_usage(path)
+    return [os.stat(path).st_dev, usage.total], usage.free // (1 << 20)
+
+
+def same_room(one: list[int], other: list[int]) -> bool:
+    """APFS volumes of one container share its free space: other devices, the same total."""
+    return one[0] == other[0] or one[1] == other[1]
+
+
 # --- the processes of a job -------------------------------------------------------------------
 
 def processes() -> dict[int, tuple[int, int]] | None:
@@ -217,14 +228,21 @@ class Host:
 
     def pressure(self, job: dict, budget: Budget, reading, running: list[dict]) -> str | None:
         """Why a heavy job must not start now, whatever the budget says."""
+        on = []
         for path in job["disks"]:
             try:
-                free = shutil.disk_usage(path).free // (1 << 20)
+                volume, free = volume_of(path)
             except OSError as exc:
                 return f"disk: cannot read {path} ({exc.strerror})"
+            # In full until the job is over: what it has written cannot be told from what others wrote.
+            promised = sum(j["need"].get("disk_mb", 0) for j in running
+                           if j.get("volumes") is None or any(same_room(volume, v) for v in j["volumes"]))
             wanted = budget.min_disk_mb + job["need"].get("disk_mb", 0)
-            if free < wanted:
-                return f"disk: {free} MB free at {path}, needs {wanted}"
+            if free - promised < wanted:
+                kept = f" ({promised:.0f} of it promised to running jobs)" if promised else ""
+                return f"disk: {free} MB free at {path}{kept}, needs {wanted:.0f}"
+            on.append(volume)
+        job["volumes"] = on
         path = self.folder / "swap.json"
         try:
             seen = [s for s in json.loads(path.read_text()) if 0 <= self.now() - s[0] <= SWAP_WINDOW_S]

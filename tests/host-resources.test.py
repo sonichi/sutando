@@ -2,6 +2,7 @@
 """Jobs that share one computer: budgets, leases, stops, and what is left when a wrapper is killed."""
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC))
@@ -113,6 +115,45 @@ class Decisions(unittest.TestCase):
         self.budget = hr.Budget(cores=10, memory_mb=12000, min_disk_mb=10**9)
         self.assertIn("disk:", self.why(self.job("heavy", cores=4, disks=[self.tmp.name])))
         self.assertIsNone(self.why(self.job("other", cores=4)))
+
+    def disk(self, name, wants, state="waiting", at=("one",), when=None):
+        job = {**self.job(name, state=state, disks=at, at=when), "volumes": None}
+        job["need"]["disk_mb"] = wants
+        if state == "waiting":
+            del job["volumes"]
+        self.host.save(job)
+        return job
+
+    def test_space_promised_to_a_running_job_is_promised_once(self):
+        free = {"one": 20480, "beside": 20480, "other": 20480}
+        volumes = {"one": [1, 500], "beside": [2, 500], "other": [3, 900]}
+        self.budget = hr.Budget(cores=10, memory_mb=12000, min_disk_mb=10240)
+        with mock.patch.object(hr, "volume_of", lambda path: (volumes[path], free[path])):
+            first = self.disk("a", 6144, when=1)
+            self.assertIsNone(self.why(first))
+            second = self.disk("b", 6144, when=2)
+            self.assertIsNone(self.why(second), "neither runs yet: only one of them can be asked at a time")
+            self.host.save({**first, "state": "running", "started_at": 0.0, "pid": 1, "seen": {}})
+            second = self.disk("b", 6144, when=2)
+            self.assertIn("6144 of it promised", self.why(second))
+            self.assertIn("promised", self.why(self.disk("c", 6144, at=("beside",), when=3)), "the same free space under another name")
+            self.assertIsNone(self.why(self.disk("d", 6144, at=("other",), when=4)))
+            # Written: the space is gone from what is free, and stays promised until the job is over.
+            free.update(one=14336, beside=14336)
+            self.assertIn("promised", self.why(second))
+            self.host.save({**first, "state": "orphaned", "started_at": 0.0, "pid": 1, "seen": {}})
+            self.assertIn("promised", self.why(second), "an orphan may still write")
+            # Over, with its files left there: the promise ends, and the space is still missing.
+            self.host.close(self.host.find("a"), "finished", 0, outcome="finished")
+            self.assertEqual(self.why(second), "disk: 14336 MB free at one, needs 16384")
+            free.update(one=20480)
+            self.assertIsNone(self.why(second))
+
+    def test_a_promise_on_an_unknown_volume_counts_everywhere(self):
+        self.budget = hr.Budget(cores=10, memory_mb=12000, min_disk_mb=10240)
+        with mock.patch.object(hr, "volume_of", lambda path: ([1, 500], 20480)):
+            self.disk("a", 6144, state="running")
+            self.assertIn("promised", self.why(self.disk("b", 6144)))
 
     def test_a_group_number_with_nobody_known_in_it_is_not_certain(self):
         job = {"pid": 77, "seen": {"77": "gone"}}
@@ -280,6 +321,22 @@ class Running(unittest.TestCase):
         self.assertEqual(json.loads(self.ask("result", "same", "--wait").stdout)["exit_code"], 0)
         self.assertEqual(json.loads(self.ask(*words).stdout)["state"], "finished")
         self.assertEqual((self.dir / "log").read_text(), "ran\n")
+
+    def test_two_workspaces_do_not_get_the_same_free_space(self):
+        """Real jobs: with room for one and a half of what each asks for, the second starts when the first is over."""
+        ones = [self.dir / "w1", self.dir / "w2"]
+        for one in ones:
+            one.mkdir()
+        free = shutil.disk_usage(self.dir).free // (1 << 20)
+        wants = ("--need", f"disk_mb={free * 2 // 3}")
+        self.start("a", f'while [ ! -e "{self.dir}/go" ]; do sleep 0.1; done', *wants, "--disk", str(ones[0]))
+        until(lambda: self.state("a") == "running")
+        two = self.start("b", "true", *wants, "--disk", str(ones[1]))
+        until(lambda: "promised" in ((self.host.find("b") or {}).get("waits_for") or ""))
+        self.start("light", "true").wait()
+        self.assertEqual((self.state("light"), self.state("b")), ("finished", "waiting"))
+        (self.dir / "go").touch()
+        self.assertEqual(two.wait(), 0)
 
     def test_what_can_never_run_is_refused_at_once(self):
         for words in (("--need", "cores=5"), ("--need", "memory_mb=9999"), ("--need", "gpus=1"), ("--id", "../x")):
