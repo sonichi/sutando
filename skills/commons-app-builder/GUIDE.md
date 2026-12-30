@@ -394,6 +394,13 @@ the time in a compact form.
 - Give every state a view: **loading** (before the first read), **empty** (no rows yet, with
   what to do first), **error** (bridge missing, database missing, refused write, with the
   reason), and **waiting** (an opponent's turn, consent pending).
+- **A refused save gets its own line.** Read the table first, since the row may be there. If it
+  isn't and S.space gave a reason, show that reason. Don't word it like a lost connection or write
+  "tap again": the same save gets the same answer.
+- **A save with no answer has an end.** A save or a read may never answer, even when the phone says
+  it is online. Set a limit for both (about a minute for a save, five seconds for a read), say how
+  long it takes and what to do then. If the table can't be read either, say you don't know whether
+  it was saved, and let the next tap only look. Never save again by yourself.
 - No dead buttons. Disable a control that cannot act right now and say why. Nothing claims to
   email or notify on its own: a page sends only through `room.post` or `agent.sendTask`, each
   after the viewer confirms the exact text (step 5). Anything else is an agent's job or the
