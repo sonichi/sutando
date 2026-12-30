@@ -86,6 +86,7 @@ async function rig(o: { recent?: string; gap?: number | null; mode?: 'meeting' |
 		pass: (seconds: number) => { now += seconds * 1000; },
 		park: async () => { await session.parkUpstream('idle'); await until(() => host.sessionManager.state === 'UPSTREAM_LOST', 'a parked upstream'); },
 		speak: (source = 'client-vad') => host.eventBus.publish('speech.user_started', { sessionId: 's', atMs: 0, source }),
+		speech: (what: 'ended' | 'aborted') => host.eventBus.publish(`speech.user_${what}`, { sessionId: 's', atMs: 0, source: 'client-vad' }),
 		type: (text: string) => (session as unknown as { handleTextInput(t: string): Promise<void> }).handleTextInput(text),
 		hear: (text: string) => (session as unknown as { transport: { handleMessage(m: unknown): void } }).transport.handleMessage({ serverContent: { inputTranscription: { text } } }),
 		modelSpeaks: () => host.eventBus.publish('response.first_audio', { sessionId: 's' }),
@@ -154,7 +155,7 @@ test('back after a minute on a parked upstream: one sign after the replayed hist
 
 for (const parked of [false, true]) {
 	const where = parked ? 'parked' : 'live';
-	test(`${where}: the person already speaks: no sign, not later either`, async () => {
+	test(`${where}: the person already speaks: no sign`, async () => {
 		const r = await rig(); await hangUp(r, 65, parked);
 		r.attach(); if (parked) await r.dialed();
 		r.speak(); await r.listened(); assert.deepEqual(r.said(), []);
@@ -168,6 +169,21 @@ for (const parked of [false, true]) {
 		const r = await rig(); await hangUp(r, 65, parked);
 		r.attach(); if (parked) await r.dialed();
 		await r.type('open the door'); await r.listened(); assert.ok(!r.sent.join().includes(RETURN_SIGN));
+	});
+	test(`${where}: a noise that was not speech only delays the sign; speech that ended cancels it`, async () => {
+		for (const what of ['aborted', 'ended'] as const) {
+			const r = await rig(); await hangUp(r, 65, parked);
+			r.attach(); if (parked) await r.dialed();
+			r.speak(); await r.listened(); r.speech(what); assert.deepEqual(r.said(), []);
+			await r.listened(); if (what === 'aborted') isSign(r.said()); else assert.deepEqual(r.said(), []);
+		}
+	});
+	test(`${where}: a noise after the person's words brings no sign; nor does a new connection while they speak`, async () => {
+		const r = await rig(); await hangUp(r, 65, parked);
+		r.attach(); if (parked) await r.dialed();
+		r.speak(); (r.session as unknown as Seam).eventBus.publish('session.stateChange', { sessionId: 's', fromState: 'CONNECTING', toState: 'ACTIVE' });
+		await r.listened(); assert.deepEqual(r.said(), []);
+		r.speech('ended'); r.speak(); r.speech('aborted'); await r.listened(); assert.deepEqual(r.said(), []);
 	});
 	test(`${where}: words the microphone detection missed but the provider heard: no sign over them`, async () => {
 		const r = await rig(); await hangUp(r, 65, parked);

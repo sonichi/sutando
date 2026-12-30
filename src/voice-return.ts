@@ -68,11 +68,13 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 		const buffered = () => session.transcriptManager?.inputBuffer ?? '';
 		const itemBefore = lastItem(), bufferedBefore = buffered();
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		let speaking = false;
 		const offs: Array<() => void> = [];
 		stop = () => { clearTimeout(timer); for (const off of offs.splice(0)) off(); };
 		const skip = (why: string) => { stop(); d.log?.(`[VoiceReturn] no greeting: ${why}`); };
 		const listen = () => {
 			clearTimeout(timer);
+			if (speaking) return;
 			timer = setTimeout(() => {
 				if (session.sessionManager.state !== 'ACTIVE') return;
 				if (d.modelIsBusy()) return skip('a result is being said');
@@ -86,7 +88,10 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 			timer.unref?.();
 		};
 		offs.push(
-			session.eventBus.subscribe('speech.user_started', (e?: SpeechEvent) => { if (fromClient(e)) skip('the user is already speaking'); }),
+			session.eventBus.subscribe('speech.user_started', (e?: SpeechEvent) => { if (fromClient(e)) { speaking = true; clearTimeout(timer); } }),
+			session.eventBus.subscribe('speech.user_ended', (e?: SpeechEvent) => { if (fromClient(e)) skip('the user spoke first'); }),
+			// A noise, not speech: listen again.
+			session.eventBus.subscribe('speech.user_aborted', (e?: SpeechEvent) => { if (fromClient(e)) { speaking = false; listen(); } }),
 			session.eventBus.subscribe('response.first_audio', () => skip('the model is already speaking')),
 			session.eventBus.subscribe('session.stateChange', (e?: { toState?: string }) => {
 				if (e?.toState === 'ACTIVE') listen();
