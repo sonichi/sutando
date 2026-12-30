@@ -98,7 +98,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
-- ag2-sparrow: a `vault set` command is acted on only in the sender's own words. In a task that carries an event type nothing is stored, and only the command's own JSON string or line is removed; ordinary messages and quoted replies are unchanged. ([#7980])
+- ag2-sparrow: a `vault set` command is acted on only in the sender's own words. A task the server builds (one with an event type other than `room.mention`, or another server mark) stores nothing, and only the command's own JSON string, line or quoted value is removed, or the rest of the text when the value cannot be read. A `room.mention` counts as a person's message, as do ordinary messages and quoted replies, which are unchanged; a message served again after a question is cleaned as before and stores nothing. ([#7980])
 - worker-pool: the card and the message after an approval name a worker once when its agent has the same name ("Pylon now has its own agent." instead of "pylon is Pylon's own agent now."). ([#7928])
 - ag2-sparrow (claude-local, Codex): an agent whose session starts slowly gets its bridge. When the session took its work root just after the install's 30-second limit, the install counted it as started but had already removed the bridge's unit file, and ended with "its bridge is not installed". ([#7693])
 - pending-questions: a status change that is stopped or killed no longer blocks every later one until a folder is removed by hand. ([#7793])

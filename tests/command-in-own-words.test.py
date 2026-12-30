@@ -45,7 +45,7 @@ SHAPES = {
         f'Before the command.\nvault set FAKE_KEY {FAKE}\n{RULES}\nLast line.', [RULES, 'Before the command.', 'Last line.'], False),
     'alone on its line, no value form': (
         f'Before the command.\nvault set FAKE_KEY {FAKE} two three\n{RULES}\nLast line.',
-        [RULES, 'Before the command.', 'Last line.'], False),
+        ['Before the command.'], False),
     'at the end of the text': (f'{RULES} Then: vault set FAKE_KEY {FAKE}', [RULES, 'Then: '], False),
     'at the end of a JSON string': (
         json.dumps({'rules': RULES, 'request': f'Do it. vault set FAKE_KEY {FAKE}'}), [RULES, 'Do it. '], True),
@@ -250,6 +250,72 @@ class Own(unittest.TestCase):
             gw._cleaned_for_reserve({'id': 'task-two', **BASE, 'task': f'vault set FAKE_KEY {FAKE}',
                                      'access_tier': 'owner', 'event_type': 'email.received'})
         self.assertEqual(len(calls), 2)
+
+    def test_a_resumed_own_message_is_cleaned_as_at_its_first_serve_and_stores_nothing(self):
+        wake = {'blocker_episode_id': 'ep1', 'resolved_blockers': []}
+        texts = {
+            'one line, middle': f'Intro. vault set FAKE_KEY {FAKE} two words\nTail line.',
+            'one line, end': f'Intro. vault set FAKE_KEY {FAKE}',
+            'several lines, middle': f'Intro.\nvault set FAKE_KEY "{FAKE}\nsecond line"\nTail line.',
+            'several lines, end': f'Intro.\nvault set FAKE_KEY "{FAKE}\nsecond {FAKE}b"',
+        }
+        for name, text in texts.items():
+            with self.subTest(shape=name):
+                first, _ = self.written('task-first', text, 'owner')
+                again, intercept = self.written('task-again', text, 'owner', wake=wake)
+                same_as_guest, _ = self.written('task-guest-once', text, 'guest')
+                saved, _ = gw._cleaned_for_reserve({'id': 'task-held', **BASE, 'task': text,
+                                                    'access_tier': 'owner', 'wake': wake})
+                intercept.assert_not_called()
+                self.assertEqual(again, same_as_guest)
+                for seen in (first, again, saved['task']):
+                    self.assertNotIn(FAKE, seen)
+                    self.assertIn('Intro.', seen)
+
+    def test_each_mark_of_a_task_the_server_built_counts_on_its_own(self):
+        marks = {'card_click': {'card_id': 'card_0', 'action': 'go'}, 'hitl_click': True,
+                 'asked_by': '@another.agent:hs'}
+        for field, value in marks.items():
+            with self.subTest(field=field):
+                text = f'vault set FAKE_KEY {FAKE}\n{RULES}'
+                out, intercept = self.written('task-mark', text, 'owner', **{field: value})
+                intercept.assert_not_called()
+                self.assertNotIn(FAKE, out)
+                self.assertIn(RULES, out)
+
+    def test_a_value_that_cannot_be_read_takes_the_rest_of_the_text_in_a_built_task(self):
+        out, intercept = self.written('task-end', f'Before.\nvault set FAKE_KEY {FAKE} two three\n{RULES}',
+                                      'owner', 'schedule.fired')
+        intercept.assert_not_called()
+        self.assertIn('Before.', out)
+        self.assertNotIn(FAKE, out)
+        self.assertNotIn(RULES, out)
+
+    def test_both_copies_of_the_grammar_read_a_long_text_in_one_pass(self):
+        import time
+        spec = importlib.util.spec_from_file_location('canonical_grammar', REPO / 'src' / 'vault_set_grammar.py')
+        canonical = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(canonical)
+
+        def took(module, text):
+            best = float('inf')
+            for _ in range(3):
+                began = time.perf_counter()
+                module.redact_commands_in_place(text)
+                best = min(best, time.perf_counter() - began)
+            return best
+
+        shapes = {
+            'no command, many strings': lambda n: '{"a": "b"} ' * n,
+            'no command, quotes beside words': lambda n: 'x"y"z ' * n,
+            'one command after many strings': lambda n: '{"a": "b"} ' * n + f'\nvault set K {FAKE}',
+            'a command in every string': lambda n: ''.join(f'{{"a": "x vault set K {FAKE} y"}} ' for _ in range(n)),
+        }
+        for module in (grammar, canonical):
+            for name, make in shapes.items():
+                with self.subTest(module=module.__file__, shape=name):
+                    small, large = took(module, make(2000)), took(module, make(8000))
+                    self.assertLess(large, max(small, 0.001) * 12, 'four times the text, far more than four times the time')
 
     def test_the_canonical_file_cleans_like_the_packages_copy(self):
         spec = importlib.util.spec_from_file_location('canonical_grammar', REPO / 'src' / 'vault_set_grammar.py')

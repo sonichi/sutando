@@ -7320,7 +7320,7 @@ _QUESTION_IDENTITY = ("question_id", "expected_revision")
 # Fields and text openings the server sets only on a task it builds itself, never on a person's message.
 _SERVER_BUILT_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook", "automation_event", "summon", "hook",
                         "hook_id", "fire_id", "caused_by", "card_click", "hitl_action", "hitl_click", "asked_by",
-                        "wake", "source_agent")
+                        "source_agent")
 _SERVER_BUILT_TEXT = re.compile(
     r"\s*\[[\w. ]{1,20} (?:answer to your room question|approval outcome|outcome of the Action"
     r"|answer on the screen|Desktop remote action)", re.I)
@@ -8754,7 +8754,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 # would report a key as not stored.
                 _secret_types = tuple(sorted(set(_secret_types) | {str(t) for t in _cleaned}))
             else:
-                _fetched = _vault_handled(_fetched, sender_tier, _command_in_own_words_only(task))
+                # A message served again with a wake is cleaned as at its first serve, and stores nothing.
+                _fetched = _vault_handled(_fetched, "other" if task.get("wake") is not None else sender_tier,
+                                          _command_in_own_words_only(task))
             # Redact pasted secrets BEFORE the body is persisted (#2267 parity
             # with the discord/slack/telegram bridges): a token pasted into a
             _filtered = filter_chat_secrets(_fetched)
