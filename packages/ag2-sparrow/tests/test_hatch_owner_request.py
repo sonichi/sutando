@@ -82,6 +82,63 @@ class Wired(World):
         self.assertEqual(len(self.sent_calls), 1)
         self.assertEqual((self.results / f"{TID}.txt").read_text(), f"{OWNER} {SAID['remove']}\n")
 
+    def seen_by_the_hook(self):
+        """The owner's answer arrives as an item; the process the hook starts for the act is run here, as given."""
+        self.answer_task(qid=self.space.posted[-1])
+        with mock.patch("subprocess.Popen") as popen:
+            self.items()
+        return [c.args[0] for c in popen.call_args_list]
+
+    def test_6_a_yes_is_acted_on_at_once_without_a_keepalive_pass(self):
+        self.cfg[req.SWITCH] = "1"
+        self.reply(f"{ANSWER_TEXT}\n\n{block()}")
+        self.yes()
+        started = self.seen_by_the_hook()
+        self.assertEqual([a[1:3] for a in started], [["-m", owner_ask.__name__]])
+        self.assertEqual(self.done, [])
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_ask.main(started[0][3:])
+        self.one("remove")
+        self.assertEqual((self.results / f"{TID}.txt").read_text(), f"{OWNER} {SAID['remove']}\n")
+
+    def test_6_a_yes_seen_by_two_at_one_moment_is_done_once(self):
+        self.cfg[req.SWITCH] = "1"
+        self.reply(f"{ANSWER_TEXT}\n\n{block()}")
+        self.yes()
+        argv, inner, first = self.seen_by_the_hook()[0][3:], [], self.execute
+
+        def execute(client, *a):
+            if not inner:
+                inner.append(1)
+                owner_ask.main(argv)        # the other process, while this one holds the act
+            return first(client, *a)
+        self.execute = execute
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_ask.main(argv)
+            owner_ask.main(argv)
+        self.one("remove")
+        self.assertEqual((inner, len(self.sent_calls)), ([1], 1))
+
+    def test_6_off_a_yes_starts_nothing(self):
+        self.cfg[req.SWITCH] = "1"
+        self.reply(f"{ANSWER_TEXT}\n\n{block()}")
+        self.yes()
+        self.cfg[req.SWITCH] = ""
+        self.assertEqual(self.seen_by_the_hook(), [])
+
+    def test_7_a_task_file_that_cannot_be_read_still_gets_its_answer_without_the_block(self):
+        self.cfg[req.SWITCH] = "1"
+        real = Path.read_text
+
+        def read_text(path, *a, **k):
+            if path == self.tasks / f"{TID}.txt":
+                raise OSError("gone")
+            return real(path, *a, **k)
+        with mock.patch.object(Path, "read_text", read_text):
+            self.reply(f"{ANSWER_TEXT}\n\n{block()}")
+        self.assertEqual((self.results / f"{TID}.txt").read_text(), f"{ANSWER_TEXT}\n\n{req.NO_CARD}")
+        self.assertEqual(self.space.posted, [])
+
     def test_5_the_end_to_end_ask_yes_and_one_answer(self):
         self.cfg[req.SWITCH] = "1"
         self.reply(f"{ANSWER_TEXT}\n\n{block('rename')}")

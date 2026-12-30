@@ -80,7 +80,10 @@ def request(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str
     if (got.words is None and not got.problem) or host.settled(tid):
         return answer, False
     from . import runtime_text
-    parsed = attested_headers((task_dir / f"{tid}.txt").read_text(encoding="utf-8", errors="replace"))
+    try:
+        parsed = attested_headers((task_dir / f"{tid}.txt").read_text(encoding="utf-8", errors="replace"))
+    except OSError:     # the task is gone: the answer still goes, without the block
+        return f"{got.body}\n\n{owner_request.NO_CARD}", False
     message = parsed.body if "ask-owner]" in parsed.body.lower() else own_words(task_dir / f"{tid}.txt")
     dm = runtime_text.owner_dm_room(Path(cfg.get("STATE_DIR") or _dirs.state_dir()), instance, cfg.get("AGENT_MXID") or "")
     asked = owner_request.request(host, tid, parsed.headers, message, answer, dm=dm)
@@ -94,6 +97,21 @@ def request(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str
 
 def act_sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "") -> int:
     return owner_act.sweep(Hatch(cfg, result_dir, task_dir, instance))
+
+
+def _start_act(cfg: dict, result_dir: Path, task_dir: Path, instance: str) -> None:
+    """A yes is acted on at once, in a process of its own: the hook gives its step a few seconds, and an act may take
+    longer. Two of them at one moment do it once (the record's lock); the keepalive pass stays the net."""
+    from . import self_upgrade
+    argv = [sys.executable, "-m", __name__, str(result_dir), str(task_dir), instance]
+    self_upgrade._spawn(argv, Path(cfg.get("STATE_DIR") or _dirs.state_dir()) / "hatch-owner-act.log")
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    result_dir, task_dir, instance = (sys.argv[1:] if argv is None else argv)[:3]
+    _cli.set_instance(instance)
+    act_sweep(_cli._installed_config(), Path(result_dir), Path(task_dir), instance)
+    return 0
 
 
 def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str = "",
@@ -151,6 +169,8 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
         try:
             asks[held] = owner_question.check(host, held)
             unchecked.remove(held)
+            if asks[held].get("act") and asks[held]["state"] == "approved" and owner_request.switched_on(host):
+                _start_act(cfg, result_dir, task_dir, instance)
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the answer for {held} could not be checked ({diagnostics.describe(e)})",
                   file=sys.stderr)
@@ -191,3 +211,7 @@ def _mtime(path: Path, default: float) -> float:
         return path.stat().st_mtime
     except OSError:
         return default
+
+
+if __name__ == "__main__":
+    sys.exit(main())
