@@ -3493,6 +3493,8 @@ _OWNER_SCAN: dict = {}
 _OWNER_NOTICED: "dict[str, float]" = {}
 # When the owner routing record naming an owner was last written, as first read: that owner already was the owner then.
 _RECORD_SINCE: "dict[str, float]" = {}
+# The person last asked about, and when they took over from another one seen by this process (None: nobody else seen).
+_OWNER_TURN: dict = {}
 _BEFORE_OWNER = "before-owner"
 # The host's answer: (owners of this install's other connections in use, owners of its other connections not in use).
 OTHER_OWNERS: "Callable[[], tuple[set, set]] | None" = None
@@ -3568,8 +3570,12 @@ def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
     for the first entry of an install where no other person owned it before: nothing is held then. ("wait", t) when
     that cannot be said (the record cannot be read, set aside or written, or the first scan is not done): a message
     written before t waits. An entry is appended only when `owner` is not the latest, so a person who signs out and
-    in again changes nothing. The first entry, or one rebuilt after damage, asks whether another person owned the
-    install before: `prior`, the routing record's last owner, or its tasks and outbox items."""
+    in again changes nothing; one who returns after another person this process saw, recorded or not, is entered anew.
+    The first entry, or one rebuilt after damage, asks whether another person owned the install before: `prior`, the
+    routing record's last owner, or its tasks and outbox items."""
+    if owner and _OWNER_TURN.get("owner") != owner:
+        _OWNER_TURN.update(at=time.time() if _OWNER_TURN else None, owner=owner)
+    back = _OWNER_TURN.get("at") if owner else None
     at = _OWNER_NOTICED.setdefault(owner, time.time())  # recorded as of when first noticed, not when written
     try:
         seen = json.loads(_owners_file().read_text(encoding="utf-8"))
@@ -3583,14 +3589,15 @@ def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
     if not owner or (not valid and not _keep_damaged_owners()):
         return "wait", math.inf
     seen = seen if valid else []
-    if seen and seen[-1]["owner"] == owner:
+    if seen and seen[-1]["owner"] == owner and (back is None or back <= (seen[-1].get("at") or 0)):
         _OWNER_NOTICED.pop(owner, None)
         return "set", seen[-1].get("at")
     if not seen:
-        other = bool(prior) and prior != owner or _other_owner(owner)
+        other = back is not None or bool(prior) and prior != owner or _other_owner(owner)
         if other is None:
             return "wait", _OWNER_SCAN["started"]
         at = min(at, _RECORD_SINCE.get(owner, at)) if other else None
+    at = at if back is None else back
     try:
         _owners_file().parent.mkdir(parents=True, exist_ok=True)
         done = _durable_write(_owners_file(), json.dumps(seen + [{"owner": owner, "at": at}]))
