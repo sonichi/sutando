@@ -80,7 +80,8 @@ import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndE
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
+import { createVoiceReturn, type ReturnSession } from './voice-return.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer, resultsOnTheirWay } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { WORK_CHECK_MODEL } from './work-request-check.js';
@@ -680,6 +681,13 @@ const answeringTools = new Set([...personalVoiceSurface.answeringTools, 'cancel_
 // Injection seam for the tuned factories in voice-agent-config.ts: this
 // module owns the session-gate + mode state; the config module owns the
 // prompt strings (CLAUDE.md: prompts preserved exactly).
+const voiceReturn = createVoiceReturn({
+	conversationGoesOn: () => getRecentConversation(1) !== '',
+	mustStayQuiet: () => { const mode = resolveCurrentMode(); return mode.isMeeting || mode.isPresenter; },
+	modelIsBusy: () => resultsOnTheirWay() > 0,
+	secondsSinceLastTurn: getSecondsSinceLastTurn,
+	log: (m) => console.log(`${ts()} ${m}`),
+});
 const _configCtx: VoiceConfigContext = {
 	resolveCurrentMode,
 	isMeetingActive: () => meetingActive,
@@ -688,7 +696,7 @@ const _configCtx: VoiceConfigContext = {
 	resetSessionGates: () => { resetSessionGateState(); },
 	resetNoteViewingDebounce,
 	getRecentConversation,
-	getSecondsSinceLastTurn,
+	getSecondsAway: () => voiceReturn.secondsAway(),
 };
 
 const mainAgent: MainAgent = {
@@ -1140,8 +1148,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// Frames the core does not own are offered to optional skills' handlers.
 		onClientCommand: (message) => clientFrames.dispatch(message),
 		onClientConnected: () => callEnd.clientConnected(),
+		suppressClientAutoActions: () => voiceReturn.holdsAutoGreeting(),
 		onClientDisconnected: () => {
 			callEnd.clientDisconnected();
+			voiceReturn.clientDisconnected();
 			goodbyeWindow.clientClosed();
 			// An origin belongs to the client that announced it; the next client announces its own.
 			if (getVoiceSessionOrigin()) console.log(`${ts()} [SessionOrigin] client gone — origin released`);
@@ -1812,7 +1822,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			if (/^(UPSTREAM_LOST|CONNECTING|RECONNECTING)$/.test(String(session.sessionManager.state)) && clearRouteRefusalForAttempt()) {
 				console.log(`${ts()} [VoiceFailure] client attached: region refusal cleared, its dial asks again`);
 			}
-			origConnect();
+			resetNoteViewingDebounce();
+			voiceReturn.clientConnecting(session as unknown as ReturnSession, origConnect);
 			// Step 12: immediate `agent.state` frame on every accepted real
 			// connection (after origConnect so `clientAttached` reads true),
 			// then repeats ride the upstream-transition subscription. Also
