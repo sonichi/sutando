@@ -262,6 +262,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
           python tests/long-claim-names.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'long-claim-names.test.py failed' }
+          python tests/watcher-pid-checks.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'watcher-pid-checks.test.py failed' }
+          python tests/health-check-claude-task-notifier.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'health-check-claude-task-notifier.test.py failed' }
           python tests/gateway-disposal-delegation.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-disposal-delegation.test.py failed' }
           python tests/outbox-windows.test.py
