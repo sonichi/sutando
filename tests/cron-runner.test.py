@@ -24,6 +24,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.process_group import wait_exited  # noqa: E402
+
 # This suite drives the real `run()` tick, which emits cron telemetry via
 # `_emit_cron_telemetry` -> `task_processed(..., flush=True)`. The flush path is
 # a BLOCKING `urlopen` to the PostHog host, so without this every tick here
@@ -296,6 +299,97 @@ def test_emit_task_coalesces_pending_fires():
         p1.unlink()  # model the consumer retiring the completed fire
         p3 = cr.emit_task("digest", {"prompt": "fire 3"})
         check("task: fire 3" in p3.read_text(), "a retired fire permits a fresh emission")
+
+
+def test_emit_task_retires_an_answered_task_left_live_by_a_crash():
+    # The publisher archived the answer, then stopped before moving the task file.
+    import local_task_protocol
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = root / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            month = local_task_protocol.archive_month_dir(root / "results", datetime.now().isoformat())
+            month.mkdir(parents=True)
+            (month / stale.name).write_text("[no-send] done\n", encoding="utf-8")
+            time.sleep(0.002)  # distinct millisecond id for the next fire
+            fresh = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(fresh != stale, "an answered task is not coalesced into")
+            check("task: fire 2" in fresh.read_text(), "the next fire writes a new task")
+            check(not stale.exists(), "the answered task left tasks/")
+            check([p.name for p in cr.TASKS_DIR.glob("archive/*/*.txt")] == [stale.name],
+                  "the answered task is archived, never deleted")
+            check(sorted(p.name for p in cr.TASKS_DIR.glob("*.txt")) == [fresh.name],
+                  "only the new fire is live")
+            again = cr.emit_task("digest", {"prompt": "fire 3"})
+            check(again == fresh, "an unanswered fire is still coalesced into")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
+def test_emit_task_quarantines_an_answered_task_it_cannot_archive():
+    import local_task_protocol
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = root / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            month = local_task_protocol.archive_month_dir(root / "results", datetime.now().isoformat())
+            month.mkdir(parents=True)
+            (month / stale.name).write_text("[no-send] done\n", encoding="utf-8")
+            (cr.TASKS_DIR / "archive").write_text("", encoding="utf-8")  # a file makes the move fail
+            time.sleep(0.002)
+            fresh = cr.emit_task("digest", {"prompt": "fire 2"})
+            marker = stale.with_name(stale.name + ".archive-failed")
+            check(fresh != stale and "task: fire 2" in fresh.read_text(), "the next fire still writes a new task")
+            check(marker.exists() and "task: fire 1" in marker.read_text(), "the answered task is quarantined intact")
+            check(not stale.exists(), "the quarantined task left the live glob")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
+def test_emit_task_coalesces_when_the_answered_task_cannot_be_retired():
+    # archive_file declining the move leaves the task outstanding, so the fire still coalesces.
+    import local_task_protocol
+    import task_archive
+    from datetime import datetime
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = root / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            month = local_task_protocol.archive_month_dir(root / "results", datetime.now().isoformat())
+            month.mkdir(parents=True)
+            (month / stale.name).write_text("[no-send] done\n", encoding="utf-8")
+            with mock.patch.object(task_archive, "archive_file", return_value=False):
+                check(cr._retired_if_answered(stale) is False, "a declined move is not reported as retired")
+                again = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(again == stale and stale.exists(), "the fire coalesces into the task that stayed live")
+            check(not list(cr.TASKS_DIR.glob("archive/*/*.txt")), "nothing was archived")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
+def test_emit_task_fails_open_when_the_answer_check_raises():
+    import task_disposition
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = Path(d) / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            with mock.patch.object(task_disposition, "task_disposition", side_effect=RuntimeError("boom")):
+                check(cr._retired_if_answered(stale) is False, "a failing check reports not retired")
+                again = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(again == stale and stale.exists(), "a failing check never costs the fire: it coalesces")
+        finally:
+            cr.TASKS_DIR = orig_tasks
 
 
 def test_emit_task_coalesce_respects_entry_boundary():
@@ -996,7 +1090,6 @@ def _run_all():
 def test_shell_command_timeout_kills_the_whole_process_tree():
     """An unbounded command would stall the tick that holds the state lock, and
     killing only the shell leaves grandchildren holding the pipes."""
-    import os
     import tempfile
     import time as _t
     marker = Path(tempfile.mkdtemp()) / "grandchild.pid"
@@ -1006,14 +1099,8 @@ def test_shell_command_timeout_kills_the_whole_process_tree():
     elapsed = _t.monotonic() - started
     check(rc == 124, "timeout returns 124")
     check(elapsed < 20, "timeout is bounded")
-    _t.sleep(0.5)
     gpid = int(marker.read_text().strip())
-    try:
-        os.kill(gpid, 0)
-        alive = True
-    except OSError:
-        alive = False
-    check(not alive, "grandchild is killed, not just the shell")
+    check(wait_exited(gpid), "grandchild is killed, not just the shell")
 
 
 def test_shell_command_output_is_bounded():

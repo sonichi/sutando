@@ -27,6 +27,12 @@ that is contained architecturally: trust derives from the bridge-set
 `access_tier` field (which this guard keeps unforgeable) plus the read-only
 sandbox for non-owner tiers, never from the message body. Keeping the body
 unable to forge structure is what makes that architectural trust hold.
+
+It is also where a `vault set KEY VALUE` ends for every writer of a task: nothing here stores a secret, so
+the command is removed (vault_set_grammar) and the text names the command at the computer. The chat bridges
+that store one have done so before they call this.
+
+  task_body_guard.py clean-vault   the cleaned form of the text on stdin, for src/vault-set-clean.ts
 """
 from __future__ import annotations
 
@@ -48,6 +54,7 @@ from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
 from local_task_protocol import BRIDGE_FENCE_RE as _FENCE_RE  # noqa: E402
 from local_task_protocol import KNOWN_HEADER_KEYS as _HEADER_KEYS  # noqa: E402
+from vault_set_grammar import NOT_HERE, redact_vault_commands  # noqa: E402
 
 # Case-insensitive: some readers lower-case the key before matching
 # (e.g. obsidian-mirror), so `Access_tier:` must be defanged too. (Preserved
@@ -71,8 +78,13 @@ def header_safe_value(value) -> str:
     return " ".join(str(value).splitlines()) if value is not None else ""
 
 
+def clean_vault(text: str) -> str:
+    """`text` with every vault command removed: for a path that stores none."""
+    return redact_vault_commands(text, placeholder=NOT_HERE)
+
+
 def confine_user_content(text: str) -> str:
-    """Return `text` with any header-field-like or fence-like line defanged.
+    """Return `text` with any header-field-like or fence-like line defanged, and no vault command.
 
     Idempotent: a line already prefixed with U+200B no longer matches, so a
     second pass is a no-op.
@@ -90,7 +102,7 @@ def confine_user_content(text: str) -> str:
     # reader's, and guarantees the written body carries only '\n' (no exotic
     # separator survives to be re-interpreted). Extends the \r\n/\r normalization
     # from #1743.
-    normalized = _LINE_SEP_RE.sub("\n", text)
+    normalized = clean_vault(_LINE_SEP_RE.sub("\n", text))
     out = []
     for line in normalized.split("\n"):
         probe = line.lstrip()
@@ -99,3 +111,9 @@ def confine_user_content(text: str) -> str:
         else:
             out.append(line)
     return "\n".join(out)
+
+
+if __name__ == "__main__":
+    if _sys.argv[1:] != ["clean-vault"]:
+        _sys.exit("usage: task_body_guard.py clean-vault < text")
+    _sys.stdout.buffer.write(clean_vault(_sys.stdin.buffer.read().decode("utf-8", "replace")).encode("utf-8"))

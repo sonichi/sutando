@@ -11,6 +11,7 @@ REPO = Path(__file__).resolve().parent.parent
 CONSUMERS = (
     REPO / "skills" / "pending-questions" / "scripts" / "pending_questions_ask.py",
     REPO / "src" / "core_limit_hold.py",
+    REPO / "skills" / "commitments" / "scripts" / "commitments_gate.py",
 )
 OWNER = REPO / "src" / "task_envelope.py"
 

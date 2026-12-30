@@ -98,9 +98,9 @@ ROWS: "list[tuple[str, dict[str, tuple[str, list[tuple[str, str]]]]]]" = [
                      "`remote-task-inflight*.json`",
                      [(AG2, r"INFLIGHT_FILE = _STATE /"),
                       (AG2, r"attempt_id", "absent")]),
-        "slack": ("none — a failed send is retried by the next watcher poll "
-                  "pass",
-                  [(SLACK, r"watcher loop retry"),
+        "slack": ("none — a failed send goes back into the outbox, and "
+                  "`unsent_message.Send` says whether it is tried again",
+                  [(SLACK, r"unsent_message\.Send\("),
                    (SLACK, r"attempt_id", "absent")]),
     }),
     ("provider receipt", {

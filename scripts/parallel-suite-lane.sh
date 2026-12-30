@@ -29,8 +29,10 @@ worker_configured_roots=(); worker_inodes=(); worker_admin_inodes=()
 pids=(); CREATED=0; WORKERS_JOINED=0
 SPAWNING=0; SIGNAL_STATUS=0
 
+# The link itself, never its target. Called nine times per suite, so no interpreter start; BSD stat has no -c.
+if stat -c %d:%i / >/dev/null 2>&1; then LANE_STAT=(stat -c %d:%i --); else LANE_STAT=(stat -f %d:%i --); fi
 _lane_inode() {
-    python3 -c 'import os, sys; s = os.stat(sys.argv[1], follow_symlinks=False); print("%s:%s" % (s.st_dev, s.st_ino))' "$1" 2>/dev/null
+    "${LANE_STAT[@]}" "$1" 2>/dev/null
 }
 WTDIR_INODE="$(_lane_inode "$WTDIR")" || exit 1
 
@@ -220,9 +222,40 @@ _lane_reset() (
     _lane_identity "$1" || return 1
     GIT_COMMON_DIR="$LANE_COMMON_DIR" GIT_INDEX_FILE="$admin/index" \
         git --git-dir="$admin" --work-tree=. -c core.worktree=. \
-        -c core.fsmonitor=false clean -fdq -e node_modules || return 1
+        -c core.fsmonitor=false clean -fdq -e node_modules -e '.lane-removed-*' || return 1
     _lane_identity "$1"
 )
+
+# What a suite leaves in its checkout when it runs an import without a home and a workspace of its own: printed,
+# and renamed away so the next suite on this worker is not blamed (git ignores both, so the reset keeps them).
+# Nothing is deleted here. A rename of one name in the worker's folder moves a link itself, never what it points
+# to, whatever is swapped in meanwhile; `git worktree remove` deletes it later and follows no link either.
+# 2 when this is not the worker's folder any more, which the reset reports; 1 when a rename failed.
+_lane_home_copies() (
+    cd "${worker_dirs[$1]}" && _lane_identity "$1" || exit 2
+    [ "$(_lane_inode .)" = "${worker_inodes[$1]}" ] || exit 2
+    names=()
+    if [ -L workspace ]; then
+        echo "workspace, a link,"; names+=(workspace)
+    elif [ -d workspace ] && ! { [ -r workspace ] && [ -x workspace ]; }; then
+        echo "workspace, without access,"; names+=(workspace)
+    elif [ -e workspace/.claude-sutando ] || [ -L workspace/.claude-sutando ]; then
+        echo "workspace/.claude-sutando"; names+=(workspace)
+    fi
+    if [ -e .env ] || [ -L .env ]; then echo ".env"; names+=(.env); fi
+    [ "${#names[@]}" = 0 ] || python3 -c 'import os, sys
+for name in sys.argv[1:]:
+    os.rename(name, ".lane-removed-" + os.urandom(6).hex() + "-" + name.lstrip("."))' "${names[@]}" || exit 1
+)
+
+# A CI runner's home has neither, so there such an import would find nothing and pass.
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    for marker in .claude/settings.json .sutando/.env; do
+        [ ! -e "$HOME/${marker%/*}" ] || continue
+        mkdir -p "$HOME/${marker%/*}"
+        case "$marker" in *.json) echo '{}' ;; *) echo 'GEMINI_API_KEY=not-a-key-only-a-marker' ;; esac > "$HOME/$marker"
+    done
+fi
 
 _lane_worker_cleanup() {
     local status="$?"
@@ -272,6 +305,11 @@ for _w in $(seq 1 "$WORKERS"); do
             printf "%s\n" "$rc" > "$rec.rc"
             printf "%s\n" "$(( SECONDS - _t0 ))" > "$rec.time"
             _lane_stop_group "$suite_pid" && stopped=0 || stopped=1
+            copies="$(_lane_home_copies "$_w")" || { [ "$?" = 2 ] || { stopped=1; copies="$copies (it could not be moved away)"; }; }
+            if [ -n "$copies" ]; then
+                echo "FAIL: $f put ${copies//$'\n'/ and } into its checkout. Give it a HOME and a workspace of its own." >> "$RECDIR/.suite-$_w.out"
+                [ "$rc" != 0 ] || printf "1\n" > "$rec.rc"
+            fi
             out="$(cat "$RECDIR/.suite-$_w.out")"
             printf "%s" "$out" > "$rec.out"
             [ "$stopped" = 0 ] || exit 1

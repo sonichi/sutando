@@ -24,8 +24,10 @@ mention-construction is unit-tested without a gateway.
 from __future__ import annotations
 
 import os
+import re
+from urllib.parse import unquote
 
-from _gateway import gate_allows, load_gate, gateway, http_json, degrade_reason, HTTPError, URLError
+from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason_from, HTTPError, URLError
 from resolve import resolve_user, match_member, resolve_in_room, slug_handle, is_ambiguous
 import receipt as _receipt
 from relations import RelationError, relation_fields
@@ -41,14 +43,34 @@ def _result(ok, *, room_id=None, mxid=None, event_id=None, candidates=None, reas
             "posted": posted}
 
 
+# One address at the start of a text, plain or as a Markdown link to it, with the colon, comma or dash after it.
+_LEAD_ADDRESS = re.compile(
+    r"(?:(?P<plain>@[^\s:@()\[\]<>]+:(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]*[A-Za-z0-9])(?::[0-9]{1,5}(?![0-9]))?)"
+    r"|\[[^\[\]\n]*\]\((?:https?://matrix\.to/\#/)?(?P<link>(?:@|%40)[^\s()?]+)(?:\?[^\s()]*)?\))"
+    r"(?:\s*[:,\u2013\u2014-]?(?=\s|$)|\s*[\uff1a\uff0c])\s*", re.IGNORECASE)
+
+
+def _starts_with(mxid: str, message: str) -> bool:
+    """Whether `mxid` is among the addresses `message` starts with."""
+    at = 0
+    while found := _LEAD_ADDRESS.match(message, at):
+        if unquote(found["plain"] or found["link"]).lower() == mxid.lower():
+            return True
+        at = found.end()
+    return False
+
+
 def build_body(mxid: str, message: str) -> str:
     """Compose the room message so the mention actually triggers the peer.
 
     The mxid LEADS the body: `is_mention` matches the peer's localpart as a
     whole token, and a leading mxid is unambiguous + reads as a directed ask.
-    An em dash separates it from the message when there is one.
+    An em dash separates it from the message when there is one. A message that
+    already starts with it, alone or among other addresses, stays as written.
     """
     message = (message or "").strip()
+    if _starts_with(mxid, message):
+        return message
     return f"{mxid} — {message}" if message else mxid
 
 
@@ -189,6 +211,10 @@ def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = No
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
                        reason=f"client gate denied for {agent_mxid}", posted=False)
 
+    refused = account_refusal(room_id, message)
+    if refused:
+        return _result(False, room_id=room_id, mxid=mxid, resolved_by=source, reason=refused, posted=False)
+
     base, headers = gateway(room_id)
     if not base:
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
@@ -219,7 +245,7 @@ def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = No
         )
     except HTTPError as e:
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
-                       reason=degrade_reason(e.code))
+                       reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
                        reason=f"network error: {e}")

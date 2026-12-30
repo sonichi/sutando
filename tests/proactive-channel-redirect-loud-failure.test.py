@@ -82,9 +82,9 @@ def main() -> int:
 
     # Guard 2: on success, the function strips the marker AND posts to target,
     # AND `continue`s out — i.e. doesn't also DM.
-    if "target_ch.send" not in func and "_target_ch.send" not in func:
+    if "discord_one_try.post(_target_ch" not in func:
         fail(
-            "_poll_proactive doesn't invoke .send on the resolved target channel — "
+            "_poll_proactive doesn't post to the resolved target channel — "
             "redirect can't succeed",
             func,
         )

@@ -90,6 +90,13 @@ class WindowsOutbox(unittest.TestCase):
             for _ in range(100):
                 self.assertEqual(ob.process_identity(pid), first)
 
+    def test_pid_alive_before_and_after_wait(self):
+        p = self.child()
+        self.assertIs(ob.pid_alive(p.pid), True)
+        p.terminate()
+        p.wait(timeout=10)
+        self.assertIs(ob.pid_alive(p.pid), False)
+
     def test_clean_exit(self):
         p = self.child("pass")
         p.wait(timeout=10)
@@ -120,7 +127,7 @@ class WindowsOutbox(unittest.TestCase):
 
     def test_input_validation_precedes_binding(self):
         with patch.object(ob, "_windows_api", side_effect=AssertionError) as api:
-            for pid in (0, -1, 0x100000000, 1 << 80, "123", None):
+            for pid in (True, 0, -1, 0x100000000, 1 << 80, "123", None):
                 self.assertEqual(ob.process_identity(pid).state, ob.OwnerState.UNKNOWN)
             api.assert_not_called()
 

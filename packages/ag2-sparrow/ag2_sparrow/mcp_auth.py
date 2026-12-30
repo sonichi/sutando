@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shlex
@@ -27,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable, Tuple
+from typing import Callable, Optional, Tuple
 
 from . import gateway_instance
 
@@ -61,7 +62,11 @@ Gateway = Tuple[str, str, str]  # (relay URL, bearer, the .env file that supplie
 
 
 class McpAuthError(Exception):
-    pass
+    """`status`: the HTTP status the server refused with, else 0."""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
 
 
 def resolve_gateway() -> Gateway:
@@ -88,7 +93,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _call(method: str, url: str, bearer: str, gateway_url: str = "") -> Tuple[int, dict]:
+def _call(method: str, url: str, bearer: str, gateway_url: str = "",
+          timeout: Optional[float] = None) -> Tuple[int, dict]:
     scrub, reason = gateway_url or url, None
     with gateway_instance.gateway_call(scrub):
         req = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None,
@@ -96,11 +102,15 @@ def _call(method: str, url: str, bearer: str, gateway_url: str = "") -> Tuple[in
                                               "User-Agent": USER_AGENT,
                                               "Accept": "application/json"})
         try:
-            with urllib.request.build_opener(_NoRedirect).open(req, timeout=HTTP_TIMEOUT_S) as resp:
+            wait = HTTP_TIMEOUT_S if timeout is None else timeout
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=wait) as resp:
                 status, raw = resp.status, resp.read()
         except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-        except (urllib.error.URLError, OSError) as exc:
+            try:
+                status, raw = exc.code, exc.read()
+            except (http.client.HTTPException, OSError) as cut:
+                reason = str(cut)
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             reason = str(getattr(exc, "reason", exc))
     # Raised outside gateway_call so the request stays named, with the URL and reason redacted.
     if reason is not None:
@@ -129,13 +139,14 @@ def same_origin(url: str, base: str) -> bool:
         return False
 
 
-def discover(relay_url: str, bearer: str) -> Tuple[str, str]:
+# `timeout` (default HTTP_TIMEOUT_S): a caller with less time left holds discovery and the mint to it.
+def discover(relay_url: str, bearer: str, timeout: Optional[float] = None) -> Tuple[str, str]:
     AGENT_ACCESS_MINT_PATH, _same_origin = MINT_PATH, same_origin
     _safe_url("the relay URL", relay_url)  # the bearer goes to discovery first: same rule as mint_url
-    status, body = _call("GET", relay_url.rstrip("/") + DISCOVERY_PATH, bearer, relay_url)
+    status, body = _call("GET", relay_url.rstrip("/") + DISCOVERY_PATH, bearer, relay_url, timeout)
     if status != 200:
         detail = body.get("error") or "no detail"
-        raise McpAuthError(f"MCP discovery answered {status} ({detail})")
+        raise McpAuthError(f"MCP discovery answered {status} ({detail})", status)
     mint_url = _safe_url("mint_url", body.get("mint_url"))
     # The relay secret goes only to the relay's own origin, as the bridge's own mint does.
     if not _same_origin(mint_url, relay_url):
@@ -145,13 +156,13 @@ def discover(relay_url: str, bearer: str) -> Tuple[str, str]:
     return mint_url, _safe_url("mcp_url", body.get("mcp_url"))
 
 
-def mint(mint_url: str, bearer: str) -> str:
-    status, body = _call("POST", mint_url, bearer)
+def mint(mint_url: str, bearer: str, timeout: Optional[float] = None) -> str:
+    status, body = _call("POST", mint_url, bearer, timeout=timeout)
     token = body.get("access_token")
     if 200 <= status < 300 and isinstance(token, str) and token:
         return token
     code = body.get("code") or "no code"
-    raise McpAuthError(f"the MCP access-token exchange answered {status} ({code})")
+    raise McpAuthError(f"the MCP access-token exchange answered {status} ({code})", status)
 
 
 def _require(gateway: Gateway) -> Gateway:

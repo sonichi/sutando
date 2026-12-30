@@ -5,12 +5,12 @@
 # that actually matter:
 #   A. aborts (exit 2) on a dirty working tree — never clobbers uncommitted work
 #   B. no-ops (exit 0) when already at latest — nothing to pull
-#   C. runs the restart in durable tmux — the load-bearing fix. Proven by TIMING
-#      and by inspecting the real tmux session: the
-#      stub restart.sh blocks for 3s (simulating startup.sh's foreground hang);
-#      if upgrade.sh hands it off, upgrade.sh returns immediately; if it runs
-#      inline (the "stuck" bug) it takes 3s+. We assert it returned
-#      fast AND that restart.sh actually ran (marker file).
+#   C. runs the restart in durable tmux — the load-bearing fix. Proven by ORDER
+#      and by inspecting the real tmux session: the stub restart.sh blocks
+#      (simulating startup.sh's foreground hang) until the test releases it, which
+#      happens only after upgrade.sh has returned. If upgrade.sh hands it off, the
+#      stub is still running then; if it runs inline (the "stuck" bug), upgrade.sh
+#      returns only once the stub has given up. No elapsed time is compared.
 set -eu
 
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -26,8 +26,12 @@ cleanup() {
   [ -n "${MARKER_SLEEP_PID:-}" ] && kill "$MARKER_SLEEP_PID" 2>/dev/null || true
   tmux -S "$TEST_TMUX_SOCKET" kill-server 2>/dev/null || true
   rm -rf "$TMPROOT"
+  rm -f "$TEST_DONE_MARKER"
 }
 trap cleanup EXIT
+
+# How long the stub restart blocks when nobody releases it: longer than upgrade.sh's work after the handoff.
+RESTART_LIMIT_S="${SELF_UPGRADE_TEST_RESTART_LIMIT_S:-120}"
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 ok()   { echo "  ok  $1"; }
@@ -53,20 +57,24 @@ case "\${1:-}" in
 esac
 EOF
   chmod +x "$root/scripts/sutando-config.sh"
-  # stub restart.sh: record that it ran, then BLOCK 3s (mimics startup.sh's
-  # foreground hang). REPO is exported to it by upgrade.sh's cwd; write marker
-  # into the fixture root via an absolute path passed through the env.
+  # stub restart.sh: record that it ran, then BLOCK until released (mimics startup.sh's
+  # foreground hang). An inline run is never released: it gives up after the limit.
   cat > "$root/src/restart.sh" <<EOF
 #!/bin/bash
 echo "restart invoked" > "$root/restart-marker"
 touch "$root/workspace/state/cores/test.alive"
 printf '%s\n' "\$\$" > "$root/restart-pid"
-exec sleep 3
+for _ in \$(seq 1 $((RESTART_LIMIT_S * 10))); do
+  [ -f "$root/restart-release" ] && exit 0
+  sleep 0.1
+done
+exit 1
 EOF
   chmod +x "$root/src/restart.sh"
   cat > "$root/.gitignore" <<'EOF'
 restart-marker
 restart-pid
+restart-release
 workspace/
 EOF
 
@@ -87,7 +95,7 @@ advance_remote() {
 run_upgrade() { # args: repo, extra args...  -> sets RC and OUT
   local repo="$1"; shift
   set +e
-  OUT="$(cd "$repo" && SUTANDO_TEST_MODE=1 SUTANDO_UPGRADE_VERIFY_TRIES=1 bash "$repo/skills/self-upgrade/scripts/upgrade.sh" "$@" 2>&1)"
+  OUT="$(cd "$repo" && SUTANDO_TEST_MODE=1 SUTANDO_UPGRADE_VERIFY_TRIES=30 bash "$repo/skills/self-upgrade/scripts/upgrade.sh" "$@" 2>&1)"
   RC=$?
   set -e
 }
@@ -116,9 +124,7 @@ advance_remote "$C"                       # remote now 1 ahead → fixture is be
 # owns the production server before an upgrade task begins.
 tmux -S "$TEST_TMUX_SOCKET" new-session -d -s fixture-core 'exec sleep 120'
 before="$(cd "$C" && git rev-parse --short HEAD)"
-start=$(date +%s)
 run_upgrade "$C"
-elapsed=$(( $(date +%s) - start ))
 after="$(cd "$C" && git rev-parse --short HEAD)"
 
 [ "$RC" -eq 0 ] || fail "upgrade: expected exit 0, got $RC (out: $OUT)"
@@ -128,33 +134,32 @@ case "$OUT" in *"core heartbeat advancing"*) : ;; *) fail "upgrade: heartbeat ve
 case "$OUT" in *"durable tmux session sutando-services"*) : ;; *) fail "upgrade: durable handoff was not reported: $OUT" ;; esac
 tmux -S "$TEST_TMUX_SOCKET" has-session -t '=sutando-services' 2>/dev/null ||
   fail "upgrade: durable sutando-services tmux session did not survive executor return"
-# The detach proof: restart.sh blocks 3s. Durable handoff returns immediately;
-# inline (the bug) takes the full delay. Use a 2s threshold.
-[ "$elapsed" -lt 2 ] || fail "upgrade: took ${elapsed}s — restart.sh was NOT handed off (would hang the core)"
-# The detached fixture records its own PID immediately before exec'ing sleep.
-# Read only that fixture-owned PID: a host-wide pgrep could select and kill an
-# unrelated developer/CI process that happens to be running `sleep 15`.
+# The detach proof: nobody has released restart.sh yet, so it still runs after a
+# handoff, and has ended after an inline run (the bug). Read only the PID the
+# fixture recorded: a host-wide pgrep could select an unrelated process.
 MARKER_SLEEP_PID="$(cat "$C/restart-pid")"
 case "$MARKER_SLEEP_PID" in *[!0-9]*|'') fail "upgrade: invalid fixture restart PID" ;; esac
-kill -0 "$MARKER_SLEEP_PID" 2>/dev/null || fail "upgrade: fixture restart PID is not running"
+kill -0 "$MARKER_SLEEP_PID" 2>/dev/null || fail "upgrade: restart.sh ended before upgrade.sh returned — it was NOT handed off (would hang the core)"
 pane_pid="$(tmux -S "$TEST_TMUX_SOCKET" list-panes -t '=sutando-services' -F '#{pane_pid}' | head -1)"
 marker_ppid="$(ps -o ppid= -p "$MARKER_SLEEP_PID" | tr -d ' ')"
 [ "$pane_pid" = "$marker_ppid" ] ||
   fail "upgrade: restart PID $MARKER_SLEEP_PID is not owned by tmux pane PID $pane_pid"
-for _ in $(seq 1 10); do
+touch "$C/restart-release"
+for _ in $(seq 1 120); do
   pane_pid="$(tmux -S "$TEST_TMUX_SOCKET" list-panes -t '=sutando-services' -F '#{pane_pid}' 2>/dev/null | head -1 || true)"
   completed_pid="$(cat "$TEST_DONE_MARKER" 2>/dev/null || true)"
-  [ -n "$pane_pid" ] && [ "$completed_pid" = "$pane_pid" ] && break
+  parked="$(tmux -S "$TEST_TMUX_SOCKET" list-panes -t '=sutando-services' -F '#{pane_current_command}' 2>/dev/null | head -1 || true)"
+  [ -n "$pane_pid" ] && [ "$completed_pid" = "$pane_pid" ] && [ "$parked" = "sleep" ] && break
   sleep 0.5
 done
 [ -n "$pane_pid" ] && [ "$completed_pid" = "$pane_pid" ] ||
   fail "upgrade: durable session never reached done state"
-[ "$(tmux -S "$TEST_TMUX_SOCKET" list-panes -t '=sutando-services' -F '#{pane_current_command}' | head -1)" = "sleep" ] ||
+[ "$parked" = "sleep" ] ||
   fail "upgrade: completed service session is not parked"
 run_upgrade "$C"
 [ "$RC" -eq 0 ] || fail "already-latest with parked service session: expected exit 0, got $RC (out: $OUT)"
 tmux -S "$TEST_TMUX_SOCKET" has-session -t '=sutando-services' 2>/dev/null ||
   fail "already-latest check removed the parked service session"
-ok "C: pulls to latest + hands restart to durable tmux (${elapsed}s < 2s, parked session + marker present)"
+ok "C: pulls to latest + hands restart to durable tmux (still running when upgrade.sh returned, parked session + marker present)"
 
 echo "PASS — self-upgrade behavioral suite (3/3)"

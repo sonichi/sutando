@@ -154,6 +154,7 @@ class PublishedPath(Base):
         err = io.StringIO()
         env = {C.SESSION_WORKER_ENV: W}
         with mock.patch.dict(os.environ, env), mock.patch.object(C, "_workspace", lambda ws: self.ws), \
+                mock.patch.object(result_publish, "result_gates", lambda override=None: []), \
                 mock.patch.object(sys, "stdin", io.StringIO("[no-send]\n")), contextlib.redirect_stderr(err):
             self.assertEqual(result_publish.main(["result_publish.py", str(self.ws / "results" / "task-1.txt")]), 0)
         self.assertEqual((self.own / "results" / "task-1.txt").read_text(), "[no-send]\n")
@@ -177,6 +178,7 @@ class TheVendoredCopy(Base):
                          self.own / "results" / "task-1.txt")
         err = io.StringIO()
         with mock.patch.dict(os.environ, env), mock.patch.object(C, "_workspace", lambda ws: self.ws), \
+                mock.patch.object(self.rp, "result_gates", lambda override=None: []), \
                 mock.patch.object(sys, "stdin", io.StringIO("[no-send]\n")), contextlib.redirect_stderr(err):
             self.assertEqual(self.rp.main(["result_publish.py", str(self.ws / "results" / "task-2.txt")]), 0)
         self.assertTrue((self.own / "results" / "task-2.txt").is_file())

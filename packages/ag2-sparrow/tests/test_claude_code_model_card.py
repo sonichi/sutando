@@ -88,17 +88,26 @@ class Claim(Base):
 
     def test_the_owners_tap_picks_the_model_and_starts_the_live_switch(self):
         self.menu_posted()
-        said = "Use Opus"
+        said = "Use Opus 5.6"
         rc, out = self.claim(self.task("task-t", said, reply_to="$menu",
                                        click={"card_id": model_switch.CARD, "action": said}))
         self.assertEqual(rc, 1)
         self.assertIn("(model-picked)", out["refused"])
-        self.assertEqual(self.state()["wanted"], "opus")
+        self.assertEqual(self.state()["wanted"], "claude-opus-5-6")
         self.assertEqual(self.started, [self.root])
         self.assertEqual((self.results / "task-t.txt").read_text(), model_switch.ANSWERED)
         queued, = self.queued()
-        self.assertIn("Switching to Opus", queued["card"]["text"])
+        self.assertIn("Switching to Opus 5.6", queued["card"]["text"])
         self.assertEqual(queued.get("edit"), "$menu", "shown in place of the menu tapped, not as a second card")
+
+    def test_a_card_posted_with_an_earlier_choice_still_switches_to_exactly_it(self):
+        with mock.patch.object(model_card, "CHOICES", (("default", "Default"), ("opus", "Opus"))):
+            self.menu_posted()
+        said = "Use Opus"
+        rc, out = self.claim(self.task("task-e", said, reply_to="$menu", click={"card_id": model_switch.CARD, "action": said}))
+        self.assertIn("(model-picked)", out["refused"])
+        self.assertEqual((self.state()["wanted"], self.started), ("opus", [self.root]))
+        self.assertNotIn("opus", [m["id"] for m in self.state()["available"]], "honoured, not offered")
 
     def test_a_tap_by_anyone_but_the_owner_in_their_dm_is_refused_and_picks_nothing(self):
         self.menu_posted()
@@ -382,7 +391,7 @@ class Apply(Base):
     def test_a_launch_that_fails_settles_the_pick_at_once_and_the_isolated_lookup_settles_nothing(self):
         cfg = cli.read_config(cli.config_path())
         self.menu_posted()
-        said = "Use Opus"
+        said = "Use Opus 5.6"
         t = self.task("task-f", said, reply_to="$menu", click={"card_id": model_switch.CARD, "action": said})
         with mock.patch.object(model_card, "start_apply", return_value=False):
             outcome, _ = model_card.card_matter(self.root, t, cfg)
@@ -443,9 +452,9 @@ class Named(Base):
     def test_the_owners_words_name_one_model_or_none(self):
         cfg = cli.read_config(cli.config_path())
         ms = model_card.switcher(self.root, cfg)
-        for said, mid in (("switch to haiku", "haiku"), ("Switch to Fable.", "fable[1m]"), ("use opus", "opus"),
-                          ("change the model to sonnet", "sonnet[1m]"), ("换成 haiku", "haiku"),
-                          ("切换到 Opus 模型", "opus"), ("please switch to the haiku model", "haiku")):
+        for said, mid in (("switch to haiku", "haiku"), ("Switch to Fable.", "fable[1m]"), ("use opus", "claude-opus-5-6"), ("use opus 5.6", "claude-opus-5-6"),
+                          ("change the model to sonnet", "sonnet"), ("use sonnet[1m]", "sonnet[1m]"), ("换成 haiku", "haiku"),
+                          ("切换到 Opus 模型", "claude-opus-5-6"), ("please switch to the haiku model", "haiku")):
             self.assertEqual(ms.named_in(said), mid, said)
         for said in ("switch to something faster", "what model are you on?", "use the force", "/model haiku",
                      "switch to haiku and then write me a long essay about the history of poetry please"):

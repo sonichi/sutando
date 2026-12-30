@@ -257,7 +257,7 @@ def resolve_to_target(value: str) -> str:
         return roster[key]
     known = ", ".join(sorted(roster)) if roster else f"none configured in {PEERS_CONFIG_PATH}"
     sys.exit(
-        f"ERROR: --to {value!r} is neither a numeric ID nor a known peer ({known})"
+        f"ERROR: the --to value is neither a numeric ID nor a known peer ({known})"
     )
 
 
@@ -293,11 +293,11 @@ def main():
         if len(argv) < 3:
             sys.exit("ERROR: --body-file requires a path")
         if len(argv) > 3:
-            sys.exit(f"ERROR: --body-file takes the body; drop {argv[3:]!r}")
+            sys.exit("ERROR: --body-file takes the body; drop the words after its path")
         kind = argv[0]
         text = _read_body_file(argv[2])
         if not text.strip():
-            sys.exit(f"ERROR: --body-file {argv[2]!r} is empty — refusing to post")
+            sys.exit("ERROR: the --body-file is empty — refusing to post")
     else:
         if len(argv) < 2:
             print(__doc__, file=sys.stderr)
@@ -305,7 +305,7 @@ def main():
         kind = argv[0]
         text = " ".join(argv[1:])
     if kind not in VALID_KINDS:
-        sys.exit(f"ERROR: kind must be one of {sorted(VALID_KINDS)}, got {kind!r}")
+        sys.exit(f"ERROR: kind must be one of {sorted(VALID_KINDS)}")
 
     token = load_token()
     access = load_access()
@@ -324,10 +324,10 @@ def main():
         # guard doesn't prescribe a destination.
         if not _recipient_in_channel(access, channel_id, other_id):
             sys.exit(
-                f"ERROR: recipient {other_id} is not a member of the bot2bot "
+                "ERROR: the --to recipient is not a member of the bot2bot "
                 f"channel ({channel_id}) that bot2bot-post posts to — refusing "
                 "(it would be a dead letter). Send to a channel where "
-                f"{other_id} is allowlisted instead (see access.json groups). "
+                "it is allowlisted instead (see access.json groups). "
                 "Note: a bot and its human owner are different ids; verify which "
                 "you mean."
             )

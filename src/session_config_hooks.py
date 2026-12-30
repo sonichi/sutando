@@ -39,7 +39,8 @@ DISCOVERY_SECONDS = 5.0
 WINDOWS = os.name == "nt"
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
+def kill_group(proc: subprocess.Popen) -> None:
+    """End `proc` and the group it was started in, and reap it; on Windows, which has no groups, `proc` alone."""
     try:
         if WINDOWS:
             proc.kill()
@@ -82,7 +83,7 @@ def run(hooks: Iterable[Tuple[str, Path]], config_dir: Optional[str], python: st
         except subprocess.TimeoutExpired:
             rc = None
         finally:
-            _kill_group(proc)  # the hook's own children too, even after it exited
+            kill_group(proc)  # the hook's own children too, even after it exited
         if rc != 0:
             print(f"session-config-hooks: {name}: {'timed out, killed' if rc is None else f'exit {rc}'}",
                   file=sys.stderr)

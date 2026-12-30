@@ -82,3 +82,108 @@ print(resolve_workspace(), end="")
         try { [Console]::OutputEncoding = $previousOutputEncoding } catch {}
     }
 }
+
+# Parse a .env into the current process environment (mirrors `set -a; source .env`).
+function Import-SutandoDotEnv([string]$envFile) {
+    Get-Content $envFile | ForEach-Object {
+        $line = $_.Trim()
+        if ($line -and -not $line.StartsWith('#')) {
+            $kv = $line -split '=', 2
+            if ($kv.Length -eq 2) {
+                $key = $kv[0].Trim()
+                $val = $kv[1].Trim().Trim('"').Trim("'")
+                [Environment]::SetEnvironmentVariable($key, $val, 'Process')
+            }
+        }
+    }
+}
+
+# The route startup.ps1 will get: asked from the repo folder with .env applied, as it does.
+# The caller's folder and environment are put back afterwards. An error names the step, never a value.
+function Resolve-SutandoStartupRoute {
+    $ErrorActionPreference = 'Stop'
+    $step = 'go to the repo folder'
+    try {
+        $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+        $envFile = Join-Path $repo '.env'
+        $before = [Environment]::GetEnvironmentVariables('Process')
+        Push-Location $repo
+        try {
+            $step = 'read .env'
+            if (Test-Path $envFile) { Import-SutandoDotEnv $envFile }
+            $step = 'read the launch route'
+            $route = Resolve-SutandoLaunchRoute
+            $step = "put the caller's folder and environment back"
+        } finally {
+            try {
+                foreach ($name in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
+                    if (-not $before.ContainsKey($name)) { Remove-Item -LiteralPath "env:$name" }
+                }
+                foreach ($name in $before.Keys) {
+                    if ([Environment]::GetEnvironmentVariable($name) -cne $before[$name]) {
+                        [Environment]::SetEnvironmentVariable($name, $before[$name], 'Process')
+                    }
+                }
+            } finally {
+                Pop-Location
+            }
+        }
+        return $route
+    } catch {
+        throw "could not $step"
+    }
+}
+
+function Resolve-SutandoLaunchRoute {
+    # 'powershell' or 'posix': the same answer as `sutando-config.sh launch-route`.
+    # With no usable Python or bash the route is 'powershell', the Windows default.
+    # Why a setting was not used goes to stderr, from the reader that answered; one that failed stays quiet.
+    $ErrorActionPreference = 'Continue'     # a reader's stderr line is a message here, not a failure
+    $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+    $code = @'
+import os
+import sys
+sys.path.insert(0, os.environ["SUTANDO_RESOLVE_REPO"])
+from src.sutando_config import resolve_launch_route
+print(resolve_launch_route(), end="")
+'@
+    $previousRepo = $env:SUTANDO_RESOLVE_REPO
+    $env:SUTANDO_RESOLVE_REPO = $repo
+    try {
+        $candidates = @()
+        $python = Get-Command python -ErrorAction SilentlyContinue
+        if ($python) { $candidates += ,@($python.Source) }
+        $py = Get-Command py -ErrorAction SilentlyContinue
+        if ($py) { $candidates += ,@($py.Source, '-3') }
+        foreach ($candidate in $candidates) {
+            try {
+                $prefixArgs = @($candidate | Select-Object -Skip 1)
+                $said = @(& $candidate[0] @prefixArgs -c $code 2>&1)
+                $route = $said | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }
+                if ($LASTEXITCODE -eq 0 -and $route) {
+                    $said | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+                        ForEach-Object { [Console]::Error.WriteLine($_.Exception.Message) }
+                    return "$route".Trim()
+                }
+            } catch {
+                # Try the next interpreter.
+            }
+        }
+        if (Get-Command bash -ErrorAction SilentlyContinue) {
+            try {
+                $said = @(& bash (Join-Path $repo 'scripts/sutando-config.sh') launch-route 2>&1)
+                $route = $said | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }
+                if ($LASTEXITCODE -eq 0 -and $route) {
+                    $said | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+                        ForEach-Object { [Console]::Error.WriteLine($_.Exception.Message) }
+                    return "$route".Trim()
+                }
+            } catch {
+                # fall through to the default
+            }
+        }
+        return 'powershell'
+    } finally {
+        $env:SUTANDO_RESOLVE_REPO = $previousRepo
+    }
+}

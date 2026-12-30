@@ -28,6 +28,8 @@
 exec 9>&1
 
 set -u
+# Whose watcher this is matters to this script alone, not to a handler or a watcher started from here.
+[ -z "${SUTANDO_ANNOUNCED_LOG:-}" ] || export -n SUTANDO_ANNOUNCED_LOG
 # Job-control noise (out-of-band socket data, a resized terminal) never ends this
 # watcher, whatever disposition a launcher left these signals at.
 trap '' URG WINCH
@@ -47,6 +49,10 @@ source "$__SCRIPT_DIR/watcher_sentinel.sh"
 source "$__SCRIPT_DIR/task-emit.sh"
 # shellcheck source=bounded-wait.sh
 source "$__SCRIPT_DIR/bounded-wait.sh"
+# shellcheck source=read-event.sh
+source "$__SCRIPT_DIR/read-event.sh"
+# shellcheck source=./stop-child.sh
+source "$__SCRIPT_DIR/stop-child.sh"
 # shellcheck source=inbox-resolve.sh
 source "$__SCRIPT_DIR/inbox-resolve.sh"
 # shellcheck source=agent/task-event-handler-lookup.sh
@@ -317,7 +323,12 @@ case "$__holders" in
         0) kill -TERM "$__hpid" 2>/dev/null || true; __signaled=1 ;;
         2) __holder_live "$__hpid" && __abort_blind "$__hpid" ;;
       esac
-      for _ in $(seq 1 100); do __holder_live "$__hpid" || break; sleep 0.1; done
+      for __try in $(seq 1 100); do
+        __holder_live "$__hpid" || break
+        # Asked again every 2 s: bash can drop a trapped TERM (see src/stop-child.sh).
+        [ "$((__try % 20))" -ne 0 ] || { __still_holder "$__hpid" && kill -TERM "$__hpid" 2>/dev/null; } || true
+        sleep 0.1
+      done
       if __holder_live "$__hpid"; then
         __still_holder "$__hpid"; __sh=$?
         case "$__sh" in
@@ -346,7 +357,7 @@ case "$__holders" in
     done <<< "$__holders"
     ;;
 esac
-unset __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
+unset __try __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
 unset -f __holder_live __still_holder __abort_blind 2>/dev/null || true
 # Optional task handlers run synchronously, inline -- see run_handler_now().
 HANDLER_STATE_READY=""
@@ -1100,38 +1111,6 @@ PID_FILE="$(sentinel_path_for "$STATE_DIR")"
 WATCHER_BEAT_PID=""
 OWNER_WATCH_PID=""
 
-# tmux socket for the wakeup signal. Sutando.app creates the CLI session via
-# this socket. If the socket doesn't exist (different setup), wakeup is a
-# silent no-op thanks to 2>/dev/null || true.
-# Honors SUTANDO_TMUX_SOCKET (the name start-cli.sh + the desktop private-socket
-# runtime use) so the wakeup ping targets the SAME tmux server as the core when
-# a caller overrides the default socket; the legacy SUTANDO_TMUX_SOCK is kept as
-# a one-release fallback so any straggler setter still works.
-TMUX_SOCK="${SUTANDO_TMUX_SOCKET:-${SUTANDO_TMUX_SOCK:-/tmp/sutando-tmux.sock}}"
-TMUX_SESSION="${SUTANDO_TMUX_SESSION:-sutando-core}"
-
-# Wake helper, kept but NOT called on the task paths below. Under the only
-# launch path that exists — Claude Code's `Monitor` tool (CLAUDE.md, the
-# schedule-crons / proactive-loop / startup skills, and the menu-app restart) —
-# Monitor re-invokes the session on each stdout line, which wakes an IDLE
-# session on its own (controlled test 2026-06-13: synthetic task processed in
-# ~30s with no poke — see reference_monitor_notification_wakes_idle_session).
-# So calling this per task only duplicated the wake and spammed the CLI input
-# line on a restart sweep (Chi saw 7-in-a-row, 2026-06-13). The calls were
-# removed in #1679. The helper stays for a future setup that runs this watcher
-# WITHOUT a Monitor consuming stdout (a bare background process in a tmux
-# session) — wire it back into the loops below if you build that path.
-# shellcheck disable=SC2317  # defined-but-unreferenced is intentional
-_tmux_wake() {
-  # Poke the idle CLI session so it processes the new task without waiting
-  # for the next 5-min proactive-loop cron tick (sutando-skills#27 / #1289).
-  # The core's lowest window, exactly: a bare name prefix-matches `<session>-watcher`.
-  local idx
-  idx="$(tmux -S "$TMUX_SOCK" list-windows -t "=$TMUX_SESSION" -F '#{window_index}' 2>/dev/null | sort -n | head -1)"
-  [ -n "$idx" ] || return 0
-  bash "$__SCRIPT_DIR/tmux-pane-keys.sh" --python "$SUTANDO_PY_BIN" -S "$TMUX_SOCK" -t "=$TMUX_SESSION:$idx" -- '[watcher-ping]' Enter 2>/dev/null || true
-}
-
 # Clean up on exit:
 # - rm PID file (so the next session's PID-gate check sees "absent" rather
 #   than a stale entry that needs `kill -0` to disqualify).
@@ -1166,6 +1145,7 @@ settle_own_claims_on_shutdown() {
 cleanup() {
   [ "${CLEANING_UP:-0}" -eq 0 ] || return
   CLEANING_UP=1
+  stop_read_timer
   # EXIT and signal traps share this function. Disarm EXIT before spawning
   # cleanup helpers so a subshell cannot recursively re-enter the trap.
   trap - EXIT
@@ -1325,23 +1305,27 @@ if [ -n "$HANDLER_CONFIG_DIR" ]; then
   mkdir -p "$HANDLER_CONFIG_DIR"
   fswatch_paths+=("$HANDLER_CONFIG_DIR")
 fi
-# fswatch's open of the FIFO blocks until fd 3's reader exists, opened once and kept for
-# life (a relaunch writes at once). 0: still up half a second later; 1: it was not.
+# The watcher opens both ends of the FIFO itself and hands fswatch the write end: waiting for fswatch to open
+# it would never end if fswatch died first. fd 3, the reader, is opened once and kept for life; no write end
+# is kept, so fswatch's death still reads as EOF. 0: still up half a second later; 1: it was not.
 FSWATCH_READER_OPEN=""
 FSWATCH_STARTED_AT=0
 launch_fswatch() {
+  if [ -z "$FSWATCH_READER_OPEN" ]; then
+    exec 4<> "$WATCH_RUNTIME_DIR/events"  # read-write never waits, and lets the next open through
+    exec 3< "$WATCH_RUNTIME_DIR/events"
+    FSWATCH_READER_OPEN=1
+  fi
+  exec 4> "$WATCH_RUNTIME_DIR/events"
   fswatch \
     -l 0.5 \
     --event Created \
     --event Renamed \
     --event Updated \
-    "${fswatch_paths[@]}" > "$WATCH_RUNTIME_DIR/events" 2>/dev/null &
+    "${fswatch_paths[@]}" >&4 2>/dev/null 3<&- 4>&- &
   FSWATCH_PID=$!
+  exec 4>&-
   FSWATCH_STARTED_AT="$(date +%s)"
-  if [ -z "$FSWATCH_READER_OPEN" ]; then
-    exec 3< "$WATCH_RUNTIME_DIR/events"
-    FSWATCH_READER_OPEN=1
-  fi
   local _
   for _ in 1 2 3 4 5; do
     kill -0 "$FSWATCH_PID" 2>/dev/null || return 1
@@ -1422,13 +1406,16 @@ if [ "$WATCHER_ROLE" = "session" ]; then
   : > "$TASKS_DIR/.ready-$$-$probe_n"
   ready=0
   while [ "$(date +%s)" -lt "$READY_DEADLINE" ]; do
-    if ! IFS= read -r -t 1 path <&3; then
+    event="" rc=0
+    IFS= read -r -t 1 event <&3 || rc=$?
+    if ! join_event "$rc"; then
       kill -0 "$FSWATCH_PID" 2>/dev/null || break
       # A probe written before fswatch subscribed raises nothing: write a fresh one.
       probe_n=$((probe_n + 1))
       : > "$TASKS_DIR/.ready-$$-$probe_n"
       continue
     fi
+    path="$event"
     case "$path" in
       */.ready-$$-*|.ready-$$-*) ready=1; break ;;
       *) PRE_READY_EVENTS="$PRE_READY_EVENTS$path
@@ -1465,21 +1452,31 @@ if [ -n "${SUTANDO_WATCHER_BEAT:-}" ] && [ -f "${SUTANDO_WATCHER_BEAT}" ]; then
 fi
 # A session watcher lives only as long as the core that owns it: a SIGKILLed core
 # runs no Stop hook, and its orphan would hold the inbox until its next write.
-if [ -n "$WATCHER_OWNER_PID" ]; then
+# Without its own mark the check could not tell this watcher from a process that reused its pid.
+WATCHER_MARK="$(process_mark "$WATCHER_PID")"
+if [ -n "$WATCHER_OWNER_PID" ] && [ -n "$WATCHER_MARK" ]; then
   (
+    # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
+    say() {
+      echo "watch-tasks-stream: $*" >&2
+      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s watch-tasks-stream: %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
+    }
     # The owner was the only reader of stderr: once it is gone a log write raises SIGPIPE.
     trap '' PIPE
     while sleep 3; do
-      kill -0 "$WATCHER_PID" 2>/dev/null || exit 0
+      now="$(process_mark "$WATCHER_PID")"
+      if [ "$now" != "$WATCHER_MARK" ]; then
+        # Gone, ended or replaced; an empty answer about a pid that still exists is ps failing.
+        [ -z "$now" ] && kill -0 "$WATCHER_PID" 2>/dev/null && continue
+        exit 0
+      fi
       read -r stat start <<< "$(ps -o stat=,lstart= -p "$WATCHER_OWNER_PID" 2>/dev/null)"
       [ "${stat#Z}" = "$stat" ] && [ "$start" = "$WATCHER_OWNER_START" ] && continue
       # An empty answer about a pid that still exists is ps failing, not the owner gone.
       [ -z "$stat" ] && kill -0 "$WATCHER_OWNER_PID" 2>/dev/null && continue
-      msg="watch-tasks-stream: the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
-      echo "$msg" >&2
-      # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
-      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$msg" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
-      kill -TERM "$WATCHER_PID" 2>/dev/null
+      say "the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
+      # A minute of asking, then it is left alone: --force-restart clears a holder that will not go.
+      term_until_gone "$WATCHER_PID" "$WATCHER_MARK" 20 3 || say "the watcher did not exit after 20 TERMs; NOT stopped"
       exit 0
     done
   ) 3<&- > /dev/null &
@@ -1526,18 +1523,17 @@ while :; do
     catchup_sweep
     CATCHUP_NEXT=$(( SECONDS + CATCHUP_INTERVAL ))
   fi
-  path=""
   t="$(held_read_timeout)"
   catchup_left=$(( CATCHUP_NEXT - SECONDS ))
   [ "$catchup_left" -gt 0 ] || catchup_left=1
   if [ "$t" -eq 0 ] || [ "$t" -gt "$catchup_left" ]; then
     t="$catchup_left"
   fi
-  if [ "$t" -gt 0 ]; then
-    IFS= read -r -t "$t" path <&3; rc=$?
-  else
-    IFS= read -r path <&3; rc=$?
-  fi
+  # Read here, not in read_event: a signal's cleanup that outlasts a read in a function crashes bash 5.
+  event=""
+  IFS= read -r -t "$t" event <&3; rc=$?
+  join_event "$rc"
+  path="$event"
   # bash 3.2's `read -t` alarm can cut a TERM trap's cleanup short and resume here.
   [ "${CLEANING_UP:-0}" -eq 0 ] || { CLEANING_UP=0; cleanup; exit 0; }
   if [ "$rc" -eq 0 ]; then
@@ -1545,12 +1541,11 @@ while :; do
   elif [ "$rc" -gt 128 ]; then
     :   # the timeout: nothing arrived; the loop head serves the deadline
   elif kill -0 "$FSWATCH_PID" 2>/dev/null && ! proc_is_zombie "$FSWATCH_PID"; then
-    # A live writer: bash 3.2's timeout. A writer mid-exit answers kill -0 too, so
-    # an untimed read pauses here rather than spinning until it is gone.
-    [ "$t" -gt 0 ] || sleep 0.1
+    :   # a live writer: bash 3.2's timeout
   else
     # EOF: fswatch is gone. Relaunch it (restart_fswatch); only when it will not
     # stay up does this loop end, and then the watcher says so and exits 1.
+    EVENT_CUT=""        # the rest of its last line is never coming
     restart_fswatch || { FSWATCH_LOST=1; break; }
   fi
 done

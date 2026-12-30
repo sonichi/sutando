@@ -7,6 +7,7 @@ finds nothing for every name needing slugification. Both sides bind here.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 _NON_SLUG = re.compile(r"[^A-Za-z0-9_-]+")
 _RUNS = re.compile(r"-{2,}")
@@ -17,6 +18,9 @@ TASK_PREFIX = "task-cron-"
 #: Safe literal glob for discovery: never interpolate a job name into a
 #: pattern — `a/b` becomes a path separator and `*`/`?` become wildcards.
 DISCOVERY_GLOB = TASK_PREFIX + "*"
+
+#: Under state/: {job name: {"task": id, "at": epoch}}, the last run folded into an outstanding task.
+FOLDS_FILE = "cron-runner-folds.json"
 
 
 # Measured over 2056 live+archived records: `.txt`, `-late-duplicate.txt`, and
@@ -39,9 +43,21 @@ def sanitize_name(name: str) -> str:
     return slug or "unnamed"
 
 
-def task_id(name: str, stamp: int) -> str:
+def task_id(name: str, stamp: "int | str") -> str:
     """The writer's task id: the one place this string is spelled."""
     return f"{TASK_PREFIX}{sanitize_name(name)}-{stamp}"
+
+
+def outstanding_tasks(tasks_dir: Path, name: str) -> "list[Path]":
+    """This job's outstanding task files, oldest first: the scheduler folds a new fire into the first.
+
+    Only a file directly in `tasks_dir` whose whole stamp is digits counts. A claimed, late-duplicate,
+    re-archived or `.no-task` name is not outstanding, although `record_matcher` accepts some of them.
+    """
+    prefix = task_id(name, "")
+    return sorted((p for p in Path(tasks_dir).glob(f"{prefix}*.txt")
+                   if p.name[len(prefix):-4].isdigit()),
+                  key=lambda p: int(p.name[len(prefix):-4]))
 
 
 def record_matcher(name: str) -> "re.Pattern[str]":

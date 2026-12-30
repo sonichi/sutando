@@ -6,6 +6,7 @@
  */
 import type { ConversationItem } from 'bodhi-realtime-agent';
 import { resolveCredential } from './credential-resolver.js';
+import { cleanVaultTurns } from './vault-set-clean.js';
 
 /** The part of bodhi's ConversationContext the summarizer uses. */
 export interface SummarizedContext {
@@ -33,12 +34,13 @@ export interface SummarizerOptions {
 export const SUMMARY_THRESHOLD_TOKENS = 6000;
 export const SUMMARY_KEEP_RECENT = 10;
 
-/** A spoken line as the summary and the work task show it. */
-export function renderItems(items: ReadonlyArray<{ role: string; content?: string | null }>): string {
-	return items
-		.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content)
-		.map((i) => `${i.role}: ${(i.content ?? '').replace(/\s+/g, ' ').trim()}`)
-		.join('\n');
+/** The spoken lines as the summary, the work task and the end-of-call task show them: the last `keep` of
+ *  `items`, or all. Cleaned over all of them first, since a line may hold the value of a command before it. */
+export function renderItems(items: ReadonlyArray<{ role: string; content?: string | null }>, keep = Infinity): string {
+	const spoken = items.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim());
+	const cleaned = cleanVaultTurns(spoken).texts;
+	const lines = spoken.map((i, n) => `${i.role}: ${cleaned[n].replace(/\s+/g, ' ').trim()}`);
+	return lines.slice(Math.max(0, lines.length - keep)).join('\n');
 }
 
 export function createConversationSummarizer(opts: SummarizerOptions) {
@@ -55,6 +57,8 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 			const snapshot = ctx.items.slice();
 			const k = snapshot.length - keep;
 			if (k <= 0) return;
+			// The turn a value is still waited for must stay in the conversation until the value has come.
+			if (cleanVaultTurns(snapshot).open) return;
 			running = true;
 			const gen = generation;
 			try {
@@ -63,6 +67,7 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 				if (!text || gen !== generation || ctx.items[0] !== snapshot[0]) return;
 				// setSummary drops every item bodhi has already persisted, which can be more than were summarized.
 				const before = ctx.items.slice();
+				if (cleanVaultTurns(before).open) return;
 				ctx.setSummary(text);
 				const evicted = before.length - ctx.items.length;
 				const missed = renderItems(before.slice(k, evicted));

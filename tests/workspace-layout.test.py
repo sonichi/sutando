@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 _SRC = Path(__file__).resolve().parent.parent / "src" / "workspace_layout.py"
@@ -35,7 +36,7 @@ class AppLayout(unittest.TestCase):
 
     def _assert_healthy_link(self):
         ws = self.repo / "workspace"
-        self.assertTrue(ws.is_symlink())
+        self.assertTrue(wl.is_link(ws))
         self.assertEqual(ws.resolve(), self.durable)
 
     def test_healthy_symlink_is_untouched(self):
@@ -176,11 +177,10 @@ class EdgeBranches(unittest.TestCase):
     def test_heal_failure_is_reported_not_raised(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _app_install(Path(tmp))  # app layout, ws entry missing
-            os.chmod(repo, 0o555)  # read-only checkout: symlink_to must fail
-            try:
+            # A read-only folder doesn't stop a junction, so both ways of linking are made to fail.
+            with mock.patch.object(wl, "_make_junction", side_effect=PermissionError("read-only")), \
+                    mock.patch.object(Path, "symlink_to", side_effect=PermissionError("read-only")):
                 report = wl.ensure_workspace_layout(repo)
-            finally:
-                os.chmod(repo, 0o755)
             self.assertEqual(report["action"], "heal-failed")
             self.assertIn("heal failed", report["detail"])
             self.assertFalse((repo / "workspace").exists())
@@ -215,7 +215,7 @@ class PlainCheckout(unittest.TestCase):
             )
             report = wl.ensure_workspace_layout(repo)  # entry missing → must heal
             self.assertEqual(report["action"], "healed-missing")
-            self.assertTrue((repo / "workspace").is_symlink())
+            self.assertTrue(wl.is_link(repo / "workspace"))
 
     def test_workspace_path_override_disables_guard(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -20,9 +20,9 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
-import fcntl
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -45,6 +45,11 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import fcntl
+except ModuleNotFoundError:  # pragma: no cover - Windows, where file_lock.FLOCK answers the flock call
+    from .file_lock import FLOCK as fcntl
+
 from . import _dirs, diagnostics, gateway_credential_sources as _sources, gateway_instance, service_manager as _sm
 from . import agent_identity
 from . import setup_fetch, task_io
@@ -55,12 +60,15 @@ EXIT_HELD = 75          # another session holds this work root: a supervisor mus
 EXIT_RETRY = 76         # an operation held the agent lock past admission: the manager restarts later
 # Asks one launcher run to end for good (exit EXIT_HELD, which neither manager restarts). Ignored by default,
 # so a run that has not installed its handler yet is not killed (and restarted): the request is repeated.
-RETIRE_SIGNAL = signal.SIGURG
+# Windows has no such signal, and os.kill there ends the process whatever the number: None is never sent.
+RETIRE_SIGNAL = getattr(signal, "SIGURG", None)
+_STOP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, RETIRE_SIGNAL) if s is not None)
 EXIT_UNUSABLE = 2
 EXIT_CHILD_HELD = 1     # a child's own 75 is reported as this, so 75 means only "another holder"
 TERM_GRACE_S = 15.0
 RUN_TIMEOUT_S = 30
 CONFIRM_TIMEOUT_S = 30.0
+STOP_SETTLE_MARGIN_S = 5.0  # past the job's own ExitTimeOut before a booted-out job still loaded is unconfirmed
 OP_WAIT_S = 30.0
 ACQUIRE_RETRY_S = 1.0
 REAP_BOUND_S = 10.0
@@ -888,14 +896,14 @@ def unit_load_state(shape: Shape) -> str:
 
 
 def launchd_service(shape: Shape) -> str:
-    """The single service target `gui/<uid>/<label>`: what `bootout --wait` and `print` take."""
+    """The single service target `gui/<uid>/<label>`: what `bootout` and `print` take."""
     return f"{_launchd_target()}/{shape.agent_label}"
 
 
-def agent_loaded(shape: Shape) -> str:
+def agent_loaded(shape: Shape, timeout: float = RUN_TIMEOUT_S) -> str:
     """active | absent | unknown, from `launchctl print`'s exit and its documented not-found error only;
     a registered launchd job is a running one (KeepAlive)."""
-    r = _sm._run(["launchctl", "print", launchd_service(shape)])
+    r = _sm._run(["launchctl", "print", launchd_service(shape)], timeout)
     if r is None:
         return "unknown"
     if r.returncode == 0:
@@ -933,7 +941,7 @@ def manager_detail(shape: Shape) -> str:
 def stop_command(shape: Shape) -> str:
     """What stops the job by hand, verbatim for a refusal."""
     if is_macos():
-        return f"launchctl bootout --wait {launchd_service(shape)}"
+        return f"launchctl bootout {launchd_service(shape)}"
     return f"systemctl --user stop {shape.service_name}"
 
 
@@ -974,19 +982,28 @@ def start_supervisor(shape: Shape, restart: bool = True, seen: "dict | None" = N
     return ""
 
 
+_settle_clock, _settle_sleep = time.monotonic, time.sleep
+
+
 def stop_supervisor(shape: Shape) -> str:
-    """Stop the job through the manager (launchd: a bounded `bootout --wait` on the service target;
-    systemd: stop + disable) and require its own word for it: '' once launchd reports it absent or
-    systemd reports it inactive and disabled, else why not."""
+    """Stop the job through the manager (launchd: a bounded `bootout` on the service target, then a
+    bounded wait for it to leave; systemd: stop + disable) and require its own word for it: '' once
+    launchd reports it absent or systemd reports it inactive and disabled, else why not."""
     if is_macos():
-        r = _sm._run(["launchctl", "bootout", "--wait", launchd_service(shape)], shape.manager_timeout_s)
+        # `bootout --wait` is refused as a target by older launchctl (macOS 15), so wait by probing.
+        r = _sm._run(["launchctl", "bootout", launchd_service(shape)], shape.manager_timeout_s)
         if r is None:
             return f"the stop command for {job_name(shape)} could not run"
-        state = manager_state(shape)
-        if state == "absent":
-            return ""
-        return (f"{job_name(shape)} is still active after the stop ({_why(r)})" if state == "active" else
-                f"{job_name(shape)}'s state after the stop is unknown ({_why(r)})")
+        # launchd gives the job ExitTimeOut to leave; each probe gets only what remains of that window.
+        wait = shape.stop_timeout_s + STOP_SETTLE_MARGIN_S
+        deadline, state = _settle_clock() + wait, "unknown"
+        while (left := deadline - _settle_clock()) > 0:
+            state = agent_loaded(shape, min(left, RUN_TIMEOUT_S))
+            if state == "absent":
+                return ""
+            _settle_sleep(max(0.0, min(POLL_S, deadline - _settle_clock())))
+        return (f"{job_name(shape)} is still loaded {wait:g} s after the stop (bootout: {_why(r)})" if state == "active"
+                else f"{job_name(shape)}'s state {wait:g} s after the stop is unknown (bootout: {_why(r)})")
     r = _sm._systemctl(("--user", "stop"), unit=shape.service_name, timeout=shape.manager_timeout_s)
     if r is None:
         return f"the stop command for {job_name(shape)} could not run"
@@ -1104,8 +1121,13 @@ class agent_fence:
         return False
 
 
+def _holder_noun(rec: dict) -> str:
+    """What the lock record's pid is: connect's own process when it holds the root, else a launcher."""
+    return "connector" if rec.get("adapter") == CONNECT_HOLDER else "launcher"
+
+
 def holder_line(root: str) -> str:
-    """held by launcher pid N | held by an unrecorded holder | free | unknown (why). The flock is held
+    """held by launcher|connector pid N | held by an unrecorded holder | free | unknown (why). The flock is held
     by a launcher for its own life only, so a held lock names a live launcher or a holder between its
     flock and its record; a dead pid in the record under a held lock is the latter, never a child."""
     state = lock_held(root)
@@ -1114,7 +1136,7 @@ def holder_line(root: str) -> str:
     if state == "unknown":
         return f"unknown (the lock of {root} could not be probed)"
     rec = lock_holder(root)
-    return f"held by launcher pid {rec['pid']}" if rec.get("live") else "held by an unrecorded holder"
+    return f"held by {_holder_noun(rec)} pid {rec['pid']}" if rec.get("live") else "held by an unrecorded holder"
 
 
 def holder_words(root: str, labels: tuple, _rec=None) -> str:
@@ -1150,7 +1172,7 @@ def occupancy_line(shape: Shape, root: str, labels=None) -> str:
 
 def recovery_lines(shape: Shape, root: str) -> list:
     rec, lock = lock_holder(root), lock_path(root)
-    who = (f"kill {rec['pid']} (the launcher pid in the lock record)" if rec.get("live") else
+    who = (f"kill {rec['pid']} (the {_holder_noun(rec)} pid in the lock record)" if rec.get("live") else
            f"no live launcher is recorded; find the holder with: lsof {shlex.quote(lock or '<lock file>')}")
     return [f"Manual recovery: 1. stop the job by hand: {stop_command(shape)}",
             f"2. stop what holds the work root {root}: {who}",
@@ -1213,6 +1235,8 @@ def agent_lock_path(root) -> Path:
 def _open_agent_lock(path: Path) -> int:
     """The lock file's fd; OSError when its directory is not this user's own 0700 directory (a link,
     another owner, group or world access) or the file cannot be opened."""
+    if not hasattr(os, "geteuid"):
+        raise OSError(errno.ENOTSUP, "this system cannot show that only this user can use its directory")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     st = os.lstat(path.parent)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
@@ -1395,6 +1419,8 @@ _GONE, _OTHER = "has exited", "now names another process"
 def _signal_exact(pid: int, start: str, sig) -> str:
     """Signal `pid` only while it is the process that started at `start`: '' once sent, else why not.
     Where pidfds exist the check and the signal name one process, so a reused pid is never signalled."""
+    if sig is None:
+        return "cannot be asked to retire on this system"
     fd = None
     try:
         if hasattr(os, "pidfd_open"):
@@ -1615,7 +1641,7 @@ def _root_lock(shape: Shape, root: str) -> "tuple[str, str, bool]":
         return f"{root} is {holder_line(root)} and {job_name(shape)} is {manager}", manager, False
     if state == "held" and manager != "active":
         rec = lock_holder(root)
-        who = f"launcher pid {rec['pid']}" if rec.get("live") else "an unrecorded holder; lsof the lock file"
+        who = f"{_holder_noun(rec)} pid {rec['pid']}" if rec.get("live") else "an unrecorded holder; lsof the lock file"
         return (f"{root} is held by a session no job of {job_name(shape)} manages ({who}); stop it, then run "
                 "install again"), manager, False
     if state == "held":
@@ -1914,7 +1940,8 @@ def await_started() -> int:
                     why = _holder_problem(shape, root, rec, p)
                     undone = _undo_start(p) if why else ""
                     # A session that never held its root gets no bridge: what waited on it is withdrawn.
-                    undone += "".join(f"; {line}" for line in (f() for f in p.get("failed", ())) if why and line)
+                    if why:
+                        undone += "".join(f"; {line}" for line in (f() for f in p.get("failed", ())) if line)
             except Busy:
                 undone = _left_unlocked(p)
         if why:
@@ -2042,6 +2069,7 @@ def _retire_run(shape: Shape, ident: dict) -> str:
         if time.monotonic() >= deadline:
             return f"pid {pid} did not retire within {shape.stop_timeout_s} s"
         _signal_exact(pid, start, RETIRE_SIGNAL)
+    # Asked once: a launcher has one thread. With more, its manager may still name it while they end.
     after = job_identity(shape)
     if after is None:
         return f"its state after pid {pid} retired cannot be read"
@@ -2115,8 +2143,8 @@ def stop_handlers(state: dict) -> dict:
     def on_stop(signum, frame):
         state["sig"] = state["sig"] or signum
         state["retire"] = state.get("retire") or signum == RETIRE_SIGNAL
-    before = {sig: signal.signal(sig, on_stop) for sig in (signal.SIGTERM, signal.SIGINT, RETIRE_SIGNAL)}
-    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+    before = {sig: signal.signal(sig, on_stop) for sig in _STOP_SIGNALS}
+    if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
         before[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     state["installed"] = True
     return before
@@ -2290,7 +2318,7 @@ def run_launchd(child_argv: list, popen=subprocess.Popen) -> int:
         if child.poll() is None:
             child.send_signal(signum)
             forwarded.append(signum)
-    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, RETIRE_SIGNAL)}
+    previous = {sig: signal.signal(sig, forward) for sig in _STOP_SIGNALS}
     try:
         rc = child.wait()
     finally:
@@ -2568,17 +2596,21 @@ def _request_json(url: str, body, opener, bearer: str = "", timeout: float = RED
     """(status, body) of a POST of `body`, or a GET when it is None, with `bearer` as its Authorization;
     a request with a bearer never follows a redirect (its 3xx is the status returned)."""
     with gateway_instance.gateway_call(url):
-        headers = {"Accept": "application/json"}
+        # The edge refuses urllib's default User-Agent (403), bearer or not.
+        headers = {"Accept": "application/json", "User-Agent": "sutando-gateway-client/1.0"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if bearer:
-            headers.update({"Authorization": f"Bearer {bearer}", "User-Agent": "sutando-gateway-client/1.0"})
+            headers["Authorization"] = f"Bearer {bearer}"
         req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode("utf-8"),
                                      method="GET" if body is None else "POST", headers=headers)
         try:
-            open_ = opener or (urllib.request.build_opener(_NoRedirect).open if bearer else urllib.request.urlopen)
+            open_ = opener or (urllib.request.build_opener(_NoRedirect).open if bearer else gateway_instance.urlopen)
             with open_(req, timeout=timeout) as resp:
-                return resp.status, resp.read(64 * 1024)
+                try:
+                    return resp.status, resp.read(64 * 1024)
+                except http.client.IncompleteRead:  # answered, and cut: no answer in it, as for any cut body
+                    return resp.status, b""
         except urllib.error.HTTPError as e:
             try:
                 return e.code, e.read(64 * 1024) or b""
@@ -2658,6 +2690,9 @@ def redeem_code(base: str, code: str, opener=None, sleep=None) -> "tuple[dict | 
         if status == 404:
             reason = next((answer[k] for k in ("error", "reason", "state") if isinstance(answer.get(k), str)), "")
             return None, GONE.get(reason, "the code was already used or has expired; make a new one in s.space")
+        if 300 <= status < 400:
+            return None, (f"{base} redirected the request (HTTP {status}), so it is not certain whether the code was "
+                          "used; check the address and try the same code again")
         if status != 200:
             return None, f"s.space refused the code (HTTP {status})"
         fields = {k: answer.get(k) for k in ("relay_url", "bearer", "agent_id")}
@@ -2669,6 +2704,318 @@ def redeem_code(base: str, code: str, opener=None, sleep=None) -> "tuple[dict | 
         diagnostics.register_gateway_url(fields["relay_url"])
         return {k: v.strip() for k, v in fields.items()}, ""
     return None, "unreachable"  # pragma: no cover - the loop always returns
+
+
+# ── connect --device: the owner approves a new token in a browser; it goes straight to the seat ──
+
+ROTATE_START_PATH = "/connect/rotate-start"
+ROTATE_CODE_PREFIX = "rot."
+DEVICE_TTL_S, DEVICE_TTL_MAX_S = 900, 3600
+DEVICE_INTERVAL_MIN_S, DEVICE_INTERVAL_MAX_S = 3, 60
+DEVICE_SLOW_DOWN_S = 5
+# An approval that lands just before expiry is still collected for this long after it.
+DEVICE_GRACE_S = 60
+DEVICE_DENIED = ("access_denied", "denied", "declined", "not_owner")
+
+
+def _bounded(value, default: int, low: int, high: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return min(high, max(low, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _reason(answer: dict) -> str:
+    """The server's refusal word, scrubbed of every registered secret and bounded: it is shown to the owner."""
+    word = next((answer[k] for k in ("code", "error", "state") if isinstance(answer.get(k), str)), "")
+    return diagnostics.scrub(" ".join(word.split()))[:120]
+
+
+def device_start(base: str, agent_id: str, opener=None, clock=None) -> "tuple[dict | None, str]":
+    """({device_code, verify_url, interval, expires_at}, '') for a new token of `agent_id`, or (None, why).
+    The device code is registered as a secret first; the link must be https on `base`'s host (or under it)
+    and must not carry the device code, which alone collects the bearer."""
+    clock = clock or time.time
+    try:
+        status, raw = _post_json(base.rstrip("/") + ROTATE_START_PATH, {"agent_id": agent_id}, opener)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, f"could not reach {base} ({diagnostics.describe(e)}); nothing was changed, try again"
+    answer = _answer(raw)
+    code = answer.get("device_code")
+    if isinstance(code, str) and code:
+        diagnostics.register_secret(code)
+    if status in (401, 404, 405):
+        return None, (f"{base} does not offer a browser-approved token (HTTP {status}); nothing was changed: "
+                      "connect with a code from s.space instead (--code)")
+    if 300 <= status < 400:
+        return None, (f"{base} redirected the request (HTTP {status}), so it is not certain whether an approval was "
+                      "started; nothing was changed here: check the address and try again")
+    if status != 200:
+        reason = _reason(answer)
+        return None, f"s.space did not start the approval (HTTP {status}{', ' + reason if reason else ''})"
+    url = answer.get("verify_url")
+    if not (isinstance(code, str) and code.startswith(ROTATE_CODE_PREFIX) and len(code) > len(ROTATE_CODE_PREFIX)
+            and answer.get("intent") == "rotate" and answer.get("agent_id") == agent_id and isinstance(url, str)):
+        return None, f"s.space's answer is not a token rotation for {agent_id}; nothing was changed"
+    try:
+        url = urllib.parse.urljoin(base.rstrip("/") + "/", url)
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        parts, host = None, ""
+    if (parts is None or not (parts.scheme == "https" or parts.scheme == "http" and host in LOOPBACK_HOSTS)
+            or "@" in parts.netloc or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)
+            or not _relay_host_ok(host, urllib.parse.urlsplit(base).hostname or "") or code in url):
+        return None, "the approval link s.space returned is not a safe link on its own host; nothing was changed"
+    ttl = _bounded(answer.get("expires_in"), DEVICE_TTL_S, 60, DEVICE_TTL_MAX_S)
+    return {"device_code": code, "verify_url": url, "expires_at": clock() + ttl,
+            "interval": _bounded(answer.get("interval"), DEVICE_INTERVAL_MIN_S, DEVICE_INTERVAL_MIN_S,
+                                 DEVICE_INTERVAL_MAX_S)}, ""
+
+
+def device_collect(base: str, pending: dict, opener=None, sleep=None, clock=None, deadline=None,
+                   classify: bool = False):
+    """Poll until the owner approves: ({relay_url, bearer, agent_id}, '') with the bearer and relay URL
+    registered as secrets, or (None, why); a why never holds the code. Polling stops at `deadline` (default:
+    the link's expiry and its grace). `classify` adds the outcome: ok, declined, gone, refused, expired (the
+    server still said pending at the deadline) or transient (it could not be asked at the deadline)."""
+    sleep, clock = sleep or time.sleep, clock or time.time
+    deadline = pending["expires_at"] + DEVICE_GRACE_S if deadline is None else deadline
+    url = base.rstrip("/") + REDEEM_PATH
+    interval = wait = pending["interval"]
+    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+
+    def done(got, why, outcome):
+        return (got, why, outcome) if classify else (got, why)
+    while True:
+        sleep(wait)
+        try:
+            status, raw = _post_json(url, {"device_code": pending["device_code"]}, opener)
+        except (urllib.error.URLError, OSError, ValueError):
+            status, raw = 0, b""
+        answer = _answer(raw)
+        reason = _reason(answer)
+        if reason == "slow_down":
+            interval = min(DEVICE_INTERVAL_MAX_S, interval + DEVICE_SLOW_DOWN_S)
+        wait = _retry_after(answer, interval) if status in (202, 429) else interval
+        if status == 200:
+            fields = {k: answer.get(k) for k in ("relay_url", "bearer", "agent_id")}
+            for value in (fields["bearer"], fields["relay_url"]):
+                if isinstance(value, str) and value:
+                    diagnostics.register_secret(value)
+            if not all(isinstance(v, str) and v.strip() for v in fields.values()):
+                return done(None, "s.space's answer had no relay_url, bearer or agent_id; run connect --device again",
+                            "refused")
+            diagnostics.register_gateway_url(fields["relay_url"])
+            return done({k: v.strip() for k, v in fields.items()}, "", "ok")
+        if reason in DEVICE_DENIED:
+            return done(None, "the approval was declined in the browser; nothing was written and the old token "
+                        "still works", "declined")
+        if status in (404, 410):
+            return done(None, (f"the approval link expired at {until} or was declined; nothing was written: run "
+                               "connect --device again for a new link"), "gone")
+        waiting = status == 202 or reason in ("authorization_pending", "slow_down")
+        if not waiting and 400 <= status < 500 and status != 429:
+            return done(None, f"s.space refused the approval (HTTP {status}{', ' + reason if reason else ''}); "
+                        "nothing was written", "refused")
+        if clock() > deadline:
+            if waiting:
+                return done(None, (f"the approval link expired at {until} without an approval; nothing was "
+                                   "written: run connect --device again for a new link"), "expired")
+            return done(None, f"could not reach {base} ({f'HTTP {status}' if status else 'no answer'})", "transient")
+
+
+def _say(text: str) -> None:
+    """stdout, flushed: a runner reading a pipe must see the link while connect still waits."""
+    print(text, flush=True)
+
+
+# The approval in progress, kept in the seat so a run that stops after the approval can collect it again.
+DEVICE_PENDING = ".device-pending"
+# Server holds: an approved rotation for this long after approval, a collected one redelivered for this long.
+DEVICE_HOLD_S, DEVICE_REDELIVER_S = 900, 300
+
+
+def pending_resumable(rec: dict, now: float) -> bool:
+    """Whether the server still answers this approval: a collected one inside its redelivery window, an
+    uncollected one until the approved row's hold after the link's own expiry."""
+    if rec.get("collected_at"):
+        return now < rec["collected_at"] + DEVICE_REDELIVER_S
+    return now < rec["expires_at"] + DEVICE_HOLD_S
+
+
+def _pending_record(raw: "bytes | None", base: str, agent_id: str) -> "dict | None":
+    try:
+        rec = json.loads((raw or b"").decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(rec, dict) or rec.get("base") != base or rec.get("agent_id") != agent_id:
+        return None
+    code = rec.get("device_code")
+    if not (isinstance(code, str) and code.startswith(ROTATE_CODE_PREFIX) and isinstance(rec.get("verify_url"), str)
+            and all(isinstance(rec.get(k), (int, float)) and not isinstance(rec.get(k), bool)
+                    for k in ("expires_at", "interval"))):
+        return None
+    diagnostics.register_secret(code)
+    return rec
+
+
+def _seat_chan_fd(seat, create: bool) -> "tuple[list[int], str]":
+    """The seat's directories opened (created 0700 when `create`), else ([], why); no link followed."""
+    if create:
+        os.makedirs(os.path.dirname(os.fspath(seat)), 0o700, exist_ok=True)
+        return _open_seat_dirs(seat), ""
+    fds = []
+    parent = os.open(os.path.dirname(_seat_dirs(seat)[0]), _DIR_OPEN)
+    try:
+        for path in _seat_dirs(seat):
+            fds.append(os.open(os.path.basename(path), _DIR_OPEN, dir_fd=fds[-1] if fds else parent))
+    except OSError:
+        for fd in fds:
+            os.close(fd)
+        raise
+    finally:
+        os.close(parent)
+    return fds, ""
+
+
+def read_pending(seat, base: str, agent_id: str) -> "tuple[dict | None, bool]":
+    """(the approval kept in `seat` for this base and agent, whether a file was there at all)."""
+    try:
+        fds, _ = _seat_chan_fd(seat, create=False)
+    except OSError:
+        return None, False
+    try:
+        with seat_lock(fds[0]):
+            raw = _read_at(fds[-1], DEVICE_PENDING)
+    except OSError:
+        return None, True
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return (_pending_record(raw, base, agent_id), raw is not None)
+
+
+def write_pending(seat, rec: "dict | None") -> str:
+    """`rec` as the seat's pending approval (0600, temp + fsync + rename), None removes it; '' or why."""
+    try:
+        fds, _ = _seat_chan_fd(seat, create=rec is not None)
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        return f"the seat {seat} could not be opened ({e.strerror or e})"
+    try:
+        with seat_lock(fds[0]):
+            _put_at(fds[-1], DEVICE_PENDING, None if rec is None else json.dumps(rec).encode("utf-8"))
+            os.fsync(fds[-1])
+        return ""
+    except OSError as e:
+        return f"the seat {seat} could not be written ({e.strerror or e})"
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def seat_writable_problem(seat) -> str:
+    """'' when the seat's channel dir exists writable or its nearest existing ancestor lets it be made."""
+    path = _seat_dirs(seat)[-1]
+    while not os.path.lexists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    if not os.path.isdir(path) or os.path.islink(path) or not os.access(path, os.W_OK | os.X_OK):
+        return f"{path} is not a directory this user can write, so the agent's seat could not be written"
+    for name in (".env", _sources.SEAT_TOKEN_NAME):
+        f = os.path.join(_seat_dirs(seat)[-1], name)
+        if os.path.lexists(f) and (os.path.islink(f) or not os.path.isfile(f)):
+            return f"{f} is not a regular file, so the agent's seat could not be written"
+    return ""
+
+
+# How long a resume past the link's own expiry keeps asking before it reports the server unreachable.
+DEVICE_RESUME_TRY_S = 60
+
+
+def recovery_deadline(rec: dict) -> float:
+    """When the server stops answering this approval (pending_resumable's bound)."""
+    if rec.get("collected_at"):
+        return rec["collected_at"] + DEVICE_REDELIVER_S
+    return rec["expires_at"] + DEVICE_HOLD_S
+
+
+def _minutes_left(deadline: float, now: float) -> str:
+    n = max(1, int((deadline - now) // 60))
+    return f"{n} minute{'' if n == 1 else 's'}"
+
+
+def device_connect(base: str, agent_id: str, say=None, opener=None, sleep=None, clock=None,
+                   seat=None) -> "tuple[dict | None, str]":
+    """device_start, the approval link shown through `say` (stdout, flushed), then device_collect. Only the
+    link and one instruction are ever shown; the device code and the bearer stay in this process and, with
+    `seat`, in its 0600 pending file, written before the first poll and resumed by a later run while the
+    server still answers it. The file is cleared only on a confirmed end (declined, gone, refused, expired
+    unapproved) or past its recovery deadline; the caller clears it once the seat is written."""
+    say, clock = say or _say, clock or time.time
+    rec, found = read_pending(seat, base, agent_id) if seat is not None else (None, False)
+    if rec is not None and pending_resumable(rec, clock()):
+        pending = {k: rec[k] for k in ("device_code", "verify_url", "expires_at", "interval")}
+        if rec.get("collected_at"):
+            say(f"collecting the token already approved for {agent_id}")
+        else:
+            until = time.strftime("%H:%M", time.localtime(rec["expires_at"]))
+            say(f"resuming the approval for {agent_id} started earlier (the link works until {until}):\n"
+                f"  {rec['verify_url']}\nwaiting for the approval")
+        now = clock()
+        deadline = (rec["expires_at"] + DEVICE_GRACE_S if not rec.get("collected_at")
+                    and now <= rec["expires_at"] + DEVICE_GRACE_S
+                    else min(recovery_deadline(rec), now + DEVICE_RESUME_TRY_S))
+        got, why, outcome = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock, deadline=deadline,
+                                           classify=True)
+        if outcome != "gone":
+            return _settled(seat, rec, got, why, outcome, clock)
+        write_pending(seat, None)
+        say("an earlier approval for this agent can no longer be collected; if it was approved, the old token "
+            "was retired with it. Starting a new approval")
+    elif found:
+        write_pending(seat, None)
+        say("an earlier approval for this agent can no longer be collected; if it was approved, the old "
+            "token was retired with it. Starting a new approval")
+    pending, problem = device_start(base, agent_id, opener=opener, clock=clock)
+    if problem:
+        return None, problem
+    rec = dict(pending, base=base, agent_id=agent_id)
+    problem = write_pending(seat, rec) if seat is not None else ""
+    if problem:
+        return None, f"{problem}; no approval link was shown, so the old token still works"
+    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+    say(f"approve a new token for {agent_id} in your browser (works until {until}):\n"
+        f"  {pending['verify_url']}\n"
+        "waiting for the approval; the old token stops working once you approve")
+    got, why, outcome = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock, classify=True)
+    return _settled(seat, rec, got, why, outcome, clock)
+
+
+def _settled(seat, rec: dict, got, why: str, outcome: str, clock) -> "tuple[dict | None, str]":
+    """The pending file after one collection: marked collected, kept on a transient failure inside the
+    recovery deadline, else cleared."""
+    if seat is None:
+        return got, why
+    if got is not None:
+        write_pending(seat, dict(rec, collected_at=clock()))
+        return got, ""
+    now = clock()
+    if outcome == "transient":
+        if now < recovery_deadline(rec):
+            return None, (f"{why}; run connect --device again within {_minutes_left(recovery_deadline(rec), now)} "
+                          "to collect the approved token (the approval is kept in the agent's seat)")
+        write_pending(seat, None)
+        return None, (f"{why}, and the window to collect an approved token has closed; if it was approved, the old "
+                      "token was retired with it: run connect --device again for a new approval")
+    write_pending(seat, None)
+    return None, why
 
 
 def instance_of(env_text: str) -> str:
@@ -2691,7 +3038,8 @@ def root_is_held(owner, root: str) -> bool:
     return stat.S_ISDIR(here.st_mode) and (here.st_dev, here.st_ino) == (held.st_dev, held.st_ino)
 
 
-_DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+# Without O_DIRECTORY (Windows) opening a directory is refused, so nothing is read or written through one.
+_DIR_OPEN = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _FILE_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 

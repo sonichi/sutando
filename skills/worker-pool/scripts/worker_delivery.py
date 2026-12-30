@@ -21,14 +21,14 @@ from __future__ import annotations
 
 import os
 import stat as _stat
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from pool_delivery import ACCEPTED_SUFFIX, LEGACY_ACCEPTED_SUFFIX, PENDING_SUFFIX
-
-#: The router's stages, spelled once in pool_delivery; a new stage is added there.
+# `.txt` because the watcher that wakes a worker emits for no other extension.
+PENDING_SUFFIX = ".txt"
+ACCEPTED_SUFFIX = ".accepted"
+# Sentinels written before the rename. Recognised so work already accepted under
+# the old name is never re-delivered; nothing writes this suffix.
+LEGACY_ACCEPTED_SUFFIX = ".claimed"
 SENTINEL_SUFFIXES = (PENDING_SUFFIX, ACCEPTED_SUFFIX, LEGACY_ACCEPTED_SUFFIX)
 
 

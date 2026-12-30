@@ -166,7 +166,7 @@ class CronScheduleLivenessTest(unittest.TestCase):
         repo = Path(self._repo_tmp.name) / "repo"
         (repo / "src").mkdir(parents=True)
         (repo / "scripts").mkdir(parents=True)
-        for rel in ("src/workspace_default.py", "src/sutando_config.py",
+        for rel in ("src/workspace_default.py", "src/atomic_replace.py", "src/sutando_config.py",
                     "src/loop_completion.py", "src/file_lock.py", "src/util_paths.py",
                     "scripts/sutando-config.sh", "scripts/python-binary.sh", "scripts/core-status.sh"):
             shutil.copy(REPO / rel, repo / rel)

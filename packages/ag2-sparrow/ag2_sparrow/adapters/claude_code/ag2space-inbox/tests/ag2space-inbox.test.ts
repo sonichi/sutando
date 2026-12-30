@@ -95,7 +95,9 @@ function host(on: any, opts: { verdict?: string; env?: Record<string, string>; r
   on('session.cwd', () => ({ value: '/w/tasks' }))
   on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
-  on('turn.complete', (_: any, e: any) => ({ text: e.text }))
+  on('turn.complete', (_: any, e: any) => ({ text: String(e.answer ?? e.text ?? '') }))
+  on('classic.StopFailure', () => ({}))
+  on('classic.UserPromptSubmit', () => ({}))
   on('tool.register', () => ({ value: { tool: 'x' } }))
   on('ui.log', (_: any, e: any) => { logs.push(String(e?.message ?? e?.text ?? JSON.stringify(e))); return { value: undefined } })
   mock.env(on, opts.env ?? { AG2_RESULTS_DIR: '/out' })
@@ -321,7 +323,9 @@ function host(on: any, opts: { verdict?: string; env?: Record<string, string>; r
         c.phase = 'SETTLED'; c.body = c.staged; files[`/out/${task}.txt`] = c.body; publishes++
         return out(0, { outcome: 'settled', parked: false })
       }
-      c.phase = 'SETTLED'; c.body = `[s.space] The session's turn ended without a reply (${argv[argv.indexOf('--detail') + 1]})`
+      // As the CLI: the session's error words, when sent, name the cause in place of the detail.
+      const why = argv.includes('--error-stdin') ? `turn error: ${e.init.stdin}` : argv[argv.indexOf('--detail') + 1]
+      c.phase = 'SETTLED'; c.body = `[s.space] The session's turn ended without a reply (${why})`
       files[`/out/${task}.txt`] = c.body; publishes++
       return out(0, { outcome: 'settled', parked: argv[argv.indexOf('--detail') + 1] })
     }
@@ -506,6 +510,125 @@ test('a completed or aborted turn without a reply parks as an explicit protocol 
   expect(late.isError).toBe(true)
   await h.clock.advance(3000)
   expect(h.submitted.length).toBe(1)
+})
+
+// As a session: an API error ends the turn with an empty answer; StopFailure carries the error's words, and
+// its prompt_id names the prompt the failed turn ran under.
+// As a session: each prompt's UserPromptSubmit carries the prompt id its turns and their StopFailure share.
+const prompted = ($: any, id: string) => $.classic.UserPromptSubmit({ session_id: 'sid-1', prompt: 'p', prompt_id: id } as any)
+const fails = (prompt: string, extra: any = {}) =>
+  ({ session_id: 'sid-1', prompt_id: prompt, error: 'billing_error', error_details: 'Credit balance is too low', ...extra }) as any
+
+test('a turn an API error ended parks with the recognized code its StopFailure carried, raised before or after the turn ended; without one, the generic line', async ($, on) => {
+  const h = host(on)
+  h.files['/in/task-e1.txt'] = TASK('task-e1')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-e1')
+  await $.turn.start({ text: h.submitted[0], turnId: 't-e1' })
+  await $.classic.StopFailure(fails('p-e1'))
+  await $.turn.complete({ turnId: 't-e1', reason: 'error', answer: '' } as any)
+  expect(h.files['/out/task-e1.txt']).toContain('ended without a reply (turn error: billing_error)')
+
+  h.files['/in/task-e2.txt'] = TASK('task-e2')
+  await h.clock.advance(3000)
+  expect(h.submitted[1]).toContain('task-e2')
+  await prompted($, 'p-e2')
+  await $.turn.start({ text: h.submitted[1], turnId: 't-e2' })
+  await $.turn.complete({ turnId: 't-e2', reason: 'error', answer: '' } as any)
+  expect(h.files['/out/task-e2.txt']).toBeUndefined()
+  await $.classic.StopFailure(fails('p-e2'))
+  await h.clock.advance(1000)
+  expect(h.files['/out/task-e2.txt']).toContain('ended without a reply (turn error: billing_error)')
+
+  h.files['/in/task-e3.txt'] = TASK('task-e3')
+  await h.clock.advance(3000)
+  expect(h.submitted[2]).toContain('task-e3')
+  await prompted($, 'p-e3')
+  await $.turn.start({ text: h.submitted[2], turnId: 't-e3' })
+  await $.turn.complete({ turnId: 't-e3', reason: 'error', answer: '' } as any)
+  await h.clock.advance(1000)
+  expect(h.files['/out/task-e3.txt']).toContain('ended without a reply (turn error without a reply)')
+})
+
+test("an error turn's words are its recognized code, else error_details, else the classifier word; never its answer or last_assistant_message", async ($, on) => {
+  const h = host(on)
+  h.files['/in/task-y1.txt'] = TASK('task-y1')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-y1')
+  await $.turn.start({ text: h.submitted[0], turnId: 't-y1' })
+  await $.classic.StopFailure(fails('p-y1', { error: 'invalid_request', error_details: 'API Error: Overloaded',
+                                               last_assistant_message: 'Let me look at the owner notes first.' }))
+  await $.turn.complete({ turnId: 't-y1', reason: 'error', answer: 'Let me look at the owner notes first.' } as any)
+  expect(h.files['/out/task-y1.txt']).toContain('(turn error: API Error: Overloaded)')
+  expect(h.files['/out/task-y1.txt']).not.toContain('owner notes')
+
+  h.files['/in/task-y2.txt'] = TASK('task-y2')
+  await h.clock.advance(3000)
+  await prompted($, 'p-y2')
+  await $.turn.start({ text: h.submitted[1], turnId: 't-y2' })
+  await $.classic.StopFailure(fails('p-y2', { error_details: undefined, last_assistant_message: 'Credit balance is too low' }))
+  await $.turn.complete({ turnId: 't-y2', reason: 'error', answer: 'Let me look at the owner notes first.' } as any)
+  expect(h.files['/out/task-y2.txt']).toContain('(turn error: billing_error)')
+  expect(h.files['/out/task-y2.txt']).not.toContain('owner notes')
+
+  h.files['/in/task-y3.txt'] = TASK('task-y3')
+  await h.clock.advance(3000)
+  await prompted($, 'p-y3')
+  await $.turn.start({ text: h.submitted[2], turnId: 't-y3' })
+  await $.classic.StopFailure(fails('p-y3', { error: 'invalid_request', error_details: undefined }))
+  await $.turn.complete({ turnId: 't-y3', reason: 'error', answer: '' } as any)
+  expect(h.files['/out/task-y3.txt']).toContain('(turn error: invalid_request)')
+})
+
+test('a StopFailure is applied only to the one turn its prompt_id names: another turn, session or no prompt gets the generic line', async ($, on) => {
+  const h = host(on)
+  const generic = '(turn error without a reply)'
+  h.files['/in/task-x1.txt'] = TASK('task-x1')
+  await arm($, h)
+  await h.clock.advance(1000)
+  // A manual turn A errors; the task's turn B starts; A's StopFailure lands only after B started.
+  await prompted($, 'p-a')
+  await $.turn.start({ text: 'the owner typed something else', turnId: 't-a' })
+  await $.turn.complete({ turnId: 't-a', reason: 'error', answer: '' } as any)
+  await prompted($, 'p-b')
+  await $.turn.start({ text: h.submitted[0], turnId: 't-b' })
+  await $.classic.StopFailure(fails('p-a', { error_details: 'TURN A WORDS' }))
+  await $.turn.complete({ turnId: 't-b', reason: 'error', answer: '' } as any)
+  await h.clock.advance(1000)
+  expect(h.files['/out/task-x1.txt']).toContain(generic)
+  expect(h.files['/out/task-x1.txt']).not.toContain('TURN A WORDS')
+
+  const cases: [string, any][] = [
+    ['task-x2', fails('p-x2', { session_id: 'sid-elsewhere', error_details: 'OTHER SESSION WORDS' })],
+    ['task-x3', fails('', { error_details: 'NO PROMPT WORDS' })],
+    ['task-x4', fails('p-x4', { agent_id: 'a1', error_details: 'SUBAGENT WORDS' })],
+  ]
+  for (const [task, event] of cases) {
+    h.files[`/in/${task}.txt`] = TASK(task)
+    await h.clock.advance(3000)
+    const at = h.submitted.findIndex((t: string) => t.includes(task))
+    await prompted($, `p-${task.slice(5)}`)
+    await $.turn.start({ text: h.submitted[at], turnId: `t-${task}` })
+    await $.classic.StopFailure(event)
+    await $.turn.complete({ turnId: `t-${task}`, reason: 'error', answer: '' } as any)
+    await h.clock.advance(1000)
+    expect(h.files[`/out/${task}.txt`]).toContain(generic)
+  }
+
+  // Two turns under one prompt: the event cannot say which, so neither is named.
+  h.files['/in/task-x5.txt'] = TASK('task-x5')
+  await h.clock.advance(3000)
+  const at = h.submitted.findIndex((t: string) => t.includes('task-x5'))
+  await prompted($, 'p-shared')
+  await $.turn.start({ text: 'a continuation', turnId: 't-cont' })
+  await $.turn.complete({ turnId: 't-cont', reason: 'answer', answer: 'ok' } as any)
+  await $.turn.start({ text: h.submitted[at], turnId: 't-x5' })
+  await $.classic.StopFailure(fails('p-shared'))
+  await $.turn.complete({ turnId: 't-x5', reason: 'error', answer: '' } as any)
+  await h.clock.advance(1000)
+  expect(h.files['/out/task-x5.txt']).toContain(generic)
 })
 
 test('a rejected submit spends the authorization: never resubmitted, no second authorize', async ($, on) => {
@@ -1163,6 +1286,40 @@ test('a turn that ends while its confirmation is pending is parked once the conf
   await h.clock.advance(1000)
   expect(h.claims['task-p'].phase).toBe('SETTLED')
   expect(h.files['/out/task-p.txt']).toContain('without a reply')
+})
+
+test("an error turn's StopFailure raised while its confirmation is pending names the cause once the confirmation lands", async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'] })
+  h.files['/in/task-pe.txt'] = TASK('task-pe')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-pe')
+  await $.turn.start({ text: h.submitted[0], turnId: 't-pe' })
+  await $.turn.complete({ turnId: 't-pe', reason: 'error', answer: '' } as any)
+  await $.classic.StopFailure(fails('p-pe'))
+  await h.clock.advance(3000)
+  expect(h.claims['task-pe'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-pe.txt']).toContain('ended without a reply (turn error: billing_error)')
+})
+
+test("an error turn's StopFailure raised while the confirmation is being kept still names the cause", async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'] })
+  let fired = false
+  on('state.set', async (_: any, e: any) => {
+    const confirmed = (e.value ?? []).some((o: any) => o.rid === 'task-pk' && o.phase === 'TURN_CONFIRMED')
+    if (confirmed && !fired) { fired = true; await $.classic.StopFailure(fails('p-pk')) }
+    return { value: { isSet: true, version: 2 } }
+  })
+  h.files['/in/task-pk.txt'] = TASK('task-pk')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-pk')
+  await $.turn.start({ text: h.submitted[0], turnId: 't-pk' })
+  await $.turn.complete({ turnId: 't-pk', reason: 'error', answer: '' } as any)
+  await h.clock.advance(3000)
+  expect(fired).toBe(true)
+  expect(h.claims['task-pk'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-pk.txt']).toContain('ended without a reply (turn error: billing_error)')
 })
 
 test('a transient stage failure tells the session to reply again; the second reply publishes once', async ($, on) => {
@@ -1944,6 +2101,136 @@ test('a confirmation asked to retry, and the turn\'s end seen meanwhile, are bot
   expect(of(writes[writes.length - 1]).confirming.turnId).toBe('t-s6')
   await $.turn.complete({ turnId: 't-s6', reason: 'answer', text: 'x' })
   expect(of(writes[writes.length - 1]).confirming.completed).toBe('answer')
+})
+
+let failedReload: { kept: unknown[]; claims: Record<string, Claim> } | undefined
+
+test('reload before confirmation: save only the recognized failure code, not provider text', async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'] })
+  const writes = seed(on, [])
+  h.files['/in/task-error-reload.txt'] = TASK('task-error-reload')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-error-reload')
+  await $.turn.start({ text: h.submitted[0], turnId: 'turn-error-reload' })
+  await $.classic.StopFailure(fails('p-error-reload', { error_details: 'private provider diagnostic' }))
+  await $.turn.complete({ turnId: 'turn-error-reload', reason: 'error', answer: '' } as any)
+  const kept = JSON.parse(JSON.stringify(writes[writes.length - 1]))
+  failedReload = { kept, claims: JSON.parse(JSON.stringify(h.claims)) }
+  expect(kept[0].confirming).toEqual({ turnId: 'turn-error-reload', hash: h.claims['task-error-reload'].hash,
+    completed: 'error', failureCode: 'billing_error' })
+  expect(JSON.stringify(writes)).not.toContain('private provider diagnostic')
+})
+
+test('reload after restoring the pending confirmation: park exactly once with the recognized cause', async ($, on) => {
+  expect(failedReload !== undefined).toBe(true)
+  const h = host(on)
+  seed(on, failedReload!.kept)
+  Object.assign(h.claims, failedReload!.claims)
+  h.files['/in/task-error-reload.txt'] = TASK('task-error-reload')
+  await arm($, h)
+  await h.clock.advance(3000)
+  expect(h.claims['task-error-reload'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-error-reload.txt']).toContain('(turn error: billing_error)')
+  expect(h.publishes()).toBe(1)
+  expect(h.submitted.length).toBe(0)
+})
+
+test('a late StopFailure while confirmation is still pending saves its safe code for reload', async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'] })
+  const writes = seed(on, [])
+  h.files['/in/task-late-reload.txt'] = TASK('task-late-reload')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-late-reload')
+  await $.turn.start({ text: h.submitted[0], turnId: 'turn-late-reload' })
+  await $.turn.complete({ turnId: 'turn-late-reload', reason: 'error', answer: '' } as any)
+  await $.classic.StopFailure(fails('p-late-reload', { error_details: 'private late provider diagnostic' }))
+  const kept = JSON.parse(JSON.stringify(writes[writes.length - 1]))
+  expect(kept[0].confirming.failureCode).toBe('billing_error')
+  expect(JSON.stringify(writes)).not.toContain('private late provider diagnostic')
+})
+
+let refusedReload: { kept: unknown[]; body: string; park: string[] } | undefined
+const parkArgs = (h: any) => h.runs.filter((a: string[]) => a[1] === 'inbox' && a[2] === 'park').map((a: string[]) => a.slice(4))
+
+test('a confirmed error turn whose park is refused keeps only its recognized code for a reload', async ($, on) => {
+  const h = host(on, { parkRefuses: 1 })
+  const writes = seed(on, [])
+  h.files['/in/task-park-reload.txt'] = TASK('task-park-reload')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-park-reload')
+  await $.turn.start({ text: h.submitted[0], turnId: 'turn-park-reload' })
+  expect(h.claims['task-park-reload'].phase).toBe('TURN_CONFIRMED')
+  await $.classic.StopFailure(fails('p-park-reload', { error_details: 'private provider diagnostic' }))
+  await $.turn.complete({ turnId: 'turn-park-reload', reason: 'error', answer: '' } as any)
+  expect(h.files['/out/task-park-reload.txt']).toBeUndefined()            // the park was refused
+  const kept = JSON.parse(JSON.stringify(writes[writes.length - 1]))
+  expect(kept[0].failureCode).toBe('billing_error')
+  expect(JSON.stringify(writes)).not.toContain('private provider diagnostic')
+  // Without a reload the retry delivers it: the line a reload must reproduce exactly.
+  await h.clock.advance(3000)
+  expect(h.publishes()).toBe(1)
+  refusedReload = { kept, body: h.files['/out/task-park-reload.txt'], park: parkArgs(h).pop() }
+})
+
+test('a reload after a confirmed error turn\'s park was refused parks the same recognized cause at once, never the generic line', async ($, on) => {
+  const h = host(on)
+  seed(on, [KEPT('task-park-reload', 'TURN_CONFIRMED', { turnId: 'turn-park-reload', failureCode: 'billing_error' })])
+  h.claims['task-park-reload'] = { attempt: 1, phase: 'TURN_CONFIRMED', token: 'tok', hash: 'h', turnId: 'turn-park-reload' }
+  h.files['/in/task-park-reload.txt'] = TASK('task-park-reload')
+  await arm($, h)
+  await h.clock.advance(3000)
+  expect(h.claims['task-park-reload'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-park-reload.txt']).toContain('(turn error: billing_error)')
+  expect(refusedReload !== undefined).toBe(true)
+  expect(refusedReload!.kept).toEqual([KEPT('task-park-reload', 'TURN_CONFIRMED', { turnId: 'turn-park-reload',
+    failureCode: 'billing_error', msg: (refusedReload!.kept[0] as any).msg, hash: (refusedReload!.kept[0] as any).hash,
+    token: (refusedReload!.kept[0] as any).token, submitted: true })])
+  expect(h.files['/out/task-park-reload.txt']).toBe(refusedReload!.body)
+  // The same park as before the reload: the room's generic detail, the code on stdin for the owner-DM gate.
+  expect(parkArgs(h)).toEqual([refusedReload!.park])
+  expect(refusedReload!.park).toEqual(['turn-park-reload', '--detail', 'turn error without a reply', '--error-stdin'])
+  expect(h.publishes()).toBe(1)
+  expect(h.submitted.length).toBe(0)
+})
+
+test('keep() writes an unrecognized failure code nowhere, pending confirmation or confirmed', async ($, on) => {
+  const h = host(on, { lockFailsOnce: ['confirm'], parkRefuses: 1 })
+  const writes = seed(on, [])
+  h.files['/in/task-unknown-code.txt'] = TASK('task-unknown-code')
+  await arm($, h)
+  await h.clock.advance(1000)
+  await prompted($, 'p-unknown-code')
+  await $.turn.start({ text: h.submitted[0], turnId: 'turn-unknown-code' })
+  expect(h.claims['task-unknown-code'].phase).toBe('CALLING')
+  await $.classic.StopFailure(fails('p-unknown-code', { error: 'invalid_request', error_details: 'private unknown diagnostic' }))
+  await $.turn.complete({ turnId: 'turn-unknown-code', reason: 'error', answer: '' } as any)
+  const pending = JSON.parse(JSON.stringify(writes[writes.length - 1]))
+  expect(pending[0].confirming).toEqual({ turnId: 'turn-unknown-code', hash: h.claims['task-unknown-code'].hash, completed: 'error' })
+  await h.clock.advance(1000)                                                // confirmation lands; the park is refused
+  expect(h.claims['task-unknown-code'].phase).toBe('TURN_CONFIRMED')
+  expect(JSON.stringify(writes)).not.toContain('invalid_request')
+  expect(JSON.stringify(writes)).not.toContain('private unknown diagnostic')
+  await h.clock.advance(3000)
+  expect(h.files['/out/task-unknown-code.txt']).toContain('(turn error: private unknown diagnostic)')
+})
+
+test('a reload ignores legacy diagnostic text and unrecognized saved codes', async ($, on) => {
+  const h = host(on)
+  const msg = 'the submitted text of task-legacy-failure'
+  const hash = h.hash(msg)
+  seed(on, [KEPT('task-legacy-failure', 'CALLING', { msg, hash, submitted: true,
+    confirming: { turnId: 'turn-legacy-failure', hash, completed: 'error',
+      completedError: 'private legacy diagnostic', failureCode: 'not-an-allowed-code' } })])
+  h.files['/in/task-legacy-failure.txt'] = TASK('task-legacy-failure')
+  h.claims['task-legacy-failure'] = { attempt: 1, phase: 'CALLING', token: 'tok', hash }
+  await arm($, h)
+  await h.clock.advance(3000)
+  expect(h.claims['task-legacy-failure'].phase).toBe('SETTLED')
+  expect(h.files['/out/task-legacy-failure.txt']).toContain('(turn error without a reply)')
+  expect(h.publishes()).toBe(1)
 })
 
 test('the body is kept before the CLI is asked to stage it, and stays kept when the stage asks for a retry', async ($, on) => {

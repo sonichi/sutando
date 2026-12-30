@@ -7,9 +7,10 @@ its limit. So the core's task watcher (watch-tasks-stream.sh) asks this module f
 announces a task: a request it recognises gets its card posted here and a `[no-send]` result, and
 the core never sees it. Anything else, or any failure, goes to the core as before.
 
-While the core cannot answer (out of usage, signed out, or under a limit hold), the owner's tap on the account
-card is acted on here too (`tap`): its handler runs, or a click that answers no card of this agent's is refused
-in the card's fixed words. The card's Retry is plain words, which the limit hold acts on.
+The owner's tap on the account card is acted on here too, always (`tap`): its handler runs once, whatever the
+core is doing. While the core cannot answer (out of usage, signed out, or under a limit hold), a click that
+answers no card of this agent's is refused here in the card's fixed words; else the core answers it. The card's
+Retry is plain words, which the limit hold acts on.
 
 Recognised only when the whole message is the request: an owner-tier DM whose words, after
 greetings and "please" / "can you" are dropped, are one of the phrases below, or a short question
@@ -19,9 +20,10 @@ asked, in the order account, model, core. "switch to sonnet" names its own choic
 that asks why or about a failure needs an answer, so both stay with the core (and the limit hold). The card scripts check that the
 room is the core's checked owner DM, so a card can never be posted anywhere else.
 
-Anyone but the owner asking the same (which account / model, or to switch) gets one line from here, in a
-room or a DM, and never a card (`not_owner`): team the model's name as the model card reads it
-(`model_card.py status`), a guest to ask the owner; the account is told to no one but the owner.
+Anyone but the owner whose whole message asks the same (which account / model, or to switch) gets one line
+from here, in a room or a DM, and never a card (`not_owner`): team the model's name as the model card reads
+it (`model_card.py status`), a guest to ask the owner; the account is told to no one but the owner. A
+message that says anything more is the core's, unanswered; its task block carries the same rule.
 
 A pool worker's watcher asks with `--worker`: only the owner's bare model request in their DM with that
 worker gets its card (the worker's own, model_card.py), and a tap on that card runs its handler here,
@@ -47,6 +49,7 @@ _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parent
 sys.path.insert(0, str(_SRC))
 
+import card_tap_outcome  # noqa: E402
 import card_words  # noqa: E402
 
 POST_TIMEOUT_S = 45
@@ -175,8 +178,8 @@ def limit_lead(workspace: Path, now=time.time) -> str:
     for any card is answered by the limit's card first."""
     import core_quota_notice
     rec = _limit(workspace, now)
-    return core_quota_notice.words(str(rec.get("name") or "The core"), str(rec.get("reset") or ""),
-                                   credits=bool(rec.get("credits"))) if rec else ""
+    return core_quota_notice.words(str(rec.get("name") or "The core"), str(rec.get("reset") or ""), credits=bool(rec.get("credits")),
+                                   switched=bool(rec.get("switched"))) if rec else ""
 
 
 def limit_in_room(workspace: Path, now=time.time) -> str:
@@ -219,7 +222,8 @@ sender_tier = card_words.sender_tier
 
 def not_owner(task_text: str, workspace: Optional[Path] = None) -> Optional[dict]:
     """{tier, kinds, switch, zh} when a sender who is not the owner asks which account or model the core is
-    on, or asks it to switch (the owner's own recognisers, and a pick by name), in a room or a DM; else None."""
+    on, or asks it to switch (a bare request or a pick by name), in a room or a DM, and says nothing else;
+    else None, and the core reads the message."""
     import local_task_protocol as ltp
     import task_envelope
     parsed = task_envelope.attested_task_headers(task_text, workspace)
@@ -232,9 +236,10 @@ def not_owner(task_text: str, workspace: Optional[Path] = None) -> Optional[dict
     if (h.get("content_modalities") or "text").strip() not in ("", "text"):
         return None
     _reply, words = ltp.split_reply_context(ltp.sender_words(parsed))
-    bare = kind_of(words)
-    kinds = list(dict.fromkeys(kinds_of(words) + sorted(card_words.owner_only_kinds(words))))
-    switch = bool(bare and _SWITCHES.search(normalize(words))) or card_words.names_a_pick(normalize(words))
+    said = card_words.lone_ask(words)
+    bare = kind_of(said)
+    kinds = list(dict.fromkeys(([bare] if bare else []) + sorted(card_words.owner_only_kinds(said))))
+    switch = bool(bare and _SWITCHES.search(normalize(said))) or card_words.names_a_pick(normalize(said))
     if not switch and not set(kinds) & {"account", "model"}:
         return None     # a question about the core alone, or other words: the core's
     return {"tier": tier, "kinds": kinds, "switch": switch, "zh": card_words.is_zh(words)}
@@ -334,22 +339,23 @@ def core_waits(workspace: Path, now=time.time) -> bool:
         return False
 
 
-# The card handlers a tap runs here while the core cannot: the account card's (which hands a "Runs on" pick
-# to the runtime card's). Any other card's tap waits for the core.
+# The card handlers a tap runs here whatever the core is doing: the account card's (which hands a "Runs on"
+# pick to the runtime card's). Any other card's tap waits for the core.
 TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",)
 # A worker's own model card: its tap runs here whatever the worker is doing.
 WORKER_TAP_HANDLERS = ("skills/model-switch/scripts/model_card.py reply",
                        "skills/account-switch/scripts/account_card.py reply")
-TAP_TIMEOUT_S = 120
+TAP_TIMEOUT_S = card_tap_outcome.RUN_S
 
 
 def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Path = _REPO,
-        run=subprocess.run, log=None, worker: bool = False) -> str:
-    """The owner's tap on a card, acted on in code while the core cannot answer: a forged or stale click is
-    refused in the card's fixed words, and an account card's command runs its handler once, under a claim
-    (card_tap_outcome). ANSWERED; HELD when its answer or its outcome record was not written (never the
-    core's: the watcher's retry answers it from the record); '' when the core takes it (not a tap, the core
-    can answer, plain words, another card's command, or a handler that never started)."""
+        run=subprocess.run, log=None, worker: bool = False, held: Optional[list] = None) -> str:
+    """The owner's tap on a card, acted on in code: an account card's command runs its handler once, under a
+    claim (card_tap_outcome), and while the core cannot answer a forged click is refused in the card's fixed
+    words. ANSWERED; HELD when its answer or its outcome record was not written, or another holder has the
+    task (never the core's: the watcher's retry answers it from the record); '' when the core takes it (not a
+    tap, plain words, another card's command, a forged click it can answer, or a handler that never started).
+    `held` receives the hold taken on the task, for the caller to release."""
     import agent_card
     import card_tap_outcome as outcome
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
@@ -382,10 +388,12 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         if outcome.live(rec):
             log(f"{name}: a tap another run is still acting on; held until it can answer")
             return HELD
-        log(f"{name}: a tap already run here; answered from its record")
+        if rec.get("by") == outcome.CORE and time.time() - float(rec.get("at") or 0) < outcome.WAIT_S \
+                and not result_out(workspace, results_dir, task):
+            log(f"{name}: a tap the core has just run; held while it answers")
+            return HELD
+        log(f"{name}: a tap already run; answered from its record")
         return reply(outcome.answer(rec))
-    if not worker and not core_waits(workspace):
-        return ""
     verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
                                        platform_taps=agent_card.declared_platform_taps(workspace))
     handlers = WORKER_TAP_HANDLERS if worker else TAP_HANDLERS
@@ -393,10 +401,15 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
                    or not _worker_lane(workspace, verdict.lane)):
         return ""       # anything else, a forged click or a card posted on another lane included, is the worker's
     if verdict.verdict == agent_card.FORGED:
+        if not core_waits(workspace):
+            return ""
         log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
         return ANSWERED if say_in_room(results_dir, name, verdict.say) else HELD
     if verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers:
         return ""
+    if _hold(task_file, workspace, [] if held is None else held) == HELD:
+        log(f"{name}: another holder has this tap; not acted on here")
+        return HELD
     nonce = outcome.claim(workspace, task, limit_s=TAP_TIMEOUT_S)
     if nonce is None:
         if outcome.read(workspace, task):
@@ -417,14 +430,14 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         log(f"{name}: the tap's handler gave no outcome ({type(exc).__name__}); told as unconfirmed, never re-run")
         line = outcome.UNCONFIRMED
     else:
-        line = _answer_of(done.stdout)
+        line = outcome.answer_of(done.stdout)
         if not line:
             log(f"{name}: the tap's handler gave no answer it could read; told as unconfirmed, never re-run")
             line = outcome.UNCONFIRMED
     if not outcome.finish(workspace, task, nonce, line):
         log(f"{name}: the tap's outcome was not recorded; held, its retry tells it as unconfirmed")
         return HELD
-    log(f"{name}: a tap on the {verdict.command.kind} card acted on while the core waits")
+    log(f"{name}: a tap on the {verdict.command.kind} card acted on in code")
     return reply(line)
 
 
@@ -461,20 +474,6 @@ def _outbox_says(outbox, root: Path, task: str) -> Optional[bool]:
     return True
 
 
-def _answer_of(stdout) -> str:
-    """The line a card handler's last JSON line gives to say; "[no-send]" when it posted its own answer."""
-    try:
-        out = json.loads((stdout or "").strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return ""
-    if not isinstance(out, dict):
-        return ""
-    # A handler that posted its own answer already showed its line there: saying it too is a second copy.
-    if out.get("event_id") or out.get("status") in ("posted", "asked"):
-        return "[no-send]"
-    return str(out.get("say") or out.get("why") or "").strip()
-
-
 def _claimed(workspace: Path, task: str) -> bool:
     try:
         import card_tap_outcome
@@ -502,7 +501,7 @@ def _hold(task_file: Path, workspace: Path, held: list) -> Optional[str]:
     return ""
 
 
-def _release(task_file: Path, workspace: Path, token: float) -> None:
+def _release(task_file: Path, workspace: Path, token: str) -> None:
     try:
         import task_delegation
         task_delegation.release(workspace, Path(task_file).stem, token)
@@ -528,9 +527,13 @@ def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, 
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
-        tapped = tap(task_file, text, workspace, results_dir, repo, run, log)
+        tapped = tap(task_file, text, workspace, results_dir, repo, run, log, held=held)
         if tapped:
             return tapped
+        import agent_triggers
+        import task_envelope
+        if agent_triggers.read_only_message(task_envelope.attested_task_headers(text, workspace).headers):
+            return ""       # a message that is only read asks this agent nothing
         req = request(text, workspace)
     except Exception as exc:  # noqa: BLE001 - never stand between a task and the core
         if _claimed(workspace, Path(task_file).stem):
@@ -601,7 +604,7 @@ def _worker_intercept(task_file: Path, workspace: Path, results_dir: Path, repo:
     name = Path(task_file).name
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
-        tapped = tap(task_file, text, workspace, results_dir, repo, run, log, worker=True)
+        tapped = tap(task_file, text, workspace, results_dir, repo, run, log, worker=True, held=held)
         if tapped:
             return tapped
         req = request(text, workspace)

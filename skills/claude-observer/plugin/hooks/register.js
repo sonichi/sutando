@@ -149,9 +149,10 @@ function ensureInit($) {
 // Only a change stamps evidence time; redraws never do.
 async function observe($, change) {
   await ensureInit($);
+  // Events overlap: no await between reading the state and writing it, or one undoes the other.
+  const nowMs = await $.clock.now();
   const [p, m, c, r] = [change.phase ?? phase, change.motion ?? motion, change.condition ?? condition, change.reason ?? reason];
   if (p === phase && m === motion && c === condition && r === reason) return;
-  const nowMs = await $.clock.now();
   conditionSince = nextConditionSince({condition, reason}, {condition: c, reason: r}, conditionSince, nowMs / 1000);
   [phase, motion, condition, reason] = [p, m, c, r];
   recSeq += 1;

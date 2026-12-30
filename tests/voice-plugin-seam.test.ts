@@ -135,7 +135,8 @@ const TSX_CLI = (() => {
 	try { return createRequire(join(REPO_ROOT, 'package.json')).resolve('tsx/cli'); } catch { return null; }
 })();
 
-test('a manifest skill\'s voiceSurface() reaches the voice prompt and stays off the shared tool tables', t => {
+// The repo's own skills load too: mac-quick-actions offers make_folder, on a Mac only. Each run is told its platform.
+for (const [platform, own] of [['darwin', ['make_folder']], ['linux', []]] as const) test(`a manifest skill's voiceSurface() reaches the voice prompt and stays off the shared tool tables (${platform})`, t => {
 	if (!TSX_CLI || !existsSync(TSX_CLI)) return t.skip('tsx binary not present (no node_modules)');
 	const base = mkdtempSync(join(tmpdir(), 'voice-surface-'));
 	try {
@@ -147,12 +148,13 @@ test('a manifest skill\'s voiceSurface() reaches the voice prompt and stays off 
 			`export function voiceSurface() { return { tools: [{ name: 'fake_move', description: 'Move the fake surface. Instant.' }], promptRules: ['- FAKE-RULE: call fake_move.'], contextLines: () => ['FAKE-WHERE: the lobby.'] }; }\n`);
 		const driver = join(base, 'driver.mjs');
 		writeFileSync(driver,
+			`Object.defineProperty(process, 'platform', { value: '${platform}' });\n` +
 			`const it = await import(process.env.INLINE_TOOLS_URL);\n` +
 			`const cfg = await import(process.env.CONFIG_URL);\n` +
 			`const base = { resolveCurrentMode: () => ({ mode: 'active' }), isMeetingActive: () => false, googleSearch: false, resetSessionGates() {}, resetNoteViewingDebounce() {}, getRecentConversation: () => '', getSecondsSinceLastTurn: () => null };\n` +
 			`const plain = cfg.buildInstructions(base);\n` +
 			`const withSurface = cfg.buildInstructions({ ...base, voiceSurface: it.personalVoiceSurface });\n` +
-			`console.log('__OUT__' + JSON.stringify({ shared: it.inlineTools.some(t => t.name === 'fake_move'), surfaceTools: it.personalVoiceSurface.tools.map(t => t.name), plainHas: /FAKE|fake_move/.test(plain), lines: withSurface.split('\\n').filter(l => /FAKE|fake_move/.test(l)) }));\n`);
+			`console.log('__OUT__' + JSON.stringify({ shared: it.inlineTools.some(t => ['fake_move', 'make_folder'].includes(t.name)), surfaceTools: it.personalVoiceSurface.tools.map(t => t.name), plainHas: /FAKE|fake_move/.test(plain), lines: withSurface.split('\\n').filter(l => /FAKE|fake_move/.test(l)) }));\n`);
 		const out = execFileSync(process.execPath, [TSX_CLI, driver], {
 			cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
 			env: {
@@ -168,7 +170,7 @@ test('a manifest skill\'s voiceSurface() reaches the voice prompt and stays off 
 		assert.ok(line, out);
 		const got = JSON.parse(line.slice('__OUT__'.length));
 		assert.equal(got.shared, false, 'the phone tool table is built from inlineTools');
-		assert.deepEqual(got.surfaceTools, ['fake_move']);
+		assert.deepEqual([...got.surfaceTools].sort(), ['fake_move', ...own]);
 		assert.equal(got.plainHas, false, 'a session without the contribution has none of it');
 		assert.ok(got.lines.some((l: string) => l === 'FAKE-WHERE: the lobby.'), got.lines.join('|'));
 		assert.ok(got.lines.some((l: string) => l === '- FAKE-RULE: call fake_move.'));

@@ -39,6 +39,7 @@ import cloud_auth  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
+from vault_set_grammar import names_the_command  # noqa: E402
 
 # Hosts /api/feedback may redirect between. Credentials are re-sent ONLY to
 # these; any other target aborts rather than forwarding the owner's token.
@@ -206,6 +207,8 @@ def _redact(text: str) -> str:
     """
     if not text:
         return text
+    # A line that names the vault command goes whole.
+    text = "\n".join("<line removed: vault command>" if names_the_command(line) else line for line in text.split("\n"))
     # Authorization: Bearer <tok>  /  "Bearer abc123"
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer <redacted>", text)
     # token=... / api_key: "..." / key=... / secret=... / password=... / authorization=...
@@ -278,7 +281,7 @@ def why_no_logs(ws: Path) -> str:
     try:
         if not logs.is_dir():
             return f"no logs directory at {logs} (reporter ran outside a live workspace)"
-        if not any(f.suffix == ".log" for f in logs.iterdir()):
+        if not any(_attachable_logs(logs)):
             return f"{logs} has no .log files"
     except OSError as exc:
         return f"{logs} could not be listed ({type(exc).__name__})"
@@ -636,14 +639,23 @@ def record_auto_report(ws: Path, title: str, now: float | None = None) -> None:
         pass  # throttle state is best-effort; never fail the report over it
 
 
+# Files kept to hold what the owner and others said (conversation.log, a terminal pane capture);
+# matched by name so a new file of that kind is left out without an edit here.
+_CONVERSATION_LOG_NAME = re.compile(r"conversation|transcript|chat|message|dialog|history|pane", re.I)
+
+
+def _attachable_logs(logs: Path):
+    return (f for f in logs.iterdir() if f.suffix == ".log" and not _CONVERSATION_LOG_NAME.search(f.stem))
+
+
 def logs_excerpt(ws: Path):
-    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB)."""
+    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB), conversation files excluded."""
     try:
         logs = ws / "logs"
         if not logs.is_dir():
             return None, []
         files = sorted(
-            (f for f in logs.iterdir() if f.suffix == ".log"),
+            _attachable_logs(logs),
             key=lambda f: f.stat().st_mtime,
             reverse=True,
         )[:4]

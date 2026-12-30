@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -72,7 +73,7 @@ class AntigravityTest(unittest.TestCase):
         _, shown = page(agy_cli.main, self.w.root)
         self.assertEqual((shown["current"], shown["pending"], shown["refused"]), (OPUS, None, None))
         # A page pick names no DM: nothing is queued for any room, and nothing stays owed.
-        self.assertEqual(list((Path(str(self.w.root) + ".bridge") / "state").rglob("*.json")), [])
+        self.assertEqual(list((Path(str(self.w.root) + ".bridge") / "state" / "agent-cards").rglob("*.json")), [])
         self.assertEqual(json.loads((self.w.root / "state" / "model.json").read_text())["untold"], [])
 
     def test_the_model_in_use_is_still_the_pick_once_a_later_session_opens(self):
@@ -127,13 +128,61 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(codex_t.run_connector(self.work, once=1), 0)
         return codex_t.result(self.work, tid)
 
-    def test_before_codex_listed_its_models_the_page_offers_the_allowlist(self):
+    def test_the_page_offers_what_codex_lists_once_the_connector_has_started(self):
+        self.assertEqual(page(codex_cli.main, self.work)[1]["available"], [], "not listed yet")
+        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-6-sol")[0], 1)
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)      # started, no turn and no card
         rc, shown = page(codex_cli.main, self.work)
-        self.assertEqual((rc, [m["id"] for m in shown["available"]], shown["current"]),
-                         (0, list(codex_connector.MODEL_ALLOWLIST), None))
-        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-4o")[0], 1, "never off the allowlist")
+        self.assertEqual((rc, shown["current"], shown["expected"]), (0, None, "gpt-5.6-sol"), "no turn has run yet")
+        ids = [m["id"] for m in shown["available"]]
+        self.assertIn("gpt-99.3-nova", ids, "a model newer than this connector")
+        self.assertNotIn("gpt-6-hidden", ids)
+        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-4o")[0], 1, "Codex does not list it")
+
+    def test_a_turn_codex_moved_shows_the_model_it_ran_on_and_the_pick_beside_it(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
+        page(codex_cli.main, self.work, "--set", "gpt-6-sol")
+        self.turn("task-1", codex_t.gateway_mid_task("task-1", "hi", collaborator=True))
+        self.assertNotIn("picked", page(codex_cli.main, self.work)[1])
+        self.turn("task-2", codex_t.gateway_mid_task("task-2", "[[move]] hi", collaborator=True))
+        shown = page(codex_cli.main, self.work)[1]
+        self.assertEqual((shown["current"], shown["picked"], shown["pending"]), ("gpt-5.6-terra", "gpt-6-sol", None))
+        shown = page(codex_cli.main, self.work, "--set", "gpt-5.6-terra")[1]
+        self.assertEqual((shown["current"], shown["pending"]), ("gpt-5.6-terra", "gpt-5.6-terra"), "a new pick")
+
+    def test_the_page_shows_and_takes_nothing_from_a_list_another_account_was_offered(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
+        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-6-sol")[1]["pending"], "gpt-6-sol")
+        ledger = self.work / "state" / "model.json"
+        mine = json.loads(ledger.read_text())
+        for listed_for in ("another account", None):       # None: saved by a version that did not say
+            ledger.write_text(json.dumps(dict(mine, listed_for=listed_for)))
+            before = ledger.read_text()
+            rc, shown = page(codex_cli.main, self.work)
+            self.assertEqual((rc, shown["available"], shown["pending"], shown["refused"]), (0, [], None, None))
+            rc, shown = page(codex_cli.main, self.work, "--set", "gpt-5.5")
+            self.assertEqual((rc, shown["pending"], "error" in shown), (1, None, True))
+            self.assertEqual(ledger.read_text(), before, "a refused pick changes nothing")
+        ledger.write_text(json.dumps(mine))
+        with mock.patch.object(codex_cli.signin_watch, "codex_identity", return_value=None):
+            self.assertEqual(page(codex_cli.main, self.work)[1]["available"], [], "a sign-in that cannot be read")
+        shown = page(codex_cli.main, self.work)[1]
+        self.assertEqual((shown["pending"], len(shown["available"])), ("gpt-6-sol", len(mine["available"])))
+
+    def test_the_page_reads_the_sign_in_of_the_connectors_own_codex_home(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
+        asked, cfg = [], {"ROOT": str(self.work), "CODEX_HOME": "/its/own"}
+        with mock.patch.object(codex_cli, "selected", lambda a: ("job", "")), \
+                mock.patch.object(codex_cli, "load_config", lambda local=None: (cfg, "")), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": "/the/apps"}), \
+                mock.patch.object(codex_cli.signin_watch, "codex_identity",
+                                  side_effect=lambda home: asked.append(Path(home).as_posix())), \
+                contextlib.redirect_stdout(io.StringIO()):
+            codex_cli.main(["model", "--agent", "@a:s.space"])
+        self.assertEqual(asked, ["/its/own"])
 
     def test_the_next_owner_and_collaborator_turns_carry_the_page_pick(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
         rc, shown = page(codex_cli.main, self.work, "--set", "gpt-6-sol")
         self.assertEqual((rc, shown["pending"], shown["current"]), (0, "gpt-6-sol", None))
         owner = "id: task-t1\ntimestamp: 2026-11-14T00:00:00Z\nsource: ag2space\nchannel_id: !room:s.space\n" \
@@ -143,7 +192,7 @@ class CodexTest(unittest.TestCase):
         self.assertEqual((shown["current"], shown["pending"]), ("gpt-6-sol", None))
         self.assertIn("model=gpt-6-sol", self.turn("task-t2", codex_t.gateway_mid_task("task-t2", "hi", collaborator=True)),
                       "a collaborator's turn runs on the owner's pick too")
-        self.assertEqual(list((Path(str(self.work) + ".bridge") / "state").rglob("*.json")), [], "no DM card")
+        self.assertEqual(list((Path(str(self.work) + ".bridge") / "state" / "agent-cards").rglob("*.json")), [], "no DM card")
 
 
 class ClaudeLocalTest(unittest.TestCase):

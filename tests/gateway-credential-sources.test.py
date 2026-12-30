@@ -846,9 +846,11 @@ class DiscoveryCases:
             return {f.name for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                     for n in ast.walk(f) if isinstance(n, ast.Call) and ast.unparse(n.func) in names}
         self.assertEqual(where({"open"}), {"_declaration_owned"}, "the one read: the declaration's own check")
-        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace", "os.makedirs", "os.chmod"}),
+        self.assertEqual(where({"private_file.replace_text", "os.makedirs", "os.chmod"}),
                          {"write_bridge_declaration", "_replace_file", "write_seat_credentials"})
-        self.assertEqual(where({"os.unlink"}), {"write_bridge_declaration", "remove_bridge_declaration", "_replace_file"})
+        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace"}), set(),
+                         "a file is written through private_file, the one temp-and-replace writer")
+        self.assertEqual(where({"os.unlink"}), {"remove_bridge_declaration"})
 
 
 
@@ -1080,6 +1082,9 @@ class RealSinks(unittest.TestCase):
                 else:
                     self.assertEqual((out["token"], out["source"]), ("", "none"))
                     self.assertIn("set REMOTE_TASK_TOKEN", out["exited"] or "", "it refuses to start, and says what to set")
+                    for source in ("listener token from s.space", "setup steps", "relay.token.issue",
+                                   "settings in s.space", "never in a chat"):
+                        self.assertIn(source, out["exited"] or "", "and where that token comes from")
 
     def test_a_missing_device_file_is_skipped_and_the_media_marker_is_carried(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1252,7 +1257,7 @@ class RealSinks(unittest.TestCase):
                 f"REMOTE_TASK_\\x54OKEN={secret}", f"REMOTE_TASK_\\124OKEN={secret}"))
                 + "ExecStart=/x\n")
             self.assertNotIn(secret, shown)
-            self.assertNotIn("x54", shown)
+            self.assertNotIn("x54", self.body(shown), "in the diff's own lines: a temp folder's random name can hold it")
             self.assertEqual(shown.count("-Environment=<withheld>\n"), 8)
 
     @staticmethod
@@ -2906,9 +2911,14 @@ class Guard(unittest.TestCase):
         tree2 = ast.parse((PKG / "ag2_sparrow" / "adapters" / "hatch" / "keepalive.py").read_text(encoding="utf-8"))
         calls = [n for t in (tree, tree2) for n in ast.walk(t) if isinstance(n, ast.Call) and _callee(n) == "_systemctl"]
         names = {e.value for n in calls for e in n.args[0].elts if e.value.endswith(".service")}
-        self.assertEqual(names, {"ag2-sparrow.service"})
-        self.assertGreaterEqual(len(calls), 10)
+        self.assertEqual(names, set(), "the unit goes in unit=, which the helper checks against UNIT_RE")
+        units = [ast.unparse(k.value) for n in calls for k in n.keywords if k.arg == "unit"]
+        self.assertEqual(set(units), {"service_name()", "_cli.service_name()"})
+        self.assertGreaterEqual(len(units), 10)
         self.assertIn("SERVICE_NAME = 'ag2-sparrow.service'", ast.unparse(tree))
+        # The per-install unit is SERVICE_NAME, a named install's carrying its instance.
+        self.assertIn("return SERVICE_NAME.replace('.service', f'{gateway_instance.suffix(instance())}.service')",
+                      ast.unparse(tree))
 
     def test_the_vendored_and_generated_copies_match_their_sources(self):
         for cmd in ([sys.executable, str(PKG / "tools" / "sync_from_src.py"), "--check"],

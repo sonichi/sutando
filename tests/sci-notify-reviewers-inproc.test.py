@@ -317,6 +317,8 @@ class Interactions(unittest.TestCase):
     def test_each_reviewer_gets_its_own_id_cited_in_the_ask_and_recorded(self):
         msg = "review https://github.com/o/r/pull/7 and https://github.com/o/r/pull/9"
         self.assertEqual(self._run(["--reviewers", "rui,mark", "--send", "--task", "task-abc123",
+                                    "--pr", "https://github.com/o/r/pull/7",
+                                    "--pr", "https://github.com/o/r/pull/9",
                                     "--message", msg]), 0)
         ids = [re.search(r"Interaction-Id: (ix_[0-9a-f]{12})$", cmd[4]).group(1) for cmd in self.sent]
         self.assertEqual(len(set(ids)), 2, "one id per reviewer")
@@ -739,7 +741,7 @@ class AskWithoutPrUrlMustNameItsRepo(unittest.TestCase):
         rc, err, seen = self._run(["--send", "--repo", "o/private"],
                                   caps={"a": (None, "unverified (gh rc=1)")})
         self.assertEqual(rc, 7)
-        self.assertIn("REFUSED: --repo o/private: gate capability unverified (gh rc=1)", err)
+        self.assertIn("REFUSED: the --repo given: gate capability unverified (gh rc=1)", err)
         # --no-repo alongside --repo still probes and refuses; the advice must say so.
         self.assertIn("drop --repo and pass --no-repo", err)
         self.assertEqual(self.sent, [], "an unchecked send is not a checked one")

@@ -62,7 +62,7 @@ import uuid
 from pathlib import Path
 
 from ... import (account_switch, acp_host, card_desk, connector_cards, held_start, live_view, local_task_protocol,
-                 mcp_auth, model_switch, quota_notice, result_labels, result_publish)
+                 mcp_auth, model_switch, quota_notice, result_labels, result_publish, stop_report)
 from ...bounded_file_read import read_regular_bytes
 from ...acp_host import MESSAGE_EVENT, SESSIONS_NAME, TASK_NAME_RE, SessionStore, quoted, trigger_of  # noqa: F401
 from ...acp_client import AcpClient as _SharedClient
@@ -73,8 +73,9 @@ from ...mcp_stdio import (DESCRIPTOR_NAME, MINT_ENV_KEEP, MINT_TIMEOUT_S, PROXY_
 from ...relay_loop import count_arg
 from .gemini_key import API_KEY_AUTH, UNREAD, authenticate_with_app_key
 from . import agy_account, agy_usage
-from ...team_guardrail import SANDBOXED_DELEGATION_CODEX
-from ...task_io import (ALLOW_COLLABORATOR_FLAG, COLLABORATOR, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, RESTRICTED,
+from ...agent_triggers import read_only_message
+from ...team_guardrail import is_codex_delegation
+from ...task_io import (ALLOW_COLLABORATOR_FLAG, COLLABORATOR, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, REFUSED_QUIETLY, RESTRICTED,
                         LockRefused, acquire_lock, exit_code, exit_on_sigterm, holder_consumer, load_done, make_dirs,
                         parse_task, record_done, release_lock, root_path, stop_requested, turn_policy)
 
@@ -425,7 +426,7 @@ def tier_block_lines(operator_lines):
         elif line.startswith(TIER_BLOCK_END):
             in_block = False
         elif in_block:
-            if line.strip() == SANDBOXED_DELEGATION_CODEX:
+            if is_codex_delegation(line):
                 out.append(ISOLATED_NOT_CODEX)
                 continue
             for pattern, said in TIER_REWRITES:
@@ -518,6 +519,9 @@ class Connector:
                                               self.accounts.quota_card, self.accounts.using, log,
                                               note=lambda text: self.accounts.card("pending", text),
                                               account=self.quota_account)
+        self.stop_report = stop_report.StopReport(getattr(args, "bridge_state", None), log)
+        self.refused = None   # whether the last turn that ended found agy signed out; None: none did yet
+        self.refused_under = None   # the sign-in it was refused under (accounts.auth_marker); None: not known
         self.desk = card_desk.Desk(self.root, card_desk.led(publish, self.models.unsaid, quoted), quoted,
                                    [self.models, self.accounts], self.limit_first,
                                    lambda: self.quota.says_in_room(), bridge_state=getattr(args, "bridge_state", None))
@@ -550,6 +554,22 @@ class Connector:
         switch between the two leaves the old limit behind; another Google account is only known from agy's next
         turn, which clears the limit (it answered) or records it again."""
         return "api-key" if self.accounts.keyed() else "google"
+
+    def report_stop(self) -> None:
+        """Why agy cannot answer now, or that it can, for the bridge's heartbeat (stop_report). agy names no
+        spent credits apart from its quota."""
+        if not self.stop_report.due():
+            return
+        # Only a turn says it: before the first one of this process, what was told last stands.
+        if self.stop_report.reason() == stop_report.SIGNED_OUT if self.refused is None else self.refused:
+            now = self.accounts.auth_marker()
+            self.refused_under = now if self.refused_under is None else self.refused_under
+            self.refused = now is None or now == self.refused_under     # a sign-in changed since was refused by nobody
+        if self.refused:
+            self.stop_report.stand(stop_report.SIGNED_OUT)
+            return
+        limited, resets_at = self.quota.standing()
+        self.stop_report.stand(stop_report.USAGE_LIMIT if limited else None, resets_at)
 
     def limit_first(self, sent, result_file) -> str:
         """Out of quota, the owner's ask for a card is answered by the limit's card, with the account in use."""
@@ -763,7 +783,7 @@ class Connector:
                 return "[no-send] %s chose not to post\n" % self.name
             if said:
                 if headers.get("access_tier") == "owner":
-                    return acp_host.owner_text(said, self.args.cwd) + "\n"
+                    return acp_host.owner_text(said, self.args.cwd, log) + "\n"
                 return quoted(said) + "\n"
             if not message:
                 return "[no-send] %s handled the event without posting\n" % self.name
@@ -788,7 +808,7 @@ class Connector:
         kind, turn_kind = turn_for(headers, not getattr(self.args, "no_allow_collaborator", False))
         if turn_kind is None:
             log("refused (non-owner) ->", task_id, headers["access_tier"])
-            publish(result_file, NON_OWNER_REFUSED)
+            publish(result_file, REFUSED_QUIETLY if read_only_message(headers) else NON_OWNER_REFUSED)
             return {"task": task_id, "status": "refused", "tier": headers["access_tier"], "policy": kind}
         owner_turn = turn_kind == OWNER_TURN
         owned = self.account_task(task_id, headers, path, status_kind=kind, result_file=result_file)
@@ -836,6 +856,10 @@ class Connector:
         if owner_turn and limited and self.host is not None:
             self.host.close()     # the owner may switch account for the limit: the next turn starts agy again
         quota = self.quota_hit(text, detail, task_id, task_text) if limited else (self.quota.cleared() if status == "completed" else "")
+        self.stop_report.turn_ended(status == "completed")
+        if status == "completed" or limited or agy_account.signed_out_error(status, detail):
+            self.refused = status != "completed" and not limited      # a quota answer came through a sign-in
+            self.refused_under = None
         unsaid = "" if asked else quoted(self.models.unsaid()).strip()
         body = self.answer_body(headers, status, text, detail, turn) + (unsaid and unsaid + "\n")
         if owner_turn and switched and not body.startswith("[no-send]"):
@@ -909,6 +933,8 @@ class Connector:
                 connector_cards.absorb(self.args.bridge_state, self.root)
             with contextlib.suppress(Exception):   # a quota card the bridge dropped is queued again
                 self.quota.tick()
+            with contextlib.suppress(Exception):   # why it cannot answer, for the bridge's heartbeat
+                self.report_stop()
             with contextlib.suppress(Exception):   # the app's answer to a saved-account pick, when one waits
                 self.accounts.tick()
             names = self.pending_tasks(seen)

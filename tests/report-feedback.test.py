@@ -21,6 +21,10 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
 
+# Path.home() still needs the temporary profile when clearing all account settings.
+_HOME_VAR = "USERPROFILE" if os.name == "nt" else "HOME"
+_BARE_ENV = {_HOME_VAR: os.environ[_HOME_VAR]}
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "skills" / "report-feedback" / "report-feedback.py"
 
@@ -41,6 +45,23 @@ class TestReportFeedbackRedaction(unittest.TestCase):
     def test_redact_empty_string_is_noop(self):
         # Empty/falsy input returns unchanged without touching the regexes.
         self.assertEqual(report_feedback._redact(""), "")
+
+    def test_a_log_line_that_carries_the_vault_command_is_dropped_whole(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "made-up-bridge.log").write_text(
+                "started\n  @someone: vault set KEY [vault: ignored] zqone zqtwo\nVAULT  SET MY KEY zqthree\n"
+                "  [msg] vault set KEY \u201czqfour zqfive\n请vault set KEY zqsix\n"
+                "ＶＡＵＬＴ　ＳＥＴ KEY zqseven\n/vault-set KEY zqeight\n  File vault_set_grammar.py, line 1\nstopped\n")
+            text, names = report_feedback.logs_excerpt(Path(tmp))
+        self.assertEqual(names, ["made-up-bridge.log"])
+        self.assertNotIn("zq", text)
+        self.assertEqual(text.count("<line removed: vault command>"), 6)
+        self.assertIn("File vault_set_grammar.py, line 1", text)
+        self.assertIn("started\n", text)
+        self.assertIn("stopped", text)
 
     def test_redacts_slack_app_token(self):
         token = "xapp-" + "1-" + "A" * 12 + "-" + "B" * 12 + "-" + "C" * 20
@@ -197,6 +218,11 @@ class TestBuildVersions(unittest.TestCase):
 
 
 class TestReportFeedbackCloudAuth(unittest.TestCase):
+    def test_clearing_account_settings_keeps_the_temporary_home(self):
+        home = Path.home()
+        with mock.patch.dict(os.environ, _BARE_ENV, clear=True):
+            self.assertEqual(Path.home(), home)
+
     def test_reads_migrated_workspace_auth_before_legacy_root(self):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
@@ -210,7 +236,7 @@ class TestReportFeedbackCloudAuth(unittest.TestCase):
             )
 
             with mock.patch.object(report_feedback, "_keychain_get", return_value=None), \
-                    mock.patch.dict(os.environ, {}, clear=True):
+                    mock.patch.dict(os.environ, _BARE_ENV, clear=True):
                 self.assertEqual(
                     report_feedback.read_cloud_auth(ws),
                     ("https://canonical.example", "canonical-token"),
@@ -228,7 +254,7 @@ class TestReportFeedbackCloudAuth(unittest.TestCase):
             bad.write_text("{not valid json")
             with mock.patch("pathlib.Path.home", return_value=Path(fake_home)), \
                     mock.patch.object(report_feedback, "_keychain_get", return_value=None), \
-                    mock.patch.dict(os.environ, {}, clear=True):
+                    mock.patch.dict(os.environ, _BARE_ENV, clear=True):
                 self.assertEqual(report_feedback.read_cloud_auth(ws), (None, None))
 
     def test_dedupes_repeated_candidate_paths(self):
@@ -238,7 +264,7 @@ class TestReportFeedbackCloudAuth(unittest.TestCase):
             app_ws = Path(fake_home) / ".sutando" / "repo" / "workspace"
             with mock.patch("pathlib.Path.home", return_value=Path(fake_home)), \
                     mock.patch.object(report_feedback, "_keychain_get", return_value=None), \
-                    mock.patch.dict(os.environ, {}, clear=True):
+                    mock.patch.dict(os.environ, _BARE_ENV, clear=True):
                 # No files exist under the fake home, so this returns (None, None)
                 # after exercising the dedup continue on the colliding path.
                 self.assertEqual(report_feedback.read_cloud_auth(app_ws), (None, None))
@@ -274,7 +300,7 @@ class TestReportFeedbackCloudAuth(unittest.TestCase):
             rec.parent.mkdir(parents=True)
             rec.write_text(json.dumps({"apiBase": "https://sutando.ag2.ai", "token": "t"}))
             with mock.patch.object(report_feedback, "_keychain_get", return_value=None), \
-                    mock.patch.dict(os.environ, {}, clear=True):
+                    mock.patch.dict(os.environ, _BARE_ENV, clear=True):
                 self.assertEqual(
                     report_feedback.read_cloud_auth(ws),
                     ("https://sutando.s.space", "t"),
@@ -289,7 +315,7 @@ class TestReportFeedbackCloudAuth(unittest.TestCase):
                         side_effect=lambda k: "sutk_key" if k == report_feedback.origin_vault_key(
                             "https://sutando.s.space") else None,
                     ), \
-                    mock.patch.dict(os.environ, {}, clear=True):
+                    mock.patch.dict(os.environ, _BARE_ENV, clear=True):
                 self.assertEqual(
                     report_feedback.read_cloud_auth(ws),
                     ("https://sutando.s.space", "sutk_key"),
@@ -310,7 +336,7 @@ class TestReportFeedbackStampedAccount(unittest.TestCase):
                     mock.patch.object(report_feedback.cloud_auth, "_USER_IDS", {}), \
                     mock.patch.object(report_feedback.cloud_auth, "cloud_request",
                                       side_effect=lambda b, t, *a, **k: {"id": ids[t]}), \
-                    mock.patch.dict(os.environ, {}, clear=True):
+                    mock.patch.dict(os.environ, _BARE_ENV, clear=True):
                 self.assertEqual(report_feedback.read_cloud_auth(ws), ("https://sutando.s.space", "sutk_A"))
 
 
@@ -330,7 +356,7 @@ class TestKeychainAuth(unittest.TestCase):
     def test_signed_out_sentinel_reads_as_not_signed_in(self):
         with mock.patch.object(
             report_feedback, "_keychain_get", return_value=report_feedback.SIGNED_OUT_SENTINEL
-        ), mock.patch.dict(os.environ, {}, clear=True):
+        ), mock.patch.dict(os.environ, _BARE_ENV, clear=True):
             self.assertEqual(report_feedback.read_keychain_auth(), (None, None))
 
     def test_retired_origin_key_carries_over_to_default_origin(self):
@@ -340,7 +366,7 @@ class TestKeychainAuth(unittest.TestCase):
             return "sutk_old" if key == retired_key else None
 
         with mock.patch.object(report_feedback, "_keychain_get", side_effect=keychain), \
-                mock.patch.dict(os.environ, {}, clear=True):
+                mock.patch.dict(os.environ, _BARE_ENV, clear=True):
             # The base returned is the ACTIVE origin, never the retired one
             # (sending a bearer to the retired host drops it on the redirect).
             self.assertEqual(
@@ -387,7 +413,7 @@ class TestKeychainAuth(unittest.TestCase):
             return "sutk_bare" if key == "AG2_CLOUD_TOKEN" else None
 
         with mock.patch.object(report_feedback, "_keychain_get", side_effect=keychain), \
-                mock.patch.dict(os.environ, {}, clear=True):
+                mock.patch.dict(os.environ, _BARE_ENV, clear=True):
             self.assertEqual(
                 report_feedback.read_keychain_auth(),
                 ("https://sutando.s.space", "sutk_bare"),
@@ -1026,6 +1052,28 @@ class TestLogsExcerpt(unittest.TestCase):
             self.assertIn("a.log", names)
             self.assertIn("<redacted>", excerpt)
             self.assertNotIn("supersecretvalue", excerpt)
+
+    def test_conversation_files_are_never_attached(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            logs = ws / "logs"
+            logs.mkdir()
+            for i, name in enumerate(["a.log", "b.log", "c.log", "d.log", "e.log"]):
+                (logs / name).write_text(f"diag {name}\n")
+                os.utime(logs / name, (1000 + i, 1000 + i))
+            for name in ["conversation.log", "voice-transcript.log", "core-agent.pane.log"]:
+                (logs / name).write_text("the owner said zqprivate\n")
+                os.utime(logs / name, (5000, 5000))
+            excerpt, names = report_feedback.logs_excerpt(ws)
+        self.assertEqual(sorted(names), ["b.log", "c.log", "d.log", "e.log"])
+        self.assertNotIn("zqprivate", excerpt)
+
+    def test_only_conversation_files_means_no_excerpt(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "logs").mkdir()
+            (ws / "logs" / "conversation.log").write_text("zqprivate\n")
+            self.assertEqual(report_feedback.logs_excerpt(ws), ("", []))
 
     def test_unreadable_log_is_swallowed(self):
         # A ".log" that is actually a directory: it passes the suffix + stat
