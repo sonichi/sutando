@@ -2724,7 +2724,7 @@ def _project_claude_local(mods, room: str, log=print):
                 store.save(req, store.projection(req.id))
     if not projector.pending_ids(manager):
         return projector.ProjectionPass([], [], [])
-    return projector.project_pass(manager, _hitl_sender(), room, describe=_http_error_body)
+    return projector.project_pass(manager, _hitl_sender(store), room, describe=_http_error_body)
 
 
 def _private_holds_file() -> Path:
@@ -2792,6 +2792,33 @@ _HITL_WIRE_FIELD = "space.ag2.hitl"
 _HITL_NOTICE_FIELD = "space.ag2.hitl_notice"
 
 
+def _card_before_owner(payload: dict, store) -> "str | None":
+    """Why a card in `payload` that was made before the current owner took over is held, not shown, or None.
+    One already shown in the room this send goes to is left as it is; a held one stays open in the store, and its
+    ledger says so, so that no other text about it is sent. A creation time that is no number counts as old."""
+    why = None
+    for cid in _hitl_payload_ids(payload) if store is not None else []:
+        req = store.load(cid)
+        led = store.projection(cid) if req is not None else {}
+        shown_here = bool(led.get("event_id") and led.get("room_id")) and led["room_id"] == payload.get("room_id")
+        if req is None:
+            continue
+        made = req.created_at if isinstance(req.created_at, (int, float)) else 0.0
+        kept = not shown_here and bool(_owner_verdict(_hitl_owner(), made))
+        if kept != bool(led.get("before_owner")):
+            _note_card_hold(store, cid, kept)
+        if kept:
+            why = why or f"card {cid} was made before this connection's owner took over; held, not shown"
+    return why
+
+
+def _note_card_hold(store, cid: str, kept: bool) -> None:
+    with store.locked():
+        req = store.load(cid)
+        if req is not None:
+            store.save(req, {**store.projection(cid), "before_owner": kept})
+
+
 def _hitl_send_hold(payload: dict) -> "str | None":
     """Why this card, edit or notice must wait, or None. Asked for each send. A card is the
     owner's: it goes only to this connection's current owner DM, and only past the owner-private
@@ -2803,15 +2830,24 @@ def _hitl_send_hold(payload: dict) -> "str | None":
     return _owner_private_send_hold(room)
 
 
-def _hitl_sender():
+def _hitl_sender(store=None):
     """The projection sender. Each card, edit or notice asks _hitl_send_hold right before it is
     posted; a held one gets no answer, so the projector records nothing, charges nothing and
-    retries it on a later pass."""
+    retries it on a later pass. `send.kept_only()`: every send asked for was of a card kept from this owner."""
+    asked = {"kept": 0, "other": 0}
+
     def send(payload: dict):
-        what = "hitl:" + ",".join(_hitl_payload_ids(payload) or ["unknown"])
+        ids = _hitl_payload_ids(payload)
+        what = "hitl:" + ",".join(ids or ["unknown"])
         if _hold_not_due(what):
+            kept = store is not None and any(store.projection(i).get("before_owner") for i in ids)
+            asked["kept" if kept else "other"] += 1
             return {}
+        before = None
         hold = _hitl_send_hold(payload)
+        if hold is None:
+            hold = before = _card_before_owner(payload, store)
+        asked["other" if before is None else "kept"] += 1
         _hold_checked(what, hold is not None)
         if hold is not None:
             _note_private_hold(what, hold)
@@ -2819,6 +2855,7 @@ def _hitl_sender():
             return {}
         _clear_private_hold(what)
         return _post_room_op(payload)
+    send.kept_only = lambda: asked["kept"] > 0 and not asked["other"]
     return send
 
 
@@ -2893,7 +2930,8 @@ def _project_hitl(log=print) -> int:
             if drive == "claude-local":
                 got = _project_claude_local(mods, room, log)
             elif pending_ids(manager):
-                got = project_pass(manager, _hitl_sender(), room, describe=_http_error_body)
+                sender = _hitl_sender(store)
+                got = project_pass(manager, sender, room, describe=_http_error_body)
             else:
                 continue
         except Exception as e:  # noqa: BLE001 — re-raised below, after both passes
@@ -2904,8 +2942,8 @@ def _project_hitl(log=print) -> int:
         done += got.done
         refused += got.refused
         gave_up += got.failed
-        # A pass whose every send was rejected; one card's own refusal is not the relay's.
-        failed = failed or (drive == "default" and not (got.done or got.refused or got.failed))
+        # A pass whose every send was rejected; one card's own refusal is not the relay's, nor is a card kept here.
+        failed = failed or (drive == "default" and not (got.done or got.refused or got.failed or sender.kept_only()))
     for req_id, event_id in done:
         log(f"hitl: projected {req_id} -> {event_id or 'no event id'}")
     for req_id, attempt, error, delay in refused:
@@ -3599,6 +3637,15 @@ def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
         _OWNER_SCAN.clear()
         _OWNER_NOTICED.clear()
     return ("set", at) if done else ("wait", math.inf)
+
+
+def _owner_verdict(owner: str, written: float) -> "str | None":
+    """"wait" or "keep" for something written at `written` that would go to `owner`; None to go on. A waiting
+    message and a stored card are asked alike."""
+    status, since = _note_owner(owner, _ROUTING.get("persisted_owner", ""))
+    if status == "wait":
+        return "wait" if written < since else None
+    return "keep" if isinstance(since, (int, float)) and written < since <= time.time() else None
 
 
 def _named_time(name: str) -> "float | None":
@@ -12044,14 +12091,14 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     bound = envelope.get(_OWNER_PRIVATE_KEY)
     if bound and not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None:
         written = min(_PROACTIVE_SEND.written or 0.0, _named_time(f.name) or math.inf)
-        status, since = _note_owner(bound["owner"], _ROUTING.get("persisted_owner", ""))
-        if status == "wait" and written < since:
+        verdict = _owner_verdict(bound["owner"], written)
+        if verdict == "wait":
             _hand_back(claim, f)
             _hold_checked(f.name, True)  # not claimed again before its next check is due
             _log_backoff(("owner-wait", f.name), f"proactive {f.name} waits: the record of owners cannot yet say "
                          "since when this connection's owner has been the owner")
             return
-        if status == "set" and isinstance(since, (int, float)) and written < since <= time.time():
+        if verdict == "keep":
             names = (f"{f.stem}.{_BEFORE_OWNER}.{time.time_ns() + i}.txt" for i in range(64))
             try:
                 undelivered_quarantine.place_as(claim, UNDELIVERABLE_RESULTS_DIR, names)
