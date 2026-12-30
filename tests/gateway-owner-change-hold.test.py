@@ -277,31 +277,119 @@ class OwnerChange(unittest.TestCase):
         self.assertEqual(len([b for b in self.sent() if "message 1" in b]), 1)
         self.assertEqual(self.kept(), [])
 
-    def test_a_record_that_cannot_be_read_holds_nothing_and_a_damaged_one_is_repaired(self):
+    def test_a_record_that_cannot_be_read_holds_nothing(self):
         self.assertFalse(gw._before_this_owner(A, 1.0))
         gw._owners_file().parent.mkdir(parents=True)
         gw._owners_file().write_text("{broken")
         self.assertFalse(gw._before_this_owner(A, 1.0))
-        gw._note_owner(A)
-        self.assertEqual(self.record(), [{"owner": A, "at": None}])
-        gw._owners_file().write_text('["x", {"owner": "@o:x", "at": 5}]')
-        gw._note_owner(B)
-        self.assertEqual([e["owner"] for e in self.record()], ["@o:x", B], "an entry that is no record is dropped")
-        gw._owners_file().write_text("{}")
-        self.assertFalse(gw._before_this_owner(A, 1.0))
         with patch.object(Path, "read_text", side_effect=PermissionError("no")):
             gw._note_owner("@z:example.org")
             self.assertFalse(gw._before_this_owner(A, 1.0))
-        self.assertEqual(self.record(), {})
+        self.assertEqual(gw._owners_file().read_text(), "{broken", "not touched while it cannot be read")
         self.assertFalse(gw._before_this_owner(A, None))
 
-    def test_an_outbox_item_that_cannot_be_read_is_no_trace(self):
+    def test_a_damaged_record_is_kept_under_another_name_and_rebuilt_from_the_traces(self):
+        self.task(A, START - 40 * DAY)
+        self.task(B, START - 10 * DAY)
+        gw._owners_file().parent.mkdir(parents=True)
+        for n, damaged in enumerate(("{broken", "{}", '["x", {"owner": "@o:x", "at": 5}]', '[{"at": 1}]')):
+            with self.subTest(damaged=damaged):
+                gw._owners_file().write_text(damaged)
+                gw._note_owner(B)
+                kept = sorted(gw._owners_file().parent.glob("owners-seen.json.damaged-*"))
+                self.assertEqual((len(kept), kept[-1].read_text()), (n + 1, damaged))
+                self.assertEqual(self.record(), [{"owner": B, "at": START - 10 * DAY}])
+                self.assertEqual(len([m for m in self.logs if "owners record was damaged" in m]), n + 1)
+                gw._owners_file().unlink()
+                self.now += 1
+
+    def test_a_damaged_record_that_cannot_be_set_aside_is_left_alone(self):
+        gw._owners_file().parent.mkdir(parents=True)
+        gw._owners_file().write_text("{broken")
+        with patch.object(Path, "rename", side_effect=PermissionError("no")):
+            gw._note_owner(A)
+        self.assertEqual(gw._owners_file().read_text(), "{broken")
+        self.assertEqual(len([m for m in self.logs if "could not be set aside" in m]), 1)
+
+    def task(self, owner, at, where="archive", tier="owner", source="ag2space", mid=True, text=None):
+        """A task file as the bridge writes one, last written at `at`."""
+        folder = {"live": self.tasks, "archive": self.tasks / "archive", "month": self.tasks / "archive" / "2026-12"}[where]
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"task-{len(list(self.tasks.rglob('*.txt')))}-{int(at)}.txt"
+        head = f"id: {path.stem}\nsource: {source}\n"
+        who = f"user_id: {owner}\naccess_tier: {tier}\n"
+        path.write_text(text if text is not None else
+                        head + f"channel_id: {base.ROOM}\ntask_layout: mid\ntask: hi\n" + who if mid else head + who + "task: hi\n")
+        os.utime(path, (at, at))
+
+    def test_the_story_owner_a_used_it_a_reset_owner_b_signed_in_then_the_update(self):
+        """Nothing owner-directed ever reached the outbox; ordinary replies worked, so task files name the owners."""
+        self.prime()
+        for at in (60, 50, 40):
+            self.task(A, START - at * DAY)
+        self.task(B, START - 20 * DAY, where="month")
+        self.task(B, START - 2 * DAY, where="live")
+        self.write(1, 45 * DAY)
+        self.write(2, 30 * DAY)
+        self.write(3, 21 * DAY)
+        self.write(4, 10 * DAY)
+        self.become(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": START - 20 * DAY}], "B's first task after A's last")
+        self.drain()
+        self.assertEqual((self.sent(), len(self.kept())), (["message 4"], 3))
+
+    def test_a_task_archive_naming_only_the_current_owner_sends_everything(self):
+        self.prime()
+        for at in (60, 30, 2):
+            self.task(B, START - at * DAY)
+        self.write(1, 45 * DAY)
+        self.become(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": None}])
+        self.drain()
+        self.assertEqual((self.sent(), self.kept()), (["message 1"], []))
+
+    def test_task_files_that_do_not_name_an_owner_are_no_trace(self):
+        self.prime()
+        self.task(A, START - 60 * DAY, tier="team")
+        self.task(A, START - 59 * DAY, source="discord")
+        self.task(A, START - 58 * DAY, text="id: x\ntask: hi\nuser_id: @a:x\naccess_tier: owner\nsource: ag2space\n")
+        self.task(A, START - 57 * DAY, text="\u0000\xff garbage")
+        self.task(A, START - 56 * DAY, mid=False, text="id: y\nsource: ag2space\ntask: hi\n")
+        (self.tasks / "archive" / "task-dir.txt").mkdir()
+        self.write(1, 45 * DAY)
+        self.become(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": None}])
+        self.drain()
+        self.assertEqual((self.sent(), self.kept()), (["message 1"], []))
+
+    def test_a_task_body_cannot_name_an_owner(self):
+        self.prime()
+        self.task(B, START - 60 * DAY, mid=False)
+        self.task(A, START - 30 * DAY, mid=False,
+                  text=f"id: z\nsource: ag2space\nuser_id: {B}\naccess_tier: owner\ntask: hi\nuser_id: {A}\naccess_tier: owner\n")
+        self.become(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": None}], "what follows task: is the body, not a header")
+
+    def test_only_the_oldest_and_newest_task_files_are_read(self):
+        self.task(A, START - 60 * DAY)
+        for at in (50, 40, 30, 20, 10):
+            self.task(B, START - at * DAY)
+        with patch.object(gw, "TRACE_TASKS_OLDEST", 1), patch.object(gw, "TRACE_TASKS_NEWEST", 2):
+            self.assertEqual([o for _t, o in gw._owner_events()], [A, B, B])
+        with patch.object(gw, "TRACE_TASKS_OLDEST", 0), patch.object(gw, "TRACE_TASKS_NEWEST", 2):
+            gw._note_owner(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": None}], "A is missed when it is in neither end")
+
+    def test_an_outbox_item_of_an_ordinary_reply_is_a_trace_and_one_that_cannot_be_read_is_not(self):
         items = gw._proactive_outbox_root() / gw.ITEMS_DIR
         items.mkdir(parents=True)
         (items / "x.json").write_text("{broken")
         (items / "y.json").write_text("[]")
         (items / "z.json").write_text(json.dumps({"payload": json.dumps({gw._OWNER_PRIVATE_KEY: {"owner": A}})}))
-        self.assertEqual(list(gw._owners_traced()), [A])
+        replies = gw._delivery_core().backend.root / gw.ITEMS_DIR
+        replies.mkdir(parents=True, exist_ok=True)
+        (replies / "r.json").write_text(json.dumps({"made_for": {"owner": B}}))
+        self.assertEqual(sorted(o for _t, o in gw._owner_events()), sorted([A, B]))
 
     def test_the_routing_refresh_records_the_change_it_sees(self):
         self.prime()

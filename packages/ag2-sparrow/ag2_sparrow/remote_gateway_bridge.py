@@ -3472,36 +3472,77 @@ def _owners_file() -> Path:
     return _STATE / "auth" / f"owners-seen{_INST_SUFFIX}.json"  # state/auth/ is kept through resets and restarts
 
 
-def _owners_traced() -> "dict[str, float]":
-    """Each owner the proactive outbox holds an item for, with the time of its earliest item."""
-    out: "dict[str, float]" = {}
-    for p in (_proactive_outbox_root() / ITEMS_DIR).glob("*.json"):
+# Only this many task files are read for owners: the oldest and the newest. An owner whose tasks all fall between
+# them, with more than the newest ones since, is not seen.
+TRACE_TASKS_OLDEST, TRACE_TASKS_NEWEST = 50, 300
+
+
+def _owner_events() -> "list[tuple[float, str]]":
+    """(time, owner) for what this install kept before it recorded owners: outbox items made for an owner and the
+    headers of owner tasks, which are read only for the bounded set of files above."""
+    events, tasks = [], TASKS_DIR / "archive"
+    for root in (_proactive_outbox_root(), _delivery_core().backend.root):
+        for p in (root / ITEMS_DIR).glob("*.json"):
+            try:
+                item, at = json.loads(p.read_text(encoding="utf-8")), p.stat().st_mtime
+                owner = (item.get("made_for") or _payload_binding(item.get("payload")) or {}).get("owner")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if owner:
+                events.append((at, owner))
+    dated = []
+    for p in (*TASKS_DIR.glob("*.txt"), *tasks.glob("*.txt"),
+              *(q for sub in local_task_protocol.archive_subdirs(tasks) for q in (tasks / sub).glob("*.txt"))):
+        with contextlib.suppress(OSError):
+            dated.append((p.stat().st_mtime, p))
+    dated.sort()
+    for at, p in dated[:TRACE_TASKS_OLDEST] + dated[max(TRACE_TASKS_OLDEST, len(dated) - TRACE_TASKS_NEWEST):]:
         try:
-            item, at = json.loads(p.read_text(encoding="utf-8")), p.stat().st_mtime
-            owner = (item.get("made_for") or _payload_binding(item.get("payload")) or {}).get("owner")
-        except (OSError, ValueError, AttributeError):
+            with p.open(encoding="utf-8", errors="replace") as fh:
+                head = local_task_protocol.parse_task_headers_by_layout(fh.read(16384)).headers
+        except OSError:
             continue
-        if owner:
-            out[owner] = min(at, out.get(owner, at))
-    return out
+        if head.get("source") == "ag2space" and head.get("access_tier") == "owner" and head.get("user_id"):
+            events.append((at, head["user_id"]))
+    return events
+
+
+def _keep_damaged_owners() -> bool:
+    """Sets the damaged owners record aside under another name; False when that cannot be done."""
+    aside = _owners_file().with_name(f"{_owners_file().name}.damaged-{time.time_ns()}")
+    try:
+        _owners_file().rename(aside)
+    except OSError as e:
+        _log(f"owners record is damaged and could not be set aside ({diagnostics.describe(e)}); left as it is")
+        return False
+    _log(f"owners record was damaged: kept as {aside.name}; rebuilt from the task files and outbox items")
+    return True
 
 
 def _note_owner(owner: str, prior: str = "") -> None:
-    """Appends `owner` to the owners this install has seen when it is not the latest, with the time its turn began:
-    unknown when no other owner is known (the record, the outbox's items, `prior`), else the earliest item
-    of its own, else now. A person who signs out and in again is the same entry."""
+    """Appends `owner` to the owners this install has seen when it is not the latest, with the time its turn began.
+    The first entry, or one rebuilt after damage, reads the traces: unknown when no other owner shows up in them
+    (or is `prior`, the routing record's last owner), else the owner's earliest task after the other's last. A
+    later entry begins now. A person who signs out and in again is the same entry."""
     try:
         seen = json.loads(_owners_file().read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         seen = []
+    except ValueError:
+        seen = None
     except OSError:
         return
-    seen = [e for e in seen if isinstance(e, dict)] if isinstance(seen, list) else []
-    if not owner or (seen and seen[-1].get("owner") == owner):
+    if not (isinstance(seen, list) and all(isinstance(e, dict) and e.get("owner") for e in seen)):
+        if not _keep_damaged_owners():
+            return
+        seen = []
+    if not owner or (seen and seen[-1]["owner"] == owner):
         return
-    traced = _owners_traced()
-    others = {e.get("owner") for e in seen} | set(traced) | {prior}
-    at = (time.time() if seen else traced.get(owner, time.time())) if others - {owner, ""} else None
+    now = at = time.time()
+    if not seen:
+        events = _owner_events() + ([(now, prior)] if prior not in ("", owner) else [])
+        others = [t for t, o in events if o != owner]
+        at = min((t for t, o in events if o == owner and t > max(others)), default=now) if others else None
     _owners_file().parent.mkdir(parents=True, exist_ok=True)
     _durable_write(_owners_file(), json.dumps(seen + [{"owner": owner, "at": at}]))
 
