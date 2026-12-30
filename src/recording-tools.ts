@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { PLAYBACK_PATH, VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from './closing-tools.js';
 import { demoStateRef, narrationSpeakingRef, lastSpokenRef, nextDescRef, scrollPausedRef } from './recording-state.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
 import { readCaptureToken } from './util_paths.js';
@@ -453,8 +454,9 @@ export function scrollDown(pixels: number = 600) {
 
 // --- Tools ---
 
-export const scrollAndDescribeTool: ToolDefinition = {
+export const scrollAndDescribeTool: OutwardTool = {
 	name: 'record_screen_with_narration',
+	outward: true,
 	description:
 		'Record a NARRATED demo video — auto-scrolls the page and returns descriptions for you to speak. ' +
 		'Use ONLY when user says "record with narration", "record for N seconds", or "demo video". ' +
@@ -791,8 +793,9 @@ export const pauseVideoTool: ToolDefinition = {
 	},
 };
 
-export const closeVideoTool: ToolDefinition = {
+export const closeVideoTool: OutwardTool = {
 	name: 'close_video',
+	outward: true,
 	description:
 		'"close the video" (Cmd+W, app=QuickTime Player). Instant — do NOT use work for simple keystrokes. NEVER use Cmd+Q to close QuickTime — use Cmd+W to close the window only.',
 	parameters: z.object({}),
@@ -813,8 +816,9 @@ export const closeVideoTool: ToolDefinition = {
 let lastScreenRecordCall = 0;
 const SCREEN_RECORD_COOLDOWN_MS = 5_000;
 
-export const screenRecordTool: ToolDefinition = {
+export const screenRecordTool: OutwardTool = {
 	name: 'screen_record',
+	outward: (args) => args.action !== 'stop',
 	description:
 		'Start or stop PLAIN screen recording (no narration, no auto-scroll). ' +
 		'Use ONLY when user explicitly says "start recording", "record the screen", or "screen record". ' +

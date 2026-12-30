@@ -671,7 +671,7 @@ function resolveCurrentMode(): ModeState {
 }
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
-const sessionTools = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending());
+const sessionTools = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
  *  a request the voice model routed to get_task_status still reaches the turn check. */

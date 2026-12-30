@@ -937,7 +937,8 @@ export const getCoreStatusTool: ToolDefinition = {
 
 
 // Slide control — navigate presentation slides
-export const slideControlTool: ToolDefinition = {
+export const slideControlTool: OutwardTool = {
+	outward: true,
 	name: 'slide_control',
 	description:
 		'Control presentation slides. Use when user says "next slide", "previous slide", "go back", "go to slide 3". ' +
@@ -994,7 +995,8 @@ end tell`;
 // and routes Cmd+Ctrl+F (macOS standard fullscreen) directly to that app's
 // process. Process-explicit routing bypasses the keystroke focus race that
 // otherwise defeats fullscreen during a Zoom screen-share.
-export const fullscreenTool: ToolDefinition = {
+export const fullscreenTool: OutwardTool = {
+	outward: true,
 	name: 'fullscreen',
 	description:
 		'Toggle fullscreen on whatever app the user is currently looking at — generic, works for the slide deck (Chrome) AND any other window (QuickTime, VSCode, Slack, etc). Skips Zoom when it has focus during screen-share. Use when user says "fullscreen", "enter fullscreen", "exit fullscreen", "make it full screen", "full screen". DO NOT call open_file with fullscreen=true to enter fullscreen on an already-open video — call this tool instead.',

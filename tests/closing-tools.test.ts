@@ -15,7 +15,7 @@ process.env.SUTANDO_WORKSPACE = workspace;
 after(() => rmSync(workspace, { recursive: true, force: true }));
 
 const { CLOSING_REFUSAL, refuseOutwardWhileClosing } = await import('../src/closing-tools.js');
-const { inlineTools, forHostPlatform } = await import('../src/inline-tools.js');
+const { inlineTools, forHostPlatform, slideControlTool, fullscreenTool } = await import('../src/inline-tools.js');
 const { workTool } = await import('../src/task-bridge.js');
 
 type Shown = { name: string; outward?: boolean; execute: (...a: never[]) => unknown };
@@ -39,6 +39,8 @@ for (const dir of readdirSync(skillsDir).sort()) {
 const shown: Shown[] = [
 	workTool as Shown,
 	...(inlineTools as Shown[]).filter((t) => !skillTools.some((s) => s.name === t.name)),
+	// Shown only while presenting.
+	...forHostPlatform([slideControlTool, fullscreenTool] as Shown[]).filter((t) => !inlineTools.some((i) => i.name === t.name)),
 	...skillTools,
 ];
 
@@ -46,10 +48,10 @@ const shown: Shown[] = [
 const SAFE = new Set([
 	'work', 'get_task_status', 'switch_mode', 'scroll', 'switch_tab', 'switch_app', 'capture_screen', 'volume', 'brightness',
 	'clipboard', 'cancel_task', 'toggle_tasks', 'get_current_time', 'get_core_status', 'lookup_meeting_id', 'describe_screen',
-	'point_at', 'record_screen_with_narration', 'screen_record', 'scroll_and_describe', 'play_video', 'pause_video', 'resume_video',
-	'replay_video', 'close_video', 'show_view', 'read_note', 'save_note', 'recent_context', 'send_vision_frame', 'start_vision',
-	'stop_vision', 'set_active_artifact', 'query_active_artifact', 'clear_active_artifact', 'switch_voice_config', 'slide_control',
-	'fullscreen', 'create_chat_task', 'triage_email', 'read_email', 'search_email', 'add_to_vault', 'run_dream',
+	'point_at', 'scroll_and_describe', 'play_video', 'pause_video', 'resume_video',
+	'replay_video', 'show_view', 'read_note', 'save_note', 'recent_context',
+	'stop_vision', 'set_active_artifact', 'query_active_artifact', 'clear_active_artifact', 'switch_voice_config',
+	'create_chat_task', 'triage_email', 'read_email', 'search_email', 'add_to_vault', 'run_dream',
 	'activate_screen_companion', 'deactivate_screen_companion', 'vision_query', 'take_note', 'look_up_reference',
 	'make_folder', 'navigate_ui', 'current_room', 'read_room', 'search_room', 'search_commons', 'read_page', 'list_rooms',
 	'navigate_space', 'find_room_actions', 'describe_room_action',
@@ -57,6 +59,7 @@ const SAFE = new Set([
 const OUTWARD = [
 	'call_contact', 'join_gmeet', 'join_zoom', 'summon', 'dismiss', 'send_message', 'add_comment', 'write_page', 'run_room_action',
 	'type_text', 'press_key', 'click', 'click_control', 'close_tab', 'open_url', 'open_file', 'delete_note',
+	'screen_record', 'record_screen_with_narration', 'start_vision', 'send_vision_frame', 'fullscreen', 'close_video', 'slide_control',
 ];
 // A tool this host does not show (macOS-only elsewhere) may be missing; any other must be shown.
 const hidden = OUTWARD.filter((n) => forHostPlatform([{ name: n }]).length === 0);
@@ -111,7 +114,29 @@ describe('closing window: outward tools', () => {
 
 	it('is applied to the voice agent tool table from the goodbye window', () => {
 		const source = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
-		assert.ok(source.includes('refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending())'));
+		assert.ok(source.includes('refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()))'));
 		assert.ok(source.includes('tools: sessionTools,'));
+	});
+
+	it('a tool that can also stop something is refused only for the start', async () => {
+		const real = shown.find((t) => t.name === 'screen_record')!;
+		const o = real.outward as (a: Record<string, unknown>) => boolean;
+		assert.equal(o({ action: 'start' }), true);
+		assert.equal(o({ action: 'stop' }), false);
+		const fake = { name: 'x_rec', outward: o, execute: async (a: { action: string }) => ({ ran: a.action }) };
+		const [rec] = refuseOutwardWhileClosing([fake], () => true);
+		assert.deepEqual(await rec.execute({ action: 'start' } as never), CLOSING_REFUSAL);
+		assert.deepEqual(await rec.execute({ action: 'stop' } as never), { ran: 'stop' });
+	});
+
+	it('a refusal is reported once per refused call, and only then', async () => {
+		let refused = 0;
+		const tool = { name: 'x_call', outward: true as const, execute: async () => 'ran' };
+		const [wrapped] = refuseOutwardWhileClosing([tool], () => false, () => { refused++; });
+		assert.equal(await wrapped.execute(), 'ran');
+		assert.equal(refused, 0);
+		const [closed] = refuseOutwardWhileClosing([tool], () => true, () => { refused++; });
+		await closed.execute();
+		assert.equal(refused, 1);
 	});
 });

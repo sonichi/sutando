@@ -76,7 +76,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`cli_wedge.py`** — CLI progress detector for the core's tmux pane — advisory only.
 - **`cli_wedge_patterns.py`** — The abnormal-banner table of the CLI progress detector: text on a pane that says the CLI is parked (a login prompt, a provider limit, a compaction, an error it sits on), as data.
 - **`client-frame-hub.ts`** — Client-frame hub: optional voice plugins register handlers; the host offers them every client JSON frame it does not own.
-- **`closing-tools.ts`** — Tools that must not run while a goodbye closes the session: they act towards other people, on the computer in front of the person, or delete.
+- **`closing-tools.ts`** — Tools that must not run while a goodbye closes the session: they act towards other people, on the computer in front of the person, start a recording or the camera, or delete.
 - **`cloud_auth.py`** — Sutando Cloud session: find the owner's sutk_ bearer and call the cloud API.
 - **`codex_account.py`** — Which account a Codex home is signed in to: the email and plan, never a token.
 - **`codex_core_model.py`** — The Codex core's own model choice: core-only, never the shared Codex home's.
