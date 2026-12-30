@@ -259,6 +259,8 @@ export type VoiceTurnsSnapshot = {
 	lastUserSpeechAt?: number | null;
 	/** The compressed summary of the conversation before `items`, when one was made. */
 	summary?: string | null;
+	/** `items` lacks lines of the live conversation: the log must not stand in for them. */
+	incomplete?: boolean;
 };
 type VoiceTurnsProvider = () => ReadonlyArray<VoiceTurn> | VoiceTurnsSnapshot | null | undefined;
 let _voiceTurns: VoiceTurnsProvider | null = null;
@@ -290,7 +292,7 @@ function _readSnapshot(provider: VoiceTurnsProvider | null = _voiceTurns): Voice
 /** Turns of the live conversation a work task carries, after the summary of what came before them. */
 export const CONTEXT_RECENT_ITEMS = 10;
 
-/** The live session's conversation at the ask: its summary, then the last turns. Null without a session. */
+/** The live session's conversation at the ask: its summary, then the last turns. Null when the log may stand in for it. */
 export function _voiceContextAtAsk(): string | null {
 	const snap = _readSnapshot();
 	if (!snap) return null;
@@ -298,7 +300,7 @@ export function _voiceContextAtAsk(): string | null {
 	const recent = renderItems(items, CONTEXT_RECENT_ITEMS);
 	const summary = typeof snap.summary === 'string' ? snap.summary.trim() : '';
 	const parts = [summary ? `summary of the conversation before these turns:\n${summary}` : '', recent].filter(Boolean);
-	return parts.length ? parts.join('\n\n') : null;
+	return parts.length || snap.incomplete ? parts.join('\n\n') : null;
 }
 
 /** Longest single utterance the block carries; a longer one (a paste typed into the session) is cut. */

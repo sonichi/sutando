@@ -26,6 +26,8 @@ export interface SummarizerOptions {
 	thresholdTokens?: number;
 	/** Items kept verbatim after a summary. */
 	keepRecent?: number;
+	/** Items the summary leaves out. */
+	leaveOut?: (item: ConversationItem) => boolean;
 	/** bodhi dropped this many items from the front (they are in the summary now). */
 	onEvicted?: (count: number) => void;
 	log?: (msg: string) => void;
@@ -46,6 +48,7 @@ export function renderItems<T extends { role: string; content?: string | null }>
 export function createConversationSummarizer(opts: SummarizerOptions) {
 	const threshold = opts.thresholdTokens ?? SUMMARY_THRESHOLD_TOKENS;
 	const keep = opts.keepRecent ?? SUMMARY_KEEP_RECENT;
+	const kept = (items: readonly ConversationItem[]) => items.filter((i) => !opts.leaveOut?.(i));
 	let running = false;
 	let generation = 0;
 
@@ -62,7 +65,7 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 			running = true;
 			const gen = generation;
 			try {
-				const text = (await opts.summarize(ctx.summary, snapshot.slice(0, k))).trim();
+				const text = (await opts.summarize(ctx.summary, kept(snapshot.slice(0, k)))).trim();
 				// A clear while the model was summarizing: the summary belongs to a conversation that is gone.
 				if (!text || gen !== generation || ctx.items[0] !== snapshot[0]) return;
 				// setSummary drops every item bodhi has already persisted, which can be more than were summarized.
@@ -70,7 +73,7 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 				if (cleanVaultTurns(before).open) return;
 				ctx.setSummary(text);
 				const evicted = before.length - ctx.items.length;
-				const missed = renderItems(before.slice(k, evicted));
+				const missed = renderItems(kept(before.slice(k, evicted)));
 				if (missed) ctx.setSummary(`${text}\n\nThen, verbatim:\n${missed}`);
 				if (evicted > 0) opts.onEvicted?.(evicted);
 				opts.log?.(`[VoiceSummary] summarized ${k} items; ${evicted} dropped from the live context`);

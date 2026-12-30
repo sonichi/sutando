@@ -79,6 +79,19 @@ describe('the compressed summary', () => {
 		assert.ok(!ctx.summary);
 	});
 
+	it('items to leave out are in neither the summary nor the verbatim lines', async () => {
+		const ctx = conversation(6);
+		ctx.markCheckpoint();
+		let seen: string[] = [];
+		const s = createConversationSummarizer({
+			context: () => ctx, thresholdTokens: 1, keepRecent: 4, leaveOut: (i) => /[26]$/.test(i.content),
+			summarize: async (_prev, items) => { seen = items.map((i) => i.content); return 'summary'; },
+		});
+		await s.onTurnEnd();
+		assert.deepEqual(seen, ['question 1', 'answer 1', 'question 3', 'answer 3', 'question 4', 'answer 4']);
+		assert.match(ctx.summary ?? '', /verbatim:\nuser: question 5\nassistant: answer 5$/);
+	});
+
 	it('a failed summary changes nothing', async () => {
 		const ctx = conversation(6);
 		ctx.markCheckpoint();
@@ -106,6 +119,11 @@ describe('the earlier conversation a work task carries', () => {
 		} finally {
 			tb.setVoiceTurnsProvider(null);
 		}
+	});
+
+	it('a live session with lines left out does not fall back to the log', () => {
+		tb.setVoiceTurnsProvider(() => ({ items: [], incomplete: true }));
+		try { assert.equal(tb._voiceContextAtAsk(), ''); } finally { tb.setVoiceTurnsProvider(null); }
 	});
 
 	it('without a live session the task falls back to the log', () => {

@@ -31,7 +31,7 @@ interface Conn { ws: ServerSocket; toolReplies: ToolReply[] }
 
 /** Stands in for Google; the test itself plays the model's side. */
 async function fakeGoogle() {
-	const state = { voice: [] as Conn[], notes: [] as Conn[], holdNotes: false };
+	const state = { voice: [] as Conn[], notes: [] as Conn[], holdNotes: false, quiet: false };
 	const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
 	cleanups.push(() => { for (const c of wss.clients) c.terminate(); wss.close(); });
 	wss.on('connection', (ws) => {
@@ -50,7 +50,7 @@ async function fakeGoogle() {
 			}
 			if (msg.toolResponse) { conn.toolReplies.push(...msg.toolResponse.functionResponses); return; }
 			if (msg.realtimeInput?.audio) return;
-			if (kind === state.voice) send({ serverContent: { outputTranscription: { text: 'Hello.' }, turnComplete: true } });
+			if (kind === state.voice) send({ serverContent: { ...(state.quiet ? {} : { outputTranscription: { text: 'Hello.' } }), turnComplete: true } });
 		});
 	});
 	await new Promise((r) => wss.once('listening', r));
@@ -75,13 +75,14 @@ async function startAgent(config: Record<string, unknown> = {}) {
 	const ws = join(home, 'workspace');
 	mkdirSync(join(ws, 'state'), { recursive: true });
 	mkdirSync(join(home, 'config'));
+	mkdirSync(join(home, 'tmp'));
 	mkdirSync(join(ws, 'config'));
 	writeFileSync(join(ws, 'config', 'voice-agent.json'), JSON.stringify(config));
 	const port = await freePort();
 	const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', '--import', './tests/fixtures/voice-agent-offline.mjs', 'src/voice-agent.ts'], {
 		cwd: REPO_ROOT,
 		env: {
-			PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'),
+			PATH: process.env.PATH, TMPDIR: join(home, 'tmp'), HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'),
 			SUTANDO_WORKSPACE: ws, SUTANDO_TEST_MODE: '1', GOOGLE_FAKE_PORT: String(google.port), GEMINI_API_KEY: `AIza${'x'.repeat(35)}`,
 			PORT: String(port), VISION_CONTROL_PORT: String(await freePort()),
 		},
@@ -118,6 +119,12 @@ async function startAgent(config: Record<string, unknown> = {}) {
 		call: (id: string, name: string, args: object) => send({ toolCall: { functionCalls: [{ id, name, args }] } }),
 		/** The user's words as the model heard them, still waiting for the turn to end. */
 		hear: (text: string) => send({ serverContent: { inputTranscription: { text } } }),
+		/** A turn the model speaks. */
+		say: (text: string) => send({ serverContent: { outputTranscription: { text }, turnComplete: true } }),
+		/** The model's words, their turn not ended yet. */
+		speak: (text: string) => send({ serverContent: { outputTranscription: { text } } }),
+		connected: () => mic.readyState === WebSocket.OPEN,
+		prompts: () => read('prompts.txt'),
 		endTurn: () => send({ serverContent: { turnComplete: true } }),
 		/** A line of the meeting, as the note-taking hears it. */
 		noteLine: (text: string) => google.state.notes.at(-1)!.ws.send(JSON.stringify({ serverContent: { inputTranscription: { text } } })),
@@ -214,6 +221,47 @@ describe('while a meeting is being transcribed', () => {
 		const task = await t.stop();
 		for (const line of ['Line one before.', 'Line two before.', 'Line after.']) assert.ok(task.includes(`user: ${line}`), `${line} is missing`);
 		assert.ok(!task.includes('during.'), 'a line from the meeting is in the end-of-call task');
+	});
+
+	it('lines from the meeting stay out of later tasks', { timeout: 240_000 }, async () => {
+		const t = await startAgent({ relayCheck: { judge: 'gemini' } });
+		const turn = async (text: string) => { t.hear(text); await delay(200); t.endTurn(); await delay(300); };
+		await t.meeting();
+		await turn('Line one during.');
+		t.request('active');
+		await t.back();
+		t.call('first', 'work', { task: 'First task.' });
+		await until('the first task', () => t.sent('First task.'), 15_000);
+		await turn('Line between.');
+		await t.meeting();
+		await turn('Line two during.');
+		t.request('active');
+		await t.back(2);
+		await turn('Line after.');
+		t.call('second', 'work', { task: 'Second task.' });
+		await until('the second task', () => t.sent('Second task.'), 15_000);
+		const second = t.tasks().find((x) => x.includes('Second task.'))!;
+		for (const line of ['Line between.', 'Line after.']) assert.ok(second.includes(`user: ${line}`), `${line} is missing`);
+		assert.ok(!t.tasks().some((x) => x.includes('during.')), 'a line from the meeting is in a later task');
+		assert.ok(t.prompts().includes('Line between.') && !t.prompts().includes('during.'), 'a line from the meeting is in the check of a later request');
+	});
+
+	it('a call does not end by itself', { timeout: 240_000 }, async () => {
+		const t = await startAgent();
+		await t.meeting();
+		t.say('Goodbye.');
+		await delay(5000);
+		assert.ok(t.connected() && !t.log().includes('Strict goodbye'), 'the call ended during the meeting');
+		t.google.quiet = true;
+		t.speak('Bye.'); // its turn has not ended when the meeting ends
+		await delay(200);
+		t.request('active');
+		await t.back();
+		t.endTurn();
+		await delay(5000);
+		assert.ok(t.connected() && !t.log().includes('Strict goodbye'), 'the call ended for a line from the meeting');
+		t.say('Goodbye.');
+		await until('the call to end', () => !t.connected(), 10_000);
 	});
 
 	it('the turn check is off as well', { timeout: 240_000 }, async () => {

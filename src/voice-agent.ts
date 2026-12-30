@@ -626,6 +626,7 @@ const userSpokeHandlers: Array<() => void> = [];
 const conversationSummary = createConversationSummarizer({
 	context: () => voiceSessionRef?.conversationContext ?? null,
 	summarize: geminiSummarize,
+	leaveOut: (i) => meetingWatch?.during(i) ?? false,
 	onEvicted: (n) => { itemsClear.cursor.index = Math.max(0, itemsClear.cursor.index - n); },
 	log: (m) => console.log(`${ts()} ${m}`),
 });
@@ -675,6 +676,12 @@ setConversationClosingProbe(() => goodbyeWindow.ending());
 // Voice tools are off while a meeting is being transcribed; set once the session exists.
 let meetingWatch: MeetingWatch | null = null;
 const inMeeting = () => meetingWatch?.transcribing() ?? false;
+/** The live conversation without lines from a meeting: what a later task may carry. */
+const taskItems = () => {
+	const all = sessionRef?.conversationContext.items ?? [];
+	const items = all.filter((i) => !meetingWatch?.during(i));
+	return { items, incomplete: items.length < all.length };
+};
 const noteToolOff = (name: string) => console.log(`${ts()} [Meeting] ${name} not run: a meeting is being transcribed`);
 const closingGuarded = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
 const sessionTools = refuseDuringMeeting(closingGuarded, inMeeting, noteToolOff);
@@ -775,6 +782,8 @@ const mainAgent: MainAgent = {
 			if (lastText.length === 0 || lastText.length >= 80) return;
 			const FAREWELL_START = /^(goodbye|bye\b|farewell|good\s*bye|see you)/i;
 			if (!FAREWELL_START.test(lastText)) return;
+			// A call does not end by itself while a meeting is being transcribed, nor later for a line from it.
+			if (inMeeting() || meetingWatch?.during(lastAssistant as { timestamp: number })) return;
 			// P7 D7.3 stale-repeat guard: a reconnect replay can make the model
 			// repeat the SAME short farewell with no new real user turn — that
 			// repeat must not re-fire session_end.
@@ -1076,7 +1085,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// From the live conversation, not conversation.log: the log is written asynchronously, so a check that
 		// starts right after a turn would miss the voice model's own reply (2026-10-12 00:06: it missed "哪一个餐馆？"
 		// and sent "那个餐馆的 menu" with the blank in it).
-		recentConversation: () => recentConversationLines(sessionRef?.conversationContext.items ?? [], 8) || getRecentConversation(8),
+		recentConversation: () => {
+			const { items, incomplete } = taskItems();
+			return recentConversationLines(items, 8) || (incomplete ? '' : getRecentConversation(8));
+		},
 		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
 		classify: relayChecks.classify,
@@ -1585,8 +1597,9 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const speechHost = session as any;
 	setVoiceTurnsProvider(() => ({
-		items: session.conversationContext.items,
+		...taskItems(),
 		pendingInput: speechHost.transcriptManager?.inputBuffer as string | undefined,
+		...(inMeeting() ? { pendingInput: undefined } : {}),
 		lastUserSpeechAt,
 		summary: session.conversationContext.summary,
 	}));
