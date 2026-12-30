@@ -123,6 +123,7 @@ def inspect_layout(repo_root: Path | None = None) -> dict:
     except OSError as exc:
         report["state"] = "unreadable"
         report["detail"] = f"cannot tell whether the entry is a link: {exc}"
+        report["remedy"] = f"restore access to {ws}, then start again"
         return report
     if linked:
         try:
@@ -142,6 +143,8 @@ def inspect_layout(repo_root: Path | None = None) -> dict:
                 return report
             report["state"] = "unreadable"
             report["detail"] = f"cannot tell where the link leads: {exc}"
+            report["remedy"] = (f"the target of the link {ws} can't be read: restore access to that folder "
+                                "or remove the link, then start again")
             return report
         if resolved == target.resolve():
             report["detail"] = "symlink -> durable workspace"
@@ -237,6 +240,8 @@ def main(argv: list[str]) -> int:
     healthy = report["state"] == "ok" or str(report.get("action", "")).startswith("healed-")
     stream = sys.stdout if healthy else sys.stderr
     print(json.dumps(report), file=stream)
+    if "remedy" in report:
+        print(f"Services can't start, because it isn't known where they would write: {report['remedy']}", file=stream)
     if not healthy:
         return 2
     return 0

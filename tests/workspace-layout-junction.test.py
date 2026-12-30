@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The app checkout's `workspace` entry is a directory junction on Windows. Here it is a real one on
 Windows and an emulated one elsewhere; the durable workspace behind it must keep every file."""
+import contextlib
 import errno
+import io
 import os
 import stat
 import sys
@@ -147,6 +149,14 @@ class Junction(unittest.TestCase):
             self.ensure("healed-missing")
         self.assertEqual(self.ws.resolve(), self.durable)
 
+    def said_at_start(self):
+        """What `workspace_layout.py --ensure`, which startup.sh runs, prints when it refuses."""
+        out = io.StringIO()
+        with mock.patch.object(wl, "_repo_root", return_value=self.root), contextlib.redirect_stderr(out):
+            self.assertEqual(wl.main(["workspace_layout.py", "--ensure"]), 2)
+        self.assertIn("Services can't start", out.getvalue())
+        return out.getvalue()
+
     def test_a_link_whose_target_can_t_be_read_is_left_alone(self):
         self.link(self.durable)
         resolve = Path.resolve
@@ -158,6 +168,9 @@ class Junction(unittest.TestCase):
 
         with mock.patch.object(Path, "resolve", denied):
             self.assertIn("denied", self.ensure("left-broken")["detail"])
+            said = self.said_at_start()
+        self.assertIn(f"the target of the link {self.ws} can't be read: restore access to that folder "
+                      "or remove the link, then start again", said)
         self.assertEqual(wl.inspect_layout(self.root)["state"], "ok")
 
     def test_a_link_that_leads_nowhere_for_sure_is_relinked(self):
@@ -201,6 +214,7 @@ class Junction(unittest.TestCase):
 
         with mock.patch.object(Path, "lstat", busy):
             self.assertIn("busy", self.ensure("left-broken")["detail"])
+            self.assertIn(f"restore access to {self.ws}, then start again", self.said_at_start())
         self.assertEqual(wl.inspect_layout(self.root)["state"], "ok")
 
 

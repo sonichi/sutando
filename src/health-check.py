@@ -1685,7 +1685,7 @@ def check_workspace_wiring() -> "dict | None":
         "merge stray files into the durable workspace, then rerun "
         "`python3 src/workspace_layout.py --ensure`"
         if status == "fail"
-        else "`python3 src/workspace_layout.py --ensure` (or restart the core)"
+        else report.get("remedy") or "`python3 src/workspace_layout.py --ensure` (or restart the core)"
     )
     return {
         "name": "workspace-wiring",
