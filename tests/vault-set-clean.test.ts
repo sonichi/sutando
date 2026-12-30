@@ -243,7 +243,7 @@ describe('a dropped context', () => {
 		});
 		assert.equal(handed.length, 1);
 		assert.ok(handed[0].startsWith('see this\nvault set KEY [vault: not stored here'), handed[0]);
-		assert.ok(printed.includes('Context drop detected: see this') && !(printed + handed[0]).includes('zq'), printed);
+		assert.ok(/Context drop detected: \d+ characters in 2 lines/.test(printed) && !printed.includes('see this') && !(printed + handed[0]).includes('zq'), printed);
 		assert.ok(!KEPT_VALUE.test(everything(TMP)));
 	});
 });
