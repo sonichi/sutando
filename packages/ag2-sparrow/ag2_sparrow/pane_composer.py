@@ -280,6 +280,11 @@ _BOX_HINT_ROW = re.compile(rf"^\s*{_BOX_NOTE}(?:\s+(?:· )?{_BOX_NOTE})*\s*$")
 _BOX_WRAPPED = re.compile(r"^(?:\x1b\[[0-9;]*m)*  \x1b\[38;[0-9;:]+m\S")
 
 
+def box_hint_row(row: str) -> bool:
+    """Whether `row` (no colour) is wholly the hint row Codex draws under its box's footer."""
+    return bool(_BOX_HINT_ROW.match(row))
+
+
 def _box_footer(rows, width: int, adapter) -> bool:
     """`rows` (styled, none blank) are what Codex draws under its box: the model footer, then at
     most its hint row or the footer's own wrapped tail (in a footer colour, its first word too
