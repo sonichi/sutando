@@ -504,10 +504,17 @@ def submit(host: Host, args, argv: list[str]) -> int:
     return 0
 
 
+ENDED = ("finished", "stopped")
+LEFT_ALONE = "its wrapper ended, and nobody has cleaned up after it"
+
+
 def shown(host: Host, job: dict) -> dict:
     keep = ("id", "name", "by", "state", "need", "leases", "waits_for", "outcome", "reason", "note", "exit_code",
             "asked_at", "started_at", "ended_at")
-    return {k: job[k] for k in keep if job.get(k) is not None}
+    seen = {k: job[k] for k in keep if job.get(k) is not None}
+    if job["state"] == "running" and not host.has_wrapper(job):
+        seen.update(state="orphaned", note=LEFT_ALONE)
+    return seen
 
 
 def status(host: Host, args) -> int:
@@ -519,13 +526,15 @@ def status(host: Host, args) -> int:
         print(json.dumps({"budget": vars(budget), "reading": vars(reading), "jobs": [shown(host, j) for j in jobs]}))
         return 0
     for job in jobs:
+        job.update(shown(host, job))
         since = int(host.now() - job.get("started_at", job["asked_at"]))
         what = f"waits for {job['waits_for'] or 'its turn'}" if job["state"] == "waiting" else job["state"]
         held = "".join(f", {'holds' if job['state'] != 'waiting' else 'wants'} {x}" for x in job["leases"])
         print(f"{job['id']}  {job['name']}{' by ' + job['by'] if job['by'] else ''}: {what}, {since // 60}m{since % 60:02}s, "
               f"{job['need']['cores']:g} cores, {job['need']['memory_mb']:g} MB{held}")
         if job.get("note"):
-            print(f"    {job['note']}; `cancel {job['id']} --force` lets go of what it holds")
+            print(f"    {job['note']}; " + (f"`cancel {job['id']}` does" if job["note"] == LEFT_ALONE else
+                                            f"`cancel {job['id']} --force` lets go of what it holds"))
     if not jobs:
         print("nothing runs or waits")
     return 0
@@ -547,15 +556,20 @@ def cancel(host: Host, args) -> int:
         else:
             answer = "requested"
             host.save({**job, "stop_asked": True})
-    if answer == "requested" and args.wait:
-        ended = _until_ended(host, args.job)
-        answer = "finished_first" if ended["outcome"] == "finished" else ended["outcome"]
+    if answer == "requested":
+        # With no wrapper left to do it, the cleaning up is done here, for as long as it can take at most.
+        ended = _until_ended(host, args.job, None if args.wait else 0 if host.has_wrapper(job) else 2 * GRACE_S)
+        if ended["state"] in ENDED:
+            answer = "finished_first" if ended["outcome"] == "finished" else ended["outcome"]
     print(answer)
     return 0 if answer != "unknown" else 1
 
 
-def _until_ended(host: Host, job_id: str) -> dict | None:
-    while (job := host.find(job_id)) is not None and job["state"] not in ("finished", "stopped"):
+def _until_ended(host: Host, job_id: str, most_s: float | None = None) -> dict | None:
+    began = time.monotonic()
+    while (job := host.find(job_id)) is not None and job["state"] not in ENDED:
+        if most_s is not None and time.monotonic() - began >= most_s:
+            break
         with host.locked():
             host.sweep()
         time.sleep(POLL_S)

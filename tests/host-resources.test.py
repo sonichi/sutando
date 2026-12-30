@@ -284,6 +284,40 @@ class Running(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - began, hr.GRACE_S - 1)
         self.assertTrue(self.gone(pid))
 
+    def left_alone(self):
+        """A job whose wrapper alone was killed, with nobody waiting: its command, its child, and what is said of it."""
+        one = self.start("a", f'echo $$ > "{self.dir}/pid1"; sleep 300 & echo $! > "{self.dir}/pid2"; wait', "--lease", "d1")
+        pids = self.pid_in("pid1"), self.pid_in("pid2")
+        until(lambda: str(pids[1]) in (self.host.find("a") or {}).get("seen", {}))
+        one.kill()
+        one.wait()
+        return pids
+
+    def test_asking_tells_that_the_wrapper_is_gone_and_ends_nothing(self):
+        pids = self.left_alone()
+        self.assertEqual(json.loads(self.ask("result", "a").stdout)["state"], "orphaned")
+        self.assertEqual(json.loads(self.ask("status", "--json").stdout)["jobs"][0]["state"], "orphaned")
+        said = self.ask("status").stdout
+        self.assertIn(": orphaned", said)
+        self.assertIn("its wrapper ended, and nobody has cleaned up after it; `cancel a` does", said)
+        self.assertNotIn("--force", said)
+        self.assertFalse(any(self.gone(p) for p in pids))
+
+    def test_a_plain_stop_cleans_up_when_the_wrapper_is_gone(self):
+        pids = self.left_alone()
+        self.assertEqual(self.ask("cancel", "a").stdout.strip(), "interrupted")
+        self.assertTrue(all(self.gone(p) for p in pids))
+        self.assertEqual(self.host.find("a")["state"], "stopped")
+
+    def test_a_plain_stop_of_a_job_with_its_wrapper_does_not_wait(self):
+        one = self.start("a", 'trap "" TERM; while :; do sleep 1; done', "--lease", "d1")
+        until(lambda: self.state("a") == "running")
+        began = time.monotonic()
+        self.assertEqual(self.ask("cancel", "a").stdout.strip(), "requested")
+        self.assertLess(time.monotonic() - began, hr.GRACE_S)
+        self.assertEqual(json.loads(self.ask("status", "--json").stdout)["jobs"][0]["state"], "running")
+        one.wait()
+
     def test_wrapper_and_command_killed_together(self):
         one = self.start("a", f'echo $$ > "{self.dir}/pid1"; sleep 300', "--lease", "d1")
         pid = self.pid_in("pid1")
