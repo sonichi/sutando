@@ -382,6 +382,7 @@ def ensure_supervisor(workspace, repo, worker_id, *, runner=None) -> dict:
            "SUTANDO_POOL_DELIVERY_SCRIPT": str(Path(repo) / "skills" / "worker-pool" / "scripts" / "pool_delivery.py")}
     if runtime == "codex":
         env["SUTANDO_TASK_EVENT_HANDLER"] = ""
+        env["SUTANDO_NOTIFIER_GRACE_PERIOD"] = "0"  # as its launcher sets it: no session watcher to wait for
     if socket:
         env["SUTANDO_TMUX_SOCKET"] = socket
     try:
