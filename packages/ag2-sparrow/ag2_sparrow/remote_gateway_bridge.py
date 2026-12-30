@@ -7367,7 +7367,7 @@ def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
     begin, end, record, _label = reply
     cleaned = {k: redact(v) if isinstance(v, str) else v for k, v in record.items()}
     block = text[begin:end] if cleaned == record else json.dumps(cleaned, ensure_ascii=False)
-    return redact(text[:begin]) + block + text[end:start], text[start:]
+    return redact(text[:begin]) + block + redact(text[end:start]), text[start:]
 
 
 def _own_words_vault_handled(text: str, sender_tier: str, in_place: bool = False) -> str:

@@ -446,10 +446,21 @@ _QUOTED_BLOCK = re.compile(
     r"\[(?:" + "|".join(map(re.escape, _MARKER_PRODUCTS)) + r") ("
     + "|".join(sorted(_BLOCK_RANK, key=len, reverse=True)) + r")(?:;([^\]\n]*))?\]\s*")
 _JSON_DECODER = json.JSONDecoder()
-# The fixed paragraph that follows a private side chat's block.
+# The fixed paragraph after a private side chat's block: it starts and ends with these sentences.
 _SIDE_CHAT_RULE = "This is a private conversation between you and your owner about that page."
+_SIDE_CHAT_END = "about this conversation."
 # The sender prefix the server puts before a message.
 SENDER_PREFIX_RE = re.compile(r"\A\[AG2Space\s[^\]]+\]\s*")
+
+
+def _in_string(text: str) -> bool:
+    """Whether `text` ends inside a double-quoted JSON string."""
+    inside = escaped = False
+    for ch in text:
+        escaped = inside and not escaped and ch == "\\"
+        if ch == '"' and not escaped:
+            inside = not inside
+    return inside
 
 
 def _skip_block(text: str, m: "re.Match") -> "tuple[int, dict | None, int] | None":
@@ -457,26 +468,26 @@ def _skip_block(text: str, m: "re.Match") -> "tuple[int, dict | None, int] | Non
     for the block `m` opens; None when it is malformed."""
     kind = m.group(1)
     record, end = None, m.end()
-    if kind in ("room metadata", "reply context"):
+    if not kind.startswith("edit request"):
         try:
             record, end = _JSON_DECODER.raw_decode(text, m.end())
         except (ValueError, RecursionError):  # nested too deep to read is malformed too
             return None
-        at = len(text) - len(text[end:].lstrip())
-        product = next((p for p in _MARKER_PRODUCTS if text.startswith(f"[End {p} {kind}]", at)), None)
-        if not isinstance(record, dict) or product is None:
+        if not isinstance(record, dict):
             return None
+    closer = re.compile(r"\[End (?:" + "|".join(map(re.escape, _MARKER_PRODUCTS)) + ") " + kind + r"\]")
+    if kind in ("room metadata", "reply context"):
+        found = closer.match(text, len(text) - len(text[end:].lstrip()))
     else:
-        found = [(i, p) for p in _MARKER_PRODUCTS if (i := text.find(f"\n[End {p} {kind}]", m.end() - 1)) >= 0]
-        if not found:
-            return None
-        at, product = min(found)
-        at += 1
-    after = at + len(f"[End {product} {kind}]")
-    rest = text[after:].lstrip()
+        # The first closing line after white space and outside a quoted string: what the block quotes may look like one.
+        found = next((c for c in closer.finditer(text, end)
+                      if text[c.start() - 1].isspace() and not _in_string(text[end:c.start()])), None)
+    if found is None:
+        return None
+    rest = text[found.end():].lstrip()
     if kind == "private side chat" and rest.startswith(_SIDE_CHAT_RULE):
-        stop = rest.find("\n\n")
-        rest = rest[stop:].lstrip() if stop >= 0 else ""
+        stop = rest.find(_SIDE_CHAT_END)
+        rest = rest[stop + len(_SIDE_CHAT_END):].lstrip() if stop >= 0 else rest
     return len(text) - len(rest), record, end
 
 
@@ -489,14 +500,16 @@ def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, st
         if _BLOCK_RANK[kind] <= rank or (kind.startswith("edit request") and "page context" not in seen):
             break
         done = _skip_block(text, m)
+        if done is not None and kind == "reply context" and not (
+                isinstance(done[1].get("sender"), str) and isinstance(done[1].get("body"), str)):
+            done = None
         if done is None:
-            return None, None
+            # An unreadable block ends the blocks: the reply before it is kept, the text from it on is the sender's.
+            return (pos, reply) if reply is not None else (None, None)
         pos, record, end = done
         rank = _BLOCK_RANK[kind]
         seen.add(kind)
         if kind == "reply context":
-            if not isinstance(record.get("sender"), str) or not isinstance(record.get("body"), str):
-                return None, None
             reply = (m.end(), end, record, m.group(2) or "")
     return pos, reply
 
