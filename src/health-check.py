@@ -9639,7 +9639,7 @@ def check_stranded_destined_proactive() -> dict:
 _STRAND_MIN_AGE_S = 1800
 
 
-PARK_REASONS = ("deduped-orphan", "has-attachments", "no-task", "too-old",
+PARK_REASONS = ("before-owner", "deduped-orphan", "has-attachments", "no-task", "too-old",
                 "undeliverable-after-retries")
 
 
@@ -9768,10 +9768,15 @@ def check_proactive_quarantine() -> dict:
         kept.append((str(path.relative_to(quarantine)), int(age), int(arrived)))
     partial = (f" ({unreadable} entr{'y' if unreadable == 1 else 'ies'} unreadable)"
                if unreadable else "")
+    held = [item for item in kept if "before-owner" in str(item[0]).split(".")]
+    kept = [item for item in kept if item not in held]
+    # Kept by the gateway on purpose: a count, never a name, and no action asked of anyone.
+    on_purpose = (f"{len(held)} kept on purpose, written before the current owner; don't open or send them"
+                  if held else "")
     if not kept:
         status = "warn" if unreadable else "ok"
         return {"name": name, "status": status,
-                "detail": f"no quarantined proactive bodies{partial}"}
+                "detail": f"{on_purpose}{partial}" if held else f"no quarantined proactive bodies{partial}"}
     kept.sort(key=lambda item: -item[1])
     oldest_name, oldest_age, _ = kept[0]
     # Oldest reads the same filling or inert; the newest ARRIVAL (ctime, not
@@ -9787,7 +9792,7 @@ def check_proactive_quarantine() -> dict:
                    f"({_park_reason_tally(kept)}) — preserved, but no consumer drains this "
                    f"directory, so they stay until someone acts; oldest {oldest_name} "
                    f"({_quarantine_age_label(oldest_age)})"
-                   f"{arrival}{partial}"),
+                   f"{arrival}{partial}" + (f"; and {on_purpose}" if held else "")),
     }
 
 
