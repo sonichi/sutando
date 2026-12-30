@@ -284,13 +284,39 @@ class OldCopies(unittest.TestCase):
                 got, keys = self.sent(old, moved + between + live)
                 self.assertEqual((got, "Enter" in keys), (sag.UNCONFIRMED, False))
 
-    def test_the_live_question_is_read_below_an_earlier_copy_and_above_plain_lines(self):
+    def test_the_live_question_is_read_below_an_earlier_copy_with_only_blanks_or_its_frame_under_it(self):
         old, live = account_screen(started=STARTED, four=True), account_screen(email="new@example.com", started=STARTED, four=True)
         self.assertEqual(sag.parse(old + "\n" + live).email, "new@example.com")
-        for below in ("\n\n", "\n  Background update waiting\n  opus \u00b7 42%\n"):
+        for below in ("\n\n", "\n" + "\u2500" * 60 + "\n", "\n\u2570" + "\u2500" * 58 + "\u256f\n\n"):
             for screen in (live, copy_screen(), continue_screen()):
                 self.assertEqual(sag.parse(screen + below), sag.parse(screen))
                 self.assertIsNotNone(sag.parse(screen + below))
+
+    def test_a_question_with_any_text_under_its_key_hint_is_old_and_gets_no_key(self):
+        for below in ("Background update waiting", "Press Enter to continue", "Proceed? (y/n)", "> ", "1. Yes\n  2. No",
+                      "\u23fa Done.", "\x1b[2mopus \u00b7 42%\x1b[0m"):
+            for screen in (account_screen(started=STARTED, four=True), copy_screen(), continue_screen()):
+                text = screen + "\n\n  " + below + "\n"
+                with self.subTest(below=below, title=screen.splitlines()[1]):
+                    self.assertIsNotNone(sag.parse(screen))
+                    self.assertIsNone(sag.parse(text))
+                    self.assertTrue(sag.shown(text), "Escape is still refused")
+                    self.assertEqual(self.sent(text), (sag.UNCONFIRMED, []))
+
+    def test_the_recorded_question_is_live_and_no_recorded_session_screen_makes_it_so(self):
+        seen = json.loads((REPO / "tests" / "fixtures" / "account-question-screens.json").read_text(encoding="utf-8"))
+        live = "\n".join(seen["live"])
+        d = sag.parse(live)
+        self.assertEqual((d.stage, d.email, d.started, d.caret, len(d.rows)), (sag.ACCOUNT, EMAIL, STARTED, 0, 4))
+        self.assertEqual(self.sent(live, account_screen(started=STARTED, four=True, caret=3))[1][-1], "Enter")
+        self.assertEqual(len(seen["sessions"]), 6)
+        for name, lines in seen["sessions"].items():
+            session = "\n".join(lines)
+            with self.subTest(name):
+                self.assertIsNone(sag.parse(session))
+                self.assertFalse(sag.shown(session))
+                self.assertIsNone(sag.parse(live + "\n\n" + session))
+                self.assertEqual(self.sent(live + "\n\n" + session), (sag.UNCONFIRMED, []))
 
 
 class Fences(unittest.TestCase):
