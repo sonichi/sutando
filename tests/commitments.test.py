@@ -274,6 +274,12 @@ class FarDeadline(_Ws):
             with mock.patch.dict(os.environ, {"COMMITMENTS_FAR_DEADLINE_MIN": value}):
                 self.assertEqual(self.try_add("--trigger", FIRE, "--deadline", self.at(99 * 3600))[0], 0)
 
+    def test_a_threshold_that_is_not_a_number_falls_back_to_the_default(self):
+        with mock.patch.dict(os.environ, {"COMMITMENTS_FAR_DEADLINE_MIN": "soon"}):
+            self.assertEqual(commitments._far_deadline_sec(), 120 * 60)
+            self.assertEqual(self.try_add("--trigger", FIRE, "--deadline", self.at(3 * 3600))[0], 2)
+            self.assertEqual(self.try_add("--trigger", FIRE, "--deadline", self.at(90 * 60))[0], 0)
+
     def test_the_threshold_is_declared_in_the_manifest(self):
         cfg = json.loads((SCRIPTS.parent / "manifest.json").read_text())["config"]
         self.assertEqual(cfg["COMMITMENTS_FAR_DEADLINE_MIN"], "120")
