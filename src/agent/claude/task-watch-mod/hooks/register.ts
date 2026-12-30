@@ -65,7 +65,7 @@ const OPEN_SUBMIT_AGAIN_MS = 2 * 3_600_000
 // Only a limit on use: a context or size limit has no other notice.
 const TOLD_ELSEWHERE_RE = /\bsession was stopped\b|\ba stop stands\b|\b(?:usage|session|weekly|hourly|\d+-hour|rate|spend(?:ing)?)[ -]limit\b|\bhit your\b[^.]*\blimit\b/i
 const LIMIT_KIND_RE = /limit/
-const OTHER_ACCOUNT_RE = /\bbelongs to another account\b/i
+const OTHER_ACCOUNT_RE = /\bbelongs to another (?:account|organization)\b/i
 // session_account_gate.KIND, as the input monitor writes it when it sees the account question.
 const ACCOUNT_KIND = 'session-account'
 /** A task whose turns only ever answer in words is announced again so many times, then left where it is. */

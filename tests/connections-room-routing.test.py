@@ -121,6 +121,16 @@ class TestSelection(Base):
         C.record_path(self.ws).write_text("{not json")
         self.assertEqual([i for i in ("", "s-space") if C.serves_bare_room(i, "!opaqueid", self.ws)], [""])
 
+    def test_an_owner_dm_naming_no_domain_is_served_by_the_lane_whose_dm_it_is(self):
+        self.record(THREE)
+        lanes, state = ("", "s-space", "dev-s-space"), C.record_path(self.ws).parent
+        saved = state / "owner-routing.dev-s-space.json"
+        for private, served in ((True, ["dev-s-space"]), (False, ["s-space"])):
+            with self.subTest(private=private):
+                saved.write_text(json.dumps({"owner_dm": "!opaqueid", "private": private}))
+                self.assertEqual([i for i in lanes if C.serves_bare_room(i, "!opaqueid", self.ws)], served)
+                self.assertEqual([i for i in lanes if C.serves_bare_room(i, "!anotherid", self.ws)], ["s-space"])
+
     def test_a_domainless_room_is_the_primary_whatever_a_lane_once_handled(self):
         self.record(THREE)
         state = C.record_path(self.ws).parent

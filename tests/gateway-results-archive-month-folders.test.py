@@ -91,7 +91,8 @@ class Writers(_Gateway):
         uses = [line.strip() for line in src.splitlines() if "ARCHIVE_RESULTS_DIR" in line]
         allowed = ("ARCHIVE_RESULTS_DIR = RESULTS_DIR", "return archive_month_dir(ARCHIVE_RESULTS_DIR)",
                    "return [ARCHIVE_RESULTS_DIR,", "for sub in local_task_protocol.archive_subdirs(",
-                   "partition_flat_archive(ARCHIVE_RESULTS_DIR", "root = ARCHIVE_RESULTS_DIR")
+                   "partition_flat_archive(ARCHIVE_RESULTS_DIR", "root = ARCHIVE_RESULTS_DIR",
+                   'folders = (TASKS_DIR, TASKS_DIR / "archive", RESULTS_DIR, ARCHIVE_RESULTS_DIR,')  # reads
         self.assertEqual([u for u in uses if not u.startswith(allowed)], [])
 
 

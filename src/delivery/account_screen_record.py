@@ -26,6 +26,7 @@ _PERSONAL = "'s Organization"
 # The screen's own fixed text, and nothing else: everything not in this list is masked, on every line.
 KNOWN_PHRASES = (
     "This session belongs to another account", "Started as", "Logged in as", "another account",
+    "This session belongs to another organization", "another organization", "organization",
     "Copy this session to", "Continue this session as", "Exit Claude Code", "Change login", "Copy to", "and continue",
     "Continue, and don't ask again for", "Continue", "Go Back",
     "Enter to confirm", "Esc to exit", "Esc to cancel",

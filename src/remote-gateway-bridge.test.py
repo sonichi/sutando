@@ -444,6 +444,13 @@ def _test_owner_dm_upgrade_legacy_hold(rtc) -> None:
         up.unlink(missing_ok=True)
 
 
+def _check_memory_only_routing(rtc) -> None:
+    check(rtc._ROUTING["owner_dm"] == "!dm:example.org" and rtc._ROUTING["checked_owner"] == "@owner:example.org"
+          and not rtc.gateway_instance.binding_key_path().exists() and not rtc._routing_file().exists()
+          and 0 < rtc._ROUTING["next"] - time.time() <= rtc.ROUTING_RETRY_S,
+          "without a way to check key ownership, the verified DM stays in memory with a short retry")
+
+
 def main() -> int:
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
@@ -862,7 +869,8 @@ def main() -> int:
             for name, body in files.items():
                 with open(_os.path.join(ch, name), "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(body)
-            env = isolated_child_env(CLAUDE_CONFIG_DIR=d, SUTANDO_PY=sys.executable)
+            # Give Git Bash a drive-qualified path even when the temporary root is /tmp.
+            env = isolated_child_env(CLAUDE_CONFIG_DIR=_os.path.abspath(d), SUTANDO_PY=sys.executable)
             r = _sp.run([_bash, _helper, "ag2space"], capture_output=True,
                         text=True, env=env, timeout=30)
             return r.returncode, r.stdout.strip()
@@ -1956,30 +1964,45 @@ def main() -> int:
     rtc._STATE = Path(tempfile.mkdtemp(prefix="rtc-routing-"))  # the persisted reading lands here, never live state
     rtc._ROUTING.update(owner_dm="", next=0.0, loaded=True)
     STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm:example.org"}]
+    _can_bind = hasattr(os, "geteuid")
+    if _can_bind:
+        # Exercise the no-ownership-check path in POSIX CI too, without changing the process-wide os.
+        from unittest import mock
+        _no_uid = mock.Mock(wraps=os)
+        del _no_uid.geteuid
+        with mock.patch.object(rtc.gateway_instance, "os", _no_uid), mock.patch.dict(rtc._ROUTING), \
+                mock.patch.object(rtc.gateway_instance, "binding_key_path", return_value=rtc._STATE / "binding.key"):
+            rtc.refresh_routing(force=True)
+            _check_memory_only_routing(rtc)
     (rtc.RESULTS_DIR / "proactive-t1b.txt").write_text("to the dm\n")
     rtc._post_proactive()
     check(STATE["room_posts"][-1]["room_id"] == "!dm:example.org",
           "proactive delivery goes to the gateway's owner_dm_room, not the pinned room")
-    _rec = json.loads(rtc._routing_file().read_text())
-    check(_rec == {"identity": "@agent-t:example.org", "gateway": rtc._redact_url(rtc.URL),
-                   "binding": rtc.gateway_instance.binding_digest("@agent-t:example.org", rtc.URL),
-                   "owner_dm": "!dm:example.org", "owner": "@owner:example.org", "private": True}
-          and len(_rec["binding"]) == 64,
-          "the reading is persisted under the state dir, bound to this identity and this gateway")
-    _real_replace = rtc.os.replace; _faults = []
-    def _fail_routing_once(src, dst):
-        if not _faults and Path(dst) == rtc._routing_file():
-            _faults.append(1); raise OSError("one cache publication fault")
-        return _real_replace(src, dst)
-    rtc._routing_file().unlink(); rtc._ROUTING.update(persisted="", next=0.0)
-    rtc.os.replace = _fail_routing_once
-    check(rtc.proactive_room() == "!dm:example.org" and not rtc._routing_file().exists()
-          and 0 < rtc._ROUTING["next"] - time.time() <= rtc.ROUTING_RETRY_S,
-          "a failed cache publication keeps the reading in memory and books the short retry")
-    rtc._ROUTING["next"] = 0.0
-    check(rtc.proactive_room() == "!dm:example.org" and rtc._routing_file().exists(),
-          "the next refresh publishes the same unchanged reading; a failed write is retried, not skipped")
-    rtc.os.replace = _real_replace
+    if _can_bind:
+        _rec = json.loads(rtc._routing_file().read_text())
+        check(_rec == {"identity": "@agent-t:example.org", "gateway": rtc._redact_url(rtc.URL),
+                       "binding": rtc.gateway_instance.binding_digest("@agent-t:example.org", rtc.URL),
+                       "owner_dm": "!dm:example.org", "owner": "@owner:example.org", "private": True}
+              and len(_rec["binding"]) == 64,
+              "the reading is persisted under the state dir, bound to this identity and this gateway")
+        _real_replace = rtc.os.replace; _faults = []
+        def _fail_routing_once(src, dst):
+            if not _faults and Path(dst) == rtc._routing_file():
+                _faults.append(1); raise OSError("one cache publication fault")
+            return _real_replace(src, dst)
+        rtc._routing_file().unlink(); rtc._ROUTING.update(persisted="", next=0.0)
+        rtc.os.replace = _fail_routing_once
+        try:
+            check(rtc.proactive_room() == "!dm:example.org" and _faults == [1] and not rtc._routing_file().exists()
+                  and 0 < rtc._ROUTING["next"] - time.time() <= rtc.ROUTING_RETRY_S,
+                  "a failed cache publication keeps the reading in memory and books the short retry")
+            rtc._ROUTING["next"] = 0.0
+            check(rtc.proactive_room() == "!dm:example.org" and rtc._routing_file().exists(),
+                  "the next refresh publishes the same unchanged reading; a failed write is retried, not skipped")
+        finally:
+            rtc.os.replace = _real_replace
+    else:
+        _check_memory_only_routing(rtc)
     STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org"}]  # the row lost its field
     rtc._ROUTING["next"] = 0.0
     (rtc.RESULTS_DIR / "proactive-t1c.txt").write_text("still to the dm\n")
@@ -1997,18 +2020,24 @@ def main() -> int:
     STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm2:example.org"}]
     rtc._ROUTING["next"] = 0.0
     check(rtc.proactive_room() == "!dm2:example.org", "a later answer with a new DM replaces the reading")
-    rtc._ROUTING.update(owner_dm="", next=0.0, loaded=False)  # a restart: memory gone, the file not
+    rtc._ROUTING.update(owner_dm="", checked_owner="", next=0.0, loaded=False)  # restart without a reading in memory
     STATE["agents"] = []  # and the gateway has lost my registration meanwhile
-    check(rtc.proactive_room() == "!dm2:example.org", "after a restart the persisted reading survives an answer without my row")
-    rtc._reenroll_identity = lambda: "@someone-else:example.org"  # the file belongs to another identity
+    check(rtc.proactive_room() == ("!dm2:example.org" if _can_bind else "")
+          and rtc._routing_file().exists() == _can_bind,
+          "only a bound reading survives a restart without a registry row")
+    rtc._reenroll_identity = lambda: "@someone-else:example.org"  # the previous reading belongs to a different identity
     rtc._ROUTING.update(owner_dm="", next=0.0, loaded=False)
-    check(rtc.proactive_room() == "", "a persisted reading bound to another identity is not mine: held")
+    check(rtc.proactive_room() == "", "switching identities never reuses the previous owner DM")
     rtc._reenroll_identity = lambda: "@agent-t:example.org"
-    _real_url = rtc.URL; rtc.URL = "http://other-gateway.example.org"  # the same agent, repointed
-    rtc._ROUTING.update(owner_dm="", persisted="", next=0.0, loaded=False)
-    check(rtc.proactive_room() == "", "a persisted reading from another gateway is not this gateway's: held")
+    STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm2:example.org"}]
+    rtc._ROUTING["next"] = 0.0
+    check(rtc.proactive_room() == "!dm2:example.org", "the original gateway has a verified DM in memory")
+    STATE["agents"] = []
+    _real_url = rtc.URL; rtc.URL = _real_url + "/other"  # distinct gateway, still on the loopback stub
+    check(rtc.proactive_room() == "", "switching gateways never reuses the previous owner DM")
     rtc.URL = _real_url
-    rtc._routing_file().unlink()
+    if _can_bind:
+        rtc._routing_file().unlink()
     rtc._ROUTING.update(owner_dm="", next=0.0, loaded=False)  # a fresh bridge with no reading ever
     n_posts = len(STATE["room_posts"])
     (rtc.RESULTS_DIR / "proactive-t1e.txt").write_text("owner-private, nowhere safe to go\n")
@@ -2037,9 +2066,12 @@ def main() -> int:
     check(rtc.proactive_room() == "", "an in-process identity change discards the cached DM: held until the new identity has a reading")
     rtc._reenroll_identity = lambda: "@agent-t:example.org"
     rtc._ROUTING["next"] = 0.0
-    check(rtc.proactive_room() == "!dm:example.org", "back under the bound identity, the persisted reading returns")
+    check(rtc.proactive_room() == ("!dm:example.org" if _can_bind else ""),
+          "only a bound reading returns when switching back to the original identity")
     # The sends below need the owner read at each send: the registry has this agent's row again.
     STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm:example.org"}]
+    rtc._ROUTING["next"] = 0.0
+    check(rtc.proactive_room() == "!dm:example.org", "a fresh registry reading restores the verified owner DM")
     check(rtc.GATEWAY_INSTANCE == "" and bool(rtc.PROACTIVE_ROOM), "precondition: the harness bridge is the primary, pin set")
     _inst = rtc.GATEWAY_INSTANCE; rtc.GATEWAY_INSTANCE = "dev"  # a named secondary: pin set AND a DM reading present
     n_posts = len(STATE["room_posts"]); (rtc.RESULTS_DIR / "proactive-t1f.txt").write_text("the primary's nudge\n")
@@ -2127,10 +2159,14 @@ def main() -> int:
     STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm:example.org"}]
     check(rtc.proactive_room() == "!dm:example.org", "seeded for the malformed-registry case")
     rtc._reenroll_identity = lambda: "@new-agent:example.org"  # re-enrolled while running
-    STATE["agents"] = "MALFORMED"  # the registry answers {"agents": null}
+    STATE["agents"] = "MALFORMED"  # the registry answers with a string instead of a list
     rtc._ROUTING["next"] = 0.0
-    check(rtc.proactive_room() == "" and json.loads(rtc._routing_file().read_text())["identity"] == "@agent-t:example.org",
-          "a malformed registry answer after an identity change revives nothing: held, and the old reading stays bound to the old identity")
+    check(rtc.proactive_room() == "", "a malformed registry answer after an identity change revives nothing")
+    check(rtc._routing_file().exists() == _can_bind, "a malformed answer leaves only a bound reading on disk")
+    if _can_bind:
+        check(json.loads(rtc._routing_file().read_text())["identity"] == "@agent-t:example.org",
+              "the old reading stays bound to the old identity")
+
     rtc._reenroll_identity = lambda: "@agent-t:example.org"
     STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm:example.org"}]
     rtc._ROUTING["next"] = 0.0

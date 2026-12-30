@@ -850,6 +850,7 @@ def park(root, task_id, turn_id, detail, error="") -> dict:
         return dict(publish(root, task_id), parked=detail if failure else False)
     if rec and rec["phase"] == lifecycle.SETTLED:
         return dict(publish(root, task_id), parked=False)
+    records.note_turn(root, False)
     staged = stage(root, task_id, turn_id, body)
     out = publish(root, task_id)
     out.update({k: v for k, v in staged.items() if k in ("hard", "error")})
@@ -906,6 +907,7 @@ def main(args) -> int:
             out = confirm(root, args.task_id, args.turn_id, args.nonce, args.text_hash)
         elif verb == "stage":
             out = stage(root, args.task_id, args.turn_id, sys.stdin.buffer.read())
+            records.note_turn(root, True)   # the session's own answer; `park` stages a failure through stage() too
         elif verb == "publish":
             out = publish(root, args.task_id)
         elif verb == "park":

@@ -318,6 +318,41 @@ def retire_cards(manager, ask_id: str) -> list:
     return gone
 
 
+ANSWERED_IN_CHAT = "Answered in chat: "
+
+
+def close_with_choice(manager, ask_id: str, chose: str) -> tuple:
+    """(label, why): in one locked step, cancel this question's live cards with the note naming the option
+    whose id or exact label is `chose`, unless a tap answered one or `chose` is no option: (None, why),
+    nothing changed. A card an earlier run closed with this same note counts as closed now."""
+    with manager.store.locked():
+        mine = [r for r in manager.active()
+                if r.runtime == CARD_RUNTIME and ((r.subject or {}).get("ask_id") or r.guard) == ask_id]
+        now = time.time()
+        live = [r for r in mine if not r.overdue(now)]
+        if mine and not live:
+            return None, f"the card for {ask_id} ran out of time and takes no answer; nothing changed"
+        if live:
+            tapped = next((r for r in live if r.chosen_action), None)
+            if tapped:
+                what = next((a.label for a in tapped.actions if a.id == tapped.chosen_action), tapped.chosen_action)
+                return None, (f"the owner's tap on “{what}” answered the card for {ask_id}; that tap is the answer, "
+                              "not the words. Nothing changed")
+            found = [a for r in live for a in r.actions if chose in (a.id, a.label)]
+            if not found:
+                have = ", ".join(f"“{a.label}”" for a in live[0].actions)
+                return None, f"“{chose}” is not an option of that card (options: {have}); nothing changed"
+            for r in live:
+                manager.cancel(r.id, ANSWERED_IN_CHAT + found[0].label)
+            return found[0].label, ""
+        earlier, _ = cards_of(manager, ask_id)
+        for r in reversed(earlier):
+            label = next((a.label for a in r.actions if chose in (a.id, a.label)), None)
+            if label and not r.chosen_action and r.closed_note() == ANSWERED_IN_CHAT + label:
+                return label, ""
+        return None, f"no live decision card for {ask_id}; nothing changed"
+
+
 def _token() -> str:
     return os.urandom(8).hex()
 

@@ -47,6 +47,8 @@ from . import owner_ask
 from .task_fields import item_id, task_fields, valid_mxid
 
 HOOK_ID = "ag2-sparrow-hatch"
+# Same expression as remote_gateway_bridge.AUTH_RECHECK_INTERVAL (a test compares them); the bridge is too heavy to import.
+AUTH_RECHECK_SECONDS = int(os.environ.get("REMOTE_AUTH_RECHECK_INTERVAL") or "30")
 SCRIPT_NAME = f"{HOOK_ID}.sh"
 # The hook script rewrites this every run: "<epoch seconds> <sha256 of the script>".
 HOOK_RUN_FILE = "hatch-hook-last-run"
@@ -1593,7 +1595,6 @@ def _nothing_goes_out(cfg: dict, tid: str, outcome: str) -> bool:
 def wait(args) -> int:
     """Say once in the item's room that it needs a step outside this run. It stays open. Exit 0 only when the room
     was told, by this call or before."""
-    from . import still_open
     cfg = _installed_config()
     found = _wake_item(cfg, Path(args.result_file).expanduser())
     if found is None:
@@ -1601,6 +1602,30 @@ def wait(args) -> int:
     result_dir, task_dir, tid, _item, instance = found
     if _nothing_goes_out(cfg, tid, "nothing posted"):
         return REPLY_NOT_POSTED
+    try:
+        return _wait(result_dir, task_dir, tid, instance)
+    except task_hold.HoldsUnavailable:  # an OSError too, but running it again can't help
+        print("nothing posted: " + _without_holds(result_dir, tid, f"what was said before about {tid} can't be read on "
+              "this system. Don't run wait again; it stays open, answer it with reply"), file=sys.stderr)
+        return REPLY_NOT_POSTED
+
+
+def _without_holds(result_dir: Path, tid: str, otherwise: str) -> str:
+    """What is known of `tid` where holds can't be read; `otherwise` when nothing says it is answered or may be held."""
+    try:
+        settled = task_settled(result_dir, tid)
+    except OSError:  # a result file that can't be read
+        settled = False
+    if settled:
+        return f"{tid}.txt already has a reply or result"
+    if task_hold.maybe_held(result_dir, tid):
+        return (f"{tid} may already wait for your owner's OK, which can't be read on this system. Don't run this again, and "
+                "answer it with reply only once you know what your owner said")
+    return otherwise
+
+
+def _wait(result_dir: Path, task_dir: Path, tid: str, instance: str) -> int:
+    from . import still_open
     fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
     if not fields.get("room_id") or not still_open.is_message(fields):
         print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
@@ -1614,6 +1639,8 @@ def wait(args) -> int:
         return REPLY_NOT_POSTED
     try:
         came = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
+    except task_hold.HoldsUnavailable:
+        raise                             # an OSError too, but running it again can't help
     except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:
         print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
         return REPLY_UNCONFIRMED
@@ -1646,6 +1673,11 @@ def hold(args) -> int:
         return 2
     result_dir, task_dir, tid, _item, instance = found
     if _nothing_goes_out(cfg, tid, "NOT held"):
+        return REPLY_NOT_POSTED
+    if not task_hold.available():
+        print("NOT held: " + _without_holds(result_dir, tid, "holds aren't available on this system yet, and your owner was "
+              "not asked. Don't run hold again; answer the item with reply and say there that it needs your owner's OK"),
+              file=sys.stderr)
         return REPLY_NOT_POSTED
     proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
     if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):
@@ -2096,8 +2128,10 @@ def set_token(args) -> int:
         print(f"error: the relay token was not saved in {device_env} ({type(e).__name__}); the file is as it was",
               file=sys.stderr)
         return SET_TOKEN_REFUSED
-    print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
-          f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
+    print(f"saved: the relay token in {device_env} (mode 600). A running Sparrow takes it over by itself, "
+          f"within about {AUTH_RECHECK_SECONDS} seconds after the server refuses the old one, unless the new token names another gateway "
+          f"address (then restart it). If none is running: "
+          f"{command_line(HOOK_ID, 'keepalive', 'keepawake')}")
     for where, a in other:
         print(f"NOTE: {where} still names {a}; run {HOOK_ID} install --mxid {agent} to move the listener")
     return 0

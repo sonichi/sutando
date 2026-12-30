@@ -274,14 +274,16 @@ def reconcile_then_gather(workspace, adapter=None) -> dict:
     return g
 
 
-def resolve(workspace, ask_id: str, status: str, adapter=None, how: Optional[str] = None) -> tuple:
+def resolve(workspace, ask_id: str, status: str, adapter=None, how: Optional[str] = None,
+            chose: Optional[str] = None) -> tuple:
     """(closed, message): the adapter's `resolve`; (False, why) with nothing recorded when there
     is no adapter or it raises (see the module doc)."""
     mod, why = _adapter(adapter)
     if mod is None:
         return False, f"not closed: {why}; nothing records the close"
     try:
-        return mod.resolve(Path(workspace), ask_id, status, **({"how": how} if how else {}))
+        return mod.resolve(Path(workspace), ask_id, status,
+                           **({"how": how} if how else {}), **({"chose": chose} if chose else {}))
     except Exception as e:  # noqa: BLE001
         return False, f"not closed: adapter failed ({type(e).__name__}: {e}); nothing records the close"
     finally:
@@ -612,6 +614,9 @@ def main(argv=None) -> int:
     ap.add_argument("--answered", action="store_true", help="resolve: mark it Answered, not Resolved")
     ap.add_argument("--how", choices=("chat", "superseded", "expired"), default=None,
                     help="resolve: how it was closed when no option button was pressed (the row's Answer says so)")
+    ap.add_argument("--chose", default=None,
+                    help="resolve: the option (id or exact label) the owner's words chose; the closed card and the "
+                    "row say 'Answered in chat: <label>'. Records only, never carries it out; an unknown one is refused")
     ap.add_argument("--token", default=None, help="ack: the token `clicks` printed with the choice")
     ap.add_argument("--acted", action="store_true",
                     help="ack: this session acted on the tap from its message, before any `clicks` handed it out; "
@@ -741,7 +746,7 @@ def main(argv=None) -> int:
         return 0
     if args.command == "resolve":
         ok, msg = resolve(args.workspace, args.ask_id, "Answered" if args.answered else "Resolved", store,
-                          how=getattr(args, "how", None))
+                          how=getattr(args, "how", None), chose=getattr(args, "chose", None))
         print(msg if ok else said(msg))
         return 0 if ok else 1
     g = gather(args.workspace, store)

@@ -1564,7 +1564,8 @@ ACCT_A = {"accountUuid": "11111111-aaaa-4aaa-8aaa-111111111111", "emailAddress":
           "organizationUuid": "22222222-bbbb-4bbb-8bbb-222222222222", "organizationName": "Acme",
           "organizationRole": "admin"}
 ACCT_B = {"accountUuid": "33333333-cccc-4ccc-8ccc-333333333333", "emailAddress": "bob@work.io",
-          "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444"}  # no organisation name: email alone
+          "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444",
+          "organizationName": "bob@work.io's Organization"}  # personal: email alone
 FAR = 4102444800000  # 2100: a saved sign-in no switch needs to check
 OAUTH_A = {"accessToken": SECRET_A, "refreshToken": SECRET_A + "-r", "expiresAt": FAR, "scopes": ["user:inference"]}
 OAUTH_B = {"accessToken": SECRET_B, "refreshToken": SECRET_B + "-r", "expiresAt": FAR + 1, "scopes": ["user:inference"]}
@@ -1799,6 +1800,110 @@ class SelfRunClaude(SelfRunBase):
         rc, out = self.tap(self.USE, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id="$c")
         self.assertEqual((out["status"], self.identity()["emailAddress"]), ("done", "alice@example.com"))
 
+    def test_a_switch_from_or_to_an_account_whose_organisation_is_not_known_is_confirmed_every_time(self):
+        with mock.patch.dict(ACCT_B):
+            del ACCT_B["organizationName"]
+            self.both_saved()
+            for n, use in enumerate((self.USE, "Use bob@work.io", self.USE, "Use bob@work.io")):
+                self.post()
+                rc, out = self.tap(use, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id=f"$u{n}")
+                self.assertEqual(out["status"], "asked", (n, out))
+                self.assertEqual(self.answer(acc.SWITCH_WORDS, out["event_id"], f"$y{n}")[1]["status"], "done")
+                self.assertEqual(acc.signins.signin_moves.pairs(self.ws), [], "the yes was for this switch only")
+
+    def test_a_kept_approval_is_not_used_once_an_organisation_is_no_longer_on_record(self):
+        def left_unknown():
+            self.put_identity_name("")
+
+        def to_unknown():
+            self.rename("bob@work.io", "")
+        back = ("alice@example.com (Acme)", "bob@work.io", "")
+        for name, there, use, pair, forget in (
+                ("the account left", ACCT_B, self.USE, self.PAIR, left_unknown),
+                ("the account moved to", ACCT_A, "Use bob@work.io", back, to_unknown)):
+            with self.subTest(name):
+                self.both_saved()
+                self.sign_in(there, OAUTH_B if there is ACCT_B else OAUTH_A)
+                self.assertTrue(acc.signins.signin_moves.approve_pair(self.ws, *pair))
+                forget()
+                self.assertTrue(self.approved(*pair), "the approval itself is still kept")
+                self.post()
+                rc, out = self.tap(use, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id=f"$g{name}")
+                self.assertEqual((rc, out["status"]), (0, "asked"), out)
+                self.assertEqual(self.identity()["emailAddress"], there["emailAddress"], "nothing switched yet")
+
+    def own_menu(self):
+        """A menu card of its own: two posted within one second would otherwise be one send, answered once."""
+        return self.run_(["post", "--room", DM, "--reply-to", f"$menu{next(TASKS)}"])[1]["event_id"]
+
+    def two_under_one_address(self, left_org, to_org):
+        """The folder on one account of alice's address and another one saved: (its key, the other's, the menu's event)."""
+        there, other = ({k: v for k, v in dict(ACCT_A, accountUuid=f"uuid-{n}", organizationUuid=f"org-{n}",
+                                               organizationName=org).items() if v is not None}
+                        for n, org in (("there", left_org), ("other", to_org)))
+        self.sign_in(other, OAUTH_A)
+        self.own_menu()
+        self.sign_in(there, OAUTH_B)
+        return acc.signins.account_digest(there), acc.signins.account_digest(other), self.own_menu()
+
+    def asked_every_time(self, left_org, to_org, why):
+        """Two accounts under alice's address that no pair tells apart: each "Use" asks, and its yes approves nothing."""
+        sg, moves = acc.signins, acc.signins.signin_moves
+        for again in range(2):
+            was, key, event = self.two_under_one_address(left_org, to_org)
+            self.assertEqual(sg.pairs_drawn(self.ws, self.cdir, key), [], "no pair tells them apart")
+            names = {k: v["label"] for k, v in sg._index(self.ws).items()}
+            rc, out = self.tap(f"Use {names[key]}", confirm=False, event=event, source_message_id=f"$k{again}")
+            self.assertEqual((rc, out["status"]), (0, "asked"), out)
+            self.assertEqual(sg.current_key(self.cdir), was, "nothing switched yet")
+            text = self.fake.cards()[-1]["text"]
+            self.assertIn(why, text)
+            self.assertNotEqual(names[was], names[key])
+            self.assertIn(f"in use now, {names[was]}, and the one you picked, {names[key]},", text)
+            self.assertNotIn("automatic switches included", text, "no approval is kept, so none is promised")
+            self.assertEqual("admins" in text, to_org == "Acme")
+            self.assertEqual(self.answer(acc.SWITCH_WORDS, out["event_id"], f"$l{again}")[1]["status"], "done")
+            self.assertEqual(sg.current_key(self.cdir), key)
+            self.assertEqual(moves.pairs(self.ws), [], "the yes was for this switch only")
+            self.assertNotIn("confirmed", moves.read(self.ws)[moves.folder_key(self.cdir)],
+                             "a session's own question is not answered by it")
+
+    OWN = "alice@example.com's Organization"
+
+    def test_two_accounts_with_no_organisation_on_record_are_asked_every_time(self):
+        self.asked_every_time(None, None, "neither has an organization on record")
+
+    def test_two_accounts_with_a_blank_organisation_are_asked_every_time(self):
+        self.asked_every_time("", "", "neither has an organization on record")
+
+    def test_from_no_organisation_on_record_to_the_personal_account_is_asked_every_time(self):
+        self.asked_every_time(None, self.OWN, "the one in use now has no organization on record")
+
+    def test_from_the_personal_account_to_no_organisation_on_record_is_asked_every_time(self):
+        self.asked_every_time(self.OWN, None, "the one you picked has no organization on record")
+
+    def test_two_organisations_of_the_same_name_are_asked_every_time(self):
+        self.asked_every_time("Acme", "Acme", "their organizations have the same name")
+
+    def asked_as_before(self, left_org, to_org):
+        _, key, event = self.two_under_one_address(left_org, to_org)
+        rc, out = self.tap(f"Use {acc.signins._index(self.ws)[key]['label']}", confirm=False, event=event,
+                           source_message_id="$m")
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        self.assertIn("will continue on", self.fake.cards()[-1]["text"])
+
+    def test_to_a_team_from_no_organisation_on_record_keeps_its_question(self):
+        self.asked_as_before(None, "Acme")
+
+    def test_from_a_team_to_no_organisation_on_record_keeps_its_question(self):
+        self.asked_as_before("Acme", None)
+
+    def test_from_the_personal_account_to_a_team_keeps_its_question(self):
+        self.asked_as_before(self.OWN, "Acme")
+
+    def test_from_one_team_to_another_keeps_its_question(self):
+        self.asked_as_before("Beta", "Acme")
+
     def test_keeping_the_account_switches_nothing_and_approves_nothing(self):
         self.both_saved()
         _, event = self.ask()
@@ -1886,7 +1991,8 @@ class SelfRunClaude(SelfRunBase):
         sg._write_index(self.ws, {**accounts, key: dict(accounts[key], account=account, label=sg.label_of(account))})
 
     def test_only_what_the_words_said_is_approved_and_a_name_learned_since_is_asked_again(self):
-        carol = dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net")
+        carol = dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net",
+                     organizationName="carol@example.net's Organization")
         carols = dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r")
         new_org = functools.partial(self.rename, "alice@example.com", "Acme")
         old_org = functools.partial(self.sign_in, dict(ACCT_B, organizationName="Beta"), OAUTH_B)
@@ -1895,7 +2001,7 @@ class SelfRunClaude(SelfRunBase):
                 ("the new account's organisation", lambda: self.rename("alice@example.com", ""), new_org,
                  "its organization's admins may be able to read it", [self.PAIR]),
                 ("the organisation of the account left", None, old_org, "switches from",
-                 [self.PAIR, ("bob@work.io (Beta)", "alice@example.com", "Acme")]),
+                 [("bob@work.io (Beta)", "alice@example.com", "Acme")]),
                 ("the account left", None, other_start, "from carol@example.net",
                  [("carol@example.net", "alice@example.com", "Acme")])):
             with self.subTest(name):
@@ -2937,7 +3043,8 @@ class SelfRunClaudeRows(SelfRunBase):
         self.post()
         self.sign_in(ACCT_A, OAUTH_A)
         labels = [i["label"] for i in picks(self.card())]
-        self.assertEqual(labels[:2], ["bob@work.io #1", "bob@work.io #2"])
+        self.assertEqual(labels[:2], ["bob@work.io · bob@work.io's Organization #1",
+                                      "bob@work.io · bob@work.io's Organization #2"])
 
     def test_a_sign_in_the_endpoint_refused_is_offered_as_a_new_sign_in_not_a_switch(self):
         self.expire(self.ka)
