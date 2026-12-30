@@ -418,7 +418,7 @@ describe('voice-agent wiring', () => {
 	const wiring = readFileSync(new URL('../src/goodbye-wiring.ts', import.meta.url), 'utf-8');
 	it('hands the log store the per-item mark, and wires the session events once, after the history writer and the report', () => {
 		assert.match(src, /suppress: \(item\) => closingItems\.has\(item\),/);
-		assert.match(src, /session\.eventBus\.subscribe\('turn\.end', \(\) => callEnd\.collect\(\)\);\n[^\n]*\n\thandOverWords = wireGoodbye\(session as never, \{ win: goodbyeWindow, closingItems, itemsClear \}\)\.handOver;/);
+		assert.match(src, /session\.eventBus\.subscribe\('turn\.end', \(\) => callEnd\.collect\(\)\);\n[^\n]*\n\thandOverWords = wireGoodbye\(session as never, \{ win: goodbyeWindow, closingItems, itemsClear, afterTurnEnd: \(\) => relayAsk\.onTurnEnd\(\) \}\)\.handOver;/);
 		assert.match(src, /\(reason\) => \{\n\t\thandOverWords\(\);\n\t\tbeforeConversationClear\(\);/, 'every clear of ours hands the words over first');
 		assert.ok(src.indexOf('wireGoodbye(session') < src.indexOf('const cleaned = cleanVaultTurns(items).texts;'), 'before the logger handler');
 		assert.doesNotMatch(src, /goodbyeWindow\.speech(Started|Ended|Aborted)\(\)|transcriptArrived/, 'only wireGoodbye feeds those, and only from the client');
