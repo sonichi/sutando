@@ -113,7 +113,17 @@ class Rules(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin" and os.path.isfile("/usr/bin/sed"), "BSD sed")
     def test_full_path_bsd_sed_is_blocked_on_macos(self):
         self.assertFires("/usr/bin/sed -i 's/a/b/' f", "sed_inplace", stg.BLOCK)
-        self.assertSilent("/usr/bin/timeout 3 ls")
+
+    def test_full_path_timeout_is_allowed_whatever_the_host_has(self):
+        with tempfile.TemporaryDirectory() as d:
+            bsd = Path(d, "bsd")
+            bsd.mkdir()
+            q = shlex.quote(str(bsd))
+            with mock.patch.object(stg, "BSD_DIR", str(bsd)):
+                self.assertSilent(f"{q}/timeout 3 ls")  # absent
+                (bsd / "timeout").write_text("")
+                self.assertSilent(f"{q}/timeout 3 ls")  # present
+                self.assertFires("timeout 3 ls", "timeout", stg.BLOCK)
 
     def test_pgrep_positive(self):
         self.assertFires("pgrep -f voice-agent", "pgrep_self", stg.WARN)
