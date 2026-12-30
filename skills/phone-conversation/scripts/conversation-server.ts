@@ -576,7 +576,7 @@ function buildAgent(callSession: CallSession): MainAgent {
 			execution: 'inline',
 			async execute(args) {
 				const { digits } = args as { digits: string };
-				console.log(`${ts()} [DTMF] Sending via audio: ${digits} for ${callSession.callSid}`);
+				console.log(`${ts()} [DTMF] Sending via audio: ${digits.length} digits for ${callSession.callSid}`);
 				try {
 					// DTMF frequency pairs (Hz)
 					const DTMF_FREQS: Record<string, [number, number]> = {
@@ -1583,11 +1583,11 @@ const server = createServer(async (req, res) => {
 			if (platform === 'meet' || platform === 'google-meet' || platform === 'google meet' || platform === 'gmeet') {
 				// Google Meet: route through /twilio/meeting-ivr which plays DTMF via TwiML <Play digits>
 				const ivrUrl = `${WEBHOOK_BASE_URL}/twilio/meeting-ivr?meetingId=${encodeURIComponent(digits)}&passcode=${encodeURIComponent(passcode)}`;
-				console.log(`${ts()} [Meeting] Google Meet: dialing ${dialIn} — TwiML IVR for PIN ${digits}`);
+				console.log(`${ts()} [Meeting] Google Meet: dialing ${dialIn} — TwiML IVR for a PIN of ${digits.length} digits`);
 				sid = await twilioCall(dialIn, ivrUrl);
 			} else {
 				// Zoom + others: agent hears IVR and sends DTMF via audio WebSocket
-				console.log(`${ts()} [Meeting] ${platform}: dialing ${dialIn} — agent will navigate IVR for meeting ${digits}`);
+				console.log(`${ts()} [Meeting] ${platform}: dialing ${dialIn} — agent will navigate IVR for a meeting ID of ${digits.length} digits`);
 				sid = await twilioCall(dialIn, connectUrl);
 			}
 			} catch (err) {
@@ -1725,7 +1725,7 @@ wss.on('connection', (ws: WebSocket) => {
 					callSid = msg.start.callSid;
 					const streamSid = msg.start.streamSid;
 					const cp = msg.start.customParameters ?? {};
-					console.log(`${ts()} [WS] customParameters: ${JSON.stringify(cp)}`);
+					console.log(`${ts()} [WS] customParameters: ${Object.keys(cp).join(', ')}`);
 					const recipientNumber = cp.to ?? '';
 					const callerNumber = cp.callerNumber ?? cp.From ?? '';
 					const personOnLine = recipientNumber || callerNumber;
@@ -1824,7 +1824,7 @@ wss.on('connection', (ws: WebSocket) => {
 
 				case 'dtmf': {
 					const digit = msg.dtmf?.digit || msg.digit;
-					console.log(`${ts()} [DTMF] received: ${digit}`);
+					console.log(`${ts()} [DTMF] received: ${digit === '#' ? '#' : 'a digit'}`);
 					if (digit === '#' && callSession) {
 						// Toggle playback pause/resume
 						if (activePlaybackProc) {
