@@ -131,6 +131,21 @@ class ArchivedTaskIsNotFatal(unittest.TestCase):
             (ws / "results/archive/2026-10" / f"{TID}-1792626046.txt").write_text("done")
             self.assertEqual(td_mod.task_disposition(ws, TID), "answered")
 
+    def test_stdin_prints_one_line_per_file_and_none_for_one_it_cannot_read(self):
+        import contextlib
+        import io
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            ws = self._ws(td)
+            for tid in (TID, "task-recovery-error-2"):
+                (ws / "tasks" / f"{tid}.txt").write_text(f"id: {tid}\ntask: hi\n")
+            (ws / "results" / f"{TID}.txt").write_text("done")
+            stdin = io.StringIO(f"{ws}/tasks/{TID}.txt\n\ntask-recovery-error-2.txt\ntask-gone.txt\n")
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out):
+                self.assertEqual(td_mod.main(["--stdin", "--workspace", str(ws)]), 0)
+            self.assertEqual(out.getvalue(), f"answered {TID}.txt\npending task-recovery-error-2.txt\n")
+
     def test_claimed_variant_is_claimed_and_absent_is_missing(self):
         with tempfile.TemporaryDirectory() as td:
             ws = self._ws(td)
