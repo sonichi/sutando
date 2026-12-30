@@ -66,6 +66,7 @@ class ProjectHitl(unittest.TestCase):
         owner_known(self)
         self.manager = hm.HitlManager(hm.HitlStore(hm.default_store(self.ws)))
         B._hitl_backoff_reset()  # module-level state: one test's backoff must not leak
+        B._OWNER_TURN.clear()
 
     def tearDown(self):
         B._STATE, B.PROACTIVE_ROOM, B._req = self._saved
@@ -536,7 +537,8 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         a relink it goes, past the exact two-member check, to the current owner's DM. Never a shared room."""
         req = self._requirement()
         new_dm = self._relink()
-        B._ROUTING["persisted_owner"] = ""  # no earlier person is known here: the card is shown
+        B._ROUTING["persisted_owner"] = ""  # no earlier person is known here, and
+        B._OWNER_TURN.clear()               # this process has seen none (a restart): the card is shown
         self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
         self.assertEqual([(p["room_id"], p["extra_content"][hs.WIRE_FIELD]["id"]) for _, _, p in self.calls],
                          [(new_dm, req.id)])
@@ -695,6 +697,34 @@ class CardsMadeBeforeTheCurrentOwner(unittest.TestCase):
 
     def test_the_edit_of_a_card_shown_to_the_earlier_owner_does_not_reach_the_next_one(self):
         self.assert_the_change_is_held("!earlier:example.invalid")
+
+    def test_a_held_card_does_not_slow_a_new_one(self):
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 100))
+        self.made(3600)
+        B._hitl_backoff_reset()
+        for _ in range(4):
+            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        self.assertEqual(B._HITL_BACKOFF["delay"], 0.0, "a card kept here is no refusal by the relay")
+        self._requirement(guard="fresh")
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
+
+    def test_a_held_card_says_so_in_its_ledger_until_it_is_shown(self):
+        self.record((self.PREVIOUS, None))
+        req = self.made(3600)
+        self.pulse()
+        self.assertIs(self.manager.store.projection(req.id).get("before_owner"), True)
+        self.record((self.owner, None))
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+        self.assertIs(self.manager.store.projection(req.id).get("before_owner"), False)
+
+    def test_a_creation_time_that_is_no_number_holds_that_card_only(self):
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 100))
+        bad = self.made(3600)
+        bad.created_at = None
+        self.manager.store.save(bad, self.manager.store.projection(bad.id))
+        good = self._requirement(guard="fresh")
+        self.assertEqual(self.pulse(), 1)
+        self.assertEqual([p["extra_content"][hs.WIRE_FIELD]["id"] for _, _, p in self.calls], [good.id])
 
     def test_the_edit_of_a_card_whose_room_was_not_stored_is_held(self):
         self.assert_the_change_is_held(None)

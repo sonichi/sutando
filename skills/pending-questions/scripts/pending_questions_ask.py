@@ -214,6 +214,11 @@ def card_pointer_body(title: str, host: str) -> str:
             "Open that card to choose; a reply to this message does not answer it.\n")
 
 
+def _no_pointer(ledger: dict) -> bool:
+    """The card was posted, or it is held because it was made for an earlier owner: its title is not the next one's."""
+    return ledger.get("revision", 0) > 0 or bool(ledger.get("before_owner"))
+
+
 def claim_pointer(manager, card_id: str, now: float) -> Optional[str]:
     """Under the HITL store lock, for a live card with no post recorded and no pointer sent: a claim
     already on it is credited this pass and saved (pending_questions_lease), before anything else,
@@ -222,7 +227,7 @@ def claim_pointer(manager, card_id: str, now: float) -> Optional[str]:
     grace. Returns that token, for the one claimant only."""
     with manager.store.locked():
         req = manager.get(card_id)
-        if req is None or req.terminal or manager.store.projection(card_id).get("revision", 0) > 0:
+        if req is None or req.terminal or _no_pointer(manager.store.projection(card_id)):
             return None
         subject = req.subject or {}
         if subject.get("pointer_sent_at"):
@@ -248,7 +253,7 @@ def _pointer_owed(manager, card_id: str, token: str):
     req = manager.get(card_id)
     if req is None or req.terminal or (req.subject or {}).get("pointer_claim") != token:
         return None
-    return None if manager.store.projection(card_id).get("revision", 0) > 0 else req
+    return None if _no_pointer(manager.store.projection(card_id)) else req
 
 
 def mark_pointer_sent(manager, card_id: str, token: str, now: float) -> None:

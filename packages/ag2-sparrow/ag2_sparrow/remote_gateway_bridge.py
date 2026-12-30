@@ -2794,14 +2794,29 @@ _HITL_NOTICE_FIELD = "space.ag2.hitl_notice"
 
 def _card_before_owner(payload: dict, store) -> "str | None":
     """Why a card in `payload` that was made before the current owner took over is held, not shown, or None.
-    One already shown in the room this send goes to is left as it is; a held one stays open in the store."""
+    One already shown in the room this send goes to is left as it is; a held one stays open in the store, and its
+    ledger says so, so that no other text about it is sent. A creation time that is no number counts as old."""
+    why = None
     for cid in _hitl_payload_ids(payload) if store is not None else []:
         req = store.load(cid)
         led = store.projection(cid) if req is not None else {}
         shown_here = bool(led.get("event_id") and led.get("room_id")) and led["room_id"] == payload.get("room_id")
-        if req is not None and not shown_here and _owner_verdict(_hitl_owner(), req.created_at):
-            return f"card {cid} was made before this connection's owner took over; held, not shown"
-    return None
+        if req is None:
+            continue
+        made = req.created_at if isinstance(req.created_at, (int, float)) else 0.0
+        kept = not shown_here and bool(_owner_verdict(_hitl_owner(), made))
+        if kept != bool(led.get("before_owner")):
+            _note_card_hold(store, cid, kept)
+        if kept:
+            why = why or f"card {cid} was made before this connection's owner took over; held, not shown"
+    return why
+
+
+def _note_card_hold(store, cid: str, kept: bool) -> None:
+    with store.locked():
+        req = store.load(cid)
+        if req is not None:
+            store.save(req, {**store.projection(cid), "before_owner": kept})
 
 
 def _hitl_send_hold(payload: dict) -> "str | None":
@@ -2818,12 +2833,21 @@ def _hitl_send_hold(payload: dict) -> "str | None":
 def _hitl_sender(store=None):
     """The projection sender. Each card, edit or notice asks _hitl_send_hold right before it is
     posted; a held one gets no answer, so the projector records nothing, charges nothing and
-    retries it on a later pass."""
+    retries it on a later pass. `send.kept_only()`: every send asked for was of a card kept from this owner."""
+    asked = {"kept": 0, "other": 0}
+
     def send(payload: dict):
-        what = "hitl:" + ",".join(_hitl_payload_ids(payload) or ["unknown"])
+        ids = _hitl_payload_ids(payload)
+        what = "hitl:" + ",".join(ids or ["unknown"])
         if _hold_not_due(what):
+            kept = store is not None and any(store.projection(i).get("before_owner") for i in ids)
+            asked["kept" if kept else "other"] += 1
             return {}
-        hold = _hitl_send_hold(payload) or _card_before_owner(payload, store)
+        before = None
+        hold = _hitl_send_hold(payload)
+        if hold is None:
+            hold = before = _card_before_owner(payload, store)
+        asked["other" if before is None else "kept"] += 1
         _hold_checked(what, hold is not None)
         if hold is not None:
             _note_private_hold(what, hold)
@@ -2831,6 +2855,7 @@ def _hitl_sender(store=None):
             return {}
         _clear_private_hold(what)
         return _post_room_op(payload)
+    send.kept_only = lambda: asked["kept"] > 0 and not asked["other"]
     return send
 
 
@@ -2905,7 +2930,8 @@ def _project_hitl(log=print) -> int:
             if drive == "claude-local":
                 got = _project_claude_local(mods, room, log)
             elif pending_ids(manager):
-                got = project_pass(manager, _hitl_sender(store), room, describe=_http_error_body)
+                sender = _hitl_sender(store)
+                got = project_pass(manager, sender, room, describe=_http_error_body)
             else:
                 continue
         except Exception as e:  # noqa: BLE001 — re-raised below, after both passes
@@ -2916,8 +2942,8 @@ def _project_hitl(log=print) -> int:
         done += got.done
         refused += got.refused
         gave_up += got.failed
-        # A pass whose every send was rejected; one card's own refusal is not the relay's.
-        failed = failed or (drive == "default" and not (got.done or got.refused or got.failed))
+        # A pass whose every send was rejected; one card's own refusal is not the relay's, nor is a card kept here.
+        failed = failed or (drive == "default" and not (got.done or got.refused or got.failed or sender.kept_only()))
     for req_id, event_id in done:
         log(f"hitl: projected {req_id} -> {event_id or 'no event id'}")
     for req_id, attempt, error, delay in refused:
