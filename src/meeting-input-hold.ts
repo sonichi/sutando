@@ -80,23 +80,28 @@ export function replayWithoutMeetings(session: ReplayingSession, watch: Pick<Mee
 export interface SwitchBackHold {
 	/** The model itself switched back to active mode: its next calls are held. */
 	modelSwitched(): void;
-	/** The person asked by a way of their own: typed words, the menu, the phrase the transcriber hears, a new connection. */
+	/** The person confirmed by a way of their own (typed words, the menu, the phrase the transcriber hears), or a new call began. */
 	release(): void;
 	/** Speech started, or a transcript arrived: it counts once a turn has ended after the switch. */
 	heard(): void;
 	turnEnded(): void;
+	/** Every call is held. */
 	holding(): boolean;
+	/** Outward calls are held, and a task for the core carries the note. */
+	unconfirmed(): boolean;
 }
 
-/** Holds the calls the model makes with, or right after, its own switch back, until the person asks again. */
+/** After the model's own switch back: every call waits for the next request, an outward one for the person's confirmation. */
 export function createSwitchBackHold(transcribing: () => boolean): SwitchBackHold {
 	let held = false;
 	let turnOver = false;
+	let unconfirmed = false;
 	return {
-		modelSwitched() { held = true; turnOver = false; },
-		release() { held = false; },
+		modelSwitched() { held = true; turnOver = false; unconfirmed = true; },
+		release() { held = false; unconfirmed = false; },
 		heard() { if (turnOver) held = false; },
 		turnEnded() { if (held && !transcribing()) turnOver = true; },
 		holding: () => held,
+		unconfirmed: () => unconfirmed,
 	};
 }

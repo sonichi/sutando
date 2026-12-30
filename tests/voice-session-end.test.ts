@@ -192,7 +192,7 @@ describe('the session-end task', () => {
 		assert.match(src, /onClientDisconnected: \(\) => \{\n\t\t\tcallEnd\.clientDisconnected\(\);/);
 		assert.match(src, /subscribe\('turn\.end', \(\) => callEnd\.collect\(\)\);/);
 		assert.match(src, /beforeConversationClear = \(\) => callEnd\.collect\(\);/);
-		assert.match(src, /sessionEndTask\(ended, callEndInstruction\(\)\)/);
+		assert.match(src, /sessionEndTask\(ended, callEndInstruction\(\) \+ note\)/);
 		assert.match(src, /await submitVoiceSessionEndTask\(summary, transcript, ended\.origin \?\? null\);/);
 	});
 });
@@ -231,6 +231,24 @@ describe('a call ends when the user hangs up', () => {
 		c.r.clientDisconnected();
 		await tick(60);
 		assert.deepEqual(c.ended, [{ reason: 'user_hangup', items: ['first', 'second'] }]);
+	});
+
+	it('a new call starts with nothing held; a client that comes back within the call changes nothing', async () => {
+		const { createSwitchBackHold } = await import('../src/meeting-input-hold.js');
+		const hold = createSwitchBackHold(() => false);
+		const r = createCallEndReporter({ sessionId: 's1', items: () => [], graceMs: 30, onEnded: () => {}, onStarted: () => hold.release() });
+		r.clientConnected();
+		hold.modelSwitched();
+		r.clientDisconnected();
+		await tick(10);
+		r.clientConnected();
+		assert.ok(hold.holding() && hold.unconfirmed(), 'a reconnect ended the hold');
+		r.clientDisconnected();
+		await tick(60);
+		r.clientConnected();
+		assert.ok(!hold.holding() && !hold.unconfirmed(), 'the hold went on into a new call');
+		r.clientDisconnected();
+		assert.match(readFileSync(join(import.meta.dirname, '..', 'src', 'voice-agent.ts'), 'utf-8'), /onStarted: \(\) => switchBack\.release\(\),/);
 	});
 
 	it('a goodbye that clears the live conversation before the hang-up still reports what was said', async () => {

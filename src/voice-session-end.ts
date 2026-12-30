@@ -126,6 +126,8 @@ export function createCallEndReporter(opts: {
 	sessionId: string;
 	items: () => readonly ConversationItem[];
 	onEnded: (s: EndedSession) => Promise<void> | void;
+	/** A new call begins; a client that comes back within the grace period goes on with the old one. */
+	onStarted?: () => void;
 	/** The docked origin now; read while the client is attached, since a disconnect releases it. */
 	origin?: () => VoiceSessionOrigin | null;
 	/** Whether an item was said after a goodbye, while the conversation was closing; read when the call is reported. */
@@ -180,7 +182,10 @@ export function createCallEndReporter(opts: {
 		},
 		clientConnected(): void {
 			if (timer) { clearTimeout(timer); timer = null; }
-			callStart ??= now();
+			if (callStart === null) {
+				callStart = now();
+				opts.onStarted?.();
+			}
 			noteOrigin();
 		},
 		/** Call before the host releases the client's origin. */

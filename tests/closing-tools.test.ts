@@ -14,7 +14,7 @@ process.env.SUTANDO_TEST_MODE = '1';
 process.env.SUTANDO_WORKSPACE = workspace;
 after(() => rmSync(workspace, { recursive: true, force: true }));
 
-const { CLOSING_REFUSAL, MEETING_REFUSAL, refuseDuringMeeting, refuseOutwardWhileClosing } = await import('../src/closing-tools.js');
+const { CLOSING_REFUSAL, MEETING_REFUSAL, SWITCH_UNCONFIRMED_REFUSAL, refuseDuringMeeting, refuseOutwardWhileClosing } = await import('../src/closing-tools.js');
 const { inlineTools, forHostPlatform, slideControlTool, fullscreenTool } = await import('../src/inline-tools.js');
 const { workTool } = await import('../src/task-bridge.js');
 const { RelayAgent } = await import('../src/relay-agent.js');
@@ -113,9 +113,25 @@ describe('closing window: outward tools', () => {
 		assert.deepEqual(Object.keys(sent[0]).sort(), ['description', 'name', 'parameters', 'type']);
 	});
 
+	it('every outward tool, and no other, is refused until a switch back is confirmed; a goodbye comes first', async () => {
+		let unconfirmed = true;
+		let closing = false;
+		let refused = 0;
+		const ran: string[] = [];
+		const wrapped = refuseOutwardWhileClosing(shown.map((t) => ({ ...t, execute: async () => { ran.push(t.name); return 'ran'; } })), () => closing, () => { refused++; }, () => unconfirmed);
+		for (const t of wrapped) assert.deepEqual(await t.execute({} as never), t.outward ? SWITCH_UNCONFIRMED_REFUSAL : 'ran', t.name);
+		assert.ok(ran.length > 0 && !ran.some((n) => expectedOutward.includes(n)));
+		assert.equal(refused, 0, 'the goodbye window is told about a call it did not refuse');
+		const outward = wrapped.find((t) => t.outward === true)!;
+		closing = true;
+		assert.deepEqual(await outward.execute({} as never), CLOSING_REFUSAL);
+		closing = unconfirmed = false;
+		assert.equal(await outward.execute({} as never), 'ran');
+	});
+
 	it('is applied to the voice agent tool table from the goodbye window', () => {
 		const source = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
-		assert.ok(source.includes('refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()))'));
+		assert.ok(source.includes('refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()), () => switchBack.unconfirmed())'));
 		assert.ok(source.includes('tools: sessionTools,'));
 	});
 

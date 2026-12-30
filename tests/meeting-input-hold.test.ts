@@ -217,3 +217,34 @@ describe('which lines belong to a meeting', () => {
 		assert.ok(watch.transcribing() && watch.during(first) && watch.during(line()));
 	});
 });
+
+describe('the switch back made by the model', () => {
+	const switched = async () => {
+		const { createSwitchBackHold } = await import('../src/meeting-input-hold.js');
+		const hold = createSwitchBackHold(() => false);
+		const state = () => [hold.holding(), hold.unconfirmed()];
+		assert.deepEqual(state(), [false, false]);
+		hold.modelSwitched();
+		hold.heard();
+		assert.deepEqual(state(), [true, true], 'speech from before the turn ended counted');
+		hold.turnEnded();
+		return { hold, state };
+	};
+
+	it('speech after the turn frees the calls, but does not confirm the switch', async () => {
+		const { hold, state } = await switched();
+		hold.heard();
+		hold.turnEnded();
+		hold.heard();
+		assert.deepEqual(state(), [false, true]);
+	});
+
+	it('the person confirms it, before or after they speak', async () => {
+		for (const speak of [false, true]) {
+			const { hold, state } = await switched();
+			if (speak) hold.heard();
+			hold.release();
+			assert.deepEqual(state(), [false, false]);
+		}
+	});
+});

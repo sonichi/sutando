@@ -97,7 +97,7 @@ async function startAgent(config: Record<string, unknown> = {}, home = mkdtempSy
 		const sock = new WebSocket(`ws://127.0.0.1:${port}/`);
 		client = await new Promise((r) => { sock.onopen = () => r(sock); sock.onerror = () => r(undefined); });
 	}
-	const mic = client;
+	let mic = client;
 	cleanups.push(() => mic.close());
 	const files = () => (readdirSync(ws, { recursive: true }) as string[]);
 	const read = (f: string) => { try { return readFileSync(join(ws, f), 'utf-8'); } catch { return ''; } };
@@ -126,6 +126,16 @@ async function startAgent(config: Record<string, unknown> = {}, home = mkdtempSy
 		say: (text: string) => send({ serverContent: { outputTranscription: { text }, turnComplete: true } }),
 		/** The model's words, their turn not ended yet. */
 		speak: (text: string) => send({ serverContent: { outputTranscription: { text } } }),
+		/** The same person's client drops and comes back within the call. */
+		reconnect: async () => {
+			const greeted = google.state.received.length;
+			mic.close();
+			await delay(500);
+			mic = new WebSocket(`ws://127.0.0.1:${port}/`);
+			await until('the client to be back', () => mic.readyState === WebSocket.OPEN);
+			await until('the greeting', () => google.state.received.length > greeted, 10_000);
+			await delay(500);
+		},
 		connected: () => mic.readyState === WebSocket.OPEN,
 		prompts: () => read('prompts.txt'),
 		endTurn: () => send({ serverContent: { turnComplete: true } }),
@@ -136,6 +146,8 @@ async function startAgent(config: Record<string, unknown> = {}, home = mkdtempSy
 			request('meeting');
 			await until('the meeting', () => count('transcribing to') > n);
 		},
+		/** Whether a menu choice still waits to be read. */
+		pending: () => files().includes('state/voice-mode.request'),
 		back: (n = 1) => until('agent mode', () => count('back to agent mode') >= n),
 		stop: async () => { child.kill('SIGTERM'); await until('the end-of-call task', () => tasks().some((t) => t.includes('VOICE_SESSION_ENDED'))); return tasks().find((t) => t.includes('VOICE_SESSION_ENDED'))!; },
 	};
@@ -205,6 +217,63 @@ describe('while a meeting is being transcribed', () => {
 		t.call('typed', 'save_note', { title: 'note typed', content: 'x' });
 		await until('the note asked for in writing', () => t.note('note-typed'), 10_000);
 		assert.ok(!t.note('note-held') && !t.sent('Task held.'), 'a held call ran');
+	});
+
+	it('after the switch back by the model, tools that act outside the conversation stay off until the person confirms the switch', { timeout: 240_000 }, async () => {
+		const t = await startAgent();
+		let n = 0;
+		const answer = async (name: string, args: object) => {
+			const id = `c${++n}`;
+			t.call(id, name, args);
+			return JSON.stringify((await until(`the answer to ${name}`, () => t.voice.toolReplies.find((r) => r.id === id), 15_000)).response);
+		};
+		// With such a path, a call that runs answers with an error and opens nothing.
+		const open = () => answer('open_file', { path: '$NOT_SET_IN_THIS_TEST/x' });
+		const off = /stay off until the user confirms the switch/;
+		const modelLeaves = async (back: number) => {
+			await t.meeting();
+			t.call(`leave${back}`, 'switch_mode', { mode: 'active' });
+			await t.back(back);
+			await until('the answer to the switch', () => t.voice.toolReplies.some((r) => r.id === `leave${back}`));
+			t.endTurn();
+			await delay(300);
+			await t.talk(500);
+			assert.match(await open(), off);
+		};
+		const ran = /Unresolved env var/;
+		assert.match(await open(), ran);
+
+		await modelLeaves(1);
+		await answer('save_note', { title: 'note harmless', content: 'x' });
+		assert.ok(t.note('note-harmless'), 'a tool that stays inside the conversation did not run');
+		t.call('w', 'work', { task: 'Task unconfirmed.' });
+		await until('the task', () => t.sent('Task unconfirmed.'), 45_000);
+		assert.match(t.tasks().find((x) => x.includes('task: Task unconfirmed.'))!, /before the switch back to active mode was confirmed\. Ask first, and wait for a new yes/);
+		await t.reconnect();
+		assert.match(await open(), off, 'a reconnect is no confirmation');
+		t.type('Yes, go on.');
+		await delay(300);
+		assert.match(await open(), ran, 'typed words');
+
+		await modelLeaves(2);
+		t.request('active');
+		await until('the menu choice to be read', () => !t.pending(), 5_000);
+		assert.match(await open(), ran, 'the menu');
+
+		await modelLeaves(3);
+		// Started by the model, so that only the phrase can confirm.
+		const started = t.count('transcribing to');
+		t.call('enter', 'switch_mode', { mode: 'meeting' });
+		await delay(500);
+		t.endTurn();
+		await until('the meeting the model started', () => t.count('transcribing to') > started);
+		t.noteLine('Sutando, come back.');
+		await t.back(4);
+		await delay(300);
+		assert.match(await open(), ran, 'the exit phrase');
+
+		await modelLeaves(5);
+		assert.match(await t.stop(), /was not confirmed on this call\. Ask first, and wait for a new yes/);
 	});
 
 	it('they are still off while the meeting is ending, and on once the user is told so', { timeout: 240_000 }, async () => {

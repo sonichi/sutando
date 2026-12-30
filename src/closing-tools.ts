@@ -47,6 +47,17 @@ export const SWITCH_BACK_REFUSAL = {
 	instruction: 'Nothing was done: this call came with the switch back to active mode. Ask the user in one short sentence to say the request again, and call a tool only once they have.',
 };
 
+/** The answer to an outward call after the model's own switch back to active mode, until the person confirms it. */
+export const SWITCH_UNCONFIRMED_REFUSAL = {
+	status: 'not_run',
+	instruction: 'Nothing was done: tools that act outside the conversation stay off until the user confirms the switch back to active mode. Ask them in one short sentence whether to go on: they confirm by typing, or by choosing Active in the menu. Call the tool again only once they have.',
+};
+
+/** On a task handed to the core before the switch back to active mode is confirmed. */
+export const SWITCH_UNCONFIRMED_NOTE = `Said before the switch back to active mode was confirmed. ${AFTER_GOODBYE_RULE}`;
+/** The same in the end-of-call task. */
+export const SWITCH_UNCONFIRMED_CALL_NOTE = `The switch back to active mode was not confirmed on this call. ${AFTER_GOODBYE_RULE}`;
+
 /** The same tools, answering what `refusal()` returns while it returns something; only the switch back to active mode runs. */
 export function refuseDuringMeeting<T extends { name: string; execute: (...a: never[]) => unknown }>(tools: readonly T[], refusal: () => object | undefined | Promise<object>, onRefused: (name: string, answer: object) => void = () => {}): T[] {
 	return tools.map((t) => refusing(t, (args) => {
@@ -55,11 +66,12 @@ export function refuseDuringMeeting<T extends { name: string; execute: (...a: ne
 	}));
 }
 
-/** The same tools, with an outward call answering CLOSING_REFUSAL (and telling `onRefused`) while `closing()` is true. */
-export function refuseOutwardWhileClosing<T extends { outward?: unknown; execute: (...a: never[]) => unknown }>(tools: readonly T[], closing: () => boolean, onRefused: () => void = () => {}): T[] {
+/** The same tools, with an outward call answering CLOSING_REFUSAL (and telling `onRefused`) while `closing()` is true, and SWITCH_UNCONFIRMED_REFUSAL while `unconfirmed()` is. */
+export function refuseOutwardWhileClosing<T extends { outward?: unknown; execute: (...a: never[]) => unknown }>(tools: readonly T[], closing: () => boolean, onRefused: () => void = () => {}, unconfirmed: () => boolean = () => false): T[] {
 	return tools.map((t) => !t.outward ? t : refusing(t, (args) => {
 		const outward = t.outward === true || (typeof t.outward === 'function' && t.outward(args) === true);
-		if (!outward || !closing()) return undefined;
+		if (!outward) return undefined;
+		if (!closing()) return unconfirmed() ? SWITCH_UNCONFIRMED_REFUSAL : undefined;
 		onRefused();
 		return CLOSING_REFUSAL;
 	}));

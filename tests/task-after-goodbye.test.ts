@@ -13,8 +13,8 @@ process.env.SUTANDO_TEST_MODE = '1';
 mkdirSync(join(TMP, 'tasks'), { recursive: true });
 mkdirSync(join(TMP, 'results'), { recursive: true });
 
-const { submitWorkTask, captureWorkOrigin, setConversationClosingProbe, setVoiceTurnsProvider, voiceTaskStore } = await import('../src/task-bridge.js');
-const { AFTER_GOODBYE_HANDED_OVER, AFTER_GOODBYE_NOTE } = await import('../src/closing-tools.js');
+const { submitWorkTask, captureWorkOrigin, joinWorkOrigins, setConversationClosingProbe, setSwitchUnconfirmedProbe, setVoiceTurnsProvider, voiceTaskStore } = await import('../src/task-bridge.js');
+const { AFTER_GOODBYE_HANDED_OVER, AFTER_GOODBYE_NOTE, AFTER_GOODBYE_RULE, SWITCH_UNCONFIRMED_NOTE } = await import('../src/closing-tools.js');
 const { RelayAgent } = await import('../src/relay-agent.js');
 const taskFile = (r: Record<string, unknown>) => readFileSync(join(TMP, 'tasks', `${r.taskId}.txt`), 'utf-8');
 let closing = false;
@@ -23,6 +23,7 @@ setVoiceTurnsProvider(() => [{ role: 'assistant', content: 'Goodbye!' }, { role:
 
 after(() => {
 	setConversationClosingProbe(null);
+	setSwitchUnconfirmedProbe(null);
 	setVoiceTurnsProvider(null);
 	rmSync(TMP, { recursive: true, force: true });
 });
@@ -75,5 +76,21 @@ describe('a task asked for after the goodbye', () => {
 		const before = captureWorkOrigin();
 		closing = true;
 		assert.ok(!taskFile(await submitWorkTask({ task: 'Add milk to my list' }, before)).includes(AFTER_GOODBYE_NOTE));
+	});
+});
+
+describe('a task asked for before a switch back is confirmed', () => {
+	it('carries the same rule, below the task line, by the moment it was asked', async () => {
+		closing = false;
+		let unconfirmed = true;
+		setSwitchUnconfirmedProbe(() => unconfirmed);
+		assert.ok(SWITCH_UNCONFIRMED_NOTE.endsWith(AFTER_GOODBYE_RULE));
+		const asked = captureWorkOrigin();
+		unconfirmed = false;
+		const text = taskFile(await submitWorkTask({ task: 'Send the summary' }, asked));
+		assert.ok(text.indexOf('task: Send the summary') < text.indexOf(SWITCH_UNCONFIRMED_NOTE), text);
+		const later = captureWorkOrigin();
+		assert.ok(!taskFile(await submitWorkTask({ task: 'Send it now' }, later)).includes(SWITCH_UNCONFIRMED_NOTE));
+		for (const both of [joinWorkOrigins(asked, later), joinWorkOrigins(later, asked)]) assert.equal(both.unconfirmed, true);
 	});
 });
