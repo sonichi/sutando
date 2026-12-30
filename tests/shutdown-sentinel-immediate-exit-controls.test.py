@@ -49,6 +49,7 @@ NEEDED = (
     "src/workspace_default.py",
     "src/sutando_config.py",
     "src/util_paths.py",
+    "src/host_bash.py",
     "src/delivery/__init__.py",
     "src/delivery/codex_recovery.py",
     "src/delivery/codex_pickup.py",

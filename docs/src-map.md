@@ -168,6 +168,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`health_snapshot.py`** — Health snapshot — one read-only answer per agent (core and workers) from existing state files.
 - **`holder_lock.py`** — One-process exclusion per work root: a flock held for the owner's life, and a record of who holds it.
 - **`hook_transcript_path.sh`** — Shared resolver for a Claude Code hook's transcript path.
+- **`host_bash.py`** — The bash a native process may spawn.
 - **`http-body-limit.ts`** — Shared request-body cap for the two HTTP surfaces that accept a vision frame: the web-client's /vision/frame proxy and the voice-agent's vision control server.
 - **`inbox-resolve.sh`** — Inbox-entry resolver — sourceable so a test can invoke it in isolation.
 - **`ingress_identity.py`** — Provider-event ingress admission — the shared policy behind Slice 3.
@@ -196,6 +197,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`local_services.sh`** — Local HTTP service helpers shared by startup.sh and the Codex core launcher, so a core started without startup.sh still serves the local agent API.
 - **`local_task_protocol.py`** — Local Task Protocol — read-side reference implementation.
 - **`local_time.ts`** — The owner's wall clock for the `local_time:` task header; mirrors local_task_protocol.local_time_value (ISO-8601 with offset, then the IANA zone).
+- **`lock_holder.py`** — Hold a file lock for a shell that cannot hand its own open file to this interpreter (Windows).
 - **`loop_completion.py`** — Host-specific proof that a proactive-loop pass completed.
 - **`macos-notify.sh`** — Post one macOS notification, only when the owner opted in (notifications.macos).
 - **`meeting-dictation.ts`** — Meeting mode on bodhi's dictation (transcription) mode: while a meeting runs the voice model is quiesced, each final transcript line is appended to the day's meeting note, and an exit phrase returns the session to agent mode.
@@ -245,6 +247,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`proactive_dispatch_gate.py`** — Whether a proactive message about a task may still be sent, asked right before the send.
 - **`proactive_recovery.py`** — Restart recovery for proactively delivered result files.
 - **`proactive_routing.py`** — Channel routing for proactive owner-notification messages.
+- **`process_incarnation.py`** — `<pid>:<start time>` of a running process: the identity the Codex notifier, observer and recovery compare, so a reused pid is never mistaken for the core they saw.
 - **`process_pins.py`** — Process-side restart pins: which running pids must NOT be restarted, and why.
 - **`progress_route.py`** — Where a task-progress update may be delivered: one provider-neutral verdict.
 - **`progress_stream.py`** — Progress-streaming helpers for the messaging bridges (issue: Hermes-style streaming tool output, 2026-06-05).

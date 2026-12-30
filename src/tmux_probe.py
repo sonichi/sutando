@@ -16,6 +16,8 @@ supervisor gate and the heartbeat can all import it without the rest of src/.
 import os
 import shutil
 import subprocess
+import tempfile
+import time
 from typing import Optional
 
 # The server's own "no such session" answer, and the two forms a dead socket
@@ -28,6 +30,31 @@ ABSENT_SIGNATURES = (
 
 # A launchd or app-spawned PATH can lack Homebrew, where tmux usually lives.
 TMUX_CANDIDATES = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
+
+
+POSIX_DEFAULT_SOCKET = "/tmp/sutando-tmux.sock"
+
+
+def default_socket() -> str:
+    """The socket the core runs on when SUTANDO_TMUX_SOCKET names none: what
+    `scripts/sutando-config.sh tmux-socket` prints for an unset variable.
+
+    Windows has no /tmp. Git Bash maps it to the user's temp directory and the shell side
+    prints that path with forward slashes (`cygpath -m`); psmux keys its server on the path
+    text, so a native reader must spell it the same way or it asks a server that is not
+    there."""
+    if os.name == "nt":
+        return tempfile.gettempdir().replace(os.sep, "/").rstrip("/") + "/sutando-tmux.sock"
+    return POSIX_DEFAULT_SOCKET
+
+
+def env_socket() -> str:
+    """The socket SUTANDO_TMUX_SOCKET names, spelled as `scripts/sutando-config.sh tmux-socket` spells it
+    on Windows, else the default one."""
+    named = os.environ.get("SUTANDO_TMUX_SOCKET")
+    if not named:
+        return default_socket()
+    return named.replace("\\", "/") if os.name == "nt" else named
 
 
 def tmux_binary() -> str:
@@ -51,27 +78,62 @@ def classify(returncode: Optional[int], stderr) -> Optional[bool]:
         return None
     if returncode == 0:
         return True
-    if isinstance(stderr, bytes):
-        text = stderr.decode("utf-8", "replace")
-    else:
-        text = stderr or ""
+    text = _text(stderr)
     if any(sig in text for sig in ABSENT_SIGNATURES):
         return False
     return None
 
 
+def _text(value) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value or ""
+
+
+def confirm_absent(returncode: Optional[int], stderr, session: str, list_sessions) -> Optional[bool]:
+    """classify(), plus the Windows multiplexer's answer for a missing session: exit 1 and no
+    message. That is absence only when its own session list lacks the session or reports no
+    server; `list_sessions()` returns a completed `list-sessions -F '#{session_name}'`."""
+    verdict = classify(returncode, stderr)
+    if verdict is not None or os.name != "nt" or returncode != 1 or _text(stderr).strip():
+        return verdict
+    try:
+        listed = list_sessions()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listed is None:
+        return None
+    if listed.returncode != 0:
+        return classify(listed.returncode, getattr(listed, "stderr", None))
+    names = _text(getattr(listed, "stdout", None)).splitlines()
+    return None if session.lstrip("=") in names else False
+
+
 def has_session(socket: str, session: str, timeout: float = 10,
-                tmux: Optional[str] = None) -> Optional[bool]:
-    """Run `tmux -u -S <socket> has-session -t =<session>` and classify it."""
+                tmux: Optional[str] = None, calls: Optional[list] = None) -> Optional[bool]:
+    """Run `tmux -u -S <socket> has-session -t =<session>` and classify it. `calls` gets one
+    (name, seconds, exit code or None) for each call made."""
     tmux = tmux or tmux_binary()
     # Exact: a bare name also matches as a prefix, so a dead seat's `-input` session reads it alive.
     target = session if session.startswith("=") else "=" + session
+
+    def ask(*args):
+        began, code = time.monotonic(), None
+        try:
+            r = subprocess.run([tmux, "-u", "-S", socket, *args], capture_output=True, timeout=timeout)
+            code = r.returncode
+            return r
+        finally:
+            if calls is not None:
+                calls.append((args[0], time.monotonic() - began, code))
+
     try:
-        r = subprocess.run([tmux, "-u", "-S", socket, "has-session", "-t", target],
-                           capture_output=True, timeout=timeout)
+        r = ask("has-session", "-t", target)
     except (OSError, subprocess.SubprocessError):
         return None
-    return classify(r.returncode, getattr(r, "stderr", None))
+    return confirm_absent(
+        r.returncode, getattr(r, "stderr", None), session,
+        lambda: ask("list-sessions", "-F", "#{session_name}"))
 
 
 def tty_unread(path: str) -> bool:

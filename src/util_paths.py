@@ -28,6 +28,7 @@ from pathlib import Path
 # The sibling import must resolve both top-level (src/ on sys.path) and
 # package-style (`src.util_paths`), where src/ itself is not on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from host_bash import bash_exe  # noqa: E402
 from sutando_config import config_get, config_get_env_first  # noqa: E402
 
 def _memory_dir_env() -> str | None:
@@ -85,7 +86,7 @@ def _workspace_root() -> Path:
             if toplevel.returncode == 0 and toplevel.stdout.strip():
                 _sh = Path(toplevel.stdout.strip()) / "scripts" / "sutando-config.sh"
                 result = subprocess.run(
-                    ["bash", str(_sh), "workspace"],
+                    [bash_exe(), str(_sh), "workspace"],
                     capture_output=True, text=True, timeout=5,
                 )
                 if result.returncode == 0 and result.stdout.strip():
@@ -142,6 +143,10 @@ def _host_label() -> str:
     env = (env or "").strip()
     if env:
         return env
+    if os.name == "nt" and not os.environ.get("SCUTIL_BIN"):
+        # scutil is macOS-only: Windows has no /usr/sbin, so this was a failed process
+        # start on every call before falling through to the same hostname.
+        return socket.gethostname().split(".")[0]
     try:
         # Absolute by default (overridable via $SCUTIL_BIN for tests): a
         # restrictive launchd PATH can omit /usr/sbin.
@@ -445,6 +450,10 @@ def write_private_text(path: "Path", text: str) -> None:
     broad excepts, and O_EXCL would turn a leftover temp file from a crash into a
     permanent silent failure.
     """
+    if os.name == "nt":  # no mode bits there: a protected access list, set before a byte is written
+        from private_file import replace_text
+        replace_text(path, text)
+        return
     # Order matters for DATA INTEGRITY, not just permissions. O_TRUNC empties the
     # file at OPEN, so with `O_CREAT|O_TRUNC` then fchmod, a hardening failure
     # leaves an EXISTING backup empty -- a permission error would destroy exactly

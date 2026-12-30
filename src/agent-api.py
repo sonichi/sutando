@@ -1312,11 +1312,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Historical response key is `claude`; its meaning is now "selected
             # core CLI is alive" so existing web clients remain compatible.
             try:
-                tmux_bin = tmux_probe.tmux_binary()
-                claude_ok = subprocess.run(
-                    [tmux_bin, "-S", os.environ.get("SUTANDO_TMUX_SOCKET", "/tmp/sutando-tmux.sock"),
-                     "has-session", "-t", "=sutando-core"], capture_output=True,
-                ).returncode == 0
+                socket_path = tmux_probe.env_socket()
+                claude_ok = tmux_probe.has_session(socket_path, "sutando-core") is True
             except OSError:
                 claude_ok = False
             self.send_json(200, _active_tasks_payload(watcher_ok, claude_ok))

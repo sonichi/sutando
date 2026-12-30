@@ -27,6 +27,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from host_bash import bash_exe  # noqa: E402
+
 SCHEME = "sutando://"
 
 # Interaction lanes (concept #2). `durable` = submit work that must survive
@@ -75,7 +78,7 @@ def load_descriptor() -> dict:
             "cannot locate the repo root (sutando.config.json); "
             "cannot run sutando-config.sh runtime")
     out = subprocess.run(
-        ["bash", "scripts/sutando-config.sh", "runtime"],
+        [bash_exe(), "scripts/sutando-config.sh", "runtime"],
         capture_output=True, text=True, timeout=15, cwd=str(root))
     return json.loads(out.stdout)
 

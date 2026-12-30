@@ -27,6 +27,13 @@ sutando_core_working_dir() {
   fi
   case "$_scwd_v" in
     /*) _scwd_e="$_scwd_v" ;;
+    [A-Za-z]:/*)
+      # A drive path is absolute under Git Bash only.
+      case "${OSTYPE:-}" in
+        msys*|cygwin*) _scwd_e="$_scwd_v" ;;
+        *) echo "SUTANDO_CLAUDE_WORKING_DIR must be an absolute path or start with ~/ (got: $_scwd_v)" >&2; return 1 ;;
+      esac
+      ;;
     "~/"*) _scwd_e="$HOME/${_scwd_v#\~/}" ;;
     *)
       echo "SUTANDO_CLAUDE_WORKING_DIR must be an absolute path or start with ~/ (got: $_scwd_v)" >&2

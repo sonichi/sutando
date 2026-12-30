@@ -19,9 +19,12 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).parent.parent
 sys.path.insert(0, str(REPO / "src"))
+
+import private_file  # noqa: E402
 
 
 def _load() -> types.ModuleType:
@@ -40,6 +43,7 @@ class TestWritePrivateText(unittest.TestCase):
     def tearDown(self):
         os.umask(self._umask)
 
+    @unittest.skipIf(os.name == "nt", "no fchmod and no mode bits there")
     def test_born_private_with_repairs_disabled(self):
         """The discriminator. chmod/fchmod are no-ops, so the mode on disk is the
         mode the file was CREATED with. write_text()+chmod would leave 0666."""
@@ -55,6 +59,7 @@ class TestWritePrivateText(unittest.TestCase):
         self.assertFalse(mode & (stat.S_IRGRP | stat.S_IROTH),
                          f"born group/other-readable: {oct(mode)}")
 
+    @unittest.skipIf(os.name == "nt", "no fchmod and no mode bits there")
     def test_control_write_then_chmod_would_fail_this(self):
         """Proves the assertion above can say NO. Same conditions, the OLD
         pattern — it must come out world-readable, or the test is vacuous."""
@@ -71,6 +76,7 @@ class TestWritePrivateText(unittest.TestCase):
                         "control did not reproduce the window; test is vacuous")
 
 
+    @unittest.skipIf(os.name == "nt", "no fchmod and no mode bits there")
     def test_hardening_failure_does_not_destroy_existing_content(self):
         """#2356 review: a permission-hardening failure must not empty the file.
 
@@ -97,6 +103,7 @@ class TestWritePrivateText(unittest.TestCase):
         self.assertEqual(target.read_text(), original,
                          "existing backup was modified despite a hardening failure")
 
+    @unittest.skipIf(os.name == "nt", "no fchmod and no mode bits there")
     def test_hardening_failure_leaves_no_leaked_fd(self):
         """The error path closes the descriptor itself (fdopen never took it)."""
         target = self.tmp / "fdcheck.json"
@@ -111,6 +118,13 @@ class TestWritePrivateText(unittest.TestCase):
             os.fchmod = real_fchmod
         self.assertEqual(target.read_text(), "x")
 
+    def test_windows_gets_the_writer_that_sets_an_access_list(self):
+        target = self.tmp / "access.json"
+        with mock.patch.object(self.mod.os, "name", "nt"), mock.patch.object(private_file, "replace_text") as write:
+            self.mod.write_private_text(target, "x")
+        write.assert_called_once_with(target, "x")
+        self.assertFalse(target.exists())
+
     def test_content_and_overwrite(self):
         """Behaviour must be unchanged: content correct, and an existing file is
         truncated (not appended) and re-restricted even though the mode arg to
@@ -120,7 +134,11 @@ class TestWritePrivateText(unittest.TestCase):
         os.chmod(target, 0o666)
         self.mod.write_private_text(target, "bb")
         self.assertEqual(target.read_text(), "bb")
-        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+        if os.name == "nt":
+            with target.open("rb") as stream:
+                self.assertEqual(private_file.why_not_private(stream.fileno()), "")
+        else:
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
 
 
 if __name__ == "__main__":

@@ -208,6 +208,17 @@ class HelperFallbacks(unittest.TestCase):
             os.environ["SUTANDO_HOST_LABEL"] = "office"  # wins over the config's own label
             self.assertEqual(identity_source.host_label(), "office")
 
+    def test_asking_again_adds_no_second_import_path(self):
+        import unittest.mock as mock
+        src = str(Path(identity_source.__file__).resolve().parent.parent)
+        with mock.patch.object(sys, "path", [p for p in sys.path if p != src]), \
+                mock.patch.dict(os.environ):
+            os.environ.pop("SUTANDO_HOST_LABEL", None)
+            for _ in range(2):
+                identity_source.host_label()
+                identity_source.channels_dir()
+            self.assertEqual(sys.path.count(src), 1)
+
     def test_watchers_fall_back_on_malformed_poll_interval(self):
         import unittest.mock as mock
         tmp = tempfile.TemporaryDirectory()

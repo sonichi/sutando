@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from util_paths import claude_project_slug  # noqa: E402
+from host_bash import bash_exe  # noqa: E402
 
 # Harness-injected noise that must not survive into the resumed context.
 _NOISE_BLOCK_RE = re.compile(
@@ -149,7 +150,7 @@ def _latest_transcript() -> Path:
     # hook stdin JSON) is always authoritative when present.
     repo = Path(__file__).parent.parent
     proj = subprocess.run(
-        ["bash", str(repo / "scripts" / "sutando-config.sh"), "claude-home-path", "projects"],
+        [bash_exe(), str(repo / "scripts" / "sutando-config.sh"), "claude-home-path", "projects"],
         capture_output=True, text=True, timeout=15,
     ).stdout.strip()
     slug = claude_project_slug(repo)

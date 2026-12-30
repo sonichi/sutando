@@ -59,6 +59,7 @@ import detached_action
 from delivery import session_account_gate as sag
 import recovery_gate
 import runtime_models
+from host_bash import bash_exe  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 HOLD_SOURCE = "core-hold"
@@ -365,7 +366,7 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
         arg_id, name = entry["arg"], entry["label"]
         hold = core_limit_hold.active_hold(ws, now)
         held = hold is not None and hold.get("source") != core_limit_hold.PANE_SOURCE
-        argv = ["bash", str(REPO / "scripts" / "switch-model.sh"), arg_id, "--confirm",
+        argv = [bash_exe(), str(REPO / "scripts" / "switch-model.sh"), arg_id, "--confirm",
                 "--socket", target.socket, "--session", target.session]
         try:
             run = runner(argv, capture_output=True, text=True, timeout=SWITCH_TIMEOUT_S, env=env,
@@ -384,7 +385,7 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
         if target.seat:
             why = "That acts on the core, not on this worker; nothing was done."
             return "refused", why, why, {}
-        argv = ["bash", str(REPO / "src" / "agent" / "start-cli.sh"), "--restart"]
+        argv = [bash_exe(), str(REPO / "src" / "agent" / "start-cli.sh"), "--restart"]
         if verb == recovery.SWITCH_RUNTIME:
             argv[2:2] = ["--runtime", arg]
         # The launcher's --restart closes the tmux session this monitor runs in: it runs detached,
@@ -478,7 +479,7 @@ def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follo
             why = "Its usage-limit menu did not close, so no model was switched."
             return "failed", why, why, {}
     name = entry["label"]
-    rc = _rc(runner, ["bash", str(REPO / "scripts" / "switch-model.sh"), entry["arg"], "--confirm",
+    rc = _rc(runner, [bash_exe(), str(REPO / "scripts" / "switch-model.sh"), entry["arg"], "--confirm",
                       "--socket", target.socket, "--session", target.session,
                       "--target", "worker", "--shared-folder"], env, SWITCH_TIMEOUT_S)
     if rc in SWITCH_NOT_SENT_RCS:

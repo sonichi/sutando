@@ -18,6 +18,8 @@ _sutando_tmux_probe() {
     return 1
   fi
   client="$("$bin" -V 2>/dev/null || true)"
+  # Windows, first line only: the tmux-compatible build there prints its own name and version after it.
+  case "${OSTYPE:-}" in msys*|cygwin*) client="${client%%$'\n'*}"; client="${client%$'\r'}" ;; esac
   client="${client#tmux }"
   server="${out%%$'\n'*}"
   if [ -n "$client" ] && [ -n "$server" ] && [ "$client" != "$server" ]; then

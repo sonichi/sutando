@@ -124,7 +124,11 @@ def prepare_guard(socket):
         prepared = Path(tempfile.mkdtemp(prefix=guard.name + ".", dir=guard.absolute().parent))
         (prepared / "mutex").touch()
         try:
-            guard.symlink_to(prepared)
+            if sys.platform == "win32":
+                # A symlink needs a privilege there; a rename never replaces an existing directory.
+                os.rename(prepared, guard)
+            else:
+                guard.symlink_to(prepared)
         except FileExistsError:
             shutil.rmtree(prepared)
     if not (guard / "mutex").is_file():
@@ -197,10 +201,10 @@ def _file_lock_fd():
 
 def _lock_fd(fd):
     try:
-        _file_lock_fd()(fd, blocking=False)
-    except BlockingIOError:
-        return BUSY
-    return 0
+        from .file_lock import try_lock_fd
+    except ImportError:
+        from file_lock import try_lock_fd
+    return 0 if try_lock_fd(fd) else BUSY
 
 
 def lock_mutex(fd):
@@ -542,7 +546,7 @@ def settle_line(socket, target):
                 return 0, ""
             if not wait_line(mutex.fileno(), 5):
                 return BUSY, ""
-            if acquire_guard(socket, mutex.fileno()):
+            if finish_guard(socket, sweep=True):  # not acquire_guard: Windows refuses a second lock on a held file
                 return 0, ""  # a fenced socket gets no keys; the key send says so
             rc, done, left = settle_left(socket, _pane_run(socket, args), pane, ended)
         if not 0 < left <= SETTLE_S or time.monotonic() > give_up:
