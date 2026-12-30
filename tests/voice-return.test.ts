@@ -44,7 +44,7 @@ const HISTORY = 'User: what is the weather\nSutando: Sunny.';
 type Seam = { handleClientConnected(): void; handleClientDisconnected(): void; eventBus: { publish(e: string, p: unknown): void }; sessionManager: { state: string } };
 
 /** `gap`: seconds since the last spoken line. The clock only moves with `pass`. */
-async function rig(o: { recent?: string; gap?: number | null; mode?: 'meeting' | 'presenter'; busy?: boolean } = {}) {
+async function rig(o: { recent?: string; gap?: number | null; mode?: 'meeting' | 'presenter'; busy?: boolean; early?: boolean } = {}) {
 	let now = 1_000_000;
 	const state = { recent: o.recent ?? HISTORY, busy: o.busy ?? false };
 	const mode = { marker: '', isMeeting: o.mode === 'meeting', isPresenter: o.mode === 'presenter' } as never;
@@ -75,7 +75,7 @@ async function rig(o: { recent?: string; gap?: number | null; mode?: 'meeting' |
 	const orig = host.handleClientConnected.bind(session);
 	host.handleClientConnected = () => ret.clientConnecting(session as never, orig);
 	const dialed = async () => { await until(() => dials.length > 0, 'a dial'); dials.shift()!(); await until(() => host.sessionManager.state === 'ACTIVE', 'a live upstream'); };
-	const started = session.start(); await dialed(); await started;
+	const started = session.start(); if (!o.early) { await dialed(); await started; }
 	return {
 		session, ret, gate, state, dialed,
 		/** What was sent since the last call, other than the replayed history. */
@@ -86,6 +86,7 @@ async function rig(o: { recent?: string; gap?: number | null; mode?: 'meeting' |
 		pass: (seconds: number) => { now += seconds * 1000; },
 		park: async () => { await session.parkUpstream('idle'); await until(() => host.sessionManager.state === 'UPSTREAM_LOST', 'a parked upstream'); },
 		speak: (source = 'client-vad') => host.eventBus.publish('speech.user_started', { sessionId: 's', atMs: 0, source }),
+		type: (text: string) => (session as unknown as { handleTextInput(t: string): Promise<void> }).handleTextInput(text),
 		modelSpeaks: () => host.eventBus.publish('response.first_audio', { sessionId: 's' }),
 		listened: () => tick(LISTEN * 3),
 	};
@@ -160,6 +161,11 @@ for (const parked of [false, true]) {
 		r.attach(); if (parked) await r.dialed();
 		r.speak('provider'); await r.listened(); isSign(r.said());
 	});
+	test(`${where}: the person already typed: no sign over the request`, async () => {
+		const r = await rig(); await hangUp(r, 65, parked);
+		r.attach(); if (parked) await r.dialed();
+		await r.type('open the door'); await r.listened(); assert.ok(!r.sent.join().includes(RETURN_SIGN));
+	});
 	test(`${where}: the model already speaks: no sign over it`, async () => {
 		const r = await rig(); await hangUp(r, 65, parked);
 		r.attach(); if (parked) await r.dialed();
@@ -200,6 +206,17 @@ test('after a restart the last spoken line tells how long the person was away; a
 	const recent = await rig({ gap: 4 }); recent.attach(); await recent.listened(); assert.match(recent.said()[0], /Stay completely silent/);
 	const old = await rig({ gap: 40 }); old.attach(); await old.listened(); isSign(old.said());
 	old.pass(100); old.attach(); await old.listened(); assert.match(old.said()[0], /Stay completely silent/);
+});
+
+test('back while the agent still starts up: it listens first there too', async () => {
+	const quiet = await rig({ early: true, gap: 40 }); quiet.attach(); await quiet.dialed();
+	assert.deepEqual(quiet.said(), []); await quiet.listened(); isSign(quiet.said());
+	const talks = await rig({ early: true, gap: 40 }); talks.attach(); await talks.dialed();
+	talks.speak(); await talks.listened(); assert.deepEqual(talks.said(), []);
+	assert.equal(talks.ret.holdsAutoGreeting(), false);
+	assert.ok(talks.gate.every(([held, state]) => !held || state === 'ACTIVE'));
+	const fresh = await rig({ early: true, recent: '' }); fresh.attach(); await fresh.dialed(); await fresh.listened();
+	assert.equal(fresh.said().length, 1);
 });
 
 test('voice-agent.ts is wired to it', () => {
