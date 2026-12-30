@@ -71,7 +71,7 @@ import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
 import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
 import { MEETING_REFUSAL, SWITCH_BACK_REFUSAL, refuseDuringMeeting, refuseOutwardWhileClosing } from './closing-tools.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
-import { cleanVaultTurns } from './vault-set-clean.js';
+import { cleanVaultTurns, keepCleaned } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { sessionLog } from './voice-session-log.js';
@@ -683,10 +683,10 @@ setConversationClosingProbe(() => goodbyeWindow.ending());
 let meetingWatch: MeetingWatch | null = null;
 const inMeeting = () => meetingWatch?.transcribing() ?? false;
 /** The live conversation without lines from a meeting: what a later task may carry. */
-const taskItems = () => {
+const taskItems = (pendingInput?: string) => {
 	const all = sessionRef?.conversationContext.items ?? [];
-	const items = all.filter((i) => !meetingWatch?.during(i));
-	return { items, incomplete: items.length < all.length };
+	const { items, pending } = keepCleaned(all, (i) => !meetingWatch?.during(i), pendingInput);
+	return { items, pendingInput: pending, incomplete: items.length < all.length };
 };
 const switchBack = createSwitchBackHold(inMeeting);
 const toolsOff = () => switchBack.holding() || inMeeting();
@@ -1616,9 +1616,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const speechHost = session as any;
 	setVoiceTurnsProvider(() => ({
-		...taskItems(),
-		pendingInput: speechHost.transcriptManager?.inputBuffer as string | undefined,
-		...(inMeeting() ? { pendingInput: undefined } : {}),
+		...taskItems(inMeeting() ? undefined : speechHost.transcriptManager?.inputBuffer as string | undefined),
 		lastUserSpeechAt,
 		summary: session.conversationContext.summary,
 	}));

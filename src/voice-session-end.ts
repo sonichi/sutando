@@ -7,6 +7,7 @@
  */
 import type { ConversationItem, VoiceSessionConfig } from 'bodhi-realtime-agent';
 import type { VoiceSessionOrigin } from './task-bridge.js';
+import { keepCleaned } from './vault-set-clean.js';
 import { renderItems } from './voice-conversation-summary.js';
 import { AFTER_GOODBYE_LINES_NOTE, AFTER_GOODBYE_LINES_TAG } from './closing-tools.js';
 
@@ -152,7 +153,7 @@ export function createCallEndReporter(opts: {
 		if (callStart === null) return;
 		collect(all);
 		const start = callStart;
-		const items = kept.filter((i) => !opts.duringMeeting?.(i)).sort((a, b) => a.timestamp - b.timestamp);
+		const { items } = keepCleaned(kept.sort((a, b) => a.timestamp - b.timestamp), (i) => !opts.duringMeeting?.(i));
 		const where = origin;
 		callStart = null;
 		origin = null;
