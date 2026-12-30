@@ -69,6 +69,12 @@ class Wired(World):
         self.assertFalse((self.results / f"{TID}.txt").exists())
         self.assertIsNotNone(owner_ask.task_hold.read(self.results, TID))
 
+    def test_2_a_task_that_names_no_room_is_told_nothing(self):
+        host = owner_ask.Hatch(self.cfg, self.results, self.tasks)
+        with mock.patch.object(host, "fields", return_value={}):
+            host.tell(TID, "asked", "words")
+        self.assertEqual(self.said(), {})
+
     def test_3_the_card_goes_only_to_the_owners_own_chat(self):
         self.cfg[req.SWITCH] = "1"
         self.reply(f"{ANSWER_TEXT}\n\n{block()}")
