@@ -566,6 +566,10 @@ gives those until the viewer has allowed a first request to their agent. Take th
 - With one, name it on the button: "Ask" and its name. With several, let the viewer choose. With none,
   say that none of their agents is in this room and leave a way to look again: an agent added
   afterwards should be found without reloading the page.
+- **An empty list is not proof that the viewer has no agents.** In the phone app `agent.list()`
+  answers `[]` at once: nothing is asked and nothing is sent. When the list itself is empty, don't say "you have no agents" or that none is in this room; say "Your agents
+  can't be listed here." The sample below returns `none here` for this case too, so tell it apart
+  by `got.length === 0` if the page words the two differently.
 - **Look for agents only after a tap, never while the page opens.** The first call brings up the
   permission question. The current web app waits for the answer in `agent.list()` and refuses
   `members()` until then; the new one waits in `members()`. So call `agent.list()` first and
