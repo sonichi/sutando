@@ -1553,6 +1553,25 @@ def check_file(path: Path, name: str) -> dict:
     return {"name": name, "status": "ok", "detail": f"{size} bytes"}
 
 
+def check_dotenv() -> dict:
+    """The main `.env` is optional: startup continues without it, and each service that
+    needs a credential reports its own. Missing is a warn only when an app update set a
+    copy aside, because then this host had settings that nothing reads any more.
+    """
+    path = _resolve_dotenv()
+    if path.exists():
+        return check_file(path, ".env")
+    aside = [(p.stat().st_mtime, p) for p in (WORKSPACE_DIR / "engine-orphans").glob("*/sutando/.env") if p.is_file()]
+    if aside:
+        return {
+            "name": ".env",
+            "status": "warn",
+            "detail": f"missing, but an app update set a copy aside: {max(aside)[1]} — "
+                      f"if a service lost its settings, copy it to {WORKSPACE_DIR / '.env'}",
+        }
+    return {"name": ".env", "status": "ok", "detail": "not present (optional)"}
+
+
 def check_directory(path: Path, name: str) -> dict:
     """Check if a directory exists and has files.
 
@@ -14291,9 +14310,9 @@ def run_all_checks() -> list[dict]:
     for name, path in [
         ("CLAUDE.md", REPO_DIR / "CLAUDE.md"),
         ("build_log.md", WORKSPACE_DIR / "build_log.md"),
-        (".env", _resolve_dotenv()),
     ]:
         checks.append(check_file(path, name))
+    checks.append(check_dotenv())
 
     # Memory system (check if dir exists — specific files are optional)
     if MEMORY_DIR.exists():
