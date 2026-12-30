@@ -30,7 +30,7 @@
 import 'dotenv/config';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { z } from 'zod';
-import { existsSync, readFileSync, unlinkSync, mkdirSync, copyFileSync, appendFileSync, writeFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, unlinkSync, mkdirSync, copyFileSync, appendFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { notify as platformNotify } from './platform.js';
 import { inlineTools, personalSkillSetups, personalVoiceSurface, describeVoiceTasks, voiceTaskCounts, voiceTaskStatusSnapshot, heardByUser, resultsNotYetTold } from './inline-tools.js';
 import { createClientFrameHub } from './client-frame-hub.js';
@@ -42,7 +42,8 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
-import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
+import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, MEETING_NOT_STARTED_SAY, MEETING_RESTARTED_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
+import { transcriberSignIn } from './meeting-transcriber.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
 function assertMacOS() {
@@ -394,9 +395,10 @@ function enterMeetingDictation() {
 	const seq = ++meetingEntrySeq;
 	meetingDictation?.enter().catch((err) => {
 		console.error(`${ts()} [MeetingDictation] enter failed: ${err?.message ?? err}`);
-		if (seq !== meetingEntrySeq) return;
+		if (seq !== meetingEntrySeq || !meetingActive) return;
 		noteMeetingState(false);
 		writeVoiceModeSentinel();
+		void meetingDictation?.tell(MEETING_NOT_STARTED_SAY);
 	});
 }
 // Third base mode (mirrors discord-voice PR #39: active ⊕ meeting ⊕ presenter,
@@ -454,6 +456,12 @@ function applyModeRequest() {
 }
 setInterval(applyModeRequest, 1_000);
 
+// The last process still said "meeting" when it ended, so a restart cut that meeting short.
+// The marker stays until that is said, also over further restarts.
+const MEETING_CUT_SHORT = join(WORKSPACE_DIR, 'state', 'meeting-cut-short');
+try {
+	if (readFileSync(join(WORKSPACE_DIR, 'state', 'voice-mode.txt'), 'utf-8').trim() === 'meeting') writeFileSync(MEETING_CUT_SHORT, '');
+} catch { /* no earlier process */ }
 writeVoiceModeSentinel();
 
 // =============================================================================
@@ -1024,7 +1032,8 @@ async function main() {
 	});
 
 	const meetingTranscriber = new GeminiLiveTranscribeSTTProvider({
-		apiKey: GEMINI_VOICE_API_KEY,
+		...transcriberSignIn(GEMINI_VOICE_API_KEY),
+		onFatal: () => { void meetingDictation?.transcriberGaveUp(); },
 		// The exit phrase names Sutando; without the hint it transcribes as "Siddhartha"/"Sutanu".
 		customVocabulary: ['Sutando'],
 		log: (m) => console.log(`${ts()} ${m}`),
@@ -1270,6 +1279,17 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 	// A fresh provider connection keeps only the recent conversation: meeting dictation restores the rest.
 	restoreAfterFreshConnection(session.eventBus, meetingDictation);
+	let shuttingDown = false;
+	if (existsSync(MEETING_CUT_SHORT)) {
+		// After the first turn, so the sentence does not cut into the greeting.
+		const off = session.eventBus.subscribe('turn.end', () => {
+			off();
+			void meetingDictation?.tell(MEETING_RESTARTED_SAY, () => {
+				// Closing the session also ends a turn, one that may not have been heard.
+				if (!shuttingDown) rmSync(MEETING_CUT_SHORT, { force: true });
+			});
+		});
+	}
 
 	// P7 D7.1: install the session-layer ledger wraps (audio ingress count +
 	// ingress-RMS speech tracker, audio_health heartbeat intercept, egress
@@ -1649,6 +1669,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	session.eventBus.subscribe('turn.interrupted', () => _duck('off'));
 
 	const shutdown = async () => {
+		shuttingDown = true;
 		console.log(`\n${ts()} Shutting down...`);
 		recorder.flush();
 		setVisionSession(null);
