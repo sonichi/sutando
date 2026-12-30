@@ -1033,11 +1033,7 @@ async function main() {
 
 	const meetingTranscriber = new GeminiLiveTranscribeSTTProvider({
 		...transcriberSignIn(GEMINI_VOICE_API_KEY),
-		// bodhi still delivers last words for up to 500 ms after this; leaving sooner would drop them.
-		onFatal: () => {
-			const seq = meetingEntrySeq;
-			setTimeout(() => { if (seq === meetingEntrySeq) void meetingDictation?.transcriberGaveUp(); }, 700);
-		},
+		onFatal: () => { void meetingDictation?.transcriberGaveUp(); },
 		// The exit phrase names Sutando; without the hint it transcribes as "Siddhartha"/"Sutanu".
 		customVocabulary: ['Sutando'],
 		log: (m) => console.log(`${ts()} ${m}`),

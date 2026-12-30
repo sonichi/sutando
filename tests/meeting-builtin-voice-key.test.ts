@@ -16,6 +16,7 @@ import { WebSocketServer, type WebSocket as ServerSocket } from 'ws';
 
 const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
 const TOKEN = 'auth_tokens/not-a-real-token';
+const BROKEN_OFF = 'I was rest';
 const cleanups: Array<() => void> = [];
 after(() => { for (const c of cleanups.reverse()) c(); });
 
@@ -28,7 +29,7 @@ async function until<T>(what: string, get: () => T | undefined | false, ms = 30_
 }
 
 async function fakeGoogle() {
-	const state = { refuseNotes: false, breakOffOn: '', brokeOff: false, notes: [] as Array<{ url: string; ws: ServerSocket; ready: boolean }>, toModel: '' };
+	const state = { refuseNotes: false, breakOffOn: '', notes: [] as Array<{ url: string; ws: ServerSocket; ready: boolean }>, toModel: '' };
 	const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
 	cleanups.push(() => { for (const c of wss.clients) c.terminate(); wss.close(); });
 	wss.on('connection', (ws, req) => {
@@ -41,7 +42,7 @@ async function fakeGoogle() {
 				state.toModel += JSON.stringify(msg);
 				const audio = { inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(4800).toString('base64') } };
 				ws.send(JSON.stringify({ serverContent: { modelTurn: { parts: [audio] } } }));
-				if (state.breakOffOn && JSON.stringify(msg).includes(state.breakOffOn)) state.brokeOff = true;
+				if (state.breakOffOn && JSON.stringify(msg).includes(state.breakOffOn)) ws.send(JSON.stringify({ serverContent: { outputTranscription: { text: BROKEN_OFF } } }));
 				else ws.send(JSON.stringify({ serverContent: { outputTranscription: { text: 'Hello.' }, turnComplete: true } }));
 				return;
 			}
@@ -90,12 +91,14 @@ async function startAgent(before: Record<string, string> = {}, breakOffOn = '') 
 	child.stderr?.on('data', (c) => { log += String(c); });
 	cleanups.push(() => { child.kill('SIGKILL'); rmSync(home, { recursive: true, force: true, maxRetries: 5 }); });
 	let client: WebSocket | undefined;
+	let toClient = '';
 	const connect = async () => {
 		client = undefined;
 		for (const end = Date.now() + 90_000; !client; await delay(300)) {
 			assert.ok(Date.now() < end && child.exitCode === null, `the agent did not start:\n${log.slice(-3000)}`);
 			const sock = new WebSocket(`ws://127.0.0.1:${port}/`);
 			client = await new Promise((r) => { sock.onopen = () => r(sock); sock.onerror = () => r(undefined); });
+			if (client) client.onmessage = (e) => { if (typeof e.data === 'string') toClient += e.data; };
 		}
 	};
 	await connect();
@@ -108,6 +111,7 @@ async function startAgent(before: Record<string, string> = {}, breakOffOn = '') 
 		leave: async () => { const n = log.split('Client disconnected').length; client?.close(); await until('the client to be gone', () => log.split('Client disconnected').length > n); },
 		stop: async () => { child.kill('SIGTERM'); await until('the agent to stop', () => child.exitCode !== null || child.signalCode !== null); },
 		log: () => log,
+		toClient: () => toClient,
 		mode: () => file('state/voice-mode.txt'),
 		stateFiles: () => readdirSync(join(ws, 'state')),
 		startMeeting: () => writeFileSync(join(ws, 'state', 'voice-mode.request'), 'meeting'),
@@ -124,13 +128,11 @@ describe('meeting mode with the built-in voice key', () => {
 		const t = await startAgent();
 		t.startMeeting();
 		const notes = await until('the note-taking connection', () => t.google.notes[0]);
-		await delay(500);
-		assert.ok(notes.ready, `Google refused the note-taking connection: ${notes.url.replace(TOKEN, '<token>')}`);
+		await until(`Google to accept the note-taking connection: ${notes.url.replace(TOKEN, '<token>')}`, () => notes.ready);
 		notes.ws.send(JSON.stringify({ serverContent: { inputTranscription: { text: 'We ship on Friday.' } } }));
 		await until('the line in the note', () => t.note().includes('We ship on Friday.'));
 		assert.equal(t.mode(), 'meeting');
 
-		await delay(500);
 		const before = t.google.toModel;
 		await t.leave();
 		await t.connect();
@@ -176,8 +178,7 @@ describe('meeting mode with the built-in voice key', () => {
 
 	it('keeps the restart sentence for next time when the agent is stopped while saying it', { timeout: 240_000 }, async () => {
 		const t = await startAgent({ 'voice-mode.txt': 'meeting' }, 'I was restarted during the meeting');
-		await until('the model to start saying it', () => t.google.brokeOff);
-		await delay(500);
+		await until('the client to hear the start of it', () => t.toClient().includes(BROKEN_OFF));
 		await t.stop();
 		assert.ok(t.stateFiles().includes('meeting-cut-short'));
 	});
