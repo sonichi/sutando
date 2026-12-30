@@ -4,6 +4,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from '../../src/closing-tools.js';
 import {
 	mcpFailure, mcpPayload, ownerId, roomExecute, roomRead, targetRoom, OUTCOME_UNKNOWN, OUTCOME_UNKNOWN_ERROR, ROOM_COMMONS_TIMEOUT_MS, ROOM_INDEX_COLD_TIMEOUT_MS, ROOM_NAME_ERRORS,
 	type ReadRoomDeps, type RoomRef,
@@ -302,9 +303,10 @@ export function createDescribeActionTool(deps: ReadRoomDeps): ToolDefinition {
 	};
 }
 
-export function createRunActionTool(deps: ReadRoomDeps): ToolDefinition {
+export function createRunActionTool(deps: ReadRoomDeps): OutwardTool {
 	return {
 		name: 'run_room_action',
+		outward: true,
 		description:
 			'Run one AG2 Space action found by find_room_actions, with arguments as describe_room_action showed them. ' +
 			'Pass `action` and `scope` exactly as found, the same `room`, and `arguments_json` = a JSON object of the arguments, e.g. {"root_event_id":"$abc"}. ' +

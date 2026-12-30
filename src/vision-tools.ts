@@ -29,6 +29,7 @@ import { connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from './closing-tools.js';
 import { resolveWorkspace, statusPath } from './workspace_default.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 
@@ -1021,8 +1022,9 @@ function startStream(source: VisionSource, fps: number): { fps: number; interval
 
 // --- Tools ----------------------------------------------------------------
 
-export const sendVisionFrameTool: ToolDefinition = {
+export const sendVisionFrameTool: OutwardTool = {
 	name: 'send_vision_frame',
+	outward: true,
 	description:
 		"Capture and send a single image to you (Gemini) as vision input. Use for one-off " +
 		"\"what am I looking at\", \"can you see this\", \"check what's on my screen now\". " +
@@ -1057,8 +1059,9 @@ export const sendVisionFrameTool: ToolDefinition = {
 	},
 };
 
-export const startVisionTool: ToolDefinition = {
+export const startVisionTool: OutwardTool = {
 	name: 'start_vision',
+	outward: true,
 	description:
 		"Start streaming live vision frames to you (Gemini) so you can see what the user is doing in real time. " +
 		"Use for: \"watch my screen\", \"look at what I'm doing\", \"follow along\", \"see me as I talk\". " +

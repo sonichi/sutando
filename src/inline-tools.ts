@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { requirePython } from './python-binary.js';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from './closing-tools.js';
 import { resolveWorkspace, statusPath, statusReadPath } from './workspace_default.js';
 import { isMacOS, isWindows, activateWindowsApp, clipboardRead, clipboardWrite, macOSOnlyError, openWithDefault } from './platform.js';
 import { PLAYBACK_PATH } from './tmp-paths.js';
@@ -66,8 +67,9 @@ import { setActiveArtifactTool, queryActiveArtifactTool, clearActiveArtifactTool
 
 // --- File-open tool (moved out of recording-tools — generic file open, optionally fullscreen) ---
 
-export const openFileTool: ToolDefinition = {
+export const openFileTool: OutwardTool = {
 	name: 'open_file',
+	outward: true,
 	description:
 		'Open a file with the OS default handler (macOS: `open`, Windows: ShellExecute). ALWAYS pass an absolute `path` (or one starting with $VAR / ~). ' +
 		'Use for: "open the file", "open that", "can you open it". ' +
@@ -184,8 +186,9 @@ import { joinGmeetTool, lookupMeetingIdTool, callContactTool } from './meeting-t
 
 // --- Keyboard tool ---
 
-export const pressKeyTool: ToolDefinition = {
+export const pressKeyTool: OutwardTool = {
 	name: 'press_key',
+	outward: true,
 	description:
 		'Press a keyboard key or shortcut in the frontmost app. Use for: "press enter", "press escape", ' +
 		'"press tab", "send the message" (Enter), "close the dialog" (Escape), "select all" (Cmd+A), ' +
@@ -348,8 +351,9 @@ export const captureScreenTool: ToolDefinition = {
 	},
 };
 
-export const typeTextTool: ToolDefinition = {
+export const typeTextTool: OutwardTool = {
 	name: 'type_text',
+	outward: true,
 	description:
 		'Type text into the currently focused field. Use for: "type hello", "enter my email". Instant. ' +
 		'Pass `mode` to control how the text lands relative to existing content. `mode: "replace_all"` selects ' +
@@ -933,7 +937,8 @@ export const getCoreStatusTool: ToolDefinition = {
 
 
 // Slide control — navigate presentation slides
-export const slideControlTool: ToolDefinition = {
+export const slideControlTool: OutwardTool = {
+	outward: true,
 	name: 'slide_control',
 	description:
 		'Control presentation slides. Use when user says "next slide", "previous slide", "go back", "go to slide 3". ' +
@@ -990,7 +995,8 @@ end tell`;
 // and routes Cmd+Ctrl+F (macOS standard fullscreen) directly to that app's
 // process. Process-explicit routing bypasses the keystroke focus race that
 // otherwise defeats fullscreen during a Zoom screen-share.
-export const fullscreenTool: ToolDefinition = {
+export const fullscreenTool: OutwardTool = {
+	outward: true,
 	name: 'fullscreen',
 	description:
 		'Toggle fullscreen on whatever app the user is currently looking at — generic, works for the slide deck (Chrome) AND any other window (QuickTime, VSCode, Slack, etc). Skips Zoom when it has focus during screen-share. Use when user says "fullscreen", "enter fullscreen", "exit fullscreen", "make it full screen", "full screen". DO NOT call open_file with fullscreen=true to enter fullscreen on an already-open video — call this tool instead.',
@@ -1138,8 +1144,9 @@ export const saveNoteTool: ToolDefinition = {
 	},
 };
 
-export const deleteNoteTool: ToolDefinition = {
+export const deleteNoteTool: OutwardTool = {
 	name: 'delete_note',
+	outward: true,
 	description: 'Delete a specific note by name or slug.',
 	parameters: z.object({
 		name: z.string().describe('Note name or slug to delete'),

@@ -10,6 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from './closing-tools.js';
 import { isMacOS, macOSOnlyError } from './platform.js';
 import { requirePython } from './python-binary.js';
 import { checkNativePimConsent, reportNativePimError } from './native-pim-consent.js';
@@ -21,8 +22,9 @@ const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 const getPhonePort = () => Number(process.env.PHONE_PORT) || 3100;
 
 // Join Google Meet via browser + computer audio
-export const joinGmeetTool: ToolDefinition = {
+export const joinGmeetTool: OutwardTool = {
 	name: 'join_gmeet',
+	outward: true,
 	description: 'Join a Google Meet meeting via browser with computer audio. Use when user says "join the meet" or provides a Google Meet link/code.',
 	parameters: z.object({
 		meetingCode: z.string().describe('Google Meet code (e.g., "abc-defg-hij") or full URL'),
@@ -181,10 +183,11 @@ const defaultCallContactDeps = (): CallContactDeps => ({
 
 // The voice process has no Station client, so the connector step of the order
 // cannot run here: the gate below is the host opt-in, else the tool asks the owner.
-export function makeCallContactTool(overrides: Partial<CallContactDeps> = {}): ToolDefinition {
+export function makeCallContactTool(overrides: Partial<CallContactDeps> = {}): OutwardTool {
 	const deps = { ...defaultCallContactDeps(), ...overrides };
 	return {
 		name: 'call_contact',
+		outward: true,
 		description:
 			'Look up a phone number and call a contact. Searches macOS Contacts by name (only when the owner allowed the local Contacts app on this host; otherwise it tells you what to ask the owner). Instant. ' +
 			'Use for ANY contact lookup or phone call — "find Bob\'s number", "call Mary", "look up Susan\'s phone".',
