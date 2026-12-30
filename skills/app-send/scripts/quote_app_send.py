@@ -45,7 +45,8 @@ KEYS = frozenset(("v", "app", "page", "room", "link", "allowed_by", "allowed_at"
 REQUIRED = ("app", "link", "allowed_by", "allowed_at", "text")
 FIELD_LIMIT, TEXT_LIMIT, LINE_LIMIT, OFFER_LIMIT = 80, 600, 12, 300
 LINK_LEFT_OUT = "[link left out, see the app's page]"
-_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
+# With a scheme, "www.", "mailto:", or a host name and a path ("example.com/pay").
+_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.|mailto:)\S+|(?<![\w@.-])(?:[\w-]+\.)+[a-z]{2,}/\S*")
 _LINK_RE = re.compile(r"https?://\S{1,2040}")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -112,8 +113,8 @@ def local_time(allowed_at: str, zone) -> str:
 
 
 def field(value: str) -> str:
-    """A field as one quoted string: line breaks and quote marks cannot start another part of the note."""
-    flat = " ".join(_CONTROL_RE.sub(" ", value).split())
+    """A field as one quoted string, web addresses left out: it cannot start another part of the note."""
+    flat = " ".join(_URL_RE.sub("[link left out]", _CONTROL_RE.sub(" ", value)).split())
     if len(flat) > FIELD_LIMIT:
         flat = flat[:FIELD_LIMIT - 1] + "…"
     return json.dumps(flat, ensure_ascii=False)
@@ -155,7 +156,7 @@ def build_note(msg: dict, zone, offer: str, warning: str = "") -> str:
     page = f"Page: {field(msg['page'])}. " if msg["page"].strip() else ""
     lines.append(f"{page}Allowed by {field(msg['allowed_by'])} on {local_time(msg['allowed_at'], zone)}.")
     marked, cut = quoted_text(msg["text"])
-    lines += ["It sent this text (every line starts with \">\"):", *marked]
+    lines += ["It sent this text (every line starts with \">\"):", *marked, ""]
     if cut:
         lines.append("(Cut here; the rest is on the app's page.)")
     link = msg["link"].strip()

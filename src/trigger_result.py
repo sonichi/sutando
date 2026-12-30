@@ -60,13 +60,17 @@ def _same_trigger(folder: Path, task_file: Path, tid: str, deep: bool) -> list[P
     return found
 
 
+def _results_beside(task_file: Path) -> Path:
+    return task_file.parent.parent / "results"
+
+
 def delivered_before(task_file: Path) -> Path | None:
     """A task, other than this one, with the same trigger id (header block only) whose result is a
     delivered answer, not `[no-send]`; else None."""
     tid = trigger_id(task_file.read_text(encoding="utf-8", errors="replace"))
     if tid is None:
         return None
-    results = task_file.parent.parent / "results"
+    results = _results_beside(task_file)
     for folder, deep in ((task_file.parent / "archive", True), (task_file.parent, False)):
         for path in _same_trigger(folder, task_file, tid, deep):
             if find_ready_result(results, path.stem, reader=_answer_body) is not None:
@@ -79,7 +83,7 @@ def open_rival(task_file: Path) -> Path | None:
     tid = trigger_id(task_file.read_text(encoding="utf-8", errors="replace"))
     if tid is None:
         return None
-    results = task_file.parent.parent / "results"
+    results = _results_beside(task_file)
     return next((p for p in _same_trigger(task_file.parent, task_file, tid, False)
                  if p.name < task_file.name and find_ready_result(results, p.stem) is None), None)
 

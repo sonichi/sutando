@@ -121,7 +121,8 @@ class Frame(Env):
         self.assertEqual(lines[0], 'App "Lunch" in "Team" sent this by itself. You didn\'t press anything.')
         self.assertRegex(lines[1], r'^Page: "Orders"\. Allowed by "@kim:s\.space" on December \d\d, 2026, \d?\d:\d\d [AP]M \S+\.$')
         self.assertEqual(lines[2:5], ['It sent this text (every line starts with ">"):', "> Two orders", "> for today"])
-        self.assertEqual(lines[5], "Page link, if the page still exists: https://s.space/\u2026")
+        self.assertEqual(lines[5], "")
+        self.assertEqual(lines[6], "Page link, if the page still exists: https://s.space/\u2026")
         self.assertEqual(lines[-1], f"Your agent's offer (not from the app): {OFFER}")
         print("\n--- note 1 ---\n" + note + "--- end ---")
 
@@ -153,6 +154,7 @@ class Frame(Env):
         self.assertTrue(lines[0].startswith('App "Lunch\\" in \\"Other\\"'), lines[0])
         quoted = lines[lines.index('It sent this text (every line starts with ">"):') + 1:]
         text_lines = quoted[:quoted.index("Page link, if the page still exists: https://s.space/x")]
+        self.assertEqual(text_lines.pop(), "", "a blank line ends the quote")
         self.assertTrue(all(l.startswith(">") for l in text_lines), text_lines)
         self.assertIn('> He said "stop"', text_lines)
 
@@ -255,18 +257,34 @@ class Strict(Env):
             for line in (SERVER_LINE, "app_send {broken"):
                 self.refused(line, "not guest", access_tier=tier)
 
-    def test_a_removed_private_key_gets_one_fixed_sentence(self):
-        key = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
-        task = self.bridge_task(server_line(text=key))
-        self.assertIn("task: " + redaction_marker(PRIVATE_KEY_TYPE), task.read_text(encoding="utf-8"))
+    def test_a_body_replaced_by_the_private_key_marker_gets_one_fixed_sentence(self):
+        marker = redaction_marker(PRIVATE_KEY_TYPE)
+        task = self.bridge_task(marker)
+        self.assertIn("task: " + marker, task.read_text(encoding="utf-8"))
         self.assertIn("fixed sentence", self.run_script("check", "--task-file", str(task))[1])
         rc, note, err = self.publish(task, offer="")
-        self.assertEqual((rc, note), (0, "An app sent something, but it was removed because it looked like a "
-                                         "private key. Nothing else was kept.\n"), err)
-        again = self.bridge_task(server_line(text=key), trigger="app_send|keyrepeat")
-        self.assertEqual(self.publish(again)[0], 0)
-        wrong = self.bridge_task(server_line(text=key), event_type="commons.app_request")
+        self.assertEqual((rc, note), (0, qa.KEY_REMOVED_NOTE + "\n"), err)
+        wrong = self.bridge_task(marker, event_type="commons.app_request")
         self.assertEqual(self.publish(wrong)[1], "[no-send]\n")
+
+    def test_a_private_key_cut_out_of_the_text_leaves_a_note(self):
+        task = self.bridge_task(server_line(text="before " + redaction_marker(PRIVATE_KEY_TYPE)))
+        self.assertEqual(self.publish(task)[0], 0)
+        self.assertIn("> before " + redaction_marker(PRIVATE_KEY_TYPE), self.result_for(task).read_text(encoding="utf-8"))
+
+    def test_a_private_key_never_reaches_the_note_with_or_without_the_scanner(self):
+        key = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"
+        rc, note, err = self.publish(self.bridge_task(server_line(text=key)))
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("abc", note)
+        self.assertTrue(note == qa.KEY_REMOVED_NOTE + "\n" or redaction_marker(PRIVATE_KEY_TYPE) in note, note)
+
+    def test_a_web_address_in_a_name_is_left_out(self):
+        for name in ("app", "page", "room"):
+            for address in ("https://example.com now", "www.example.com", "example.com/pay", "mailto:a@example.com"):
+                note = self.publish(self.bridge_task(server_line(**{name: f"Go to {address}"})))[1]
+                self.assertNotIn("example.com", note, (name, address))
+                self.assertIn("Go to [link left out]", note)
 
 
 class Offer(Env):

@@ -165,6 +165,9 @@ ALLOWLIST = {
     # watched_tasks never resolves the workspace: its folders are the caller's, or those around the
     # task file its caller names; vendored where src/ (the resolver) is not importable.
     "src/watched_tasks.py",
+    # trigger_result never resolves the workspace: its folders are those around the task file
+    # its caller names, so a worker's task is compared with that worker's own results.
+    "src/trigger_result.py",
     # task_lookup never resolves the workspace: it takes it from its caller and the
     # folders from connections.task_home ("tasks"/"results" are that dict's keys).
     "src/task_lookup.py",
