@@ -30,7 +30,7 @@
 import 'dotenv/config';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { z } from 'zod';
-import { existsSync, readFileSync, rmSync, unlinkSync, mkdirSync, copyFileSync, appendFileSync, writeFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, unlinkSync, mkdirSync, copyFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { notify as platformNotify } from './platform.js';
 import { inlineTools, personalSkillSetups, personalVoiceSurface, describeVoiceTasks, voiceTaskCounts, voiceTaskStatusSnapshot, heardByUser, resultsNotYetTold } from './inline-tools.js';
 import { createClientFrameHub } from './client-frame-hub.js';
@@ -40,7 +40,8 @@ import { clearActiveArtifact } from './artifact-cache-tools.js';
 import { injectText, injectSilentContext } from './browser-tools.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
+import { liveTranscriptInUse, onLiveTranscriptReleased } from './recording-tools.js';
+import { voiceTranscriptPath,startLiveTranscript, appendLiveTranscript, removeLiveFile, removeLeftoverTranscripts } from './live-transcript.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, MEETING_NOT_STARTED_SAY, MEETING_RESTARTED_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
 import { transcriberSignIn } from './meeting-transcriber.js';
@@ -80,7 +81,8 @@ import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndE
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
+import { createVoiceReturn, type ReturnSession } from './voice-return.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer, resultsOnTheirWay } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { WORK_CHECK_MODEL } from './work-request-check.js';
@@ -374,6 +376,7 @@ if (CARTESIA_API_KEY) {
 // their own key or routing to `createGoogleGenerativeAI({apiKey:GEMINI_API_KEY})`.
 const google = createGoogleGenerativeAI({ apiKey: GEMINI_VOICE_API_KEY });
 let sessionRef: VoiceSession | null = null;
+let emptyVoiceTranscript: () => void = () => {};
 
 function ts(): string { return new Date().toISOString().slice(11, 23); }
 
@@ -686,6 +689,13 @@ const answeringTools = new Set([...personalVoiceSurface.answeringTools, 'cancel_
 // Injection seam for the tuned factories in voice-agent-config.ts: this
 // module owns the session-gate + mode state; the config module owns the
 // prompt strings (CLAUDE.md: prompts preserved exactly).
+const voiceReturn = createVoiceReturn({
+	conversationGoesOn: () => getRecentConversation(1) !== '',
+	mustStayQuiet: () => { const mode = resolveCurrentMode(); return mode.isMeeting || mode.isPresenter; },
+	modelIsBusy: () => resultsOnTheirWay() > 0,
+	secondsSinceLastTurn: getSecondsSinceLastTurn,
+	log: (m) => console.log(`${ts()} ${m}`),
+});
 const _configCtx: VoiceConfigContext = {
 	resolveCurrentMode,
 	isMeetingActive: () => meetingActive,
@@ -694,7 +704,7 @@ const _configCtx: VoiceConfigContext = {
 	resetSessionGates: () => { resetSessionGateState(); },
 	resetNoteViewingDebounce,
 	getRecentConversation,
-	getSecondsSinceLastTurn,
+	getSecondsAway: () => voiceReturn.secondsAway(),
 };
 
 const mainAgent: MainAgent = {
@@ -1090,6 +1100,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
+			emptyVoiceTranscript();
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
@@ -1146,8 +1157,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// Frames the core does not own are offered to optional skills' handlers.
 		onClientCommand: (message) => clientFrames.dispatch(message),
 		onClientConnected: () => callEnd.clientConnected(),
+		suppressClientAutoActions: () => voiceReturn.holdsAutoGreeting(),
 		onClientDisconnected: () => {
 			callEnd.clientDisconnected();
+			voiceReturn.clientDisconnected();
 			goodbyeWindow.clientClosed();
 			// An origin belongs to the client that announced it; the next client announces its own.
 			if (getVoiceSessionOrigin()) console.log(`${ts()} [SessionOrigin] client gone — origin released`);
@@ -1560,8 +1573,18 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 
 	// P7 D7.3: the transcript cursor lives in the clear helper so every clear
 	// path rebases it with the items array (G-P7-8).
-	const liveTranscriptPath = VOICE_TRANSCRIPT_PATH;
-	try { writeFileSync(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\n\n`); } catch {}
+	removeLeftoverTranscripts('voice');
+	const liveTranscriptPath = voiceTranscriptPath();
+	const liveTranscriptHeader = () => `--- Live Transcript: ${new Date().toISOString()} ---\n\n`;
+	startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	// A conversation's words leave the file when it ends, unless a subtitle recording still reads it.
+	let emptyAfterRecording = false;
+	emptyVoiceTranscript = () => {
+		if (liveTranscriptInUse()) { emptyAfterRecording = true; return; }
+		emptyAfterRecording = false;
+		startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	};
+	onLiveTranscriptReleased(() => { if (emptyAfterRecording) emptyVoiceTranscript(); });
 	// The bridge reads the live turns when the work tool runs, so a task carries the
 	// owner's verbatim words; conversation.log is only written at turn end (below).
 	// Session-scoped, not client-scoped: the next session's registration replaces it.
@@ -1602,7 +1625,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				// lifecycle entries to stop triple-encoding the same atom.
 				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
+				emptyAfterRecording = false;
+				appendLiveTranscript(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`);
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get
 				// role='user' from bodhi's sendContent/transport but their
@@ -1677,6 +1701,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		setSessionToolUpdater(null, []);
 		stopVisionControlServer();
 		await session.close('user_hangup');
+		removeLiveFile(liveTranscriptPath);
 		process.exit(0);
 	};
 	process.on('SIGINT', shutdown);
@@ -1822,7 +1847,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			if (/^(UPSTREAM_LOST|CONNECTING|RECONNECTING)$/.test(String(session.sessionManager.state)) && clearRouteRefusalForAttempt()) {
 				console.log(`${ts()} [VoiceFailure] client attached: region refusal cleared, its dial asks again`);
 			}
-			origConnect();
+			resetNoteViewingDebounce();
+			voiceReturn.clientConnecting(session as unknown as ReturnSession, origConnect);
 			// Step 12: immediate `agent.state` frame on every accepted real
 			// connection (after origConnect so `clientAttached` reads true),
 			// then repeats ride the upstream-transition subscription. Also

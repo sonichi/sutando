@@ -185,10 +185,23 @@ def account_rows(shown: str, started: str = "") -> Tuple[Tuple[str, ...], ...]:
     return (base, base + (dont_ask_label(started, shown),)) if started else (base,)
 
 
+def _unwrapped(rows: list, drawn: list, label: str) -> Tuple[list, list]:
+    """`rows` and `drawn` with `label` ("don't ask again", which names both accounts) joined to one row where a
+    narrow screen wraps it: only its exact words, over unselected lines. Drawn as "", it can't be chosen."""
+    for n, (i, selected, text) in enumerate(rows):
+        end = n + 1
+        while end < len(rows) and not rows[end][1] and text and label.startswith(text + " "):
+            text = f"{text} {rows[end][2]}"
+            end += 1
+            if text == label:
+                return rows[:n] + [(i, selected, text)] + rows[end:], drawn[:n] + [""] + drawn[end:]
+    return rows, drawn
+
+
 def parse(text: Optional[str]) -> Optional[Dialog]:
     """The live dialog of KIND on `text`, else None: its last title, an email, its rows up to the key
     hint under them (exactly the screen's known rows), at most one selected, nothing drawn below the hint.
-    Anything else (a wrapped row, an unknown or extra row, any text further down) is None, so a reworded, cut
+    Anything else (another wrapped row, an unknown or extra row, any text further down) is None, so a reworded, cut
     or old screen is never answered."""
     lines = [_SGR.sub("", ln).rstrip() for ln in (text or "").splitlines()]
     titles = [i for i, ln in enumerate(lines)
@@ -227,13 +240,16 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
         rows = rows[-len(COPY_ROWS):]
         if sorted(r[2] for r in rows) != sorted(COPY_ROWS):
             return None
-    elif sorted(r[2] for r in rows) not in [sorted(known) for known in account_rows(shown_as, started)]:
-        return None
     if any(b[0] - a[0] != 1 for a, b in zip(rows, rows[1:])):
         return None
+    drawn = [body[r[0]] for r in rows]
+    if stage == ACCOUNT:
+        rows, drawn = _unwrapped(rows, drawn, dont_ask_label(started, shown_as) if started else "")
+        if sorted(r[2] for r in rows) not in [sorted(known) for known in account_rows(shown_as, started)]:
+            return None
     marked = [n for n, r in enumerate(rows) if r[1]]
     return Dialog(stage, email, tuple(r[2] for r in rows), marked[0] if len(marked) == 1 else None,
-                  tuple(body[r[0]] for r in rows), lines[top], account, shown_as, started, started_line)
+                  tuple(drawn), lines[top], account, shown_as, started, started_line)
 
 
 def shown(text: Optional[str]) -> bool:

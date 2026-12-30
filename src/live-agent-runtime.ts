@@ -55,6 +55,9 @@ export interface DurableChannelOptions {
 /** Results the hand-off pacer still holds for the model: a status answer must not read them out a second time. */
 let pacerHeld: () => string[] = () => [];
 export const heldByPacer = (): string[] => pacerHeld();
+let countOnTheirWay: () => number = () => 0;
+/** Results the model is about to say: held by the pacer (with or without a task id) or just returned through an open call. */
+export const resultsOnTheirWay = (): number => countOnTheirWay();
 export const RETURN_NUDGE_MS = 15_000;
 export const RETURN_RELEASE_MS = 60_000;
 
@@ -264,6 +267,8 @@ export function wireDurableChannels(session: VoiceSession, opts: DurableChannelO
 	// content; unsaid after returnNudgeMs it is nudged, after returnReleaseMs (or a reconnect) handed over again.
 	type Returned = { ids: string[]; at: number; evidence: ReturnType<typeof resultEvidence>; request: string; nudged: boolean; nudge: ReturnType<typeof setTimeout>; release: ReturnType<typeof setTimeout> };
 	const returnedUnheard: Returned[] = [];
+	// Older than the nudge and still unsaid: the model is not about to say it.
+	countOnTheirWay = () => pacer.pending + returnedUnheard.filter((r) => Date.now() - r.at < (opts.returnNudgeMs ?? RETURN_NUDGE_MS)).length;
 	const dropReturned = (r: Returned) => { clearTimeout(r.nudge); clearTimeout(r.release); const i = returnedUnheard.indexOf(r); if (i >= 0) returnedUnheard.splice(i, 1); };
 	const turnWords = (): string | null => {
 		const items = (session as unknown as { conversationContext?: { items?: ReadonlyArray<{ role?: string; content?: string | null }> } }).conversationContext?.items;
