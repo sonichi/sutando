@@ -3468,6 +3468,60 @@ def _load_routing() -> None:
         _ROUTING["checked_owner"] = _ROUTING["persisted_owner"]  # a reading from disk comes with its owner
 
 
+def _owners_file() -> Path:
+    return _STATE / "auth" / f"owners-seen{_INST_SUFFIX}.json"  # state/auth/ is kept through resets and restarts
+
+
+def _owners_traced() -> "dict[str, float]":
+    """Each owner the proactive outbox holds an item for, with the time of its earliest item."""
+    out: "dict[str, float]" = {}
+    for p in (_proactive_outbox_root() / ITEMS_DIR).glob("*.json"):
+        try:
+            item, at = json.loads(p.read_text(encoding="utf-8")), p.stat().st_mtime
+            owner = (item.get("made_for") or _payload_binding(item.get("payload")) or {}).get("owner")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if owner:
+            out[owner] = min(at, out.get(owner, at))
+    return out
+
+
+def _note_owner(owner: str, prior: str = "") -> None:
+    """Appends `owner` to the owners this install has seen when it is not the latest, with the time its turn began:
+    unknown when no other owner is known (the record, the outbox's items, `prior`), else the earliest item
+    of its own, else now. A person who signs out and in again is the same entry."""
+    try:
+        seen = json.loads(_owners_file().read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        seen = []
+    except OSError:
+        return
+    seen = [e for e in seen if isinstance(e, dict)] if isinstance(seen, list) else []
+    if not owner or (seen and seen[-1].get("owner") == owner):
+        return
+    traced = _owners_traced()
+    others = {e.get("owner") for e in seen} | set(traced) | {prior}
+    at = (time.time() if seen else traced.get(owner, time.time())) if others - {owner, ""} else None
+    _owners_file().parent.mkdir(parents=True, exist_ok=True)
+    _durable_write(_owners_file(), json.dumps(seen + [{"owner": owner, "at": at}]))
+
+
+def _before_this_owner(owner: str, written: "float | None") -> bool:
+    """Whether a message written at `written` predates the turn of `owner`, the latest owner recorded."""
+    try:
+        last = json.loads(_owners_file().read_text(encoding="utf-8"))[-1]
+        since = last["at"] if last["owner"] == owner else None
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return False
+    return isinstance(since, (int, float)) and written is not None and written < since <= time.time()
+
+
+def _named_time(name: str) -> "float | None":
+    """The epoch second or millisecond a file's name carries, when it carries one."""
+    m = re.search(r"(?<!\d)(\d{13}|\d{10})(?!\d)", name)
+    return int(m[1]) / (1000 if len(m[1]) == 13 else 1) if m else None
+
+
 def _uncommitted() -> bool:
     """The reading differs from the record, or names a room the record has not marked private."""
     return _ROUTING["owner_dm"] != _ROUTING["persisted"] or (
@@ -3501,6 +3555,7 @@ def refresh_routing(force: bool = False) -> None:
         _ROUTING["owner_dm"], _ROUTING["shared"], _ROUTING["checked_owner"] = "", candidate, ""
     elif private is True:
         _ROUTING["owner_dm"], _ROUTING["checked_owner"] = candidate, owner
+        _note_owner(owner, _ROUTING.get("persisted_owner", ""))
         if _ROUTING.get("shared") == candidate:
             _ROUTING["shared"] = ""
     elif candidate != _ROUTING["owner_dm"]:  # undecided: a new room is not adopted, the checked one stands
@@ -11898,6 +11953,15 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         _PROACTIVE_SEND.written = None if is_owner_notice(f.name) else claim.stat().st_mtime
     except OSError:
         _PROACTIVE_SEND.written = None
+    bound = envelope.get(_OWNER_PRIVATE_KEY)
+    if bound and read_item(core.backend.root, item_id) is None:
+        _note_owner(bound["owner"])
+        written = None if _PROACTIVE_SEND.written is None else min(_PROACTIVE_SEND.written, _named_time(f.name) or math.inf)
+        if _before_this_owner(bound["owner"], written):
+            if _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR):
+                _log(f"proactive {f.name} kept in {UNDELIVERABLE_RESULTS_DIR.name}/, not sent: "
+                     "it was written before this owner took over this connection")
+            return
     # An owner notice names whom it is for itself, and nothing is ever said about it.
     first = not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None
     core.backend.publish(item_id, payload, **(

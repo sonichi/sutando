@@ -101,6 +101,8 @@ Current contents (the protection is DIRECTORY-level — everything under
   channel `.env`; `agent_identity.host_enrolled` sets stand_id only when they agree)
 - `stand.json` — Stand record + OwnerBinding (owner-confirmed, 2026-08-23)
 - `entrance-links.json` — verified EntranceLink records (I2)
+- `owners-seen.json` — the owners the s.space gateway bridge has seen, each with when its turn began
+  (append-only; a waiting owner message older than the current owner's turn is kept in `results/undelivered/`)
 - `task-hmac.key` — task-envelope trust root
 - `devices/`, `pairing/`, `scp-tls/`, `scp-wss.token` — SCP device auth
 
