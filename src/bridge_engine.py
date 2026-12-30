@@ -10,10 +10,12 @@ ignored; a process whose argv vector cannot be read is unknown.
 """
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import subprocess
 import sys
+from functools import cached_property
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -31,7 +33,9 @@ _MODE_FLAGS = "cm"  # the interpreter runs a string or a module, not a file
 
 def _option(tok: str) -> str:
     """"mode" (-c/-m, attached or combined), "takes-next" or "flag" for a
-    single-dash option token."""
+    option token. Of the long options only one takes a value."""
+    if tok.startswith("--"):
+        return "takes-next" if tok == "--check-hash-based-pycs" else "flag"
     for i, ch in enumerate(tok[1:], start=1):
         if ch in _MODE_FLAGS:
             return "mode"
@@ -69,6 +73,57 @@ def _skip_options(tokens: "list[str]", i: int) -> Optional[int]:
     return i
 
 
+class WindowsBridges:
+    """A single lazy process snapshot for the bridges in one status report."""
+
+    @cached_property
+    def rows(self):
+        from sutando_platform import windows_process_rows
+        return windows_process_rows()
+
+    def running(self, pattern: str) -> Optional[list[str]]:
+        """PIDs for one of the registry's script patterns; None when a scan can't rule the bridge out."""
+        scripts = (*BRIDGE_SCRIPTS.values(), "remote-gateway-bridge.py")
+        script = next((name for name in scripts if re.fullmatch(pattern, name)), None)
+        if not script:
+            return None
+        paths = self.operands(script)
+        if paths is None:
+            return None
+        found = [pid for pid, path in paths.items() if path]
+        return found if found or not paths else None
+
+    def operands(self, script: str) -> Optional[dict[str, Optional[str]]]:
+        """Map candidate PIDs to scripts. A missing path means the command could not be read.
+        A bridge starts with no words after its script; with some it is a one-off command."""
+        from sutando_platform import split_windows_command
+        if self.rows is None:
+            return None
+        paths, arguments, parents = {}, {}, {}
+        for pid, parent, command in self.rows:
+            if not command:
+                paths[str(pid)] = None
+                continue
+            if script not in command.replace('"', "").casefold():
+                continue
+            argv = split_windows_command(command)
+            if not argv or "\ufffd" in command:
+                paths[str(pid)] = None
+                continue
+            program = ntpath.basename(argv[0]).casefold().removesuffix(".exe")
+            if program != "pythonw" and not _is_interpreter(program):
+                continue
+            index = _skip_options(argv, 1)
+            if index is None or index >= len(argv) or index != len(argv) - 1:
+                continue
+            if ntpath.basename(argv[index]).casefold() == script:
+                paths[str(pid)] = argv[index]
+                arguments[str(pid)], parents[str(pid)] = argv[1:], str(parent)
+        # A venv's python.exe runs the real interpreter as a child with the same arguments.
+        launchers = {parent for pid, parent in parents.items() if arguments.get(parent) == arguments[pid]}
+        return {pid: path for pid, path in paths.items() if pid not in launchers}
+
+
 def _argv_vector(pid):
     import watcher_identity  # noqa: PLC0415
     return watcher_identity.proc_argv_vector(pid)
@@ -96,7 +151,7 @@ def read_cwd(pid: str, proc_root: str = "/proc") -> str:
 
 def _same_dir(a: str, b: str) -> bool:
     """Two spellings of one folder: equal, or a case variant on a case-insensitive volume."""
-    if os.path.normcase(a) == os.path.normcase(b):
+    if a == b:
         return True
     if a.casefold() != b.casefold():
         return False
@@ -119,9 +174,15 @@ def _judge(name: str, script: str, pid, engine: str, argv_of, cwd_of) -> "tuple[
     if token is None or os.path.basename(token) != script:
         return "unknown", (f"{name} pid {pid}: the interpreter's first script operand "
                            f"is not {script}")
+    return _judge_path(name, pid, token, engine, cwd_of)
+
+
+def _judge_path(name, pid, token, engine, cwd_of) -> tuple[str, str]:
+    if token is None:
+        return "unknown", f"{name} pid {pid}: command line unreadable"
     path = Path(token)
     if not path.is_absolute():
-        cwd = cwd_of(pid)
+        cwd = cwd_of(pid) if cwd_of else ""
         if not cwd:
             return "unknown", f"{name} pid {pid}: relative script path and cwd unreadable"
         path = Path(cwd) / path
@@ -137,21 +198,28 @@ def check_bridge_engine_match(engine_dir, list_pids: Callable[[str], "tuple[list
                               cwd_of: Optional[Callable] = None,
                               platform: Optional[str] = None) -> dict:
     """`list_pids(script)` returns (pids, scanned); a failed scan is unknown, not absence."""
-    if (platform or sys.platform).startswith("win"):
-        return {"name": CHECK_NAME, "status": "unknown",
-                "detail": "not checked on Windows: there is no reader here for a process's "
-                          "argv vector or working directory"}
-    argv_of = argv_of or read_argv
-    cwd_of = cwd_of or read_cwd
+    windows = None
+    if (platform or sys.platform).startswith("win") and argv_of is None:
+        windows = WindowsBridges()
+    else:
+        argv_of = argv_of or read_argv
+        cwd_of = cwd_of or read_cwd
     engine = os.path.realpath(engine_dir)
     found = {"match": [], "other": [], "unknown": [], "ignored": []}
     for name, script in BRIDGE_SCRIPTS.items():
-        pids, scanned = list_pids(script)
+        if windows:
+            paths = windows.operands(script)
+            pids, scanned = paths or (), paths is not None
+        else:
+            pids, scanned = list_pids(script)
         if not scanned:
             found["unknown"].append(f"{name}: process scan failed")
         for pid in pids:
             try:
-                kind, line = _judge(name, script, pid, engine, argv_of, cwd_of)
+                if windows:
+                    kind, line = _judge_path(name, pid, paths[pid], engine, cwd_of)
+                else:
+                    kind, line = _judge(name, script, pid, engine, argv_of, cwd_of)
             except Exception as exc:  # noqa: BLE001 — one process never fails the probe
                 kind, line = "unknown", f"{name} pid {pid}: unreadable ({type(exc).__name__})"
             found[kind].append(line)

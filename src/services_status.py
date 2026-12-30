@@ -192,12 +192,11 @@ def probe_port(port: int, connect) -> tuple[str, str, float | None]:
 
 
 def probe_process(pattern: str, pgrep) -> tuple[str, str, float | None]:
-    """A process matched by a `pgrep -f <pattern>`: running if `pgrep(pattern)`
-    returns a truthy pid list. For services with no port/pidfile (the bridges,
-    the gateway) — the same detection health-check.py uses. `pgrep` is injected
-    (real: /usr/bin/pgrep -f) so the branch logic is testable without a process."""
+    """Report a failed Windows scan as unknown and a successful scan with no match as offline."""
     try:
         pids = pgrep(pattern)
+        if os.name == "nt" and pids is None:
+            return ("unknown", "bridge process scan unavailable", None)
         if pids:
             return ("running", f"pid {pids[0]}", None)
         return ("offline", "no process", None)
@@ -331,6 +330,9 @@ def build_payload(
 ) -> dict:
     """Assemble the full services-status payload from the registry. Pure given
     the injected `pid_alive`/`connect`/`pgrep` callables and `now`."""
+    if os.name == "nt" and pgrep is _real_pgrep:
+        from bridge_engine import WindowsBridges
+        pgrep = WindowsBridges().running
     services = []
     for spec in registry:
         kind, *args = spec["probe"]
