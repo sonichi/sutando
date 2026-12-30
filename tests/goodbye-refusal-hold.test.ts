@@ -101,4 +101,80 @@ describe('the close of a goodbye after a refused tool', () => {
 		win.refused(0);
 		assert.equal(win.holdClose(1), false);
 	});
+
+	it('a request handed over outside a goodbye holds nothing', () => {
+		const win = createGoodbyeWindow(() => 0);
+		win.handingOver(0);
+		assert.equal(win.holdClose(1), false);
+	});
+
+	it('a reset ends the hold', () => {
+		const win = createGoodbyeWindow(() => 0);
+		win.goodbye();
+		win.handingOver(0);
+		assert.equal(win.holdClose(1), true);
+		win.reset();
+		assert.equal(win.holdClose(1), false);
+	});
+
+	it('the cap counts from the first request, not the latest', () => {
+		const win = createGoodbyeWindow(() => 0);
+		win.goodbye();
+		win.handingOver(0);
+		win.handingOver(5_000);
+		assert.equal(win.holdClose(REFUSAL_ANSWER_WAIT_MS - 1), true);
+		assert.equal(win.holdClose(REFUSAL_ANSWER_WAIT_MS), false);
+	});
+
+	it('the turn that was speaking when the sentence was queued does not answer it', () => {
+		const c = closing();
+		c.advance(1_000);
+		c.win.handingOver(c.now());
+		c.win.refused(1_500, true); // queued behind the turn being spoken
+		c.advance(3_300);
+		c.win.turnEnded(); // that turn ends; the sentence is not said yet
+		c.advance(3_600);
+		assert.equal(c.closedAt(), undefined);
+		c.win.delivered();
+		c.advance(4_200);
+		c.win.turnEnded(); // the sentence is said
+		c.advance(4_500);
+		assert.notEqual(c.closedAt(), undefined);
+		assert.ok(c.closedAt()! <= 4_500);
+	});
+
+	it('a sentence that is never said closes at the cap', () => {
+		const c = closing();
+		c.advance(1_000);
+		c.win.handingOver(c.now());
+		c.win.refused(1_500, true);
+		c.win.turnEnded();
+		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS - 1);
+		assert.equal(c.closedAt(), undefined);
+		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS + 250);
+		assert.notEqual(c.closedAt(), undefined);
+	});
+
+	it('a second goodbye does not end the hold early', () => {
+		const c = closing();
+		c.advance(1_000);
+		c.win.handingOver(c.now());
+		c.win.goodbye();
+		c.advance(3_500);
+		assert.equal(c.closedAt(), undefined);
+		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS + 250);
+		assert.notEqual(c.closedAt(), undefined);
+	});
+
+	it('a check that sent nothing lets go of its hold, but not of a sentence that is owed', () => {
+		const win = createGoodbyeWindow(() => 0);
+		win.goodbye();
+		win.handingOver(0);
+		win.released();
+		assert.equal(win.holdClose(1), false);
+		win.handingOver(0);
+		win.refused(0);
+		win.released();
+		assert.equal(win.holdClose(1), true);
+	});
 });

@@ -35,6 +35,12 @@ describe('a task asked for after the goodbye', () => {
 		assert.ok(text.indexOf('task: Call Mary') < text.indexOf(AFTER_GOODBYE_NOTE));
 	});
 
+	it('does not read as permission: asks first, for a new yes, and the request is not that yes', () => {
+		assert.match(AFTER_GOODBYE_NOTE, /^Said after a goodbye, while the conversation was closing\. /);
+		assert.ok(AFTER_GOODBYE_NOTE.includes('Ask first, and wait for a new yes, before anything that reaches other people, costs money, records, or cannot be undone. The request itself is not that yes. For the rest, your usual rules apply.'));
+		assert.ok(!AFTER_GOODBYE_NOTE.includes('can be done now'));
+	});
+
 	it('is still handed over when it contacts nobody, with the same note', async () => {
 		closing = true;
 		const text = taskFile(await submitWorkTask({ task: 'Add milk to my list' }));
@@ -42,15 +48,16 @@ describe('a task asked for after the goodbye', () => {
 	});
 
 	it('has the voice model say it was handed over, not that it is being done', async () => {
-		const notices: string[] = [];
-		const relayDeps = { submit: (a: Record<string, unknown>, at?: unknown) => submitWorkTask(a, at as never), captureOrigin: captureWorkOrigin, store: voiceTaskStore, notice: (t: string) => { notices.push(t); } };
+		const notices: Array<string | (() => string)> = [];
+		const relayDeps = { submit: (a: Record<string, unknown>, at?: unknown) => submitWorkTask(a, at as never), captureOrigin: captureWorkOrigin, store: voiceTaskStore, closing: () => closing, notice: (t: string | (() => string)) => { notices.push(t); } };
 		for (const [now, said] of [[true, true], [false, false]] as const) {
 			closing = now;
 			const relay = new RelayAgent(relayDeps);
 			relay.invoke('', { task: `Call Mary ${now}` }).catch(() => {}); // dispose ends it
 			for (let i = 0; i < 200 && notices.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
 			assert.equal(notices.length, 1);
-			assert.equal(notices.pop()!.includes(AFTER_GOODBYE_HANDED_OVER), said);
+			const n = notices.pop()!;
+			assert.equal((typeof n === 'function' ? n() : n).includes(AFTER_GOODBYE_HANDED_OVER), said);
 			relay.dispose();
 		}
 	});

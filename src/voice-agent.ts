@@ -1080,9 +1080,13 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
 		classify: relayChecks.classify,
+		onCheckEnd: () => goodbyeWindow.released(),
+		closing: () => goodbyeWindow.ending(),
 		notice: (text) => {
-			if (goodbyeWindow.ending()) goodbyeWindow.refused(Date.now()); // the close waits for this sentence too
-			sessionRef?.tryPublishSystemNotification(text);
+			if (!goodbyeWindow.ending()) { sessionRef?.tryPublishSystemNotification(typeof text === 'function' ? text() : text); return; }
+			// The close waits for this sentence, said once the model is quiet and worded then.
+			goodbyeWindow.refused(Date.now(), true);
+			relayAsk.ask(text, () => goodbyeWindow.delivered());
 		},
 		// A question for the user is said as live input once the model stops speaking, not queued as a notification.
 		ask: (text) => { relayAsk.ask(text); },
@@ -1096,6 +1100,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		sessionId: SESSION_ID,
 		items: () => sessionRef?.conversationContext.items ?? [],
 		origin: snapshotVoiceSessionOrigin,
+		afterGoodbye: (i) => closingItems.has(i),
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);

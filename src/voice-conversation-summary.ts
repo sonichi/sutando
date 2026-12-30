@@ -36,10 +36,10 @@ export const SUMMARY_KEEP_RECENT = 10;
 
 /** The spoken lines as the summary, the work task and the end-of-call task show them: the last `keep` of
  *  `items`, or all. Cleaned over all of them first, since a line may hold the value of a command before it. */
-export function renderItems(items: ReadonlyArray<{ role: string; content?: string | null }>, keep = Infinity): string {
+export function renderItems<T extends { role: string; content?: string | null }>(items: ReadonlyArray<T>, keep = Infinity, tag?: (item: T) => string | undefined): string {
 	const spoken = items.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim());
 	const cleaned = cleanVaultTurns(spoken).texts;
-	const lines = spoken.map((i, n) => `${i.role}: ${cleaned[n].replace(/\s+/g, ' ').trim()}`);
+	const lines = spoken.map((i, n) => `${i.role}${tag?.(i) ? ` (${tag(i)})` : ''}: ${cleaned[n].replace(/\s+/g, ' ').trim()}`);
 	return lines.slice(Math.max(0, lines.length - keep)).join('\n');
 }
 

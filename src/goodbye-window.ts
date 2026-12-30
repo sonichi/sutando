@@ -15,7 +15,11 @@ export const REFUSAL_ANSWER_WAIT_MS = 6_000;
 
 export interface GoodbyeWindow {
 	/** A tool was refused in the window: the close waits for the answer to it (the next turn's end), within the cap. */
-	refused(now: number): void;
+	refused(now: number, queued?: boolean): void;
+	/** `queued`: a sentence about it waits behind the turn being spoken; the turn ends before `delivered` do not answer it. */
+	delivered(): void;
+	/** The check that held the close sent nothing: let go, unless a sentence is owed. */
+	released(): void;
 	/** A request is being handed to the core in the window: the close waits for `refused` (what to say about it is known), within the same cap. */
 	handingOver(now: number): void;
 	/** The close is waiting for the answer to a refusal, or for a request to be handed over. */
@@ -53,14 +57,23 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 	let refusedAt: number | undefined;
 	let answered = false;
 	let handing = false;
-	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; refusedAt = undefined; answered = false; handing = false; };
+	let owed = false;
+	let undelivered = false;
+	const clearHold = () => { refusedAt = undefined; answered = false; handing = false; owed = false; undelivered = false; };
+	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; clearHold(); };
 	const waiting = () => carry && connectedAt !== undefined && !freshSpeech && clock() - connectedAt <= LATE_TRANSCRIPT_MS;
 	const belongs = () => open && (!carry || connectedAt === undefined || late);
 	return {
-		refused(now) { if (!open) return; refusedAt ??= now; answered = false; handing = false; },
+		refused(now, queued = false) { if (!open) return; refusedAt ??= now; answered = false; handing = false; owed = true; undelivered = queued; },
+		delivered() { undelivered = false; },
+		released() { handing = false; if (!owed) refusedAt = undefined; },
 		handingOver(now) { if (!open) return; refusedAt ??= now; handing = true; },
 		holdClose(now) { return refusedAt !== undefined && (handing || !answered) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS; },
-		goodbye() { closeAll(); open = true; pending = speaking; },
+		goodbye() {
+			const held = open ? { refusedAt, answered, handing, owed, undelivered } : undefined;
+			closeAll(); open = true; pending = speaking;
+			if (held) ({ refusedAt, answered, handing, owed, undelivered } = held);
+		},
 		speechStarted() {
 			if (!speaking) { pendingBefore = pending; freshBefore = freshSpeech; }
 			speaking = true; pending = true;
@@ -71,7 +84,7 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 		transcriptArrived() { if (waiting()) late = true; },
 		turnEnded() {
 			const mine = belongs();
-			answered = true;
+			if (!undelivered) answered = true;
 			if (!speaking) pending = false;
 			if (open && carry && connectedAt !== undefined && (late || !waiting())) closeAll();
 			return mine;
