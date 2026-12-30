@@ -2080,6 +2080,21 @@ def main() -> int:
           "a named secondary never consumes an unaddressed nudge, whatever room the pin or the registry names")
     (rtc.RESULTS_DIR / "proactive-t1f.txt").unlink(); rtc.GATEWAY_INSTANCE = _inst
     check(rtc.OWNS_UNADDRESSED is rtc._owns_unaddressed, "the host answers which bridge is the primary")
+    check(rtc.OTHER_OWNERS is rtc._connection_owners, "the host answers whose the install's other connections are")
+    import connections as _conn
+    _rows = [{"instance": "", "owner_mxid": "@a:x.example"}, {"instance": "lane2", "owner_mxid": "@b:x.example"},
+             {"instance": "lane3", "owner_mxid": "@c:x.example"}, {"instance": "lane5", "owner_mxid": "@e:x.example"},
+             {"instance": "w", "owner_mxid": "@d:x.example", "worker": "w"}, {"instance": "lane4"}]
+    _states = {"lane2": "connected", "lane3": "parked"}
+    _saved_conn = (_conn.read_rows, _conn.status_for, rtc.GATEWAY_INSTANCE)
+    _conn.read_rows, _conn.status_for = (lambda ws=None: _rows), (lambda row, ws=None: {"state": _states.get(row["instance"], "pending")})
+    rtc.GATEWAY_INSTANCE = ""
+    try:
+        _owners = rtc._connection_owners()
+    finally:
+        _conn.read_rows, _conn.status_for, rtc.GATEWAY_INSTANCE = _saved_conn
+    check(_owners == ({"@b:x.example"}, {"@c:x.example", "@e:x.example"}),
+          "a connection in use is told from one parked or not connected; a worker's seat, a row with no owner and the lane's own are left out")
     check(rtc.TASK_STATUS is rtc._ag2space_task_status, "the host supplies each task's published status")
     import json as _json
     _sidecar = rtc.WS / "state" / "agent-activity.phase.jsonl"

@@ -3472,39 +3472,71 @@ def _owners_file() -> Path:
     return _STATE / "auth" / f"owners-seen{_INST_SUFFIX}.json"  # state/auth/ is kept through resets and restarts
 
 
-# Only this many task files are read for owners: the oldest and the newest. An owner whose tasks all fall between
-# them, with more than the newest ones since, is not seen.
-TRACE_TASKS_OLDEST, TRACE_TASKS_NEWEST = 50, 300
+# A slice of the owner scan reads for this long, and the next one waits this long, so the drain is never held longer.
+OWNER_SCAN_SLICE_S, OWNER_SCAN_GAP_S = 0.5, 0.5
+_OWNER_SCAN: dict = {}
+_OWNER_NOTICED: "dict[str, float]" = {}
+_BEFORE_OWNER = "before-owner"
+# The host's answer: (owners of this install's other connections in use, owners of its other connections not in use).
+OTHER_OWNERS: "Callable[[], tuple[set, set]] | None" = None
 
 
-def _owner_events() -> "list[tuple[float, str]]":
-    """(time, owner) for what this install kept before it recorded owners: outbox items made for an owner and the
-    headers of owner tasks, which are read only for the bounded set of files above."""
-    events, tasks = [], TASKS_DIR / "archive"
-    for root in (_proactive_outbox_root(), _delivery_core().backend.root):
-        for p in (root / ITEMS_DIR).glob("*.json"):
-            try:
-                item, at = json.loads(p.read_text(encoding="utf-8")), p.stat().st_mtime
-                owner = (item.get("made_for") or _payload_binding(item.get("payload")) or {}).get("owner")
-            except (OSError, ValueError, AttributeError):
-                continue
-            if owner:
-                events.append((at, owner))
-    dated = []
-    for p in (*TASKS_DIR.glob("*.txt"), *tasks.glob("*.txt"),
-              *(q for sub in local_task_protocol.archive_subdirs(tasks) for q in (tasks / sub).glob("*.txt"))):
-        with contextlib.suppress(OSError):
-            dated.append((p.stat().st_mtime, p))
-    dated.sort()
-    for at, p in dated[:TRACE_TASKS_OLDEST] + dated[max(TRACE_TASKS_OLDEST, len(dated) - TRACE_TASKS_NEWEST):]:
+def _same_person(a: str, b: str) -> bool:
+    """Whether two owner ids are one person: today only equal ids."""
+    return a == b
+
+
+def _sibling_owners() -> "set[str]":
+    """The owners of this install's other connections, named by their routing records: no earlier owner."""
+    out = set()
+    for p in _STATE.glob("owner-routing*.json"):
+        if p != _routing_file():
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                out.add(json.loads(p.read_text(encoding="utf-8"))["owner"])
+    return out
+
+
+def _traced_owner(p: Path, item: bool) -> str:
+    """The owner an outbox item was made for, or the one a task file's headers name as an owner task; else ""."""
+    try:
+        if item:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            return str((rec.get("made_for") or _payload_binding(rec.get("payload")) or {}).get("owner") or "")
+        with p.open(encoding="utf-8", errors="replace") as fh:
+            head = local_task_protocol.parse_task_headers_by_layout(fh.read(8192)).headers
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return head.get("user_id", "") if head.get("source") == "ag2space" and head.get("access_tier") == "owner" else ""
+
+
+def _other_owner(owner: str) -> "bool | None":
+    """Whether an owner task or owner outbox item of this install names another person than `owner`, read in
+    slices (None until done). A user_id that is not a full address does not count, nor does the owner of another
+    connection. Files are listed in the first slice; of a task file only the first 8 KB is read."""
+    st = _OWNER_SCAN
+    if st.get("owner") != owner:
+        tasks = TASKS_DIR / "archive"
+        dirs = [(d, False) for d in (TASKS_DIR, tasks, *(tasks / s for s in local_task_protocol.archive_subdirs(tasks)))]
+        dirs += [(r / ITEMS_DIR, True) for r in (_proactive_outbox_root(), _delivery_core().backend.root)]
         try:
-            with p.open(encoding="utf-8", errors="replace") as fh:
-                head = local_task_protocol.parse_task_headers_by_layout(fh.read(16384)).headers
-        except OSError:
-            continue
-        if head.get("source") == "ag2space" and head.get("access_tier") == "owner" and head.get("user_id"):
-            events.append((at, head["user_id"]))
-    return events
+            live, gone = OTHER_OWNERS() if OTHER_OWNERS is not None else (_sibling_owners(), set())
+        except Exception as e:  # noqa: BLE001 - unanswerable: nobody is left out, so more is kept
+            _log_backoff(("other-owners", type(e).__name__), f"other connections' owners unknown ({diagnostics.describe(e)})")
+            live, gone = set(), set()
+        st.clear()
+        st.update(owner=owner, files=[(p, item) for d, item in dirs for p in sorted(d.glob("*.json" if item else "*.txt"))],
+                  i=0, siblings=live, started=time.time(),
+                  found=any(_SHAPE_ACCOUNT(o) and not _same_person(o, owner) for o in gone), next=0.0)
+    if not st["found"] and st["i"] < len(st["files"]) and time.monotonic() >= st["next"]:
+        end = time.monotonic() + OWNER_SCAN_SLICE_S
+        while st["i"] < len(st["files"]) and not st["found"]:
+            who = _traced_owner(*st["files"][st["i"]])
+            st["i"] += 1
+            st["found"] = bool(_SHAPE_ACCOUNT(who)) and who not in st["siblings"] and not _same_person(who, owner)
+            if time.monotonic() >= end:
+                break
+        st["next"] = time.monotonic() + OWNER_SCAN_GAP_S
+    return True if st["found"] else (False if st["i"] >= len(st["files"]) else None)
 
 
 def _keep_damaged_owners() -> bool:
@@ -3519,11 +3551,14 @@ def _keep_damaged_owners() -> bool:
     return True
 
 
-def _note_owner(owner: str, prior: str = "") -> None:
-    """Appends `owner` to the owners this install has seen when it is not the latest, with the time its turn began.
-    The first entry, or one rebuilt after damage, reads the traces: unknown when no other owner shows up in them
-    (or is `prior`, the routing record's last owner), else the owner's earliest task after the other's last. A
-    later entry begins now. A person who signs out and in again is the same entry."""
+def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
+    """("set", since) once the latest owner on the record is `owner`. `since` is when it was first recorded, or None
+    for the first entry of an install where no other person owned it before: nothing is held then. ("wait", t) when
+    that cannot be said (the record cannot be read, set aside or written, or the first scan is not done): a message
+    written before t waits. An entry is appended only when `owner` is not the latest, so a person who signs out and
+    in again changes nothing. The first entry, or one rebuilt after damage, asks whether another person owned the
+    install before: `prior`, the routing record's last owner, or its tasks and outbox items."""
+    at = _OWNER_NOTICED.setdefault(owner, time.time())  # recorded as of when first noticed, not when written
     try:
         seen = json.loads(_owners_file().read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -3531,36 +3566,37 @@ def _note_owner(owner: str, prior: str = "") -> None:
     except ValueError:
         seen = None
     except OSError:
-        return
-    if not (isinstance(seen, list) and all(isinstance(e, dict) and e.get("owner") for e in seen)):
-        if not _keep_damaged_owners():
-            return
-        seen = []
-    if not owner or (seen and seen[-1]["owner"] == owner):
-        return
-    now = at = time.time()
+        return "wait", math.inf
+    valid = isinstance(seen, list) and all(isinstance(e, dict) and e.get("owner") for e in seen)
+    if not owner or (not valid and not _keep_damaged_owners()):
+        return "wait", math.inf
+    seen = seen if valid else []
+    if seen and _same_person(seen[-1]["owner"], owner):
+        _OWNER_NOTICED.pop(owner, None)
+        return "set", seen[-1].get("at")
     if not seen:
-        events = _owner_events() + ([(now, prior)] if prior not in ("", owner) else [])
-        others = [t for t, o in events if o != owner]
-        at = min((t for t, o in events if o == owner and t > max(others)), default=now) if others else None
-    _owners_file().parent.mkdir(parents=True, exist_ok=True)
-    _durable_write(_owners_file(), json.dumps(seen + [{"owner": owner, "at": at}]))
-
-
-def _before_this_owner(owner: str, written: "float | None") -> bool:
-    """Whether a message written at `written` predates the turn of `owner`, the latest owner recorded."""
+        other = bool(prior) and not _same_person(prior, owner) or _other_owner(owner)
+        if other is None:
+            return "wait", _OWNER_SCAN["started"]
+        at = at if other else None
     try:
-        last = json.loads(_owners_file().read_text(encoding="utf-8"))[-1]
-        since = last["at"] if last["owner"] == owner else None
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
-        return False
-    return isinstance(since, (int, float)) and written is not None and written < since <= time.time()
+        _owners_file().parent.mkdir(parents=True, exist_ok=True)
+        done = _durable_write(_owners_file(), json.dumps(seen + [{"owner": owner, "at": at}]))
+    except OSError:
+        done = False
+    if done:
+        _OWNER_SCAN.clear()
+        _OWNER_NOTICED.clear()
+    return ("set", at) if done else ("wait", math.inf)
 
 
 def _named_time(name: str) -> "float | None":
-    """The epoch second or millisecond a file's name carries, when it carries one."""
-    m = re.search(r"(?<!\d)(\d{13}|\d{10})(?!\d)", name)
-    return int(m[1]) / (1000 if len(m[1]) == 13 else 1) if m else None
+    """The time in the id part of a proactive file's name (`proactive-<id>.`, seconds or milliseconds), when it is
+    a plausible one: from 2025 to a day from now."""
+    m = re.match(r"proactive-(\d{10,13})\.", name)
+    n = int(m[1]) if m else about_task_ts(name) or 0
+    t = n / 1000 if n >= 10 ** 12 else n
+    return t if 1735689600 <= t <= time.time() + 86400 else None
 
 
 def _uncommitted() -> bool:
@@ -11995,13 +12031,25 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     except OSError:
         _PROACTIVE_SEND.written = None
     bound = envelope.get(_OWNER_PRIVATE_KEY)
-    if bound and read_item(core.backend.root, item_id) is None:
-        _note_owner(bound["owner"])
-        written = None if _PROACTIVE_SEND.written is None else min(_PROACTIVE_SEND.written, _named_time(f.name) or math.inf)
-        if _before_this_owner(bound["owner"], written):
-            if _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR):
-                _log(f"proactive {f.name} kept in {UNDELIVERABLE_RESULTS_DIR.name}/, not sent: "
-                     "it was written before this owner took over this connection")
+    if bound and not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None:
+        written = min(_PROACTIVE_SEND.written or 0.0, _named_time(f.name) or math.inf)
+        status, since = _note_owner(bound["owner"], _ROUTING.get("persisted_owner", ""))
+        if status == "wait" and written < since:
+            _hand_back(claim, f)
+            _log_backoff(("owner-wait", f.name), f"proactive {f.name} waits: the record of owners cannot yet say "
+                         "since when this connection's owner has been the owner")
+            return
+        if status == "set" and isinstance(since, (int, float)) and written < since <= time.time():
+            names = (f"{f.stem}.{_BEFORE_OWNER}.{time.time_ns() + i}.txt" for i in range(64))
+            try:
+                undelivered_quarantine.place_as(claim, UNDELIVERABLE_RESULTS_DIR, names)
+            except OSError as e:
+                _hand_back(claim, f)
+                _log_backoff(("owner-kept", f.name), f"proactive {f.name} waits: it could not be set aside "
+                             f"({diagnostics.describe(e)})")
+                return
+            _log(f"proactive {f.name} kept in {UNDELIVERABLE_RESULTS_DIR.name}/, not sent: "
+                 "it was written before this owner took over this connection")
             return
     # An owner notice names whom it is for itself, and nothing is ever said about it.
     first = not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None

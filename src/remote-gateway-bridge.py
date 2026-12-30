@@ -669,6 +669,17 @@ def _owns_unaddressed() -> bool:
     return owns_unaddressed(GATEWAY_INSTANCE, WS)  # noqa: F821
 
 
+def _connection_owners() -> "tuple[set, set]":
+    """The owners of this install's other core connections: (those whose bridge is connected, the rest). A row that
+    is disabled, parked or not connected is no connection in use: its owner is an earlier person."""
+    from connections import read_rows, status_for
+    live, gone = set(), set()
+    for row in read_rows(WS):  # noqa: F821
+        if row.get("owner_mxid") and not row.get("worker") and row["instance"] != GATEWAY_INSTANCE:  # noqa: F821
+            (live if status_for(row, WS)["state"] == "connected" else gone).add(row["owner_mxid"])  # noqa: F821
+    return live, gone
+
+
 def _stop_interrupt_enabled(environ=None) -> bool:
     """The agent-activity skill's Stop interrupt switch; off when it cannot be read."""
     try:
@@ -751,6 +762,7 @@ OWNER_DM_COMMAND = (_sutando_owner_dm_command
 OWNER_DM_COMMAND_ANSWERED = _sutando_owner_dm_command_answered if OWNER_DM_COMMAND else None
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
+OTHER_OWNERS = _connection_owners
 
 
 def _ag2space_serves_bare_room(room: str) -> bool:
