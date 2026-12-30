@@ -1215,6 +1215,43 @@ class TheCard(World):
             self.doCleanups()
             self.setUp()
 
+    # What the server finds in a message, text by text, before it looks who is in the room: its own answers, not this
+    # client's. The server's side is to keep the same list; where the two differ, a card would hide who is notified.
+    SERVER_NAMES = {
+        "@ada please look": ["ada"], "ask @ada.": ["ada"], "(@ada)": ["ada"], "hi @ADA!": ["ADA"], "a\n@ada": ["ada"], "@ada, @lin": ["ada", "lin"],
+        "\u201c@ada\u201d": ["ada"], "'@ada'": ["ada"], "@ada?": ["ada"], "@ada;": ["ada"], "@ada-": ["ada"], "@ada..": ["ada"], "@ada\u2026": ["ada"],
+        "@ada's": ["ada"], "*@ada*": ["ada"], "~@ada~": ["ada"], "|@ada|": ["ada"], "<@ada>": ["ada"], "`@ada": ["ada"], "@pat.r": ["pat.r"],
+        "@ada_b": ["ada_b"], "@a/b": ["a/b"], "@ada=b": ["ada=b"], "@ada=": ["ada="], "@1": ["1"], "@roomy": ["roomy"],
+        "@ada:hs": ["@ada:hs"], "hi @ada:hs.example, look": ["@ada:hs.example"], "@pat.r:hs": ["@pat.r:hs"], "x@ada:hs": ["@ada:hs"],
+        "\u00e9@ada": [], "@ada\u00e9": [], "_@ada_": [], "@@ada": [], "-@ada": [], "+@ada": [], "@ada@b": [], "a.example/@ada": [], "#@ada": [], "x=@ada": [],
+        "pat@a.example": [], "ada+x@b.example": [], "5 @ 3": [], "x@": [], "@": [], "@ ada": [], "@ada/notes@2": [], "https://a.example/@ada": [],
+        "https://a.example/?u=@ada": [],
+        "@ada:": [], "@ada: look": [], "`@ada`": [], "``@ada``": [], "```\n@ada\n```": [], "@room": [], "@Room now": [], "@.": [], "@-": []}
+    # Refused although the server finds nobody: to be on the safe side.
+    STRICTER = {"@ada:", "@ada: look", "`@ada`", "``@ada``", "```\n@ada\n```", "@room", "@Room now", "@.", "@-"}
+
+    def test_whatever_the_server_finds_a_name_in_gets_no_card(self):
+        for text, names in self.SERVER_NAMES.items():
+            with self.subTest(text):
+                if names or text in self.STRICTER:
+                    with self.assertRaisesRegex(owner_question.NotAsked, "names somebody with an @"):
+                        req._plain(text)
+                else:
+                    req._plain(text)
+        self.assertFalse([t for t in self.STRICTER if self.SERVER_NAMES[t]])
+
+    def test_a_host_in_its_encoded_form_gets_no_card(self):
+        """`xn--...` is how a host with other letters is written in ASCII: a client may show those letters."""
+        encoded = "t\u043e".encode("idna").decode()         # a look-alike of `to`
+        self.assertTrue(encoded.startswith("xn--"))
+        for text in (f"https://{encoded}.s.space/#/!r:x", f"see https://{encoded.upper()}.S.SPACE", f"https://a@{encoded}.s.space:443/x",
+                     "https://a.xn--p1ai", "http://a.xn--p1ai./x"):
+            with self.subTest(text), self.assertRaisesRegex(owner_question.NotAsked, "a link that they would see as other words"):
+                req._plain(text)
+        for text in ("https://a.example/xn--p1ai", "https://a.example?q=xn--p1ai", "https://foo-xn--p1ai.example", "the word xn--p1ai"):
+            with self.subTest(text):
+                req._plain(text)
+
     def test_a_link_that_a_client_shows_as_other_words_gets_no_card(self):
         for host in ("to.s.space", "to.ag2.space", "to.space", "to.dev.s.space", "TO.S.SPACE", "matrix.to"):
             for text in (f"https://{host}/#/!r:x/$e", f"see {host}/#/!r:x", f"https://{host}", f"https://a@{host}:443/#/x", f"https://{host}./#/x"):
