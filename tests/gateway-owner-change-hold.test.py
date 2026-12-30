@@ -41,10 +41,12 @@ class OwnerChange(unittest.TestCase):
         gw._OWNER_SCAN.clear()
         gw._OWNER_NOTICED.clear()
         gw._RECORD_SINCE.clear()
+        gw._OWNER_TURN.clear()
         self.broken = ""
         self.addCleanup(gw._OWNER_SCAN.clear)
         self.addCleanup(gw._OWNER_NOTICED.clear)
         self.addCleanup(gw._RECORD_SINCE.clear)
+        self.addCleanup(gw._OWNER_TURN.clear)
 
     def prime(self):
         """An unnamed primary read under its launch-key alias, as the connections record names it."""
@@ -506,6 +508,43 @@ class OwnerChange(unittest.TestCase):
                                  "the new one once, the older kept")
                 self.assertEqual(self.record()[-1]["owner"], B)
 
+    def test_an_owner_who_returns_after_one_who_could_not_be_recorded_does_not_get_what_waited_for_them(self):
+        for n, how in ((1, "write"), (3, "read")):
+            with self.subTest(how=how):
+                self.server.dms.clear()
+                gw._OWNER_TURN.clear()
+                shutil.rmtree(gw._owners_file().parent, ignore_errors=True)
+                self.become(A)
+                self.breaking(how)
+                self.now += 60
+                self.become(B)
+                self.write(n, 0)
+                self.drain()
+                self.assertEqual((self.sent(), self.live()), ([], [f"proactive-{n}.txt"]))
+                self.broken = ""
+                self.now += 60
+                back = self.now
+                self.become(A)
+                self.write(n + 1, 0)
+                self.drain(2)
+                self.assertEqual((self.sent(), self.live()), ([f"message {n + 1}"], []))
+                self.assertEqual(self.record(), [{"owner": A, "at": None}, {"owner": A, "at": back}])
+                self.become(A)
+                self.assertEqual(len(self.record()), 2, "entered once")
+
+    def test_a_record_damaged_when_an_owner_returns_is_dated_from_their_return(self):
+        self.routing_file(A, START - 3 * DAY)
+        self.become(A)
+        self.now += 60
+        self.become(B)
+        self.write(1, 0)
+        self.now += 60
+        gw._owners_file().write_text("{")
+        self.become(A)
+        self.assertEqual(self.record(), [{"owner": A, "at": self.now}])
+        self.drain(2)
+        self.assertEqual((self.sent(), len(self.kept())), ([], 1))
+
     def test_a_message_that_cannot_be_set_aside_waits_and_is_not_sent(self):
         self.after_a_change()
         self.write(1, 20 * DAY)
@@ -547,6 +586,7 @@ class OwnerChange(unittest.TestCase):
 
     def test_a_damaged_record_with_only_the_current_owner_left_in_what_the_install_kept_sends_what_waits(self):
         self.after_a_change()
+        gw._OWNER_TURN.clear()  # a restart: this process has seen nobody but B
         gw._owners_file().write_text("{broken")
         self.task(B)
         self.write(1, 20 * DAY)
