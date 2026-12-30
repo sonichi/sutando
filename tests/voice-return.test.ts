@@ -87,6 +87,7 @@ async function rig(o: { recent?: string; gap?: number | null; mode?: 'meeting' |
 		park: async () => { await session.parkUpstream('idle'); await until(() => host.sessionManager.state === 'UPSTREAM_LOST', 'a parked upstream'); },
 		speak: (source = 'client-vad') => host.eventBus.publish('speech.user_started', { sessionId: 's', atMs: 0, source }),
 		type: (text: string) => (session as unknown as { handleTextInput(t: string): Promise<void> }).handleTextInput(text),
+		hear: (text: string) => (session as unknown as { transport: { handleMessage(m: unknown): void } }).transport.handleMessage({ serverContent: { inputTranscription: { text } } }),
 		modelSpeaks: () => host.eventBus.publish('response.first_audio', { sessionId: 's' }),
 		listened: () => tick(LISTEN * 3),
 	};
@@ -165,6 +166,11 @@ for (const parked of [false, true]) {
 		const r = await rig(); await hangUp(r, 65, parked);
 		r.attach(); if (parked) await r.dialed();
 		await r.type('open the door'); await r.listened(); assert.ok(!r.sent.join().includes(RETURN_SIGN));
+	});
+	test(`${where}: words the microphone detection missed but the provider heard: no sign over them`, async () => {
+		const r = await rig(); await hangUp(r, 65, parked);
+		r.attach(); if (parked) await r.dialed();
+		r.hear('open the door'); await r.listened(); assert.deepEqual(r.said(), []);
 	});
 	test(`${where}: the model already speaks: no sign over it`, async () => {
 		const r = await rig(); await hangUp(r, 65, parked);

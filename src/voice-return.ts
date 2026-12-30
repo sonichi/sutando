@@ -22,6 +22,8 @@ export interface ReturnSession {
 	eventBus: { subscribe(event: string, fn: (e?: never) => void): () => void };
 	sessionManager: { state: string };
 	conversationContext: { items: ReadonlyArray<{ role?: string }> };
+	/** The user's words that arrived but are not an item yet. */
+	transcriptManager?: { inputBuffer?: string };
 	clientConnectionGeneration: number;
 	maybeSendGreetingForClient(generation: number): void;
 }
@@ -60,8 +62,9 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 
 	/** Greets the client once, when the upstream is live and nobody has begun to speak or type. */
 	function greetWhenLive(session: ReturnSession, generation: number, listenMs: number): void {
-		const lastWords = () => session.conversationContext.items.filter((i) => i.role === 'user').at(-1);
-		const before = lastWords();
+		const lastItem = () => session.conversationContext.items.filter((i) => i.role === 'user').at(-1);
+		const buffered = () => session.transcriptManager?.inputBuffer ?? '';
+		const itemBefore = lastItem(), bufferedBefore = buffered();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const offs: Array<() => void> = [];
 		stop = () => { clearTimeout(timer); for (const off of offs.splice(0)) off(); };
@@ -71,7 +74,7 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 			timer = setTimeout(() => {
 				if (session.sessionManager.state !== 'ACTIVE') return;
 				if (d.modelIsBusy()) return skip('a result is being said');
-				if (lastWords() !== before) return skip('the user already wrote or spoke');
+				if (lastItem() !== itemBefore || buffered() !== bufferedBefore) return skip('the user already wrote or spoke');
 				stop();
 				// Does nothing when this client was greeted already or has left.
 				session.maybeSendGreetingForClient(generation);
