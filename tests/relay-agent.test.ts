@@ -401,7 +401,7 @@ describe('relay agent: a question for the user is said as soon as the model stop
 		assert.deepEqual(notices, []);
 		const agentSrc = readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'voice-agent.ts'), 'utf-8');
 		assert.match(agentSrc, /inject: \(text\) => \{ void sessionRef\?\.injectText\(text, \{ mode: 'live' \}\); \}/);
-		assert.match(agentSrc, /subscribe\('turn\.end', \(\) => relayAsk\.onTurnEnd\(\)\)/);
+		assert.match(agentSrc, /afterTurnEnd: \(\) => relayAsk\.onTurnEnd\(\)/);
 	});
 });
 

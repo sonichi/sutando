@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createGoodbyeWindow, mayCloseNow, scheduleGoodbyeClose, REFUSAL_ANSWER_WAIT_MS } from '../src/goodbye-window.js';
+import { wireGoodbye } from '../src/goodbye-wiring.js';
+import { createAskDelivery } from '../src/relay-agent.js';
 
 /** A close started at t=0 for a goodbye said at t=0; the clock only moves when the test says so. */
 function closing() {
@@ -78,7 +80,8 @@ describe('the close of a goodbye after a refused tool', () => {
 		c.win.turnEnded(); // the turn that made the call ends at once
 		c.advance(3_300);
 		assert.equal(c.closedAt(), undefined, 'the core has not got it yet');
-		c.win.refused(c.now());
+		c.win.refused(c.now(), true);
+		c.win.delivered();
 		c.advance(4_600);
 		assert.equal(c.closedAt(), undefined, 'the sentence is still being said');
 		c.win.turnEnded();
@@ -92,6 +95,57 @@ describe('the close of a goodbye after a refused tool', () => {
 		c.win.handingOver(c.now());
 		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS - 1);
 		assert.equal(c.closedAt(), undefined);
+		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS + 250);
+		assert.notEqual(c.closedAt(), undefined);
+	});
+
+	it('one turn end through the wiring sends the waiting sentence and does not count as its answer', () => {
+		for (const ends of [2_500, 3_400]) {
+			const c = closing();
+			const subs: Array<() => void> = [];
+			const said: number[] = [];
+			const ask = createAskDelivery({ inject: () => { said.push(c.now()); } });
+			wireGoodbye({ eventBus: { subscribe: (event, fn) => { if (event === 'turn.end') subs.push(fn as () => void); } }, conversationContext: { items: [] } },
+				{ win: c.win, closingItems: new WeakSet(), itemsClear: { cursor: { index: 0 }, clear: () => 0 }, afterTurnEnd: () => ask.onTurnEnd() });
+			const turnEnd = () => { for (const fn of subs) fn(); };
+			ask.onModelAudio();
+			c.advance(1_000);
+			c.win.handingOver(c.now());
+			c.win.refused(c.now(), true);
+			ask.ask('handed over', () => c.win.delivered());
+			c.advance(ends);
+			turnEnd();
+			assert.deepEqual(said, [ends], 'said once the model is quiet');
+			c.advance(ends + 2_000);
+			assert.equal(c.closedAt(), undefined, 'the sentence is still being said');
+			turnEnd();
+			c.advance(ends + 2_500);
+			assert.notEqual(c.closedAt(), undefined);
+		}
+	});
+
+	it('a turn check that sends nothing leaves the hold of a request on its way', () => {
+		const c = closing();
+		c.advance(1_000);
+		c.win.handingOver(c.now()); // the work call
+		c.win.handingOver(c.now()); // the check of a "thanks"
+		c.win.released();
+		c.win.turnEnded();
+		c.advance(3_500);
+		assert.equal(c.closedAt(), undefined);
+		c.win.refused(c.now(), true);
+		c.win.delivered();
+		c.win.turnEnded();
+		c.advance(3_750);
+		assert.equal(c.closedAt(), 3_750);
+	});
+
+	it('the wait counts from the first request, however many checks end in between', () => {
+		const c = closing();
+		c.advance(1_000);
+		c.win.handingOver(c.now()); c.win.released();
+		c.advance(2_900);
+		c.win.handingOver(c.now());
 		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS + 250);
 		assert.notEqual(c.closedAt(), undefined);
 	});

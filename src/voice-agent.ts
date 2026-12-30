@@ -1591,7 +1591,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	session.eventBus.subscribe('response.first_audio', () => speechGate.onModelAudio());
 	// The relay's question for the user waits only while the model is speaking.
 	session.eventBus.subscribe('response.first_audio', () => relayAsk.onModelAudio());
-	session.eventBus.subscribe('turn.end', () => relayAsk.onTurnEnd());
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const speechHost = session as any;
 	setVoiceTurnsProvider(() => ({
@@ -1602,7 +1601,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	}));
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
 	// The goodbye window follows the session's own events: after bodhi's history writer and the call report, before the logger below.
-	handOverWords = wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear }).handOver;
+	handOverWords = wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear, afterTurnEnd: () => relayAsk.onTurnEnd() }).handOver;
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
 		const cleaned = cleanVaultTurns(items).texts;

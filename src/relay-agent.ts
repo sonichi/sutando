@@ -635,6 +635,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				this.lastTurnAt = taken[taken.length - 1].at;
 				if (this.lastTakenAt > since) continue; // the voice model took it itself
 				const openTasks = this.openTasks();
+				const holds = this.deps.closing?.() ?? true;
 				this.deps.onCall?.();
 				let sent = false;
 				try {
@@ -643,11 +644,11 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 						recentConversation: this.deps.recentConversation?.() ?? '',
 						openTasks,
 					}).catch(() => ({ action: 'none' as const }));
-					if (this.lastTakenAt > since) { sent = true; continue; } // the voice model's own call came in while the check ran, and holds the close itself
+					if (this.lastTakenAt > since) continue; // the voice model's own call came in while the check ran, and holds the close itself
 					const origin = taken.map((x) => x.origin).reduce((a, b) => (a !== undefined && b !== undefined && this.deps.joinOrigin ? this.deps.joinOrigin(a, b) : a));
 					sent = await this.actOnTurn(verdict, origin, taken.map((x) => x.text).join(' '));
 				} finally {
-					if (!sent) this.deps.onCheckEnd?.();
+					if (!sent && holds) this.deps.onCheckEnd?.();
 				}
 			}
 		} catch (err) {

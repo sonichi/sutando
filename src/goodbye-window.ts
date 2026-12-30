@@ -18,7 +18,7 @@ export interface GoodbyeWindow {
 	refused(now: number, queued?: boolean): void;
 	/** `queued`: a sentence about it waits behind the turn being spoken; the turn ends before `delivered` do not answer it. */
 	delivered(): void;
-	/** The check that held the close sent nothing: let go, unless a sentence is owed. */
+	/** The check that held the close sent nothing: its hold ends; one of another request, or a sentence owed, stays. */
 	released(): void;
 	/** A request is being handed to the core in the window: the close waits for `refused` (what to say about it is known), within the same cap. */
 	handingOver(now: number): void;
@@ -56,19 +56,19 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 	let late = false;
 	let refusedAt: number | undefined;
 	let answered = false;
-	let handing = false;
+	let handing = 0; // requests on their way to the core
 	let owed = false;
 	let undelivered = false;
-	const clearHold = () => { refusedAt = undefined; answered = false; handing = false; owed = false; undelivered = false; };
+	const clearHold = () => { refusedAt = undefined; answered = false; handing = 0; owed = false; undelivered = false; };
 	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; clearHold(); };
 	const waiting = () => carry && connectedAt !== undefined && !freshSpeech && clock() - connectedAt <= LATE_TRANSCRIPT_MS;
 	const belongs = () => open && (!carry || connectedAt === undefined || late);
 	return {
-		refused(now, queued = false) { if (!open) return; refusedAt ??= now; answered = false; handing = false; owed = true; undelivered = queued; },
+		refused(now, queued = false) { if (!open) return; refusedAt ??= now; answered = false; if (queued && handing > 0) handing--; owed = true; undelivered = queued; },
 		delivered() { undelivered = false; },
-		released() { handing = false; if (!owed) refusedAt = undefined; },
-		handingOver(now) { if (!open) return; refusedAt ??= now; handing = true; },
-		holdClose(now) { return refusedAt !== undefined && (handing || !answered) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS; },
+		released() { if (handing > 0) handing--; },
+		handingOver(now) { if (!open) return; refusedAt ??= now; handing++; },
+		holdClose(now) { return refusedAt !== undefined && (handing > 0 || (owed && !answered)) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS; },
 		goodbye() {
 			const held = open ? { refusedAt, answered, handing, owed, undelivered } : undefined;
 			closeAll(); open = true; pending = speaking;

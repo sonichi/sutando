@@ -27,4 +27,9 @@ describe('the goodbye window is wired into the voice agent', () => {
 	it('the end-of-call task marks what the window claimed', () => {
 		has('afterGoodbye: (i) => closingItems.has(i),');
 	});
+
+	it('a waiting sentence goes out after the window has seen the turn end, and nowhere else', () => {
+		has('afterTurnEnd: () => relayAsk.onTurnEnd()');
+		assert.equal(source.split('relayAsk.onTurnEnd()').length - 1, 1);
+	});
 });
