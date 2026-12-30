@@ -7,4 +7,3 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export const PLAYBACK_PATH = join(tmpdir(), 'sutando-playback-path');
-export const VOICE_TRANSCRIPT_PATH = join(tmpdir(), 'sutando-live-transcript-voice.txt');

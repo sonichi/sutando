@@ -50,7 +50,7 @@ import { config as _dotenvConfig } from 'dotenv';
 // yields a literal "%20" that points at no file and the .env silently never loads. (#2228)
 _dotenvConfig({ path: fileURLToPath(new URL('../../../.env', import.meta.url)), override: true });
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdirSync, writeFileSync, copyFileSync, appendFileSync, unlinkSync, existsSync, readFileSync, readdirSync, renameSync, symlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, copyFileSync, appendFileSync, unlinkSync, existsSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { voiceApiKey } from '../../../src/voice-key.js';
@@ -58,6 +58,7 @@ import { envOrVault } from '../../../src/vault-secret.js';
 import { loadVoiceConfig } from '../../../src/voice-config.js';
 import { resolveWorkspace } from '../../../src/workspace_default.js';
 import { PLAYBACK_PATH } from '../../../src/tmp-paths.js';
+import { phoneTranscriptPath, startLiveTranscript, appendLiveTranscript, setPhoneCurrent, endPhoneTranscript, removeLeftoverTranscripts } from '../../../src/live-transcript.js';
 import { HEADER_KEY_ALTERNATION } from '../../../src/header_keys.js';
 
 import { execSync, execFileSync, spawn, type ChildProcess } from 'node:child_process';
@@ -212,6 +213,7 @@ if (!NGROK_AUTHTOKEN && !process.env.TWILIO_WEBHOOK_URL) {
 const CALLS_DIR = join(RESULTS_DIR, 'calls');
 mkdirSync(CALLS_DIR, { recursive: true });
 mkdirSync(TASKS_DIR, { recursive: true });
+removeLeftoverTranscripts('phone');
 
 const ts = () => new Date().toISOString().slice(11, 23);
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -748,16 +750,12 @@ async function createCallSession(params: {
 	recorder.startTicker(VOICE_MODEL);
 
 	// Start live transcript file
-	const liveTranscriptPath = `/tmp/sutando-live-transcript-${params.callSid}.txt`;
-	try {
-		writeFileSync(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\nCall: ${params.callSid}\n\n`);
+	const liveTranscriptPath = phoneTranscriptPath(params.callSid);
+	if (startLiveTranscript(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\nCall: ${params.callSid}\n\n`)) {
 		// Only owner calls update the global symlink — non-owner calls (Zoom IVR)
 		// would overwrite it and break subtitle generation for the owner's recording.
-		if (callSession.isOwner) {
-			try { unlinkSync('/tmp/sutando-live-transcript.txt'); } catch {}
-			symlinkSync(liveTranscriptPath, '/tmp/sutando-live-transcript.txt');
-		}
-	} catch {}
+		if (callSession.isOwner) setPhoneCurrent(params.callSid);
+	}
 
 	const agent = buildAgent(callSession);
 
@@ -896,12 +894,12 @@ async function createCallSession(params: {
 				// the phone-table row written via recordConversation (called
 				// elsewhere in this server). session_events keeps only
 				// lifecycle entries to stop triple-encoding utterances.
-				try { appendFileSync(`/tmp/sutando-live-transcript-${callSession.callSid}.txt`, `[${new Date(Date.now() - 12000).toLocaleTimeString('en-US', {hour12:false})}] Caller: ${said}\n`); } catch {}
+				appendLiveTranscript(phoneTranscriptPath(callSession.callSid), `[${new Date(Date.now() - 12000).toLocaleTimeString('en-US', {hour12:false})}] Caller: ${said}\n`);
 			} else if (item.role === 'assistant') {
 				callSession.transcript.push({ role: 'sutando', text: said });
 					recordConversation('phone-agent', said, callSession.callSid);
 				// sutando event push removed per #1052 — see comment above.
-				try { appendFileSync(`/tmp/sutando-live-transcript-${callSession.callSid}.txt`, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] Sutando: ${said}\n`); } catch {}
+				appendLiveTranscript(phoneTranscriptPath(callSession.callSid), `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] Sutando: ${said}\n`);
 			}
 		}
 		lastProcessedIdx = items.length;
@@ -1013,6 +1011,7 @@ function cleanupCall(callSid: string): void {
 	const session = activeCalls.get(callSid);
 	if (!session) return;
 	activeCalls.delete(callSid);
+	endPhoneTranscript(callSid);
 	if (session.meetingId) pendingMeetingJoins.delete(session.meetingId);
 
 	import('../../../src/browser-tools.js').then(bt => bt.onCallEnd()).catch(() => {});
@@ -1936,6 +1935,7 @@ async function start(): Promise<void> {
 
 process.on('SIGINT', () => beginShutdown('SIGINT'));
 process.on('SIGTERM', () => beginShutdown('SIGTERM'));
+process.on('exit', () => { for (const sid of activeCalls.keys()) endPhoneTranscript(sid); });
 process.on('uncaughtException', (err) => { console.error(`${ts()} [FATAL]`, err); shuttingDown = true; cleanupNgrok(); process.exit(1); });
 process.on('unhandledRejection', (err) => { console.error(`${ts()} [FATAL]`, err); shuttingDown = true; cleanupNgrok(); process.exit(1); });
 
