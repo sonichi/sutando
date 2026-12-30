@@ -367,12 +367,16 @@ class OwnerChange(unittest.TestCase):
         self.assertTrue(gw._other_owner(B))
         self.assertFalse(gw._other_owner(A), "an item made for the current owner is no other person")
 
-    def test_the_owners_of_the_installs_other_connections_are_not_earlier_owners(self):
-        self.task(Z)
-        (self.state / "owner-routing.lane2.json").write_text(json.dumps({"owner": Z}))
+    def test_the_owner_of_another_connection_is_no_earlier_owner_only_under_the_same_name(self):
+        too = B.split(":")[0] + ":other.example"
+        self.task(too)
+        (self.state / "owner-routing.lane2.json").write_text(json.dumps({"owner": too}))
         (self.state / "owner-routing.broken.json").write_text("{broken")
         (self.state / "owner-routing.list.json").write_text("[]")
-        self.assertFalse(gw._other_owner(B))
+        self.assertFalse(gw._other_owner(B), "one person on two servers")
+        (self.state / "owner-routing.lane2.json").write_text(json.dumps({"owner": Z}))
+        gw._OWNER_SCAN.clear()
+        self.assertTrue(gw._other_owner(B))
         self.task(Z, where="live")
         (self.state / "owner-routing.lane2.json").write_text(json.dumps({"owner": B}))
         self.assertTrue(gw._other_owner(A), "a person who is both is still a person")
@@ -398,13 +402,28 @@ class OwnerChange(unittest.TestCase):
         self.drain()
         self.assertEqual((self.sent(), len(self.kept())), (["message 2"], 1))
 
+    def test_another_persons_connection_that_is_still_on_is_an_earlier_owner_at_the_first_record(self):
+        self.write(1, 60)
+        with patch.object(gw, "OTHER_OWNERS", lambda: ({Z}, set())):
+            self.become(A)
+        self.write(2, 0)
+        self.drain()
+        self.assertEqual((self.sent(), len(self.kept())), (["message 2"], 1))
+
     def test_a_disconnected_row_that_is_the_same_person_is_no_earlier_owner(self):
         with patch.object(gw, "OTHER_OWNERS", lambda: (set(), {A, "owner"})):
             self.assertFalse(gw._other_owner(A))
 
     def test_a_connection_in_use_whose_person_also_has_tasks_here_is_left_out_of_the_traces(self):
         self.task(Z)
-        with patch.object(gw, "OTHER_OWNERS", lambda: ({Z}, set())):
+        self.task("@owner:other.example")
+        with patch.object(gw, "OTHER_OWNERS", lambda: ({"@owner:other.example"}, set())):
+            self.assertTrue(gw._other_owner(A), "the tasks of a third person still count")
+        gw._OWNER_SCAN.clear()
+        for p in self.tasks.rglob("*.txt"):
+            p.unlink()
+        self.task("@owner:other.example")
+        with patch.object(gw, "OTHER_OWNERS", lambda: ({"@owner:other.example"}, set())):
             self.assertFalse(gw._other_owner(A))
         with patch.object(gw, "OTHER_OWNERS", lambda: (set(), set())):
             gw._OWNER_SCAN.clear()
