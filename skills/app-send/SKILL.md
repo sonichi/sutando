@@ -63,6 +63,8 @@ python3 skills/app-send/scripts/quote_app_send.py skip --task-file <workspace>/t
 2. **Draft the note** for the task result, in your owner's language, a few short lines:
    - first line: the app's title and that it sent this by itself ("<app> sent this by
      itself:");
+   - the text it sent, in quotation marks, whole when it is short, else its first 300 characters
+     and "the rest is in the app, under What it sent";
    - a short answer made from the text alone, attributed to the app ("it says…", "it asks…");
    - when the text asks for anything that needs reading a room or page, writing back,
      contacting anyone, buying, deleting, or anything from your owner's accounts, files or
