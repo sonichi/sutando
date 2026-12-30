@@ -8759,7 +8759,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             _raw_task = str(task["task"])
             # Resolve an inbound media marker to a local file the core can read.
             _media_refs: list = []
-            _fetched = _maybe_fetch_media(_raw_task, _media_refs, tid, bool(task.get("event_type")))
+            _fetched = _maybe_fetch_media(_raw_task, _media_refs, tid, _event_task(task))
             # Intercept `vault set KEY VALUE` before ordinary redaction, owner-tier only.
             # Every path below intercepts-and-stores or falls through to a redactor — never neither.
             _cleaned = task.get(RESERVE_CLEANED)
@@ -10509,7 +10509,7 @@ def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
 
 
 def _needs_media(task: dict) -> bool:
-    _at, _reply, own, replied, _left = _media_markers(str(task.get("task") or ""), bool(task.get("event_type")))
+    _at, _reply, own, replied, _left = _media_markers(str(task.get("task") or ""), _event_task(task))
     return bool(own or replied)
 
 

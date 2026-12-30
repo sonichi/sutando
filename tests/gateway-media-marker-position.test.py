@@ -124,6 +124,31 @@ class Position(unittest.TestCase):
                         self.assertFalse(gw._needs_media({"task": text, "event_type": "commons.app_request"}))
                 self.assertEqual(self.downloads, [])
 
+    def written(self, tag, event_type):
+        """The task file's text as the bridge writes it for a picture with a caption."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pattern = re.compile(r"\[" + re.escape(tag) + r":([^\]]*)\]")
+        with mock.patch.multiple(gw, MEDIA_MARKER_RE=pattern, TASKS_DIR=root / "tasks", RESULTS_DIR=root / "results",
+                                 _STATE=root / "state", _load_tier_map=lambda: {}, _fleet_agent_ids=lambda: set(),
+                                 _req=mock.Mock(side_effect=OSError("offline"))):
+            task = {"id": "task-pic", "source": "ag2space", "channel_id": "!r:s", "source_message_id": "$m",
+                    "user_id": "@o:s", "access_tier": "guest", "task": f"{marker(tag, 'pic')} @agent what is this?"}
+            if event_type is not None:
+                task["event_type"] = event_type
+            needed = gw._needs_media(task)
+            got = gw._write_task(task)
+            return needed, (root / "tasks" / f"{got[0]}.txt").read_text(encoding="utf-8")
+
+    def test_a_picture_sent_with_a_mention_is_followed_and_a_triggers_is_not(self):
+        for tag in self.TAGS:
+            for event_type, count in ((None, 1), ("", 1), ("room.mention", 1), ("room.mention ", 0),
+                                      ("schedule.fired", 0), ("Not A Type", 0)):
+                with self.subTest(tag=tag, event_type=event_type):
+                    self.downloads.clear()
+                    needed, text = self.written(tag, event_type)
+                    self.assertEqual((needed, len(self.downloads)), (bool(count), count))
+                    self.assertEqual("[Photo attached: " in text, bool(count))
+
     def test_one_line_says_how_many_markers_were_left_and_why(self):
         tag, secret = "ag2space-media", "very-private-name"
         self.fetch(tag, f"{PREFIX}look {marker(tag, secret)} {marker(tag, 'b')}")
