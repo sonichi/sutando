@@ -384,6 +384,8 @@ the time in a compact form.
 - The layout works at about 390px wide with no horizontal scroll: one column by default, and
   more columns only from a `min-width` media query. Use `<meta name="viewport"
   content="width=device-width, initial-scale=1">`.
+- A phone held sideways may show only the page's title between the app's own bars. That is a known
+  limit of the app around the page, not something a page can fix.
 - Touch targets are at least 44 by 44px. Every control works by tap and by keyboard. Nothing is
   hover-only: no actions revealed only on `:hover`, and no meaning carried only by tooltips.
 - Support light and dark: `color-scheme: light dark`, with colours in CSS variables and a
@@ -392,6 +394,15 @@ the time in a compact form.
 - Give every state a view: **loading** (before the first read), **empty** (no rows yet, with
   what to do first), **error** (bridge missing, database missing, refused write, with the
   reason), and **waiting** (an opponent's turn, consent pending).
+- **A refused save gets its own line.** This is for a refusal that waiting or asking won't lift:
+  not "waiting for the viewer", a rate limit or `CONSENT_REQUIRED` (see "Write with retry" and
+  "Claims"). Read the table first, since the row may be there. If it isn't and S.space gave a
+  reason, show that reason. Don't word it like a lost connection or write "tap again".
+- **A save with no answer has an end.** A save or a read may never answer, even when the phone says
+  it is online. Set a limit for both (the two minutes of "Write with retry" for a save, about five
+  seconds for a read), say how long it takes and what to do then. If the table can't be read
+  either, say you don't know whether it was saved, keep the control off and offer a separate
+  "Check again" that only reads. Never repeat a save without its retry token.
 - No dead buttons. Disable a control that cannot act right now and say why. Nothing claims to
   email or notify on its own: a page sends only through `room.post` or `agent.sendTask`, each
   after the viewer confirms the exact text (step 5). Anything else is an agent's job or the
@@ -553,14 +564,16 @@ gives those until the viewer has allowed a first request to their agent. Take th
 
 - Offer only the agents with a `userId`.
 - With one, name it on the button: "Ask" and its name. With several, let the viewer choose. With none,
-  turn the button off and say that none of their agents is in this room.
+  say that none of their agents is in this room and leave a way to look again: an agent added
+  afterwards should be found without reloading the page.
 - **Look for agents only after a tap, never while the page opens.** The first call brings up the
   permission question. The current web app waits for the answer in `agent.list()` and refuses
   `members()` until then; the new one waits in `members()`. So call `agent.list()` first and
   `members()` second, as in the sample. Until then show a plain "Ask an agent" button.
-- **If the viewer says no, point to the bar above the app.** Pressing your button again doesn't
-  bring the question back; the Allow button in that bar does. Write: "Allow the member list in the
-  bar above, then press again." Don't treat a no as final. The current web app doesn't tell a no
+- **If the viewer says no, point to the permission bar.** Pressing your button again doesn't
+  bring the question back; the Allow button in that bar does. Don't say where the bar is: on a
+  phone it is at the bottom, not above the app. Write: "Allow the member list in the permission
+  bar, then press again." Don't treat a no as final. The current web app doesn't tell a no
   from a closed question: both come back as "no answer".
 - **"No answer"** means the question was closed, or the page has no way to ask here. A new tap may
   ask again; don't promise that it will.
