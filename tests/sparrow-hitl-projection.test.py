@@ -604,7 +604,7 @@ class CardsMadeBeforeTheCurrentOwner(unittest.TestCase):
             patcher = mock.patch.object(target, name, value) if target is B else mock.patch.dict(target, {name: value})
             patcher.start()
             self.addCleanup(patcher.stop)
-        for state in (B._OWNER_SCAN, B._OWNER_NOTICED, B._RECORD_SINCE):
+        for state in (B._OWNER_SCAN, B._OWNER_NOTICED, B._RECORD_SINCE, B._OWNER_TURN):
             state.clear()
             self.addCleanup(state.clear)
         self.owner = B._hitl_owner()
