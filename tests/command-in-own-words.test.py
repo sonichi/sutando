@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import json
 import sys
 import tempfile
@@ -249,6 +250,19 @@ class Own(unittest.TestCase):
             gw._cleaned_for_reserve({'id': 'task-two', **BASE, 'task': f'vault set FAKE_KEY {FAKE}',
                                      'access_tier': 'owner', 'event_type': 'email.received'})
         self.assertEqual(len(calls), 2)
+
+    def test_the_canonical_file_cleans_like_the_packages_copy(self):
+        spec = importlib.util.spec_from_file_location('canonical_grammar', REPO / 'src' / 'vault_set_grammar.py')
+        canonical = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(canonical)
+        for name, (text, kept, _json) in {**SHAPES, 'empty': ('', [], False), 'no command': (RULES, [RULES], False),
+                                          'a surrogate': ('"\\ud800 vault set FAKE_KEY ' + FAKE + '" end', [' end'], False)}.items():
+            with self.subTest(shape=name):
+                out = canonical.redact_commands_in_place(text)
+                self.assertEqual(out, grammar.redact_commands_in_place(text))
+                self.assertNotIn(FAKE, out)
+                for words in kept:
+                    self.assertIn(words, out)
 
     def test_the_package_has_the_same_file(self):
         self.assertEqual((REPO / 'src/vault_set_grammar.py').read_text(),
