@@ -52,6 +52,34 @@ function session() {
 	return { store, say, reopen: () => { closing = false; }, close: () => { closing = true; store.markBoundary('user_goodbye'); } };
 }
 
+describe('lines added while a meeting is transcribed', () => {
+	afterEach(settle);
+	it('are in the file and the mirror under a role of their own, and no prompt reader replays them', async () => {
+		writeFileSync(LOG, '');
+		let meeting = false;
+		const store = new ConversationLogStore({
+			log: (role, text, id, when) => bridge.logConversationAsync(role, text, id, when),
+			boundary: (reason) => bridge.logSessionBoundaryAsync(reason),
+			suppress: () => false,
+			duringMeeting: () => meeting,
+		}, 20);
+		stores.push(store);
+		const say = (role: 'user' | 'assistant', content: string, when: Date) => store.addItems('s2', [{ role, content, timestamp: when.getTime() } as never]);
+		await say('user', 'Line before.', at(1));
+		meeting = true;
+		await say('user', 'Line during.', at(2));
+		await say('assistant', 'Answer during.', new Date());
+		await store.drain();
+		assert.match(readFileSync(LOG, 'utf-8'), /\|user-in-meeting\|Line during\.\n.*\|assistant-in-meeting\|Answer during\./);
+		assert.deepEqual(sqlRows().filter((r) => r.text.includes('during')).map((r) => r.kind), ['user-in-meeting', 'agent-in-meeting']);
+		assert.equal(bridge.getRecentConversation(1), 'user: Line before.', 'they take no place among the last lines either');
+		assert.equal(getSafeContext(), 'Owner said: Line before.');
+		assert.ok(bridge.getSecondsSinceLastTurn()! < 60, 'the time since the last turn still counts them');
+		writeFileSync(LOG, `${at(1).toISOString()}|user|An older line.\n`);
+		assert.equal(bridge.getRecentConversation(), 'user: An older line.', 'lines without a mark stay as they were');
+	});
+});
+
 describe('words after a goodbye', () => {
 	afterEach(settle);
 	beforeEach(() => writeFileSync(LOG, ''));

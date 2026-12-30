@@ -61,3 +61,27 @@ export function watchMeetings(session: WatchedSession, now: () => number = Date.
 			&& (item.timestamp < m.to || (item.timestamp === m.to && m.atEnd.has(item)))),
 	};
 }
+
+export interface SwitchBackHold {
+	/** The model itself switched back to active mode: its next calls are held. */
+	modelSwitched(): void;
+	/** The person asked by a way of their own: typed words, the menu, the phrase the transcriber hears, a new connection. */
+	release(): void;
+	/** Speech started, or a transcript arrived: it counts once a turn has ended after the switch. */
+	heard(): void;
+	turnEnded(): void;
+	holding(): boolean;
+}
+
+/** Holds the calls the model makes with, or right after, its own switch back, until the person asks again. */
+export function createSwitchBackHold(transcribing: () => boolean): SwitchBackHold {
+	let held = false;
+	let turnOver = false;
+	return {
+		modelSwitched() { held = true; turnOver = false; },
+		release() { held = false; },
+		heard() { if (turnOver) held = false; },
+		turnEnded() { if (held && !transcribing()) turnOver = true; },
+		holding: () => held,
+	};
+}

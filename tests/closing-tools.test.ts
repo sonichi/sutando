@@ -161,7 +161,7 @@ describe('voice tools are off while a meeting is being transcribed', () => {
 		const { ran, tools } = counted();
 		let transcribing = true;
 		const off: string[] = [];
-		const guarded = refuseDuringMeeting(refuseOutwardWhileClosing(tools, () => false), () => transcribing, (name) => { off.push(name); });
+		const guarded = refuseDuringMeeting(refuseOutwardWhileClosing(tools, () => false), () => transcribing ? MEETING_REFUSAL : undefined, (name) => { off.push(name); });
 		assert.ok(guarded.length > 40);
 		for (const t of guarded) assert.deepEqual(await t.execute({ mode: 'meeting' } as never), MEETING_REFUSAL, t.name);
 		assert.deepEqual(ran, []);
@@ -174,23 +174,26 @@ describe('voice tools are off while a meeting is being transcribed', () => {
 
 	it('only the switch back to active mode runs', async () => {
 		const { ran, tools } = counted();
-		for (const t of refuseDuringMeeting(tools, () => true)) await t.execute({ mode: 'active' } as never);
+		for (const t of refuseDuringMeeting(tools, () => MEETING_REFUSAL)) await t.execute({ mode: 'active' } as never);
 		assert.deepEqual(ran, ['switch_mode']);
 	});
 
 	it('the one tool that runs as a subagent is refused there: a new call only, closed without a spoken answer', async () => {
 		assert.deepEqual(names((shown as Array<Shown & { execution?: string }>).filter((t) => t.execution === 'background')), ['work']);
 		let transcribing = false;
+		let silent = true;
 		const submitted: unknown[] = [];
 		let turnOver = () => {};
 		const speech = { waitTurnOver: () => new Promise<void>((r) => { turnOver = r; }) };
 		const relay = new RelayAgent({
 			submit: async (args) => { submitted.push(args.task); return { status: 'rejected' }; },
-			store: undefined as never, speech: speech as never, refuse: () => (transcribing ? 'off' : undefined),
+			store: undefined as never, speech: speech as never, refuse: () => (transcribing ? { text: 'off', silent } : undefined),
 		});
 		const before = relay.invokeWithScheduling('work', { task: 'before' });
 		transcribing = true;
 		assert.deepEqual(await relay.invokeWithScheduling('work', { task: 'during' }), { text: 'off', scheduling: 'silent' });
+		silent = false;
+		assert.equal(await relay.invokeWithScheduling('work', { task: 'during' }), 'off');
 		turnOver();
 		await before;
 		assert.deepEqual(submitted, ['before']);
@@ -198,7 +201,7 @@ describe('voice tools are off while a meeting is being transcribed', () => {
 
 	it('is applied to the whole voice agent tool table', () => {
 		const source = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
-		for (const line of ['const sessionTools = refuseDuringMeeting(closingGuarded, inMeeting, noteToolOff);', 'tools: sessionTools,', 'updateTools?.(tools), sessionTools);'])
+		for (const line of ['const sessionTools = refuseDuringMeeting(closingGuarded, toolRefusal, noteToolOff);', 'tools: sessionTools,', 'updateTools?.(tools), sessionTools);'])
 			assert.ok(source.includes(line), line);
 	});
 });

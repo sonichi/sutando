@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
-import { meetingHoldsModel, watchMeetings, type MeetingWatch } from './meeting-input-hold.js';
+import { createSwitchBackHold, meetingHoldsModel, watchMeetings, type MeetingWatch } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
 function assertMacOS() {
 	if (process.platform === 'win32') {
@@ -69,7 +69,7 @@ import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
 import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
-import { MEETING_REFUSAL, refuseDuringMeeting, refuseOutwardWhileClosing } from './closing-tools.js';
+import { MEETING_REFUSAL, SWITCH_BACK_REFUSAL, refuseDuringMeeting, refuseOutwardWhileClosing } from './closing-tools.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
@@ -81,7 +81,7 @@ import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLoc
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
 import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
-import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
+import { RelayAgent, fromClient, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { WORK_CHECK_MODEL } from './work-request-check.js';
 import { relayChecksFor } from './work-request-rules.js';
@@ -392,6 +392,7 @@ function noteMeetingState(on: boolean) {
 // Only the latest entry's failure may turn meeting mode off; an older one can fail while a newer one is transcribing.
 let meetingEntrySeq = 0;
 function enterMeetingDictation() {
+	switchBack.release();
 	const seq = ++meetingEntrySeq;
 	meetingDictation?.enter().catch((err) => {
 		console.error(`${ts()} [MeetingDictation] enter failed: ${err?.message ?? err}`);
@@ -442,6 +443,7 @@ function applyModeRequest() {
 		const wantPresenter = req === 'presenter';
 		const want = req === 'meeting';
 		if (meetingActive === want && presenterActive === wantPresenter) return; // no-op if already in that mode
+		switchBack.release();
 		noteMeetingState(want);
 		presenterActive = wantPresenter;
 		writeVoiceModeSentinel();
@@ -476,6 +478,8 @@ const switchModeTool: ToolDefinition = {
 	async execute(args) {
 		const { mode } = args as { mode: 'active' | 'meeting' | 'presenter' };
 		if (mode === 'meeting' && !meetingDictation) return { status: 'error', error: 'meeting mode is not available yet' };
+		// Neither the menu nor the exit phrase ended this meeting: both turn the mode off before this can run.
+		if (mode === 'active' && meetingActive && inMeeting()) switchBack.modelSwitched();
 		noteMeetingState(mode === 'meeting');
 		presenterActive = mode === 'presenter';
 		syncPresenterSentinel();
@@ -646,6 +650,7 @@ const conversationLogStore = new ConversationLogStore({
 	log: (role, text, sessionId, at) => logConversationAsync(role, text, sessionId, at),
 	boundary: (reason) => logSessionBoundaryAsync(reason),
 	suppress: (item) => closingItems.has(item),
+	duringMeeting: (item) => meetingWatch?.during(item) ?? false,
 	settled: async () => { await (voiceSessionRef as any)?.historyWriter?.drain?.(); },
 });
 // P7 D7.3 stale-repeat goodbye guard (Tranche A engine-side). The guard
@@ -658,6 +663,7 @@ function resetSessionGateState(): void {
 	userHasInterrupted = false;
 	goodbyeWindow.reset();
 	goodbyeGuard = initialGoodbyeGuard();
+	switchBack.release();
 }
 
 // Unified base-mode resolver: see src/voice-mode-resolver.ts for the
@@ -682,9 +688,14 @@ const taskItems = () => {
 	const items = all.filter((i) => !meetingWatch?.during(i));
 	return { items, incomplete: items.length < all.length };
 };
-const noteToolOff = (name: string) => console.log(`${ts()} [Meeting] ${name} not run: a meeting is being transcribed`);
+const switchBack = createSwitchBackHold(inMeeting);
+const toolsOff = () => switchBack.holding() || inMeeting();
+const offAnswer = () => switchBack.holding() ? SWITCH_BACK_REFUSAL : MEETING_REFUSAL;
+/** The answer to a new tool call that may not run now, given once the calls of the same message, a switch back among them, have begun. */
+const toolRefusal = () => toolsOff() ? new Promise<object>((r) => { setImmediate(() => r(offAnswer())); }) : undefined;
+const noteToolOff = (name: string, answer: object) => console.log(`${ts()} [Meeting] ${name} not run: ${answer === SWITCH_BACK_REFUSAL ? 'it came with the switch back to active mode' : 'a meeting is being transcribed'}`);
 const closingGuarded = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
-const sessionTools = refuseDuringMeeting(closingGuarded, inMeeting, noteToolOff);
+const sessionTools = refuseDuringMeeting(closingGuarded, toolRefusal, noteToolOff);
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
  *  a request the voice model routed to get_task_status still reaches the turn check. */
@@ -1072,11 +1083,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
 		joinOrigin: joinWorkOrigins,
-		refuse: () => {
-			if (!inMeeting()) return undefined;
-			noteToolOff('work');
-			return JSON.stringify(MEETING_REFUSAL);
-		},
+		refuse: () => toolRefusal()?.then((answer) => {
+			noteToolOff('work', answer);
+			return { text: JSON.stringify(answer), silent: answer === MEETING_REFUSAL };
+		}),
 		onCall: () => { if (goodbyeWindow.ending()) goodbyeWindow.handingOver(Date.now()); },
 		store: voiceTaskStore,
 		speech: speechGate,
@@ -1265,7 +1275,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				// recordToolCall(). Pushing here would duplicate in
 				// session_events.
 				console.log(`${ts()} [Tool] ${e.toolName} (${e.execution})`);
-				if (!inMeeting()) {
+				if (!toolsOff()) {
 					if (answeringTools.has(e.toolName)) relayAgent.noteAnsweringTool(e.toolName);
 				}
 				// Flag the web-client that a tool is in flight so the avatar
@@ -1298,10 +1308,18 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	sessionRef = session;
 	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingWatch = watchMeetings(session as never);
+	session.eventBus.subscribe('turn.end', () => switchBack.turnEnded());
+	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { if (fromClient(e)) switchBack.heard(); });
+	userSpokeHandlers.push(() => switchBack.heard());
+	// Typed words reach the session as client JSON.
+	const clientJson = session as unknown as { handleJsonFromClient(message: Record<string, unknown>): void };
+	const handleJson = clientJson.handleJsonFromClient.bind(session);
+	clientJson.handleJsonFromClient = (message) => { if (message.type === 'text_input') switchBack.release(); handleJson(message); };
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
 		onExitByVoice: () => {
+			switchBack.release();
 			noteMeetingState(false);
 			writeVoiceModeSentinel();
 		},

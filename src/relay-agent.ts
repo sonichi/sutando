@@ -500,14 +500,16 @@ export function createAskDelivery(deps: { inject: (text: string) => void; maxWai
 /** Submits one `work` call to the core: the tool's own execute, returning its status object. `origin` is what `captureOrigin` took when the call began. */
 export type SubmitWork<O = unknown> = (args: Record<string, unknown>, origin?: O) => Promise<Record<string, unknown>>;
 
+interface Refused { text: string; silent: boolean }
+
 export interface RelayAgentDeps<O = unknown> {
 	submit(args: Record<string, unknown>, origin?: O): ReturnType<SubmitWork<O>>;
 	/** Takes where a request was asked from (room, words around it) the moment it is made, before any wait. */
 	captureOrigin?: () => O;
 	/** The origin of two calls joined into one request; without it the earlier call's is kept. */
 	joinOrigin?(earlier: O, later: O): O;
-	/** An answer that closes a new `work` call unspoken, without running it; undefined lets it run. */
-	refuse?: () => string | undefined;
+	/** An answer that closes a new `work` call without running it, unspoken when `silent`; undefined lets it run. */
+	refuse?: () => Refused | undefined | Promise<Refused>;
 	/** A `work` call began, or the turn check began on turns, before any wait. */
 	onCall?: () => void;
 	/** The turn check ended without sending a request. */
@@ -704,10 +706,11 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 
 	/** What the session calls in place of `invoke`. A call accepted earlier is not asked about again. */
 	async invokeWithScheduling(task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string | PersistentSubagentResult> {
-		const refused = this.deps.refuse?.();
-		if (refused === undefined) return this.invoke(task, args, signal);
+		const refusal = this.deps.refuse?.();
+		if (refusal === undefined) return this.invoke(task, args, signal);
+		const refused = await refusal;
 		if (this.deps.whenActive) await this.deps.whenActive();
-		return { text: refused, scheduling: 'silent' };
+		return refused.silent ? { text: refused.text, scheduling: 'silent' } : refused.text;
 	}
 
 	async invoke(task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {

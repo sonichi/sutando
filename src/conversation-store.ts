@@ -43,7 +43,7 @@ import { Worker } from 'node:worker_threads';
 import { mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { resolveWorkspace } from './workspace_default.js';
-import { AFTER_END_SUFFIX } from './conversation-store-after-end.js';
+import { AFTER_END_SUFFIX, IN_MEETING_SUFFIX } from './conversation-store-after-end.js';
 import { runConversationStoreMigrations } from './conversation-store-migrations.js';
 
 const DB_PATH = process.env.SUTANDO_CONVERSATION_DB
@@ -96,7 +96,7 @@ export function sourceFromRole(role: string): Source {
  *  anything else (SESSION_END, core-agent, system event names) passes
  *  through verbatim so callers can record arbitrary kinds. */
 export function kindFromRole(role: string): string {
-	if (role.endsWith(AFTER_END_SUFFIX)) return kindFromRole(role.slice(0, -AFTER_END_SUFFIX.length)) + AFTER_END_SUFFIX;
+	for (const suffix of [AFTER_END_SUFFIX, IN_MEETING_SUFFIX]) if (role.endsWith(suffix)) return kindFromRole(role.slice(0, -suffix.length)) + suffix;
 	if (role === 'user' || role.endsWith('-user') || role.endsWith('-caller')) return 'user';
 	if (role === 'assistant' || role === 'sutando'
 		|| role.endsWith('-agent') || role.endsWith('-assistant')) return 'agent';

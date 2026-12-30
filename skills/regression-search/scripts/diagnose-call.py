@@ -129,7 +129,7 @@ def _build_transcript(conn: sqlite3.Connection, session_id: str) -> str:
     ).fetchall()
     lines = []
     for kind, text in rows:
-        k = (kind or "").lower().removesuffix("-after-end")
+        k = (kind or "").lower().removesuffix("-after-end").removesuffix("-in-meeting")
         prefix = "Sutando" if k in ("assistant", "sutando", "agent", "model") else "User"
         lines.append(f"{prefix}: {text or ''}")
     return "\n".join(lines)

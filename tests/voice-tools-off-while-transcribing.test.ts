@@ -1,6 +1,6 @@
 /**
  * Voice tools are off while a meeting is being transcribed, and lines from the meeting stay out of the
- * end-of-call task. Runs the real voice agent offline, in an empty home, against a local stand-in for Google.
+ * end-of-call task and of a later session. Runs the real voice agent offline, in an empty home, against a local stand-in for Google.
  * Run: npx tsx --test --test-force-exit tests/voice-tools-off-while-transcribing.test.ts
  */
 import { after, describe, it } from 'node:test';
@@ -31,7 +31,7 @@ interface Conn { ws: ServerSocket; toolReplies: ToolReply[] }
 
 /** Stands in for Google; the test itself plays the model's side. */
 async function fakeGoogle() {
-	const state = { voice: [] as Conn[], notes: [] as Conn[], holdNotes: false, quiet: false };
+	const state = { voice: [] as Conn[], notes: [] as Conn[], holdNotes: false, quiet: false, received: '' };
 	const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
 	cleanups.push(() => { for (const c of wss.clients) c.terminate(); wss.close(); });
 	wss.on('connection', (ws) => {
@@ -40,6 +40,7 @@ async function fakeGoogle() {
 		const send = (o: unknown) => ws.send(JSON.stringify(o));
 		ws.on('message', (raw) => {
 			const msg = JSON.parse(String(raw));
+			if (!msg.realtimeInput?.audio) state.received += String(raw);
 			if (msg.setup) {
 				kind = String(msg.setup.model).includes('transcribe') ? state.notes : state.voice;
 				kind.push(conn);
@@ -69,14 +70,12 @@ async function freePort(): Promise<number> {
 const TONE = Buffer.alloc(3200);
 for (let i = 0; i < 1600; i++) TONE.writeInt16LE(Math.round(12_000 * Math.sin(i / 6)), i * 2);
 
-async function startAgent(config: Record<string, unknown> = {}) {
+async function startAgent(config: Record<string, unknown> = {}, home = mkdtempSync(join(tmpdir(), 'meeting-tools-')), quiet = false) {
 	const google = await fakeGoogle();
-	const home = mkdtempSync(join(tmpdir(), 'meeting-tools-'));
+	google.state.quiet = quiet;
 	const ws = join(home, 'workspace');
 	mkdirSync(join(ws, 'state'), { recursive: true });
-	mkdirSync(join(home, 'config'));
-	mkdirSync(join(home, 'tmp'));
-	mkdirSync(join(ws, 'config'));
+	for (const d of [join(home, 'config'), join(home, 'tmp'), join(ws, 'config')]) mkdirSync(d, { recursive: true });
 	writeFileSync(join(ws, 'config', 'voice-agent.json'), JSON.stringify(config));
 	const port = await freePort();
 	const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', '--import', './tests/fixtures/voice-agent-offline.mjs', 'src/voice-agent.ts'], {
@@ -110,7 +109,11 @@ async function startAgent(config: Record<string, unknown> = {}) {
 	const tasks = () => files().filter((f) => /^tasks\/.*\.txt$/.test(f)).map(read);
 	const request = (mode: string) => writeFileSync(join(ws, 'state', 'voice-mode.request'), mode);
 	return {
-		voice, tasks, request, count,
+		voice, tasks, request, count, home,
+		conversation: () => read('logs/conversation.log'),
+		kill: async () => { child.kill('SIGKILL'); await until('the agent to be gone', () => child.signalCode); },
+		type: (text: string) => mic.send(JSON.stringify({ type: 'text_input', text })),
+		calls: (...functionCalls: Array<{ id: string; name: string; args: object }>) => send({ toolCall: { functionCalls } }),
 		google: google.state,
 		log: () => log,
 		sent: (text: string) => tasks().some((t) => t.includes(text)),
@@ -162,10 +165,46 @@ describe('while a meeting is being transcribed', () => {
 
 		t.call('leave', 'switch_mode', { mode: 'active' });
 		await t.back();
+		await until('the answer to the switch', () => t.voice.toolReplies.some((r) => r.id === 'leave'));
+		t.endTurn();
+		await delay(300);
+		await t.talk(500);
 		t.call('after', 'save_note', { title: 'note after', content: 'x' });
 		t.call('after-2', 'work', { task: 'Task from after.' });
 		await until('the tools after the meeting', () => t.note('note-after') && t.sent('Task from after.'), 15_000);
 		assert.ok(!t.note('note-during') && !t.sent('Task from during.'), 'a call refused earlier ran later');
+	});
+
+	it('a call the model makes with or after its own switch back does not run until the person speaks or types', { timeout: 240_000 }, async () => {
+		const t = await startAgent();
+		const reply = (id: string) => t.voice.toolReplies.find((r) => r.id === id);
+		const leaveWithCalls = async (n: number) => {
+			await t.meeting();
+			t.calls(
+				{ id: `w${n}`, name: 'work', args: { task: 'Task held.' } },
+				{ id: `leave${n}`, name: 'switch_mode', args: { mode: 'active' } },
+				{ id: `n${n}`, name: 'save_note', args: { title: 'note held', content: 'x' } },
+			);
+			await t.back(n);
+			await until('the answers', () => reply(`w${n}`) && reply(`n${n}`) && reply(`leave${n}`));
+			for (const id of [`w${n}`, `n${n}`]) assert.match(JSON.stringify(reply(id)!.response), /Ask the user in one short sentence to say the request again/, id);
+			assert.notEqual(reply(`w${n}`)!.scheduling, 'SILENT', 'the model is not prompted to ask');
+			t.endTurn();
+			await delay(300);
+			t.call(`later${n}`, 'save_note', { title: 'note held', content: 'x' });
+			await until('the answer to the later call', () => reply(`later${n}`));
+			assert.match(JSON.stringify(reply(`later${n}`)!.response), /say the request again/);
+		};
+		await leaveWithCalls(1);
+		await t.talk(500);
+		t.call('spoken', 'save_note', { title: 'note spoken', content: 'x' });
+		await until('the note asked for again', () => t.note('note-spoken'), 10_000);
+		await leaveWithCalls(2);
+		t.type('Save the note.');
+		await delay(300);
+		t.call('typed', 'save_note', { title: 'note typed', content: 'x' });
+		await until('the note asked for in writing', () => t.note('note-typed'), 10_000);
+		assert.ok(!t.note('note-held') && !t.sent('Task held.'), 'a held call ran');
 	});
 
 	it('they are still off while the meeting is ending, and on once the user is told so', { timeout: 240_000 }, async () => {
@@ -244,6 +283,23 @@ describe('while a meeting is being transcribed', () => {
 		for (const line of ['Line between.', 'Line after.']) assert.ok(second.includes(`user: ${line}`), `${line} is missing`);
 		assert.ok(!t.tasks().some((x) => x.includes('during.')), 'a line from the meeting is in a later task');
 		assert.ok(t.prompts().includes('Line between.') && !t.prompts().includes('during.'), 'a line from the meeting is in the check of a later request');
+	});
+
+	it('lines from the meeting are not replayed into a later session, also after a restart in the middle of it', { timeout: 240_000 }, async () => {
+		const t = await startAgent();
+		const turn = async (text: string) => { t.hear(text); await delay(200); t.endTurn(); await delay(300); };
+		await turn('Line before.');
+		await t.meeting();
+		await turn('Line during.');
+		await until('the line in the log', () => t.conversation().includes('Line during.'));
+		await t.kill();
+		const next = await startAgent({}, t.home, true);
+		await until('the history given to the model', () => next.google.received.includes('Line before.'));
+		next.call('early', 'work', { task: 'Early task.' });
+		await until('the early task', () => next.sent('Early task.'), 15_000);
+		assert.ok(next.tasks().find((x) => x.includes('Early task.'))!.includes('Line before.'), 'the task has no lines from the log');
+		assert.deepEqual({ replayed: next.google.received.includes('Line during.'), inTask: next.tasks().some((x) => x.includes('Line during.')) }, { replayed: false, inTask: false });
+		assert.ok(next.conversation().includes('Line during.'), 'the log lost a line');
 	});
 
 	it('a call does not end by itself', { timeout: 240_000 }, async () => {

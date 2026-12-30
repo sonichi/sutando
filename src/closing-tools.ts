@@ -30,7 +30,7 @@ export const AFTER_GOODBYE_HANDED_OVER_BACK = 'Their last request, said as they 
 export const AFTER_GOODBYE_HANDED_OVER = 'The person has said goodbye and this conversation is closing. Their last request was handed over to the core, not carried out. Tell them in one short sentence that it is handed over; if it would contact somebody, say as well that they will be asked first. Never say that you are calling, sending or doing it now. Do not ask a question and do not call work again.';
 
 /** The tool with each call answered by `refusal` when it returns an answer, and run otherwise. */
-function refusing<T extends { execute: (...a: never[]) => unknown }>(t: T, refusal: (args: Record<string, unknown>) => object | undefined): T {
+function refusing<T extends { execute: (...a: never[]) => unknown }>(t: T, refusal: (args: Record<string, unknown>) => object | undefined | Promise<object>): T {
 	// The voice library calls `.then` on what a tool returns, so the refusal has to be a promise too.
 	return { ...t, execute: async (...a: Parameters<T['execute']>) => refusal(a[0] ?? {}) ?? t.execute(...a) };
 }
@@ -41,12 +41,17 @@ export const MEETING_REFUSAL = {
 	instruction: 'Nothing was done: voice tools are off while a meeting is being transcribed. Say nothing about this call, now or after the meeting, and do not repeat it unless the user asks again.',
 };
 
-/** The same tools, answering MEETING_REFUSAL while `transcribing()` is true; only the switch back to active mode runs. */
-export function refuseDuringMeeting<T extends { name: string; execute: (...a: never[]) => unknown }>(tools: readonly T[], transcribing: () => boolean, onRefused: (name: string) => void = () => {}): T[] {
+/** The answer to a tool call the model made with, or right after, its own switch back to active mode. */
+export const SWITCH_BACK_REFUSAL = {
+	status: 'not_run',
+	instruction: 'Nothing was done: this call came with the switch back to active mode. Ask the user in one short sentence to say the request again, and call a tool only once they have.',
+};
+
+/** The same tools, answering what `refusal()` returns while it returns something; only the switch back to active mode runs. */
+export function refuseDuringMeeting<T extends { name: string; execute: (...a: never[]) => unknown }>(tools: readonly T[], refusal: () => object | undefined | Promise<object>, onRefused: (name: string, answer: object) => void = () => {}): T[] {
 	return tools.map((t) => refusing(t, (args) => {
-		if (!transcribing() || (t.name === 'switch_mode' && args.mode === 'active')) return undefined;
-		onRefused(t.name);
-		return MEETING_REFUSAL;
+		const refused = t.name === 'switch_mode' && args.mode === 'active' ? undefined : refusal();
+		return refused && Promise.resolve(refused).then((answer) => { onRefused(t.name, answer); return answer; });
 	}));
 }
 
