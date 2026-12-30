@@ -208,15 +208,21 @@ test('after a restart the last spoken line tells how long the person was away; a
 	old.pass(100); old.attach(); await old.listened(); assert.match(old.said()[0], /Stay completely silent/);
 });
 
-test('back while the agent still starts up: it listens first there too', async () => {
-	const quiet = await rig({ early: true, gap: 40 }); quiet.attach(); await quiet.dialed();
-	assert.deepEqual(quiet.said(), []); await quiet.listened(); isSign(quiet.said());
-	const talks = await rig({ early: true, gap: 40 }); talks.attach(); await talks.dialed();
-	talks.speak(); await talks.listened(); assert.deepEqual(talks.said(), []);
-	assert.equal(talks.ret.holdsAutoGreeting(), false);
-	assert.ok(talks.gate.every(([held, state]) => !held || state === 'ACTIVE'));
-	const fresh = await rig({ early: true, recent: '' }); fresh.attach(); await fresh.dialed();
-	assert.equal(fresh.said().length, 1, 'a new start is greeted at once, as before'); await fresh.listened(); assert.deepEqual(fresh.said(), []);
+for (const early of [false, true]) test(`after a restart the greeting carries the earlier conversation, so it is sent at once${early ? ', also when the client is there before the agent is up' : ''}`, async () => {
+	const r = await rig({ early, gap: 40 }); r.attach(); if (early) await r.dialed();
+	const said = r.said(); isSign(said); assert.ok(said[0].includes('what is the weather'));
+	r.speak(); await r.listened(); assert.deepEqual(r.said(), []);
+	assert.ok(r.gate.every(([held]) => !held));
+});
+
+test('after a restart with the upstream lost, the earlier conversation is told as soon as it is back', async () => {
+	const r = await rig({ gap: 40 }); await r.park(); r.sent.length = 0;
+	r.attach(); await r.dialed(); await tick(5); const said = r.said(); isSign(said); assert.ok(said[0].includes('what is the weather'));
+});
+
+test('a new start before the agent is up is greeted at once, as before', async () => {
+	const r = await rig({ early: true, recent: '' }); r.attach(); await r.dialed();
+	assert.equal(r.said().length, 1); await r.listened(); assert.deepEqual(r.said(), []);
 });
 
 test('voice-agent.ts is wired to it', () => {

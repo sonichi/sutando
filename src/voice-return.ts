@@ -41,7 +41,7 @@ export interface VoiceReturnDeps {
 }
 
 export interface VoiceReturn {
-	/** For bodhi's `suppressClientAutoActions`: true only for the moment bodhi would greet a returning client. */
+	/** For bodhi's `suppressClientAutoActions`: true only while a returning client attaches. */
 	holdsAutoGreeting(): boolean;
 	/** How long the attached client was away; null when unknown. */
 	secondsAway(): number | null;
@@ -59,7 +59,7 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 	let stop = () => {};
 
 	/** Greets the client once, when the upstream is live and nobody has begun to speak or type. */
-	function greetWhenLive(session: ReturnSession, generation: number, goesOn: boolean): void {
+	function greetWhenLive(session: ReturnSession, generation: number, listenMs: number): void {
 		const lastWords = () => session.conversationContext.items.filter((i) => i.role === 'user').at(-1);
 		const before = lastWords();
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -75,17 +75,14 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 				stop();
 				// Does nothing when this client was greeted already or has left.
 				session.maybeSendGreetingForClient(generation);
-			}, d.listenFirstMs ?? LISTEN_FIRST_MS);
+			}, listenMs);
 			timer.unref?.();
 		};
 		offs.push(
 			session.eventBus.subscribe('speech.user_started', (e?: SpeechEvent) => { if (fromClient(e)) skip('the user is already speaking'); }),
 			session.eventBus.subscribe('response.first_audio', () => skip('the model is already speaking')),
 			session.eventBus.subscribe('session.stateChange', (e?: { toState?: string }) => {
-				if (e?.toState !== 'ACTIVE') return;
-				// A first setup that completes with a client attached is greeted by bodhi right after this event.
-				if (goesOn) { holding = true; queueMicrotask(() => { holding = false; }); }
-				listen();
+				if (e?.toState === 'ACTIVE') listen();
 			}),
 		);
 		if (session.sessionManager.state === 'ACTIVE') listen();
@@ -102,11 +99,14 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 			leftAt = null;
 			const goesOn = d.conversationGoesOn();
 			const live = session.sessionManager.state === 'ACTIVE';
-			// A live upstream is greeted by bodhi, except a return: that one listens first.
+			// After a restart the greeting is what tells the model the earlier conversation: it cannot be left out,
+			// so nothing is waited for.
+			const remembered = session.conversationContext.items.length > 0;
+			// A live upstream is greeted by bodhi, except a return that can wait: that one listens first.
 			const greets = !d.mustStayQuiet() && (goesOn ? signsReturn(away) : !live);
-			holding = greets && live;
+			holding = greets && live && remembered;
 			try { attach(); } finally { holding = false; }
-			if (greets) greetWhenLive(session, session.clientConnectionGeneration, goesOn);
+			if (greets) greetWhenLive(session, session.clientConnectionGeneration, remembered ? d.listenFirstMs ?? LISTEN_FIRST_MS : 0);
 		},
 	};
 }
