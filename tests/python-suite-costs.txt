@@ -85,6 +85,7 @@
 110 tests/ag2-sparrow-hatch-runs-installed-version.test.py
 45 tests/ag2-sparrow-hatch-served-setup.test.py
 1 tests/ag2-sparrow-hatch-set-token.test.py
+3 tests/ag2-sparrow-hatch-setup.test.py
 1 tests/ag2-sparrow-hatch-stand-in-cleanup.test.py
 28 tests/ag2-sparrow-hatch-still-open.test.py
 1 tests/ag2-sparrow-held-start.test.py
