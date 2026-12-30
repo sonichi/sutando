@@ -30,7 +30,7 @@ import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, strip
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
 import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
-import { AFTER_GOODBYE_HANDED_OVER, AFTER_GOODBYE_NOTE } from './closing-tools.js';
+import { AFTER_GOODBYE_HANDED_OVER, AFTER_GOODBYE_HANDED_OVER_BACK, AFTER_GOODBYE_NOTE } from './closing-tools.js';
 import { LOG_WRITE_MAX_CHARS, RESULT_LOG_MAX_CHARS, promptLineText } from './conversation-line-limit.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
@@ -1372,7 +1372,7 @@ export const workTool: ToolDefinition = {
 			taskId,
 			queuedAhead,
 			watcherOnline,
-			...(afterGoodbye ? { afterGoodbye } : {}),
+			...(afterGoodbye ? { afterGoodbye, messageIfBack: AFTER_GOODBYE_HANDED_OVER_BACK } : {}),
 			message: afterGoodbye ? AFTER_GOODBYE_HANDED_OVER : (watcherOnline ? WORK_SUBMITTED_MESSAGE
 				: 'Task has been saved. The processing engine will pick it up on its next pass (within a few minutes). Tell the user the task is queued and will be handled shortly.')
 				+ queuedAheadInstruction(queuedAhead),
