@@ -5,16 +5,20 @@ what its worker sees: an owner's checked yes on the item it frees (`apply`)."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 import time
 from pathlib import Path
 
-from ... import _dirs, agent_actions, delivery_destination, diagnostics, owner_question, proactive_routing, task_hold
+from ... import (_dirs, agent_actions, delivery_destination, diagnostics, owner_act, owner_question, owner_request,
+                 proactive_routing, task_hold)
+from ...result_markers import split_owner_ask
+from ...task_io import attested_headers
 from ...owner_question import (  # noqa: F401 - the names hold and its callers use
     ASK_TEXT_MAX, ENDED, MAY_STAND, NO_PLACE, NotAsked, UNCONFIRMED, answered_question, may_stand,
     not_asked_line, replay, run_out, unclear_open)
 from . import cli as _cli, still_open
-from .task_fields import task_fields, valid_mxid
+from .task_fields import own_words, task_fields, valid_mxid
 
 # An approval in use is out of the list this long; after it, its outcome is unknown.
 USED_QUIET_S = 3600.0
@@ -57,6 +61,39 @@ class Hatch(owner_question.Host):
         with delivery_destination.send_lock(self.result_dir):
             if not self.settled(tid):
                 self.say_once(proactive_routing.about_task_filename(tid, int(record["refused_from"])), body)
+
+
+    def tell(self, tid: str, key: str, body: str) -> None:
+        fields = self.fields(tid) or {}
+        if not fields.get("room_id"):
+            return
+        head = f"[channel: {fields['room_id']}]\n" + (f"[thread: {fields['thread_root']}]\n" if fields.get("thread_root") else "")
+        stamp = int(hashlib.sha256(key.encode()).hexdigest()[:12], 16)
+        with delivery_destination.send_lock(self.result_dir):
+            self.say_once(proactive_routing.about_task_filename(tid, stamp), head + body)
+
+
+def request(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str, answer: str) -> "tuple[str, bool]":
+    """(what to post, whether the task now waits for the owner's card). An answer with no block comes back as it was."""
+    got = split_owner_ask(answer)
+    host = Hatch(cfg, result_dir, task_dir, instance)
+    if (got.words is None and not got.problem) or host.settled(tid):
+        return answer, False
+    from . import runtime_text
+    parsed = attested_headers((task_dir / f"{tid}.txt").read_text(encoding="utf-8", errors="replace"))
+    message = parsed.body if "ask-owner]" in parsed.body.lower() else own_words(task_dir / f"{tid}.txt")
+    dm = runtime_text.owner_dm_room(Path(cfg.get("STATE_DIR") or _dirs.state_dir()), instance, cfg.get("AGENT_MXID") or "")
+    asked = owner_request.request(host, tid, parsed.headers, message, answer, dm=dm)
+    if not asked.asked:
+        return asked.body + (f"\n\n{asked.line}" if asked.line else ""), False
+    task_hold.place(result_dir, tid)
+    host.tell(tid, "asked", (f"{parsed.headers['user_id']} " if valid_mxid(parsed.headers.get("user_id") or "") else "")
+              + asked.body + "\n\n" + asked.line + "\n")
+    return "", True
+
+
+def act_sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "") -> int:
+    return owner_act.sweep(Hatch(cfg, result_dir, task_dir, instance))
 
 
 def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str = "",

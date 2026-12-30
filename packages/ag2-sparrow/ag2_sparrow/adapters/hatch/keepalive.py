@@ -1697,6 +1697,8 @@ def _end_lapsed_asks(cfg: dict) -> None:
     try:
         owner_ask.sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
                         Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg))
+        owner_ask.act_sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
+                            Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg))
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE hold: {diagnostics.describe(e)}", file=sys.stderr)
 
