@@ -59,10 +59,11 @@ sys.path.insert(0, str(SRC_DIR))
 # (same guard the channel bridges apply). Belt-and-suspenders with `task:` being
 # last: confine_user_content() neutralizes forged fields even in a multi-line body.
 from task_body_guard import confine_user_content  # noqa: E402
+from atomic_replace import replace_snapshot  # noqa: E402
 from file_lock import lock_fd, unlock_fd  # noqa: E402
 import cron_task_id  # noqa: E402
-from atomic_replace import replace_snapshot  # noqa: E402
 from cron_loop_policy import entry_is_paused  # noqa: E402
+from cron_prompt_gate import base_prompt  # noqa: E402
 
 try:
     from workspace_default import resolve_workspace  # type: ignore
@@ -762,12 +763,7 @@ def _retired_if_answered(task_file: Path) -> bool:
 def _emit_new_task(name: str, entry: dict) -> Path:
     now_ms = int(time.time() * 1000)
     ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    # A launchd cron either carries a direct `prompt` or a `prompt_skill`
-    # (invoked as a slash command), matching the schedule-crons contract.
-    if entry.get("prompt_skill"):
-        body_task = "/" + str(entry["prompt_skill"]).strip().lstrip("/")
-    else:
-        body_task = entry.get("prompt", "")
+    body_task = base_prompt(entry) or ""
     task_id = cron_task_id.task_id(name, now_ms)
     # Defang forged header/fence lines in the (config-supplied) body, then place
     # `task:` last so a multi-line prompt body cannot forge the structured
@@ -818,11 +814,13 @@ def _emit_cron_telemetry() -> None:
 
 def run(now_epoch: Optional[int] = None) -> list:
     """One tick. Returns the list of cron names emitted this tick."""
+    given_epoch = now_epoch
     now_epoch = int(now_epoch if now_epoch is not None else time.time())
     crons = _load_json(CRONS_FILE, [])
     emitted = []
-    # On Windows this lists every process, which can take seconds, so an idle tick skips it.
-    core_alive = functools.lru_cache(maxsize=None)(lambda: local_core_alive(now_epoch))
+    # On Windows this lists every process, which can take seconds, so an idle tick skips it. It reads the
+    # clock itself: a heartbeat written after the tick started is fresh, not from the future.
+    core_alive = functools.lru_cache(maxsize=None)(lambda: local_core_alive(given_epoch))
 
     # Hold the shared state lock across the whole read-modify-write so a
     # concurrent reconciler (Codex boot) can neither observe a half-written

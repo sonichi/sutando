@@ -227,22 +227,22 @@ function Test-CoreRunning {
     })
 }
 
-function Install-WindowsSchedules($repo, [bool]$keepSessionSchedules) {
+function Install-WindowsSchedules($repo, [bool]$skipDispatcher) {
     $reconciler = Join-Path $repo 'skills\schedule-crons\scripts\reconcile_launchd.py'
     if (-not (Test-Path -LiteralPath $reconciler)) {
         Write-Warning 'schedule-crons is not installed; durable schedules are unavailable.'
         return
     }
-    $arguments = if ($keepSessionSchedules) { @{} } else { @{ ReconcileScript = $reconciler } }
+    # Without the dispatcher, no one would run a moved prompt. A running core has already registered its
+    # schedules, so moving them now would run each one twice; they move at the next start without a core.
+    $arguments = if ($skipDispatcher -or (Test-CoreRunning)) { @{} } else { @{ ReconcileScript = $reconciler } }
     try {
         & (Join-Path $repo 'src\install-cron-runner-task.ps1') @arguments
     } catch {
         Write-Warning "Durable schedules are unavailable: $_"
     }
 }
-# Without the dispatcher, no one would run a moved prompt. A running core has already registered its
-# schedules, so moving them now would run each one twice; they move at the next start without a core.
-Install-WindowsSchedules $REPO ($SkipDispatcher -or (Test-CoreRunning))
+Install-WindowsSchedules $REPO $SkipDispatcher
 
 # --- Core services -----------------------------------------------------------
 

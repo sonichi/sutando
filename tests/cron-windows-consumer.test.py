@@ -109,12 +109,16 @@ class WindowsConsumer(WindowsView):
                 self.assertEqual(tick(1700000160, disabled=True), [])
                 self.assertEqual(tick(1700000190), [], 'a slot from the pause was replayed')
                 consumer.assert_not_called()  # An idle tick must not list every process.
-                self.assertEqual(tick(1700000220), ['proof'])
+                hold = workspace / 'state' / cron.HOLD_FILE.name
+                hold.write_text('{}')
+                self.assertEqual(tick(1700000200), [])
+                self.assertFalse(hold.exists(), 'the hold outlived the outage')
                 consumer.assert_called_once()
+                self.assertEqual(tick(1700000220), ['proof'])
 
     def test_a_skill_written_with_its_slash_is_not_doubled(self):
         with tempfile.TemporaryDirectory(prefix='cron skill ') as folder, \
-                patch.object(cron, 'TASKS_DIR', Path(folder, 'tasks')), patch.object(cron, '_emit_cron_telemetry'):
+                patch.multiple(cron, WORKSPACE=Path(folder), TASKS_DIR=Path(folder, 'tasks')):
             for skill in ('briefing', '/briefing'):
                 with self.subTest(skill=skill):
                     task = cron.emit_task(f'job {len(skill)}', {'prompt_skill': skill})
@@ -195,7 +199,7 @@ class WindowsShellJobs(WindowsView):
             with patch.object(cron, 'STATE_FILE', Path(folder, 'state/cron.json')), \
                     patch.object(cron, 'REPO_ROOT', Path(folder)):
                 self.assertEqual(cron._run_shell_job('gbk', f'"{sys.executable}" emit.py', 60), 0)
-                self.assertIn(' done', cron._shell_log_path('gbk').read_text(encoding='utf-8').split('stdout:')[1])
+                self.assertIn(b' done', cron._shell_log_path('gbk').read_bytes().split(b'stdout:')[1])
 
     @unittest.skipUnless(os.name == 'nt', 'needs real Windows processes')
     def test_timeout_stops_every_descendant_before_the_lock_is_released(self):
