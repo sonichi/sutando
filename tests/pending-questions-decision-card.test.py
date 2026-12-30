@@ -403,6 +403,12 @@ class CardPointer(unittest.TestCase):
         m.record_notice(req.id, {"before_owner": False})
         self.assertEqual(len(ask.send_card_pointers([q], ws, now=late, manager=m, host="h")), 1)
 
+    def test_the_pointer_is_as_old_as_its_card(self):
+        ws, m, req, q = self._live()
+        [(_, name)] = ask.send_card_pointers([q], ws, now=req.created_at + ask.CARD_POINTER_GRACE_SEC, manager=m, host="h")
+        self.assertAlmostEqual((ws / "results" / name).stat().st_mtime, req.created_at, places=2)
+        self.assertEqual([p.name for p in (ws / "results").iterdir() if p.name.startswith(".")], [], "nothing staged is left")
+
     def test_the_pointer_is_not_a_decision_surface(self):
         ws, m, req, q = self._live()
         [(_, name)] = ask.send_card_pointers([q], ws, now=req.created_at + ask.CARD_POINTER_GRACE_SEC,

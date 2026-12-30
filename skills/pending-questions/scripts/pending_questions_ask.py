@@ -309,9 +309,11 @@ def send_card_pointers(questions, workspace: Path, now: Optional[float] = None, 
             results, name = pointer_target(manager, c[0], Path(workspace),
                                            proactive_filename(f"{q.get('ask_id') or c[0]}-pointer", None))
             with manager.store.locked():  # re-checked and written as one step against the store
-                if _pointer_owed(manager, c[0], token) is None:
+                owed = _pointer_owed(manager, c[0], token)
+                if owed is None:
                     continue  # posted, settled or re-claimed since the claim: no pointer
-                write_proactive(results, name, card_pointer_body(q.get("title", ""), host or host_label()))
+                write_proactive(results, name, card_pointer_body(q.get("title", ""), host or host_label()),
+                                owed.created_at)  # as old as the card: a next owner is not told its title
             mark_pointer_sent(manager, c[0], token, now)
             out.append((q.get("ask_id"), name))
         except Exception as e:  # noqa: BLE001
@@ -613,9 +615,16 @@ def build_card(ask_id: str, question: str, context: Optional[str], host: str,
         device={"id": f"{CARD_RUNTIME}:{ask_id}", "name": host}, req_id=new_id(), room=room)
 
 
-def write_proactive(results: Path, name: str, body: str) -> Path:
-    """Publish atomically: a drain claims proactive-*.txt on sight."""
-    return write_text_whole(Path(results) / name, body)
+def write_proactive(results: Path, name: str, body: str, written: Optional[float] = None) -> Path:
+    """Publish atomically: a drain claims proactive-*.txt on sight. `written`: the file's time, when the text is about
+    something older, so that the gateway judges it by that time."""
+    path = Path(results) / name
+    if written is None:
+        return write_text_whole(path, body)
+    staged = write_text_whole(path.with_name(f".{name}.staged"), body)
+    os.utime(staged, (written, written))
+    os.replace(staged, path)
+    return path
 
 
 def notify_macos(text: str) -> tuple:
