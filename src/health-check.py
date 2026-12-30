@@ -1561,7 +1561,23 @@ def check_dotenv() -> dict:
     path = _resolve_dotenv()
     if path.exists():
         return check_file(path, ".env")
-    aside = [(p.stat().st_mtime, p) for p in (WORKSPACE_DIR / "engine-orphans").glob("*/sutando/.env") if p.is_file()]
+    root, aside, unread = WORKSPACE_DIR / "engine-orphans", [], None
+    try:
+        builds = list(root.iterdir())
+    except FileNotFoundError:
+        builds = []
+    except OSError as e:
+        builds, unread = [], e
+    for copy in (build / "sutando" / ".env" for build in builds):
+        try:
+            info = copy.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            unread = e
+            continue
+        if stat.S_ISREG(info.st_mode):
+            aside.append((info.st_mtime, copy))
     if aside:
         return {
             "name": ".env",
@@ -1569,6 +1585,9 @@ def check_dotenv() -> dict:
             "detail": f"missing, but an app update set a copy aside: {max(aside)[1]} — "
                       f"if a service lost its settings, copy it to {WORKSPACE_DIR / '.env'}",
         }
+    if unread:
+        return {"name": ".env", "status": "warn",
+                "detail": f"missing, and could not check whether an app update set a copy aside: {unread}"}
     return {"name": ".env", "status": "ok", "detail": "not present (optional)"}
 
 

@@ -49,6 +49,43 @@ class OptionalDotenv(unittest.TestCase):
         self.assertIn(str(newest), got["detail"])
         self.assertNotIn(str(older), got["detail"])
 
+    def failing_stat(self, target, error):
+        real = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if path == target:
+                raise error
+            return real(path, *args, **kwargs)
+
+        return mock.patch.object(Path, "stat", stat)
+
+    def test_a_copy_that_disappears_during_the_check_is_skipped(self):
+        gone = self.set_aside("aaa", 2000)
+        kept = self.set_aside("bbb", 1000)
+        with self.failing_stat(gone, FileNotFoundError(2, "gone")):
+            got = hc.check_dotenv()
+        self.assertEqual(got["status"], "warn")
+        self.assertIn(str(kept), got["detail"])
+        with self.failing_stat(gone, FileNotFoundError(2, "gone")), self.failing_stat(kept, FileNotFoundError(2, "gone")):
+            self.assertEqual(hc.check_dotenv()["status"], "ok")
+
+    def test_an_unreadable_copy_warns_and_a_readable_one_is_still_named(self):
+        locked = self.set_aside("aaa", 2000)
+        with self.failing_stat(locked, PermissionError(13, "denied")):
+            got = hc.check_dotenv()
+            self.assertEqual(got["status"], "warn")
+            self.assertIn("could not check", got["detail"])
+            kept = self.set_aside("bbb", 1000)
+            self.assertIn(str(kept), hc.check_dotenv()["detail"])
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "needs a folder it cannot read")
+    def test_an_unreadable_folder_warns(self):
+        self.set_aside("aaa", 2000)
+        root = self.ws / "engine-orphans"
+        root.chmod(0)
+        self.addCleanup(root.chmod, 0o700)
+        self.assertIn("could not check", hc.check_dotenv()["detail"])
+
     def test_the_advised_place_ends_the_warning(self):
         self.set_aside("aaa", 2000)
         (self.ws / ".env").write_text("PORT=1\n")
