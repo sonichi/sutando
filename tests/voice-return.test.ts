@@ -215,8 +215,8 @@ test('back while the agent still starts up: it listens first there too', async (
 	talks.speak(); await talks.listened(); assert.deepEqual(talks.said(), []);
 	assert.equal(talks.ret.holdsAutoGreeting(), false);
 	assert.ok(talks.gate.every(([held, state]) => !held || state === 'ACTIVE'));
-	const fresh = await rig({ early: true, recent: '' }); fresh.attach(); await fresh.dialed(); await fresh.listened();
-	assert.equal(fresh.said().length, 1);
+	const fresh = await rig({ early: true, recent: '' }); fresh.attach(); await fresh.dialed();
+	assert.equal(fresh.said().length, 1, 'a new start is greeted at once, as before'); await fresh.listened(); assert.deepEqual(fresh.said(), []);
 });
 
 test('voice-agent.ts is wired to it', () => {
