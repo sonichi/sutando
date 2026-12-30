@@ -91,6 +91,29 @@ class StatusPublication(unittest.TestCase):
                 self.publish("idle")
             self.check_snapshot(kept)
 
+    def test_the_caller_is_told_when_a_newer_record_was_kept(self):
+        shared = writer._shared_retry()
+        tmp = self.target.with_name("draft")
+        for lands, wrote in ((True, False), (False, True)):
+            tmp.write_text('{"status": "idle"}', encoding="utf-8")
+            when = tmp.stat().st_mtime + 60
+
+            def wait(_seconds, lands=lands):
+                if lands:
+                    self.target.write_text('{"status": "newer"}', encoding="utf-8")
+                    os.utime(self.target, (when, when))
+            real, tried = os.replace, []
+
+            def held_once(src, dst):
+                tried.append(src)
+                if len(tried) == 1:
+                    raise PermissionError("held")
+                real(src, dst)
+            with self.subTest(lands=lands), patch.object(os, "name", "nt"), patch("time.sleep", side_effect=wait), \
+                    patch.object(os, "replace", side_effect=held_once):
+                self.assertIs(shared.replace_snapshot(tmp, self.target, keep_newer=True), wrote)
+            self.assertEqual(tmp.exists(), not wrote)
+
     def test_a_record_dated_in_the_future_does_not_block_a_held_write(self):
         when = self.target.stat().st_mtime + 9999
         os.utime(self.target, (when, when))

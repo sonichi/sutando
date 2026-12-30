@@ -27,13 +27,14 @@ def _written_at(path: Path) -> int:
         return 0
 
 
-def replace_snapshot(tmp: Path, target: Path, *, keep_newer: bool = False) -> None:
-    """Publish atomically, retrying transient Windows sharing violations. With `keep_newer`, a
-    snapshot written later that landed during the wait stays, and `tmp` is left to the caller."""
+def replace_snapshot(tmp: Path, target: Path, *, keep_newer: bool = False) -> bool:
+    """Publish atomically, retrying transient Windows sharing violations. False only with
+    `keep_newer`: a later snapshot landed during the wait, so nothing was written and `tmp` is still there."""
     before = _written_at(target) if keep_newer else 0
 
     def swap():
         if keep_newer and before != (now := _written_at(target)) and now > _written_at(tmp):
-            return
+            return False
         os.replace(tmp, target)
-    retry_denied(swap)
+        return True
+    return retry_denied(swap)

@@ -299,7 +299,8 @@ def status_path(name: str, workspace: Path | None = None) -> Path:
 
 
 def _shared_retry():
-    """`atomic_replace`, even when this file was loaded by path."""
+    """`atomic_replace`, even when this file was loaded by path. The two files must travel together:
+    a copy of this one without `atomic_replace.py` beside it raises here (Windows only)."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "sutando_atomic_replace", str(Path(__file__).resolve().with_name("atomic_replace.py")))
