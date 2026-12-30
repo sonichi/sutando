@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from './closing-tools.js';
 import { clickControlByName } from './ax-click.js';
 import { demoStateRef } from './recording-state.js';
 import { resolveWorkspace } from './workspace_default.js';
@@ -305,8 +306,9 @@ end tell`;
 
 // --- Close current Chrome tab ---
 
-export const closeTabTool: ToolDefinition = {
+export const closeTabTool: OutwardTool = {
 	name: 'close_tab',
+	outward: true,
 	description:
 		'Close the current Chrome tab (the active/frontmost tab). Use for: "close it", "close this tab", "close the tab", "close the page". Note: this is for closing browser tabs, NOT for ending the call (use hang_up for that) and NOT for closing video (use close_video).',
 	parameters: z.object({}),
@@ -341,8 +343,9 @@ const redactQuery = (u: string): string => {
 	return JSON.stringify(at < start ? kept : kept.slice(0, start) + '…@' + kept.slice(at + 1));
 };
 
-export const openUrlTool: ToolDefinition = {
+export const openUrlTool: OutwardTool = {
 	name: 'open_url',
+	outward: true,
 	description:
 		'Open a URL in Chrome. Reuses the active tab when the target shares origin (scheme + host + port) with what\'s already in the active tab; spawns a new tab only for cross-origin URLs. Use for: "open github.com", "go to that link".',
 	parameters: z.object({
@@ -517,8 +520,9 @@ export const describeScreenTool: ToolDefinition = {
 
 // --- Click ---
 
-export const clickTool: ToolDefinition = {
+export const clickTool: OutwardTool = {
 	name: 'click',
+	outward: true,
 	description:
 		'Click at a specific screen coordinate. Use with describe_screen to identify where to click. Also supports keyboard shortcuts like "cmd+shift+5".',
 	parameters: z.object({
@@ -561,8 +565,9 @@ export const clickTool: ToolDefinition = {
 
 // --- Click a control by name ---
 
-export const clickControlTool: ToolDefinition = {
+export const clickControlTool: OutwardTool = {
 	name: 'click_control',
+	outward: true,
 	description:
 		'Go to a control in the frontmost app by the name the user said, with no screenshot. It does two things only: ' +
 		'puts the cursor in a text field ("click the search field", "go to the address bar"), and selects a row in a ' +

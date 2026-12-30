@@ -10,6 +10,7 @@
 import { execSync, execFileSync } from 'node:child_process';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from '../../src/closing-tools.js';
 import { requirePython, shellQuote } from '../../src/python-binary.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -21,8 +22,9 @@ const getZoomPasscode = () => process.env.ZOOM_PERSONAL_PASSCODE ?? '';
 const getPhonePort = () => Number(process.env.PHONE_PORT) || 3100;
 const getShareScreen = () => process.env.ZOOM_DEFAULT_SHARE_SCREEN !== 'false';
 
-export const summonTool: ToolDefinition = {
+export const summonTool: OutwardTool = {
 	name: 'summon',
+	outward: true,
 	description:
 		'Summon Sutando\'s screen — opens Zoom with screen sharing so the user can see and control remotely. ' +
 		'Use when user says "summon", "share my screen", "start zoom", "let me see your screen". ' +
@@ -364,8 +366,9 @@ end tell'`, { timeout: 15_000 });
 };
 
 // Join Zoom via desktop app + computer audio (no screen share)
-export const joinZoomTool: ToolDefinition = {
+export const joinZoomTool: OutwardTool = {
 	name: 'join_zoom',
+	outward: true,
 	description: 'Join a Zoom meeting via the desktop app with computer audio. No screen sharing. Use when user says "join the zoom", "join meeting", or provides a Zoom meeting ID.',
 	parameters: z.object({
 		meetingId: z.string().optional().describe('Zoom meeting ID. Omit for personal room.'),
