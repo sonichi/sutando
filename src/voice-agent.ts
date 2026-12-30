@@ -69,6 +69,7 @@ import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
 import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
+import { refuseOutwardWhileClosing } from './closing-tools.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
@@ -669,7 +670,7 @@ function resolveCurrentMode(): ModeState {
 	return resolveCurrentModeImpl({ meetingActive, presenterActive });
 }
 
-const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
+const mainAgentTools: ToolDefinition[] = refuseOutwardWhileClosing([workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools], () => goodbyeWindow.ending());
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
  *  a request the voice model routed to get_task_status still reaches the turn check. */
