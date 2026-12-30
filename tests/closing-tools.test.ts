@@ -139,4 +139,11 @@ describe('closing window: outward tools', () => {
 		await closed.execute();
 		assert.equal(refused, 1);
 	});
+
+	it('a refusal is a promise: the voice library calls .then on what a tool returns', async () => {
+		const [tool] = refuseOutwardWhileClosing([{ name: 'x_call', outward: true as const, execute: async () => 'called' }], () => true);
+		const answer = tool.execute() as unknown as Promise<unknown>;
+		assert.equal(typeof answer?.then, 'function');
+		assert.deepEqual(await answer, CLOSING_REFUSAL);
+	});
 });

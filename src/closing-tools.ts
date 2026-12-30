@@ -18,7 +18,8 @@ export const CLOSING_REFUSAL = {
 export function refuseOutwardWhileClosing<T extends { outward?: unknown; execute: (...a: never[]) => unknown }>(tools: readonly T[], closing: () => boolean, onRefused: () => void = () => {}): T[] {
 	return tools.map((t) => !t.outward ? t : {
 		...t,
-		execute: (...a: Parameters<T['execute']>) => {
+		// The voice library calls `.then` on what a tool returns, so the refusal has to be a promise too.
+		execute: async (...a: Parameters<T['execute']>) => {
 			const outward = t.outward === true || (typeof t.outward === 'function' && t.outward(a[0] ?? {}) === true);
 			if (!outward || !closing()) return t.execute(...a);
 			onRefused();
