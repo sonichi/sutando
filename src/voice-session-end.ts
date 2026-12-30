@@ -8,6 +8,7 @@
 import type { ConversationItem, VoiceSessionConfig } from 'bodhi-realtime-agent';
 import type { VoiceSessionOrigin } from './task-bridge.js';
 import { renderItems } from './voice-conversation-summary.js';
+import { AFTER_GOODBYE_LINES_NOTE, AFTER_GOODBYE_LINES_TAG } from './closing-tools.js';
 
 type Pipeline = NonNullable<VoiceSessionConfig['postSessionPipeline']>;
 type DispatchInput = Parameters<Pipeline['dispatch']>[0];
@@ -26,6 +27,8 @@ export interface EndedSession {
 	items: readonly ConversationItem[];
 	/** Where the call was docked when it ended; null or absent for none. */
 	origin?: VoiceSessionOrigin | null;
+	/** The items said after a goodbye, while the conversation was closing. */
+	afterGoodbye?: ReadonlySet<object>;
 }
 
 /** Longest transcript a session-end task carries; the start is cut, the end kept. */
@@ -51,12 +54,13 @@ export function callEndInstruction(env: NodeJS.ProcessEnv = process.env): string
 /** The task body: the facts of the session, the instruction, then its spoken lines. */
 export function sessionEndTask(s: EndedSession, instruction: string = DEFAULT_CALL_END_INSTRUCTION): { summary: string; transcript: string } {
 	const mins = Math.round(s.durationMs / 60_000);
+	const late = s.items.some((i) => s.afterGoodbye?.has(i));
 	const summary =
 		`VOICE_SESSION_ENDED: the voice session ${s.sessionId} ended (${s.reason}). ` +
 		`${new Date(s.startedAt).toISOString()} to ${new Date(s.endedAt).toISOString()}, about ${mins} min, ` +
 		`${s.turnCount} turns, ${s.toolCallCount} tool calls. Read the spoken lines below. ` +
-		instruction;
-	let transcript = renderItems(s.items);
+		instruction + (late ? ` ${AFTER_GOODBYE_LINES_NOTE}` : '');
+	let transcript = renderItems(s.items, Infinity, (i) => (s.afterGoodbye?.has(i) ? AFTER_GOODBYE_LINES_TAG : undefined));
 	if (transcript.length > SESSION_END_MAX_CHARS)
 		transcript = `[… ${transcript.length - SESSION_END_MAX_CHARS} earlier characters]\n${transcript.slice(-SESSION_END_MAX_CHARS)}`;
 	return { summary, transcript };
@@ -123,6 +127,8 @@ export function createCallEndReporter(opts: {
 	onEnded: (s: EndedSession) => Promise<void> | void;
 	/** The docked origin now; read while the client is attached, since a disconnect releases it. */
 	origin?: () => VoiceSessionOrigin | null;
+	/** Whether an item was said after a goodbye, while the conversation was closing; read when the call is reported. */
+	afterGoodbye?: (item: ConversationItem) => boolean;
 	graceMs?: number;
 	now?: () => number;
 	log?: (m: string) => void;
@@ -156,6 +162,7 @@ export function createCallEndReporter(opts: {
 			toolCallCount: items.filter((i) => i.role === 'tool_call').length,
 			items,
 			origin: where,
+			...(opts.afterGoodbye ? { afterGoodbye: new Set<object>(items.filter(opts.afterGoodbye)) } : {}),
 		};
 		if (!worthATask(ended)) return;
 		log(`[SessionEnd] call ended (${reason}); telling the core`);

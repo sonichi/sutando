@@ -10,7 +10,20 @@ export const GOODBYE_SPEECH_WAIT_MS = 2_500;
 /** How long after the next connect a transcript still counts as one of the closed session's. */
 export const LATE_TRANSCRIPT_MS = 5_000;
 
+/** How long after the first refusal in the window the close waits, at most, for the answer to it. */
+export const REFUSAL_ANSWER_WAIT_MS = 6_000;
+
 export interface GoodbyeWindow {
+	/** A tool was refused in the window: the close waits for the answer to it (the next turn's end), within the cap. */
+	refused(now: number, queued?: boolean): void;
+	/** `queued`: a sentence about it waits behind the turn being spoken; the turn ends before `delivered` do not answer it. */
+	delivered(): void;
+	/** The check that held the close sent nothing: its hold ends; one of another request, or a sentence owed, stays. */
+	released(): void;
+	/** A request is being handed to the core in the window: the close waits for `refused` (what to say about it is known), within the same cap. */
+	handingOver(now: number): void;
+	/** The close is waiting for the answer to a refusal, or for a request to be handed over. */
+	holdClose(now: number): boolean;
 	/** A goodbye was recognized (either path). */
 	goodbye(): void;
 	speechStarted(): void;
@@ -41,11 +54,26 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 	let connectedAt: number | undefined;
 	let freshSpeech = false;
 	let late = false;
-	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; };
+	let refusedAt: number | undefined;
+	let answered = false;
+	let handing = 0; // requests on their way to the core
+	let owed = false;
+	let undelivered = false;
+	const clearHold = () => { refusedAt = undefined; answered = false; handing = 0; owed = false; undelivered = false; };
+	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; clearHold(); };
 	const waiting = () => carry && connectedAt !== undefined && !freshSpeech && clock() - connectedAt <= LATE_TRANSCRIPT_MS;
 	const belongs = () => open && (!carry || connectedAt === undefined || late);
 	return {
-		goodbye() { closeAll(); open = true; pending = speaking; },
+		refused(now, queued = false) { if (!open) return; refusedAt ??= now; answered = false; if (queued && handing > 0) handing--; owed = true; undelivered = queued; },
+		delivered() { undelivered = false; },
+		released() { if (handing > 0) handing--; },
+		handingOver(now) { if (!open) return; refusedAt ??= now; handing++; },
+		holdClose(now) { return refusedAt !== undefined && (handing > 0 || (owed && !answered)) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS; },
+		goodbye() {
+			const held = open ? { refusedAt, answered, handing, owed, undelivered } : undefined;
+			closeAll(); open = true; pending = speaking;
+			if (held) ({ refusedAt, answered, handing, owed, undelivered } = held);
+		},
 		speechStarted() {
 			if (!speaking) { pendingBefore = pending; freshBefore = freshSpeech; }
 			speaking = true; pending = true;
@@ -56,6 +84,7 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 		transcriptArrived() { if (waiting()) late = true; },
 		turnEnded() {
 			const mine = belongs();
+			if (!undelivered) answered = true;
 			if (!speaking) pending = false;
 			if (open && carry && connectedAt !== undefined && (late || !waiting())) closeAll();
 			return mine;
@@ -79,7 +108,7 @@ export function claimTurnItems(win: Pick<GoodbyeWindow, 'turnEnded'>, items: rea
 }
 
 export interface GoodbyeCloseDeps {
-	win: Pick<GoodbyeWindow, 'speechPending'>;
+	win: Pick<GoodbyeWindow, 'speechPending' | 'holdClose'>;
 	/** The client attached now (none: null). A close started for one client must not hit another. */
 	client(): unknown;
 	now(): number;
@@ -102,6 +131,6 @@ export function scheduleGoodbyeClose(d: GoodbyeCloseDeps, delayMs = 3_000, pollM
 }
 
 /** The close may go ahead: no words outstanding, or the wait is over however long the person keeps talking. */
-export function mayCloseNow(win: Pick<GoodbyeWindow, 'speechPending'>, now: number, closeAt: number): boolean {
-	return !win.speechPending() || now >= closeAt + GOODBYE_SPEECH_WAIT_MS;
+export function mayCloseNow(win: Pick<GoodbyeWindow, 'speechPending' | 'holdClose'>, now: number, closeAt: number): boolean {
+	return (!win.speechPending() || now >= closeAt + GOODBYE_SPEECH_WAIT_MS) && !win.holdClose(now);
 }

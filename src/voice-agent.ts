@@ -60,7 +60,7 @@ function assertMacOS() {
 		process.exit(1);
 	}
 }
-import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
+import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, joinWorkOrigins, setConversationClosingProbe, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
 import { callEndInstruction, createCallEndReporter, sessionEndTask } from './voice-session-end.js';
 import { announceOffline, OfflineNoticeStore } from './voice-offline-notice.js';
 import { framedSystem } from './inject-framing.js';
@@ -70,6 +70,7 @@ import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
 import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
+import { refuseOutwardWhileClosing } from './closing-tools.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
@@ -673,6 +674,8 @@ function resolveCurrentMode(): ModeState {
 }
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
+setConversationClosingProbe(() => goodbyeWindow.ending());
+const sessionTools = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
  *  a request the voice model routed to get_task_status still reaches the turn check. */
@@ -723,7 +726,7 @@ const mainAgent: MainAgent = {
 	// enable it once we find a reliable gate signal (probably after
 	// bodhi exposes a proper "user has actually spoken" signal under
 	// native audio).
-	tools: mainAgentTools,
+	tools: sessionTools,
 	googleSearch: VOICE_GOOGLE_SEARCH,
 	onEnter: async () => console.log(`${ts()} [Agent] Sutando ready`),
 	// Voice-driven close — strict version. User wants to be able to
@@ -1064,6 +1067,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	const relayAgent = new RelayAgent({
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
+		joinOrigin: joinWorkOrigins,
+		onCall: () => { if (goodbyeWindow.ending()) goodbyeWindow.handingOver(Date.now()); },
 		store: voiceTaskStore,
 		speech: speechGate,
 		// The relay, not the voice model, decides whether a request is complete enough to submit.
@@ -1075,7 +1080,14 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
 		classify: relayChecks.classify,
-		notice: (text) => { sessionRef?.tryPublishSystemNotification(text); },
+		onCheckEnd: () => goodbyeWindow.released(),
+		closing: () => goodbyeWindow.ending(),
+		notice: (text) => {
+			if (!goodbyeWindow.ending()) { sessionRef?.tryPublishSystemNotification(typeof text === 'function' ? text() : text); return; }
+			// The close waits for this sentence, said once the model is quiet and worded then.
+			goodbyeWindow.refused(Date.now(), true);
+			relayAsk.ask(text, () => goodbyeWindow.delivered());
+		},
 		// A question for the user is said as live input once the model stops speaking, not queued as a notification.
 		ask: (text) => { relayAsk.ask(text); },
 		whenActive: () => (sessionRef ? whenSessionActive(sessionRef) : Promise.resolve()),
@@ -1088,6 +1100,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		sessionId: SESSION_ID,
 		items: () => sessionRef?.conversationContext.items ?? [],
 		origin: snapshotVoiceSessionOrigin,
+		afterGoodbye: (i) => closingItems.has(i),
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
@@ -1380,7 +1393,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// updateTools is on the private transport (GeminiLiveTransport), not VoiceSession.
 	// Applied on next reconnect — restricts what Gemini sees after the next transport cycle.
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	setSessionToolUpdater((tools) => (session as any).transport?.updateTools?.(tools), mainAgentTools);
+	setSessionToolUpdater((tools) => (session as any).transport?.updateTools?.(tools), sessionTools);
 	startVisionControlServer();
 
 	// Wire voice-failure classifier: when the Gemini Live transport closes
@@ -1578,7 +1591,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	session.eventBus.subscribe('response.first_audio', () => speechGate.onModelAudio());
 	// The relay's question for the user waits only while the model is speaking.
 	session.eventBus.subscribe('response.first_audio', () => relayAsk.onModelAudio());
-	session.eventBus.subscribe('turn.end', () => relayAsk.onTurnEnd());
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const speechHost = session as any;
 	setVoiceTurnsProvider(() => ({
@@ -1589,7 +1601,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	}));
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
 	// The goodbye window follows the session's own events: after bodhi's history writer and the call report, before the logger below.
-	handOverWords = wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear }).handOver;
+	handOverWords = wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear, afterTurnEnd: () => relayAsk.onTurnEnd() }).handOver;
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
 		const cleaned = cleanVaultTurns(items).texts;

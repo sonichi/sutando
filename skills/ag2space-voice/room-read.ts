@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { OutwardTool } from '../../src/closing-tools.js';
 import { expandHome } from '../../src/util_paths.js';
 import type { VoiceSessionRoom } from './session-context.js';
 
@@ -880,9 +881,10 @@ export function createReadPageTool(deps: ReadRoomDeps): ToolDefinition {
 	};
 }
 
-export function createWritePageTool(deps: ReadRoomDeps): ToolDefinition {
+export function createWritePageTool(deps: ReadRoomDeps): OutwardTool {
 	return {
 		name: 'write_page',
+		outward: true,
 		description:
 			'Write a note into an AG2 Space room\'s Commons, where every member sees it: a new document page (`title` + `text`), or `text` appended to the end of an existing page (`kind` from a search_commons hit, or "markdown" for the room\'s main Doc). ' +
 			'A comment or remark on a page ("leave a comment", "留言") is add_comment, not this: appended text becomes part of the page. ' +
@@ -909,9 +911,10 @@ export function createWritePageTool(deps: ReadRoomDeps): ToolDefinition {
 	};
 }
 
-export function createAddCommentTool(deps: ReadRoomDeps): ToolDefinition {
+export function createAddCommentTool(deps: ReadRoomDeps): OutwardTool {
 	return {
 		name: 'add_comment',
+		outward: true,
 		description:
 			'Leave a comment on a page of an AG2 Space room\'s Commons, as the web client does — on the whole page, or on one passage of a document with `quote`. ' +
 			'Call it when the user wants to comment, remark or 留言 on a document or page ("comment on the design doc: Susan has reviewed"). To change the page\'s own text, use write_page instead. ' +
@@ -942,9 +945,10 @@ export function createAddCommentTool(deps: ReadRoomDeps): ToolDefinition {
 	};
 }
 
-export function createSendMessageTool(deps: ReadRoomDeps): ToolDefinition {
+export function createSendMessageTool(deps: ReadRoomDeps): OutwardTool {
 	return {
 		name: 'send_message',
+		outward: true,
 		description:
 			'Send a message in an AG2 Space room\'s chat, as this agent, where every member reads it. ' +
 			'Call it when the user wants something said or posted in a room ("tell Sutando Triage that …", "reply to Chi\'s message: …"). ' +
