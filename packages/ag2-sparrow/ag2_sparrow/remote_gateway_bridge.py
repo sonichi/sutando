@@ -3464,8 +3464,150 @@ def _load_routing() -> None:
     _ROUTING["persisted"] = on_disk
     _ROUTING["persisted_private"] = d.get("private") is True
     _ROUTING["persisted_owner"] = str(d.get("owner") or "") if on_disk else ""
+    if on_disk and d.get("private") is True and d.get("owner"):
+        with contextlib.suppress(OSError):  # the first time it is read: this process has not rewritten it yet
+            _RECORD_SINCE.setdefault(str(d["owner"]), _routing_file().stat().st_mtime)
     if not _ROUTING.get("checked_owner") and _ROUTING["owner_dm"] and _ROUTING["owner_dm"] == disk:
         _ROUTING["checked_owner"] = _ROUTING["persisted_owner"]  # a reading from disk comes with its owner
+
+
+def _owners_file() -> Path:
+    """The record of whom this bridge's messages were for. Unaddressed messages belong to the install, so the
+    connection that delivers them now, whichever it is, reads and writes one record; any other keeps its own."""
+    name = "" if owns_unaddressed() else _INST_SUFFIX or ".unnamed"
+    return _STATE / "auth" / f"owners-seen{name}.json"  # state/auth/ is kept through resets and restarts
+
+
+# A slice of the owner scan reads for this long, and the next one waits this long, so the drain is never held longer.
+OWNER_SCAN_SLICE_S, OWNER_SCAN_GAP_S = 0.5, 0.5
+_OWNER_SCAN: dict = {}
+_OWNER_NOTICED: "dict[str, float]" = {}
+# When the owner routing record naming an owner was last written, as first read: that owner already was the owner then.
+_RECORD_SINCE: "dict[str, float]" = {}
+# The person last asked about, and when they took over from another one seen by this process (None: nobody else seen).
+_OWNER_TURN: dict = {}
+_BEFORE_OWNER = "before-owner"
+# The host's answer: (owners of this install's other connections in use, owners of its other connections not in use).
+OTHER_OWNERS: "Callable[[], tuple[set, set]] | None" = None
+
+
+def _sibling_owners() -> "set[str]":
+    """The owners of this install's other connections, named by their routing records: no earlier owner."""
+    out = set()
+    for p in _STATE.glob("owner-routing*.json"):
+        if p != _routing_file():
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                out.add(json.loads(p.read_text(encoding="utf-8"))["owner"])
+    return out
+
+
+def _traced_owner(p: Path, item: bool) -> str:
+    """The owner an outbox item was made for, or the one a task file's headers name as an owner task; else ""."""
+    try:
+        if item:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            return str((rec.get("made_for") or _payload_binding(rec.get("payload")) or {}).get("owner") or "")
+        with p.open(encoding="utf-8", errors="replace") as fh:
+            head = local_task_protocol.parse_task_headers_by_layout(fh.read(8192)).headers
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return head.get("user_id", "") if head.get("source") == "ag2space" and head.get("access_tier") == "owner" else ""
+
+
+def _other_owner(owner: str) -> "bool | None":
+    """Whether an owner task or owner outbox item of this install names another person than `owner`, read in
+    slices (None until done). A user_id that is not a full address does not count. The owner of another connection in
+    use counts too, unless their name is `owner`'s: then it is one person on two servers. Files are listed in the first slice; of a task file only the first 8 KB is read."""
+    st = _OWNER_SCAN
+    if st.get("owner") != owner:
+        tasks = TASKS_DIR / "archive"
+        dirs = [(d, False) for d in (TASKS_DIR, tasks, *(tasks / s for s in local_task_protocol.archive_subdirs(tasks)))]
+        dirs += [(r / ITEMS_DIR, True) for r in (_proactive_outbox_root(), _delivery_core().backend.root)]
+        try:
+            live, gone = OTHER_OWNERS() if OTHER_OWNERS is not None else (_sibling_owners(), set())
+        except Exception as e:  # noqa: BLE001 - unanswerable: nobody is left out, so more is kept
+            _log_backoff(("other-owners", type(e).__name__), f"other connections' owners unknown ({diagnostics.describe(e)})")
+            live, gone = set(), set()
+        same = {o for o in live if o.split(":", 1)[0] == owner.split(":", 1)[0]}
+        st.clear()
+        st.update(owner=owner, files=[(p, item) for d, item in dirs for p in sorted(d.glob("*.json" if item else "*.txt"))],
+                  i=0, siblings=same, started=time.time(),
+                  found=any(_SHAPE_ACCOUNT(o) and o != owner for o in gone | (live - same)), next=0.0)
+    if not st["found"] and st["i"] < len(st["files"]) and time.monotonic() >= st["next"]:
+        end = time.monotonic() + OWNER_SCAN_SLICE_S
+        while st["i"] < len(st["files"]) and not st["found"]:
+            who = _traced_owner(*st["files"][st["i"]])
+            st["i"] += 1
+            st["found"] = bool(_SHAPE_ACCOUNT(who)) and who not in st["siblings"] and who != owner
+            if time.monotonic() >= end:
+                break
+        st["next"] = time.monotonic() + OWNER_SCAN_GAP_S
+    return True if st["found"] else (False if st["i"] >= len(st["files"]) else None)
+
+
+def _keep_damaged_owners() -> bool:
+    """Sets the damaged owners record aside under another name; False when that cannot be done."""
+    names = (f"{_owners_file().name}.damaged-{time.time_ns() + i}" for i in range(64))
+    try:
+        aside = undelivered_quarantine.place_as(_owners_file(), _owners_file().parent, names)
+    except OSError as e:
+        _log(f"owners record is damaged and could not be set aside ({diagnostics.describe(e)}); left as it is")
+        return False
+    _log(f"owners record was damaged: kept as {aside.name}; rebuilt from the task files and outbox items")
+    return True
+
+
+def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
+    """("set", since) once the latest owner on the record is `owner`. `since` is when it was first recorded, or None
+    for the first entry of an install where no other person owned it before: nothing is held then. ("wait", t) when
+    that cannot be said (the record cannot be read, set aside or written, or the first scan is not done): a message
+    written before t waits. An entry is appended only when `owner` is not the latest, so a person who signs out and
+    in again changes nothing; one who returns after another person this process saw, recorded or not, is entered anew.
+    The first entry, or one rebuilt after damage, asks whether another person owned the install before: `prior`, the
+    routing record's last owner, or its tasks and outbox items."""
+    if owner and _OWNER_TURN.get("owner") != owner:
+        _OWNER_TURN.update(at=time.time() if _OWNER_TURN else None, owner=owner)
+    back = _OWNER_TURN.get("at") if owner else None
+    at = _OWNER_NOTICED.setdefault(owner, time.time())  # recorded as of when first noticed, not when written
+    try:
+        seen = json.loads(_owners_file().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        seen = []
+    except ValueError:
+        seen = None
+    except OSError:
+        return "wait", math.inf
+    valid = isinstance(seen, list) and all(isinstance(e, dict) and e.get("owner") for e in seen)
+    if not owner or (not valid and not _keep_damaged_owners()):
+        return "wait", math.inf
+    seen = seen if valid else []
+    if seen and seen[-1]["owner"] == owner and (back is None or back <= (seen[-1].get("at") or 0)):
+        _OWNER_NOTICED.pop(owner, None)
+        return "set", seen[-1].get("at")
+    if not seen:
+        other = back is not None or bool(prior) and prior != owner or _other_owner(owner)
+        if other is None:
+            return "wait", _OWNER_SCAN["started"]
+        at = min(at, _RECORD_SINCE.get(owner, at)) if other else None
+    at = at if back is None else back
+    try:
+        _owners_file().parent.mkdir(parents=True, exist_ok=True)
+        done = _durable_write(_owners_file(), json.dumps(seen + [{"owner": owner, "at": at}]))
+    except OSError:
+        done = False
+    if done:
+        _OWNER_SCAN.clear()
+        _OWNER_NOTICED.clear()
+    return ("set", at) if done else ("wait", math.inf)
+
+
+def _named_time(name: str) -> "float | None":
+    """The time in the id part of a proactive file's name (`proactive-<id>.`, `proactive-<word>-<id>.`), when it is
+    a plausible one: from 2025 to a day from now."""
+    m = re.match(r"proactive-(?:[a-z]+-)*(\d{10,13})\.", name)
+    n = int(m[1]) if m else about_task_ts(name) or 0
+    t = n / 1000 if n >= 10 ** 12 else n
+    return t if 1735689600 <= t <= time.time() + 86400 else None
 
 
 def _uncommitted() -> bool:
@@ -3501,6 +3643,7 @@ def refresh_routing(force: bool = False) -> None:
         _ROUTING["owner_dm"], _ROUTING["shared"], _ROUTING["checked_owner"] = "", candidate, ""
     elif private is True:
         _ROUTING["owner_dm"], _ROUTING["checked_owner"] = candidate, owner
+        _note_owner(owner, _ROUTING.get("persisted_owner", ""))
         if _ROUTING.get("shared") == candidate:
             _ROUTING["shared"] = ""
     elif candidate != _ROUTING["owner_dm"]:  # undecided: a new room is not adopted, the checked one stands
@@ -11898,6 +12041,28 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         _PROACTIVE_SEND.written = None if is_owner_notice(f.name) else claim.stat().st_mtime
     except OSError:
         _PROACTIVE_SEND.written = None
+    bound = envelope.get(_OWNER_PRIVATE_KEY)
+    if bound and not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None:
+        written = min(_PROACTIVE_SEND.written or 0.0, _named_time(f.name) or math.inf)
+        status, since = _note_owner(bound["owner"], _ROUTING.get("persisted_owner", ""))
+        if status == "wait" and written < since:
+            _hand_back(claim, f)
+            _hold_checked(f.name, True)  # not claimed again before its next check is due
+            _log_backoff(("owner-wait", f.name), f"proactive {f.name} waits: the record of owners cannot yet say "
+                         "since when this connection's owner has been the owner")
+            return
+        if status == "set" and isinstance(since, (int, float)) and written < since <= time.time():
+            names = (f"{f.stem}.{_BEFORE_OWNER}.{time.time_ns() + i}.txt" for i in range(64))
+            try:
+                undelivered_quarantine.place_as(claim, UNDELIVERABLE_RESULTS_DIR, names)
+            except OSError as e:
+                _hand_back(claim, f)
+                _log_backoff(("owner-kept", f.name), f"proactive {f.name} waits: it could not be set aside "
+                             f"({diagnostics.describe(e)})")
+                return
+            _log(f"proactive {f.name} kept in {UNDELIVERABLE_RESULTS_DIR.name}/, not sent: "
+                 "it was written before this owner took over this connection")
+            return
     # An owner notice names whom it is for itself, and nothing is ever said about it.
     first = not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None
     core.backend.publish(item_id, payload, **(

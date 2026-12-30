@@ -102,6 +102,45 @@ class TestProactiveQuarantine(unittest.TestCase):
             r = self._run(td)
             self.assertEqual(r["status"], "ok", r)
 
+    def test_bodies_kept_before_the_current_owner_are_counted_never_named_and_ask_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = self._quarantine(td)
+            for n in range(3):
+                (q / f"proactive-170000000{n}.before-owner.17000000000000{n}.txt").write_text("private words")
+            r = self._run(td)
+            self.assertEqual(r["status"], "ok", r)
+            self.assertIn("3 kept on purpose, written before the current owner", r["detail"])
+            self.assertIn("don't open or send them", r["detail"])
+            for word in ("proactive-", "before-owner", "private words", "someone acts", "oldest"):
+                self.assertNotIn(word, r["detail"])
+
+    def test_bodies_kept_before_the_current_owner_do_not_hide_or_join_the_others(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = self._quarantine(td)
+            (q / "proactive-1.before-owner.2.txt").write_text("held")
+            (q / "proactive-1785870055.txt").write_text("[file: /tmp/x.bin]")
+            r = self._run(td)
+            self.assertEqual(r["status"], "warn", r)
+            self.assertIn("1 proactive message(s) parked", r["detail"])
+            self.assertIn("proactive-1785870055.txt", r["detail"])
+            self.assertIn("1 kept on purpose", r["detail"])
+            self.assertNotIn("proactive-1.before-owner", r["detail"])
+
+    def test_an_unreadable_entry_beside_held_bodies_is_still_counted(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = self._quarantine(td)
+            (q / "proactive-1.before-owner.2.txt").write_text("held")
+            real = pathlib.Path.stat
+
+            def stat(path, **kw):  # only the kept file: the folder itself stays readable
+                if path.name.startswith("proactive-1."):
+                    raise OSError("denied")
+                return real(path, **kw)
+            with mock.patch.object(pathlib.Path, "stat", stat):
+                r = self._run(td)
+            self.assertEqual(r["status"], "warn", r)
+            self.assertIn("unreadable", r["detail"])
+
     def test_a_subdirectory_is_not_a_message(self):
         with tempfile.TemporaryDirectory() as td:
             q = self._quarantine(td)
