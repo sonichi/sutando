@@ -804,8 +804,8 @@ def install_tasks(cfg: dict, force: bool) -> None:
         print(f"keepalive: {directory / task_file()} (install record), log {log_path(cfg)}")
     if not _cli.instance():
         _remove_old_tasks(directory, force)
-    print(f"REQUIRED keepalive: {task_name()} every {INTERVAL_MIN} minutes: "
-          f"{scheduled_command(cfg)} (register it through your scheduler)")
+    _cli.required(f"REQUIRED keepalive: {task_name()} every {INTERVAL_MIN} minutes: "
+                  f"{scheduled_command(cfg)} (register it through your scheduler)")
 
 
 def uninstall_tasks(cfg: dict) -> int:
@@ -1697,6 +1697,8 @@ def _end_lapsed_asks(cfg: dict) -> None:
     try:
         owner_ask.sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
                         Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg))
+        owner_ask.act_sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
+                            Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg))
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE hold: {diagnostics.describe(e)}", file=sys.stderr)
 

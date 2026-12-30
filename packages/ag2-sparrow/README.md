@@ -633,6 +633,21 @@ heartbeat and `verify` read, picks which tasks the hook wakes for (a named
 instance's are `task-<instance>~<id>`), and the outbox `reply` waits on
 (`.outbox.<instance>`), both read through the bridge's own `gateway_instance` rules. `--activity-file` moves the marker.
 
+`ag2-sparrow-hatch setup --mxid @my-agent:ag2.space` is a first setup in one command, safe to
+repeat, with the options of `install` (and `--instance NAME`, which leaves every file, hook,
+scheduled task, token and listener of another install alone). It checks that the token file
+(`set-token` writes it) exists as a regular file, mode 600, holding a relay token and naming no
+other agent, and refuses with nothing changed otherwise; it makes the result dir, runs `install`
+and starts the listener. It prints facts, never the token: what it did, the listener's state, and
+the hook definition and the scheduled task (name, interval, exact command) in full, since only the
+agent's own tools can register them; each reads "already registered" or "has run" once it is.
+`verify --wait N` checks again every 5 seconds, while only the hook's checks fail, for up to `N`
+seconds, then prints `ready: every check passed` or `not ready ...: missing: <check names>`; without
+`--wait` it is as before. Without the hook, nothing wakes a worker to answer: Sparrow still
+receives and keeps each message, and the keepawake run (every 15 minutes, if the agent
+registered it) restarts a down listener and says one line in a room about a message still open
+after 20 minutes, until it is 2 hours old.
+
 `ag2-sparrow-hatch verify` prints one `PASS` or `FAIL` line each for the hook
 script, the hook definition, the config, the task dir, Sparrow itself, the
 hook run (`FAIL` while the hook has never run, has not run in the last 2
@@ -1384,7 +1399,7 @@ acts on it while no `ag2-sparrow-hatch.NAME` install exists.
 
 Hatch reaps every process a tool run started some minutes after the run ends, the Sparrow the
 keepawake starts included, so between keepawake runs no listener is up and a message waits up to
-15 minutes. `ag2-sparrow-hatch install --hook-fetch` writes `HOOK_FETCH=1` to the install config
+15 minutes. `ag2-sparrow-hatch setup --hook-fetch` (or `install --hook-fetch`) writes `HOOK_FETCH=1` to the install config
 (`--no-hook-fetch` writes `0`; without either, install keeps what the config says). Then each hook
 run, before it lists the task dir, starts one bounded Sparrow pass when no Sparrow is serving:
 `ag2-sparrow` with `REMOTE_TASK_ONCE_S=5` and the keepawake's own environment polls the relay once,

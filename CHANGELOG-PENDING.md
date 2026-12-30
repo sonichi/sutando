@@ -10,6 +10,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Added
 
+- shell-trap-guard: a third rule for commands Claude Code cannot read, `dollar_brace`: `$$` directly before `{`, also inside a heredoc, is refused with the fix instead of stopping at a permission card.
 - Voice: installs without a `relayCheck` setting use local rules by default, with no turn check; suspected repeats are marked for the core instead of dropped. ([#7045])
 - quota-tracker: when an agent's usage is not sent because its account changed and the new one is not confirmed for its session yet, the gateway heartbeat says so (`health.quota_state`, capability `quota_state.v1`: `{"v": 1, "state": "unconfirmed", "reason": "account_changed"}`) instead of sending nothing. It carries no number and no account, and a client that does not know it behaves as before. ([#7485])
 - Windows: a host that embeds the engine can select the POSIX launchers with `launch.windows_route: "posix"`. The default stays `powershell`; `src/startup.ps1` and `src/startup.sh` each stop with one line when they are not the selected route on a Windows host. macOS and Linux are unchanged.
@@ -99,6 +100,8 @@ Format: `- Brief description of what changed. ([#NNN])`
 ## Fixed
 
 - Voice: meeting mode takes notes with the app's built-in voice key. That key is a temporary token, which the note-taking connection sent as a permanent one, so Google refused it. And meeting mode no longer ends without a word: if note-taking can't start, stops by itself, or a restart cuts the meeting short, the agent says so in one sentence. ([#7978])
+- cron-gate: a task that already has its answer no longer defers gated cron jobs while its file is still in `tasks/`. A task whose state cannot be read still defers them.
+- health-check: `cron-blocked` names every scheduler-owned prompt job blocked by an answered task, with the task file; the daily check says the same instead of "the schedule itself did not fire".
 - worker-pool: the card and the message after an approval name a worker once when its agent has the same name ("Pylon now has its own agent." instead of "pylon is Pylon's own agent now."). ([#7928])
 - ag2-sparrow (claude-local, Codex): an agent whose session starts slowly gets its bridge. When the session took its work root just after the install's 30-second limit, the install counted it as started but had already removed the bridge's unit file, and ended with "its bridge is not installed". ([#7693])
 - pending-questions: a status change that is stopped or killed no longer blocks every later one until a folder is removed by hand. ([#7793])

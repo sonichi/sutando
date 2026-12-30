@@ -689,9 +689,10 @@ set off Claude Code's safety check ("can't be sure it read this command the way 
 not be checked"), which stops a session at a permission card the owner cannot judge:
 
 - `zsh_expansion`: a zsh-only parameter expansion with flags, `${(f)x}`, `${(s:|:)x}`, outside single quotes and heredoc bodies;
-- `rm_recursive_var`: `rm -r`/`-rf`/`--recursive` on an operand with an unquoted `$` or backtick (a quoted `"$D"` is not refused).
+- `rm_recursive_var`: `rm -r`/`-rf`/`--recursive` on an operand with an unquoted `$` or backtick (a quoted `"$D"` is not refused);
+- `dollar_brace`: `$$` directly before `{` anywhere in the command, also in a quoted heredoc body.
 
 It only refuses or stays silent: it never allows, approves or changes a command, and a command it is unsure about goes
 on to the normal check. It is already registered for the core, the pool workers and their subagents by
-`src/agent/claude/cli/session-launch.sh`. `SHELL_TRAP_GUARD_UNREADABLE=0` turns just these two off;
+`src/agent/claude/cli/session-launch.sh`. `SHELL_TRAP_GUARD_UNREADABLE=0` turns just these three off;
 `SHELL_TRAP_GUARD_RULES` can name any subset. Each refusal is logged with the others.
