@@ -88,7 +88,8 @@ class Cards(unittest.TestCase):
             self.addCleanup(server.shutdown)
         self.logs = []
         for name, value in {"_STATE": self.state, "URL": self.url(self.room), "TOKEN": "invented", "_log": self.logs.append,
-                            "_hitl_send_hold": lambda _p: None, "resolve_destination": lambda *_a, **_k: DM}.items():
+                            "_hitl_send_hold": lambda _p: None, "_card_before_owner": lambda *_a: None,
+                            "resolve_destination": lambda *_a, **_k: DM}.items():
             p = mock.patch.object(gw, name, value)
             p.start()
             self.addCleanup(p.stop)

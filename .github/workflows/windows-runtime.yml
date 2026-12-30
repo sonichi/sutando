@@ -258,6 +258,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'core-status-windows-held-file.test.py failed' }
           python tests/correlation-append.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'correlation-append.test.py failed' }
+          python tests/windows-bridge-status.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-bridge-status.test.py failed' }
+          python tests/bridge-engine-match.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'bridge-engine-match.test.py failed' }
           python tests/holder-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
           python tests/long-claim-names.test.py
@@ -332,6 +336,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'hermetic-env-structural.test.py failed' }
           python tests/telemetry-test-optout-guard.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'telemetry-test-optout-guard.test.py failed' }
+          python tests/workspace-layout-junction.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'workspace-layout-junction.test.py failed' }
           python tests/workspace-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'workspace-lock.test.py failed' }
           python tests/runtime-api-dispatcher.test.py

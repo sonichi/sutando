@@ -81,7 +81,7 @@ __all__ = [
     "pending_candidates", "next_pending_task",
     "mark_inflight", "inflight_is_live", "clear_inflight",
     "mark_partial_paste", "partial_paste_leftover",
-    "announced_entry",
+    "announced_entry", "turn_answered",
 ]
 
 
@@ -174,6 +174,19 @@ def _turn_reader(task_file):
     return reader
 
 
+def turn_answered(results_dir: "Path | str", task_id: str, task_file: "Path | str",
+                  workspace: "Path | str | None" = None) -> bool:
+    """Whether this turn of the task has its answer (`has_ready_result`, wake-turn aware). With `workspace`,
+    a result archived in the task's other home before a switch counts too (`task_lookup`)."""
+    if has_ready_result(results_dir, f"{task_id}.txt", task_file=task_file):
+        return True
+    if workspace is None:
+        return False
+    import task_lookup
+    return task_lookup.find_other_archived_ready_result(
+        workspace, task_id, reader=_turn_reader(task_file)) is not None
+
+
 def unanswered_in_inbox(tasks_dir: "Path | str", results_dir: "Path | str", *,
                         workspace: "Path | str | None" = None) -> "list[tuple[str, Path]]":
     """(task id, task file) for each task file directly in a plain inbox `tasks_dir` (a worker's own
@@ -192,13 +205,8 @@ def unanswered_in_inbox(tasks_dir: "Path | str", results_dir: "Path | str", *,
         if not task_id or task_id in seen:
             continue
         seen.add(task_id)
-        if has_ready_result(results_dir, f"{task_id}.txt", task_file=f):
-            continue
-        if workspace is not None:
-            import task_lookup
-            if task_lookup.find_other_archived_ready_result(workspace, task_id, reader=_turn_reader(f)):
-                continue
-        owed.append((task_id, f))
+        if not turn_answered(results_dir, task_id, f, workspace):
+            owed.append((task_id, f))
     return owed
 
 

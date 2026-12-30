@@ -66,6 +66,7 @@ class ProjectHitl(unittest.TestCase):
         owner_known(self)
         self.manager = hm.HitlManager(hm.HitlStore(hm.default_store(self.ws)))
         B._hitl_backoff_reset()  # module-level state: one test's backoff must not leak
+        B._OWNER_TURN.clear()
 
     def tearDown(self):
         B._STATE, B.PROACTIVE_ROOM, B._req = self._saved
@@ -536,6 +537,8 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         a relink it goes, past the exact two-member check, to the current owner's DM. Never a shared room."""
         req = self._requirement()
         new_dm = self._relink()
+        B._ROUTING["persisted_owner"] = ""  # no earlier person is known here, and
+        B._OWNER_TURN.clear()               # this process has seen none (a restart): the card is shown
         self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
         self.assertEqual([(p["room_id"], p["extra_content"][hs.WIRE_FIELD]["id"]) for _, _, p in self.calls],
                          [(new_dm, req.id)])
@@ -589,6 +592,153 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         later = B.time.time() + owner_private_holds.HOLD_EXPIRES_S + 5
         self.assertEqual((owner_private_holds.held(self.ws, later), owner_private_holds.omitted(self.ws, later)), ([], 0),
                          "a hold nothing renews is neither listed nor counted")
+
+
+class CardsMadeBeforeTheCurrentOwner(unittest.TestCase):
+    """A stored card made before the current owner took over, on an install another person owned before, is not shown."""
+    tearDown, _requirement = ProjectHitl.tearDown, ProjectHitl._requirement
+    PREVIOUS = "@previous-owner:example.invalid"
+
+    def setUp(self):
+        ProjectHitl.setUp(self)
+        self.logs = []
+        for target, name, value in ((B, "_log", self.logs.append), (B._ROUTING, "persisted_owner", "")):
+            patcher = mock.patch.object(target, name, value) if target is B else mock.patch.dict(target, {name: value})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for state in (B._OWNER_SCAN, B._OWNER_NOTICED, B._RECORD_SINCE, B._OWNER_TURN):
+            state.clear()
+            self.addCleanup(state.clear)
+        self.owner = B._hitl_owner()
+
+    def record(self, *entries):
+        B._owners_file().parent.mkdir(parents=True, exist_ok=True)
+        B._owners_file().write_text(json.dumps([{"owner": o, "at": t} for o, t in entries]))
+
+    def made(self, seconds_ago):
+        req = self._requirement()
+        req.created_at = B.time.time() - seconds_ago
+        self.manager.store.save(req, self.manager.store.projection(req.id))
+        return req
+
+    def pulse(self):
+        B._hitl_backoff_reset()
+        B._hold_backoff_reset()
+        return B._project_hitl(log=lambda *a: None)
+
+    def test_a_card_made_under_the_earlier_owner_and_never_shown_is_not_shown_to_the_next_one(self):
+        self.record((self.PREVIOUS, None))
+        req = self.made(3600)
+        for _ in range(2):
+            self.assertEqual(self.pulse(), 0)
+        self.assertEqual(self.calls, [])
+        self.assertTrue(self.manager.needs_projection(req.id), "it stays open in the store")
+        self.assertEqual(self.manager.store.load(req.id).status, hs.STATUS_PENDING)
+        said = [m for m in self.logs if "was made before this connection's owner took over" in m]
+        self.assertTrue(said and all(req.id in m and "answer me" not in m for m in said), "its id, never its words")
+
+    def test_the_same_person_sees_their_card(self):
+        self.record((self.owner, None))
+        self.made(3600)
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+
+    def test_a_card_made_since_the_owner_was_recorded_is_shown(self):
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 100))
+        self.made(10)
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+
+    def test_a_card_made_before_the_record_is_held_even_when_the_owner_is_the_one_recorded(self):
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 100))
+        self.made(3600)
+        self.assertEqual((self.pulse(), self.calls), (0, []))
+
+    def test_a_record_that_cannot_be_read_holds_the_card_and_it_is_shown_once_when_it_can(self):
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 100))
+        self.made(10)
+        real = Path.read_text
+
+        def read(path, *a, **k):
+            if path == B._owners_file():
+                raise PermissionError("no")
+            return real(path, *a, **k)
+        with mock.patch.object(Path, "read_text", read):
+            self.assertEqual((self.pulse(), self.calls), (0, []))
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+        self.assertEqual(self.pulse(), 0)
+        self.assertEqual(len(self.calls), 1, "once")
+
+    def test_a_card_already_shown_is_not_touched_when_the_record_would_hold_it(self):
+        self.record((self.owner, None))
+        req = self.made(3600)
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 10))
+        again = self.manager.store.load(req.id)
+        again.revision += 1
+        self.manager.store.save(again, self.manager.store.projection(req.id))
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 2), "its edit goes out")
+
+    def shown_elsewhere(self, room="!earlier:example.invalid"):
+        """A card the earlier owner was shown in their own DM, changed after the next one took over."""
+        self.record((self.owner, None))
+        req = self.made(3600)
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 10))
+        again = self.manager.store.load(req.id)
+        again.revision += 1
+        self.manager.store.save(again, {**self.manager.store.projection(req.id), "room_id": room})
+        self.calls.clear()
+        return req
+
+    def assert_the_change_is_held(self, room):
+        req = self.shown_elsewhere(room)
+        self.assertEqual((self.pulse(), self.calls), (0, []), "no edit, and no new card in its place")
+        self.assertEqual(self.manager.store.load(req.id).status, hs.STATUS_PENDING)
+        self.assertTrue(self.manager.needs_projection(req.id))
+
+    def test_the_edit_of_a_card_shown_to_the_earlier_owner_does_not_reach_the_next_one(self):
+        self.assert_the_change_is_held("!earlier:example.invalid")
+
+    def test_a_held_card_does_not_slow_a_new_one(self):
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 100))
+        self.made(3600)
+        B._hitl_backoff_reset()
+        for _ in range(4):
+            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        self.assertEqual(B._HITL_BACKOFF["delay"], 0.0, "a card kept here is no refusal by the relay")
+        self._requirement(guard="fresh")
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
+
+    def test_a_held_card_says_so_in_its_ledger_until_it_is_shown(self):
+        self.record((self.PREVIOUS, None))
+        req = self.made(3600)
+        self.pulse()
+        self.assertIs(self.manager.store.projection(req.id).get("before_owner"), True)
+        self.record((self.owner, None))
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+        self.assertIs(self.manager.store.projection(req.id).get("before_owner"), False)
+
+    def test_a_creation_time_that_is_no_number_holds_that_card_only(self):
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 100))
+        bad = self.made(3600)
+        bad.created_at = None
+        self.manager.store.save(bad, self.manager.store.projection(bad.id))
+        good = self._requirement(guard="fresh")
+        self.assertEqual(self.pulse(), 1)
+        self.assertEqual([p["extra_content"][hs.WIRE_FIELD]["id"] for _, _, p in self.calls], [good.id])
+
+    def test_the_edit_of_a_card_whose_room_was_not_stored_is_held(self):
+        self.assert_the_change_is_held(None)
+
+    def test_a_notice_about_a_card_shown_to_the_earlier_owner_is_held(self):
+        req = self.shown_elsewhere()
+        payload = {"op": "message", "room_id": B._ROUTING["owner_dm"], "body": "still waiting",
+                   "extra_content": {hs.NOTICE_FIELD: {"notice": "reminder", "ids": [req.id]}}}
+        B._hold_backoff_reset()
+        self.assertEqual((B._hitl_sender(self.manager.store)(payload), self.calls), ({}, []))
+
+    def test_a_card_unknown_to_the_store_or_a_pass_without_a_store_holds_nothing(self):
+        self.assertIsNone(B._card_before_owner({"extra_content": {hs.WIRE_FIELD: {"id": "hitl_nope"}}}, self.manager.store))
+        self.assertIsNone(B._card_before_owner({"extra_content": {hs.WIRE_FIELD: {"id": "hitl_nope"}}}, None))
 
 
 if __name__ == "__main__":

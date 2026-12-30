@@ -78,7 +78,8 @@ from sutando_platform import (  # noqa: E402
     process_snapshot as _platform_process_snapshot,
     screen_capture_permission,
 )
-from workspace_layout import inspect_layout  # noqa: E402
+from workspace_layout import inspect_layout, is_link  # noqa: E402
+from connections import task_home  # noqa: E402
 import cron_task_id  # noqa: E402
 from loop_completion import completion_path, read_completion  # noqa: E402
 from cron_loop_policy import (  # noqa: E402
@@ -100,6 +101,8 @@ from gateway_serving import (  # noqa: E402
     verdict_from_record as _gateway_verdict_from_record,
 )
 from task_archive import find_task_file  # noqa: E402
+import task_disposition  # noqa: E402
+import task_lookup  # noqa: E402
 from sutando_config import config_get  # noqa: E402
 import skill_roots  # noqa: E402
 from policy.guardrail import CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND  # noqa: E402
@@ -1685,7 +1688,7 @@ def check_workspace_wiring() -> "dict | None":
         "merge stray files into the durable workspace, then rerun "
         "`python3 src/workspace_layout.py --ensure`"
         if status == "fail"
-        else "`python3 src/workspace_layout.py --ensure` (or restart the core)"
+        else report.get("remedy") or "`python3 src/workspace_layout.py --ensure` (or restart the core)"
     )
     return {
         "name": "workspace-wiring",
@@ -8093,12 +8096,95 @@ DAILY_MISS_GRACE_MIN = 60
 DAILY_ARTIFACT_STALE_DAYS = 10
 
 
+CRON_BLOCKED_BY = "blocked by an answered task"
+
+
+def _require_readable_results(ws: Path, tid: str) -> None:
+    """Raise OSError when `tid`'s result could be there but unreadable: the lookups read that as no answer."""
+    results = task_home(tid, ws)["results"]
+    for d in (results, results / "archive"):
+        if d.exists():
+            with os.scandir(d) as entries:
+                for sub in [e.path for e in entries if e.is_dir()]:
+                    os.scandir(sub).close()
+    for candidate in task_lookup.result_candidates(ws, tid):
+        with open(candidate, "rb") as f:
+            f.read(1)
+
+
+def _cron_blocking_task(name: str, ws: Path, fold: object) -> "Optional[tuple[str, float]]":
+    """(file name of the answered task the job's last run was folded into, when), else None. Reads only.
+
+    `fold` is the scheduler's own record: without one, a leftover answered file has cost no run."""
+    if not isinstance(fold, dict) or not isinstance(fold.get("at"), (int, float)):
+        return None
+    pending = cron_task_id.outstanding_tasks(ws / "tasks", name)
+    if not pending or pending[0].stem != fold.get("task"):
+        return None
+    tid = pending[0].stem
+    _require_readable_results(ws, tid)
+    if task_disposition.task_disposition(ws, tid) != task_disposition.ANSWERED:
+        return None
+    # Lookup order puts a live result first: that answer is not delivered yet.
+    result = task_lookup.find_ready_result(ws, tid)
+    if result is None or result.parent == task_home(tid, ws)["results"]:
+        return None
+    if fold["at"] <= result.stat().st_mtime or not pending[0].exists():
+        return None
+    return pending[0].name, fold["at"]
+
+
+def _cron_blocks(entries: list, ws: Path) -> "tuple[dict, dict]":
+    """({job: (blocking task file, last fold)}, {job: why it could not be checked}) for every
+    scheduler-owned prompt job."""
+    blocked, unchecked = {}, {}
+    names = [str(e["name"]) for e in entries if isinstance(e, dict) and e.get("launchd")
+             and "shell_command" not in e and e.get("name") and e.get("cron")]
+    if not names:
+        return blocked, unchecked
+    try:
+        os.listdir(ws / "tasks")
+        folds = json.loads((ws / "state" / cron_task_id.FOLDS_FILE).read_text())
+        if not isinstance(folds, dict):
+            raise ValueError("not an object")
+    except FileNotFoundError:
+        return blocked, unchecked
+    except (OSError, ValueError) as exc:
+        return blocked, {n: type(exc).__name__ for n in names}
+    for n in names:
+        try:
+            found = _cron_blocking_task(n, ws, folds.get(n))
+        except Exception as exc:  # noqa: BLE001 — one unreadable job must not hide the others
+            unchecked[n] = type(exc).__name__
+            continue
+        if found:
+            blocked[n] = found
+    return blocked, unchecked
+
+
+def check_cron_blocked() -> dict:
+    """Name every scheduled job whose runs are folded into a task that already has its answer."""
+    name = "cron-blocked"
+    cfg = WORKSPACE_DIR / "hosts" / _host_label() / "crons.json"
+    try:
+        raw = json.loads(cfg.read_text())
+    except (OSError, ValueError):
+        return {"name": name, "status": "ok", "detail": "no readable crons.json — skipped"}
+    blocked, unchecked = _cron_blocks(raw if isinstance(raw, list) else [], WORKSPACE_DIR)
+    bits = [f"{n}: {CRON_BLOCKED_BY} ({task}) — every run is folded into it until that file leaves tasks/"
+            for n, (task, _) in sorted(blocked.items())]
+    if unchecked:
+        bits.append("could not check: " + ", ".join(f"{n} ({why})" for n, why in sorted(unchecked.items())))
+    return {"name": name, "status": "warn" if bits else "ok",
+            "detail": "; ".join(bits) or "no scheduled job is blocked by an answered task"}
+
+
 def _interpret_daily_punctuality(jobs: list) -> dict:
     """Score LATENESS, not presence: a file produced daily by another path looks
     identical to one produced by a working schedule."""
     name = "daily-cron-punctuality"
     late, missed, unknown, drifted, quiet = [], [], [], [], []
-    unconsumed, trailing, unpublished, dead = [], [], [], []
+    unconsumed, trailing, unpublished, dead, blocked = [], [], [], [], []
     for j in jobs:
         due = j["hour"] * 60 + j["minute"]
         # A deleted script still completes — the handler runs and writes a no-op —
@@ -8137,14 +8223,16 @@ def _interpret_daily_punctuality(jobs: list) -> dict:
                 and not j.get("conditional")
                 and (j.get("stem_declared") or j["artifacts"])):
             fired = j.get("dispatched_today")
-            if fired is None:
+            if fired is None and j.get("blocked_by"):
+                blocked.append((j["name"], j["minutes_since_due"], j["blocked_by"]))
+            elif fired is None:
                 missed.append((j["name"], j["minutes_since_due"]))
             else:
                 # A completion record means the consumer DID run; blaming it would
                 # send the reader to the wrong layer. Separate bucket, separate cause.
                 bucket = unpublished if j.get("completion_today") else unconsumed
                 bucket.append((j["name"], fired, j["minutes_since_due"]))
-    if not late and not missed and not drifted and not unconsumed and not unpublished and not dead:
+    if not (late or missed or blocked or drifted or unconsumed or unpublished or dead):
         seen = len(jobs) - len(unknown) - len(quiet)
         detail = f"{seen} of {len(jobs)} daily job(s) observable"
         detail += ", all on schedule" if seen else ""
@@ -8178,6 +8266,8 @@ def _interpret_daily_punctuality(jobs: list) -> dict:
                     f"still fires and the handler still writes a result, so every "
                     f"completion lane reports it finishing on time; the schedule "
                     f"entry outlived the script and needs removing or restoring")
+    for n, m, task in blocked:
+        bits.append(f"{n}: no output today, {m} min past due — {CRON_BLOCKED_BY} ({task})")
     for n, m in missed:
         bits.append(f"{n}: no output today, {m} min past due, and no task was "
                     f"dispatched — the schedule itself did not fire")
@@ -8397,6 +8487,7 @@ def check_daily_cron_punctuality() -> dict:
                 "detail": f"crons.json root is {type(raw).__name__}, not a list or "
                           f"object — skipped"}
     now = datetime.now()
+    blocked_by = _cron_blocks(entries, ws)[0]
     jobs, malformed = [], []
     for e in entries:
         # codex-task entries complete in another runtime that writes no sentinel.
@@ -8420,6 +8511,7 @@ def check_daily_cron_punctuality() -> dict:
         declared = str(e.get("artifact") or "").strip()
         stem = declared or (jname.split("-")[-1] if "-" in jname else jname)
         launchd = bool(e.get("launchd"))
+        fold = blocked_by.get(jname)
         # Each lane is a preference, not a restriction: `launchd` says how a job is
         # SCHEDULED, which does not determine what dated evidence it leaves behind.
         # Lanes are a preference, but a lane that is merely STALE must not shadow a
@@ -8462,6 +8554,8 @@ def check_daily_cron_punctuality() -> dict:
             "name": jname, "hour": int(f[1]), "minute": int(f[0]), "artifacts": arts,
             "newest_artifact": newest, "artifact_age_days": age_days,
             "missing_script": _cron_missing_script(e),
+            # Only a run folded since today's slot explains today's missing output.
+            "blocked_by": fold[0] if launchd and fold and fold[1] >= due.timestamp() else None,
             "naming_stale": age_days is not None and age_days > DAILY_ARTIFACT_STALE_DAYS,
             "today_seen": any(d == now.strftime("%Y-%m-%d") for d, _ in arts),
             # Consumption is a DIFFERENT fact from publication: a task can finish
@@ -8727,16 +8821,6 @@ def _is_ephemeral(target: str) -> bool:
     return any(t == r or t.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
-def _is_skill_link(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    try:
-        # Directory junctions are mount-point reparse tags, including on Python 3.11.
-        return path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
-    except (OSError, AttributeError):
-        return False
-
-
 def _is_retired_skill_link(entry: Path, skills_src: Path) -> bool:
     """A dangling symlink straight into this checkout's skills/: the skill was removed here."""
     if not entry.is_symlink() or entry.exists():
@@ -8797,6 +8881,7 @@ def check_skill_symlinks() -> dict:
     # -- harmless that time, which is exactly why it survived unnoticed.
     shadowed: list[str] = []   # real dir where a symlink belongs -> NOT auto-fixed
     misdirected: list[tuple[str, str]] = []  # resolves, but into a temp dir
+    unreadable: list[str] = []
     from skill_audience import developer_opt_in, installable  # noqa: PLC0415
     developer = developer_opt_in()
     for skill_dir in sorted(skills_src.iterdir()):
@@ -8813,14 +8898,18 @@ def check_skill_symlinks() -> dict:
             continue
         skill_name = skill_dir.name
         dst = skills_dst / skill_name
-        is_link = _is_skill_link(dst)
-        if is_link and not dst.exists():
+        try:
+            linked, there = is_link(dst), dst.exists()
+        except OSError:
+            unreadable.append(skill_name)
+            continue
+        if linked and not there:
             broken.append(skill_name)
-        elif not dst.exists() and not is_link:
+        elif not there and not linked:
             unlinked.append(skill_name)
-        elif dst.is_dir() and not is_link:
+        elif dst.is_dir() and not linked:
             shadowed.append(skill_name)
-        elif (is_link and _is_ephemeral(os.path.realpath(dst))
+        elif (linked and _is_ephemeral(os.path.realpath(dst))
               and not _is_ephemeral(str(skills_src.resolve()))):
             # The MISMATCH is the defect, not temp-rootedness: a temp-rooted repo
             # is self-consistent, and another DURABLE clone is a supported layout.
@@ -8835,12 +8924,17 @@ def check_skill_symlinks() -> dict:
         for entry in sorted(skills_dst.iterdir()):
             if entry.name in repo_names:
                 continue
-            if _is_skill_link(entry) and not entry.exists():
+            try:
+                dead = is_link(entry) and not entry.exists()
+            except OSError:
+                unreadable.append(entry.name)
+                continue
+            if dead:
                 (retired if _is_retired_skill_link(entry, skills_src) else orphaned).append(entry.name)
     except OSError:
         pass
 
-    if not unlinked and not broken and not retired and not orphaned and not shadowed and not misdirected:
+    if not unlinked and not broken and not retired and not orphaned and not shadowed and not misdirected and not unreadable:
         return {"name": name, "status": "ok", "detail": f"all {sum(1 for d in skills_src.iterdir() if d.is_dir())} skills linked"}
 
     parts = []
@@ -8852,6 +8946,8 @@ def check_skill_symlinks() -> dict:
         parts.append(f"{len(retired)} left by a removed skill: {', '.join(retired[:4])}{'...' if len(retired) > 4 else ''}")
     if orphaned:
         parts.append(f"{len(orphaned)} dangling not in this repo: {', '.join(orphaned[:4])}{'...' if len(orphaned) > 4 else ''}")
+    if unreadable:
+        parts.append(f"{len(unreadable)} can't be read: {', '.join(unreadable[:4])}{'...' if len(unreadable) > 4 else ''}")
     if misdirected:
         parts.append(
             f"{len(misdirected)} loaded from temp (vanishes on sweep): "
@@ -9637,7 +9733,7 @@ def check_stranded_destined_proactive() -> dict:
 _STRAND_MIN_AGE_S = 1800
 
 
-PARK_REASONS = ("deduped-orphan", "has-attachments", "no-task", "too-old",
+PARK_REASONS = ("before-owner", "deduped-orphan", "has-attachments", "no-task", "too-old",
                 "undeliverable-after-retries")
 
 
@@ -9766,10 +9862,15 @@ def check_proactive_quarantine() -> dict:
         kept.append((str(path.relative_to(quarantine)), int(age), int(arrived)))
     partial = (f" ({unreadable} entr{'y' if unreadable == 1 else 'ies'} unreadable)"
                if unreadable else "")
+    held = [item for item in kept if "before-owner" in str(item[0]).split(".")]
+    kept = [item for item in kept if item not in held]
+    # Kept by the gateway on purpose: a count, never a name, and no action asked of anyone.
+    on_purpose = (f"{len(held)} kept on purpose, written before the current owner; don't open or send them"
+                  if held else "")
     if not kept:
         status = "warn" if unreadable else "ok"
         return {"name": name, "status": status,
-                "detail": f"no quarantined proactive bodies{partial}"}
+                "detail": f"{on_purpose}{partial}" if held else f"no quarantined proactive bodies{partial}"}
     kept.sort(key=lambda item: -item[1])
     oldest_name, oldest_age, _ = kept[0]
     # Oldest reads the same filling or inert; the newest ARRIVAL (ctime, not
@@ -9785,7 +9886,7 @@ def check_proactive_quarantine() -> dict:
                    f"({_park_reason_tally(kept)}) — preserved, but no consumer drains this "
                    f"directory, so they stay until someone acts; oldest {oldest_name} "
                    f"({_quarantine_age_label(oldest_age)})"
-                   f"{arrival}{partial}"),
+                   f"{arrival}{partial}" + (f"; and {on_purpose}" if held else "")),
     }
 
 
@@ -14695,6 +14796,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_skill_symlinks())
     checks.append(check_core_model_pin())
     checks.append(check_daily_cron_punctuality())
+    checks.append(check_cron_blocked())
     checks.append(check_runtime_identity())
     checks.append(check_live_tree_drift())
     checks.append(check_disk_space())

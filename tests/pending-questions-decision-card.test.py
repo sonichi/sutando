@@ -395,6 +395,22 @@ class CardPointer(unittest.TestCase):
         text_q = {"ask_id": "a", "title": "t", "body": "**Sent:** queued owner-dm via proactive-a.txt at 2026-01-01T00:00:00Z"}
         self.assertEqual(ask.send_card_pointers([text_q], ws, manager=m, host="h"), [])
 
+    def test_no_pointer_goes_out_for_a_card_held_because_it_was_made_for_an_earlier_owner(self):
+        ws, m, req, q = self._live()
+        late = req.created_at + ask.CARD_POINTER_GRACE_SEC
+        m.record_notice(req.id, {"before_owner": True})
+        self.assertEqual(ask.send_card_pointers([q], ws, now=late, manager=m, host="h"), [])
+        m.record_notice(req.id, {"before_owner": False})
+        self.assertEqual(len(ask.send_card_pointers([q], ws, now=late, manager=m, host="h")), 1)
+
+    def test_the_pointer_is_as_old_as_its_card(self):
+        ws, m, req, q = self._live()
+        req.created_at -= 7200
+        m.store.save(req)
+        [(_, name)] = ask.send_card_pointers([q], ws, now=req.created_at + ask.CARD_POINTER_GRACE_SEC, manager=m, host="h")
+        self.assertAlmostEqual((ws / "results" / name).stat().st_mtime, req.created_at, places=2)
+        self.assertEqual([p.name for p in (ws / "results").iterdir() if p.name.startswith(".")], [], "nothing staged is left")
+
     def test_the_pointer_is_not_a_decision_surface(self):
         ws, m, req, q = self._live()
         [(_, name)] = ask.send_card_pointers([q], ws, now=req.created_at + ask.CARD_POINTER_GRACE_SEC,
