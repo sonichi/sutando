@@ -78,6 +78,8 @@ import { startPhoneTicker } from '../../../src/observability/realtime.js';
 import { sessionLog } from '../../../src/voice-session-log.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
+import { textSize } from '../../../src/text-size.js';
+import { phoneErrorForLog } from './log-error.js';
 // Lazy vision-session handle. Only loaded if a call ever needs it — keeps the
 // phone-agent boot path free of the vision-tools.ts side-effects on cold start.
 let _setVisionSession: ((s: unknown) => void) | null = null;
@@ -394,7 +396,7 @@ function delegateTask(callSession: CallSession, said: string): Promise<unknown> 
 	// Dedup: if same task was already completed this call, return cached result
 	const cached = callSession.taskResultCache?.get(taskDescription);
 	if (cached) {
-		console.log(`${ts()} [Task] cache hit for "${taskDescription}" — replaying result`);
+		console.log(`${ts()} [Task] cache hit (${textSize(taskDescription)}) — replaying result`);
 		callSession.resultQueue.push({
 			text: `[Task result for "${taskDescription}"]\n${cached}\n\nReport this result to the caller now.`,
 		});
@@ -406,7 +408,7 @@ function delegateTask(callSession: CallSession, said: string): Promise<unknown> 
 	const resultPath = join(RESULTS_DIR, `${taskId}.txt`);
 
 	callSession.pendingTasks++;
-	console.log(`${ts()} [Task] delegated: ${taskId} — "${taskDescription}" (pending: ${callSession.pendingTasks})`);
+	console.log(`${ts()} [Task] delegated: ${taskId} — ${textSize(taskDescription)} (pending: ${callSession.pendingTasks})`);
 	callSession.recorder.events.push({ event: `task_delegated:${taskDescription.slice(0, 60)}`, timestamp: new Date().toISOString() });
 
 	const fullTranscript = callSession.transcript.slice(-20)
@@ -462,7 +464,7 @@ function delegateTask(callSession: CallSession, said: string): Promise<unknown> 
 			clearInterval(poll);
 			callSession.pendingTasks = Math.max(0, callSession.pendingTasks - 1);
 			const result = readFileSync(resultPath, 'utf-8').trim();
-			console.log(`${ts()} [Task] result for ${taskId} (${Date.now() - startTime}ms): ${result.slice(0, 200)}`);
+			console.log(`${ts()} [Task] result for ${taskId} (${Date.now() - startTime}ms): ${textSize(result)}`);
 			callSession.recorder.events.push({ event: `task_result:${taskId}:${Date.now() - startTime}ms`, timestamp: new Date().toISOString() });
 			// Archive both the result + task files so phone surfaces match the
 			// task-bridge.ts archiveFile() audit-trail pattern (#1235).
@@ -576,7 +578,7 @@ function buildAgent(callSession: CallSession): MainAgent {
 			execution: 'inline',
 			async execute(args) {
 				const { digits } = args as { digits: string };
-				console.log(`${ts()} [DTMF] Sending via audio: ${digits} for ${callSession.callSid}`);
+				console.log(`${ts()} [DTMF] Sending via audio: ${digits.length} digits for ${callSession.callSid}`);
 				try {
 					// DTMF frequency pairs (Hz)
 					const DTMF_FREQS: Record<string, [number, number]> = {
@@ -1387,7 +1389,7 @@ const server = createServer(async (req, res) => {
 			if (!body.to || !body.message) { json(res, 400, { error: 'to and message required' }); return; }
 			const twimlUrl = `${WEBHOOK_BASE_URL}/twilio/connect?purpose=${encodeURIComponent(body.message)}&to=${encodeURIComponent(body.to)}`;
 			const sid = await twilioCall(body.to, twimlUrl);
-			console.log(`${ts()} [Phone] call ${sid} → ${body.to}`);
+			console.log(`${ts()} [Phone] outbound call ${sid}`);
 			json(res, 200, { callSid: sid, to: body.to, status: 'calling' });
 
 		} else if (path === '/concurrent-call' && req.method === 'POST') {
@@ -1400,7 +1402,7 @@ const server = createServer(async (req, res) => {
 			const twimlUrl = `${WEBHOOK_BASE_URL}/twilio/connect?purpose=${encodeURIComponent(purpose)}&to=${encodeURIComponent(body.to)}&parentCallSid=${encodeURIComponent(body.parentCallSid)}`;
 			const childSid = await twilioCall(body.to, twimlUrl);
 			parent.childCallSids.push(childSid);
-			console.log(`${ts()} [Concurrent] child ${childSid} → ${body.to} (parent: ${body.parentCallSid})`);
+			console.log(`${ts()} [Concurrent] child ${childSid} (parent: ${body.parentCallSid})`);
 			try {
 				(parent.voiceSession as any).transport.sendContent([
 					{ role: 'user', text: `[System: A concurrent call to ${body.to} is being made. Tell the caller the call is in progress.]` },
@@ -1553,7 +1555,7 @@ const server = createServer(async (req, res) => {
 			const meetingDigits = body.meetingId.replace(/\D/g, '');
 			const existingMeeting = [...activeCalls.values()].find(c => c.isMeeting && c.meetingId === meetingDigits);
 			if (existingMeeting || pendingMeetingJoins.has(meetingDigits)) {
-				console.log(`${ts()} [Meeting] already in meeting ${body.meetingId} (${existingMeeting?.callSid ?? 'pending'}) — skipping`);
+				console.log(`${ts()} [Meeting] already in a meeting with an ID of ${meetingDigits.length} digits (${existingMeeting?.callSid ?? 'pending'}) — skipping`);
 				json(res, 200, { callSid: existingMeeting?.callSid ?? 'pending', meetingId: body.meetingId, status: 'already_joined' });
 				return;
 			}
@@ -1583,11 +1585,11 @@ const server = createServer(async (req, res) => {
 			if (platform === 'meet' || platform === 'google-meet' || platform === 'google meet' || platform === 'gmeet') {
 				// Google Meet: route through /twilio/meeting-ivr which plays DTMF via TwiML <Play digits>
 				const ivrUrl = `${WEBHOOK_BASE_URL}/twilio/meeting-ivr?meetingId=${encodeURIComponent(digits)}&passcode=${encodeURIComponent(passcode)}`;
-				console.log(`${ts()} [Meeting] Google Meet: dialing ${dialIn} — TwiML IVR for PIN ${digits}`);
+				console.log(`${ts()} [Meeting] Google Meet: dialing ${dialIn} — TwiML IVR for a PIN of ${digits.length} digits`);
 				sid = await twilioCall(dialIn, ivrUrl);
 			} else {
 				// Zoom + others: agent hears IVR and sends DTMF via audio WebSocket
-				console.log(`${ts()} [Meeting] ${platform}: dialing ${dialIn} — agent will navigate IVR for meeting ${digits}`);
+				console.log(`${ts()} [Meeting] ${platform}: dialing ${dialIn} — agent will navigate IVR for a meeting ID of ${digits.length} digits`);
 				sid = await twilioCall(dialIn, connectUrl);
 			}
 			} catch (err) {
@@ -1644,7 +1646,7 @@ const server = createServer(async (req, res) => {
 </Response>`;
 			}
 
-			console.log(`${ts()} [Meeting IVR] Sending DTMF via TwiML for ${meetingId} (zoom=${isZoom})`);
+			console.log(`${ts()} [Meeting IVR] Sending DTMF via TwiML for a meeting ID of ${meetingId.length} characters (zoom=${isZoom})`);
 			twimlResponse(res, twiml);
 
 		} else if (path === '/twilio/connect' && req.method === 'POST') {
@@ -1657,7 +1659,7 @@ const server = createServer(async (req, res) => {
 			const toParam = url.searchParams.get('to') ?? '';
 			const callerNumber = form.get('From') ?? '';
 			const stirVerstat = form.get('StirVerstat') ?? '';
-			console.log(`${ts()} [Connect] purpose=${purpose} from=${callerNumber} stirVerstat=${stirVerstat} callSid=${form.get('CallSid') ?? '?'}`);
+			console.log(`${ts()} [Connect] purpose=${textSize(purpose)} from=${callerNumber ? 'given' : 'none'} stirVerstat=${stirVerstat} callSid=${form.get('CallSid') ?? '?'}`);
 
 			const params = [`<Parameter name="purpose" value="${esc(purpose)}" />`];
 			if (callerNumber) params.push(`<Parameter name="callerNumber" value="${esc(callerNumber)}" />`);
@@ -1692,7 +1694,7 @@ const server = createServer(async (req, res) => {
 			json(res, 404, { error: 'not found' });
 		}
 	} catch (err) {
-		console.error(`${ts()} [Error]`, err);
+		console.error(`${ts()} [Error]`, phoneErrorForLog(err));
 		json(res, 500, { error: (err as Error).message });
 	}
 });
@@ -1725,7 +1727,7 @@ wss.on('connection', (ws: WebSocket) => {
 					callSid = msg.start.callSid;
 					const streamSid = msg.start.streamSid;
 					const cp = msg.start.customParameters ?? {};
-					console.log(`${ts()} [WS] customParameters: ${JSON.stringify(cp)}`);
+					console.log(`${ts()} [WS] customParameters: ${Object.keys(cp).join(', ')}`);
 					const recipientNumber = cp.to ?? '';
 					const callerNumber = cp.callerNumber ?? cp.From ?? '';
 					const personOnLine = recipientNumber || callerNumber;
@@ -1764,7 +1766,7 @@ wss.on('connection', (ws: WebSocket) => {
 						isOwner = numberMatchesOwner || (!OWNER_NUMBER && callerVerified);
 					}
 
-					console.log(`${ts()} [WS] stream started: ${callSid}, meeting: ${isMeeting}, verified: ${callerVerified}, owner: ${isOwner}, stirVerstat: ${stirVerstat}, personOnLine: ${personOnLine}, normalized: ${normalizePhone(personOnLine)}, verifiedSet: ${[...VERIFIED_CALLERS].join(',')}`);
+					console.log(`${ts()} [WS] stream started: ${callSid}, meeting: ${isMeeting}, verified: ${callerVerified}, owner: ${isOwner}, stirVerstat: ${stirVerstat}, number: ${personOnLine ? 'given' : 'none'}, verified callers: ${VERIFIED_CALLERS.size}`);
 
 					try {
 						callSession = await createCallSession({
@@ -1824,7 +1826,7 @@ wss.on('connection', (ws: WebSocket) => {
 
 				case 'dtmf': {
 					const digit = msg.dtmf?.digit || msg.digit;
-					console.log(`${ts()} [DTMF] received: ${digit}`);
+					console.log(`${ts()} [DTMF] received: ${digit === '#' ? '#' : 'a digit'}`);
 					if (digit === '#' && callSession) {
 						// Toggle playback pause/resume
 						if (activePlaybackProc) {
@@ -1873,7 +1875,7 @@ wss.on('connection', (ws: WebSocket) => {
 					break;
 			}
 		} catch (err) {
-			console.error(`${ts()} [WS] message error:`, err);
+			console.error(`${ts()} [WS] message error:`, phoneErrorForLog(err));
 		}
 	});
 

@@ -13,8 +13,17 @@ is a commitment. Record it in the same turn, from the task that carried it:
 python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
   --quote "<his exact words>" --link <message permalink> --holder <agent id that will do it> \
   --trigger <spec> --do "<the action>" --from <task id> [--deadline <ISO with offset>] \
-  --summary "<one line the agents room and the owner may read>"
+  --summary "<one line the agents room and the owner may read>" [--waits-on "<what the date waits for>"]
 ```
+
+Time what only agents do (a read, a review, a small fix) in minutes from now. A time more than two hours
+away names what it waits for: `add` refuses a `--deadline` (or a `time:` trigger without one) past
+`COMMITMENTS_FAR_DEADLINE_MIN` (120; 0 turns the check off) unless `--waits-on` says what it waits for
+(a person, a version cut-off, a freeze, a running check); reminders show it. One date per chain, set from
+the outcome backward. The reason is shown in `list` on this computer, and in a reminder or notice only for a row that has a `--summary`; a row without one shows none of it. The tool does not check the reason's words, so with a `--summary` they reach the room: keep private words out of it. A time the owner named ("on Thursday at 9")
+is a valid reason and is never moved: pass `--waits-on "the owner's own time"`. Only the recording
+computer keeps the reason; the shared table has no column for it, so another agent's view of a row shows
+the date without it.
 
 `--summary` is required when another agent holds the row: its reminders and overdue notices have no
 other words to show, and an overdue row without one is never put to the owner as a card; its holder's lead

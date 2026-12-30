@@ -64,7 +64,9 @@ except Exception:  # pragma: no cover — best-effort telemetry
     def _emit_channel(*_a, **_k):  # type: ignore
         return None
 import local_task_protocol  # noqa: E402
+import private_file  # noqa: E402
 from result_markers import parse_markers, for_asker
+from text_size import text_size
 from message_chunking import chunk_plain_text  # plain transport: byte-identical chunking  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
 from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record, task_text  # noqa: E402
@@ -117,6 +119,7 @@ if channels_env.exists():  # pragma: no cover — telegram import path not drive
         # restore/sync, or an ACL-restricted file must NOT crash the bridge at
         # startup — the file may still be perfectly readable. Warn and continue.
         print(f"  [startup] warning: could not chmod 0600 {channels_env}: {e}", flush=True)
+    private_file.repair(channels_env)  # a mode is nothing on Windows; a no-op elsewhere
     for line in channels_env.read_text().splitlines():
         if "=" in line and not line.startswith("#"):
             k, v = line.split("=", 1)
@@ -1006,7 +1009,7 @@ def main():  # pragma: no cover
                 safe_detail_log = filter_chat_secrets(
                     f"{redact_vault_commands(text)}{attachment_note}"
                 ).text
-                print(f"  @{username}{forward_note}: {safe_detail_log}")
+                print(f"  @{username}{forward_note}: {text_size(safe_detail_log)}")
 
                 # Reply/parent context. Telegram embeds the full replied-to
                 # message when this is a reply — capture it (+ message ids) so a
@@ -1243,7 +1246,7 @@ def main():  # pragma: no cover
                                     data={"text_chunks": _s["text_chunks"], "file_count": _s["files_sent"]},
                                 )
                             if _s.get("ok"):
-                                print(f"  [proactive] sent to {owner_id}: {text[:80]}")
+                                print(f"  [proactive] sent to {owner_id}: {text_size(text)}")
                                 f.unlink(missing_ok=True)
                                 send.done()
                                 continue
@@ -1327,7 +1330,7 @@ def main():  # pragma: no cover
                             data={"task_id": task_id, "text_chunks": _s["text_chunks"], "file_count": sent_files},
                         )
                     if delivered_ok:
-                        print(f"  Replied to {chat_id}: {parsed.body[:80]}...", flush=True)
+                        print(f"  Replied to {chat_id}: {text_size(parsed.body)}", flush=True)
                 except Exception as e:
                     print(f"[Telegram] Reply error: {e}", flush=True)
                 if not delivered_ok:
