@@ -216,7 +216,6 @@ class OwnerChange(unittest.TestCase):
 
     def test_a_person_who_moved_addresses_has_their_waiting_messages_kept(self):
         old, new = "@name:ag2.space", "@name:s.space"
-        self.assertFalse(gw._same_person(old, new))
         self.become(old)
         self.write(1, 20 * DAY)
         self.now += 60
@@ -602,11 +601,6 @@ class OwnerChange(unittest.TestCase):
         self.write(1, 0)
         self.drain()
         self.assertEqual(self.sent(), ["message 1"])
-
-    def test_the_person_check_is_equal_ids_only_today(self):
-        self.assertTrue(gw._same_person(A, A))
-        self.assertFalse(gw._same_person(A, B))
-        self.assertFalse(gw._same_person("@name:ag2.space", "@name:s.space"))
 
     # -- the routing refresh -------------------------------------------------------------------------------
 

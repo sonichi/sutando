@@ -3481,11 +3481,6 @@ _BEFORE_OWNER = "before-owner"
 OTHER_OWNERS: "Callable[[], tuple[set, set]] | None" = None
 
 
-def _same_person(a: str, b: str) -> bool:
-    """Whether two owner ids are one person: today only equal ids."""
-    return a == b
-
-
 def _sibling_owners() -> "set[str]":
     """The owners of this install's other connections, named by their routing records: no earlier owner."""
     out = set()
@@ -3526,13 +3521,13 @@ def _other_owner(owner: str) -> "bool | None":
         st.clear()
         st.update(owner=owner, files=[(p, item) for d, item in dirs for p in sorted(d.glob("*.json" if item else "*.txt"))],
                   i=0, siblings=live, started=time.time(),
-                  found=any(_SHAPE_ACCOUNT(o) and not _same_person(o, owner) for o in gone), next=0.0)
+                  found=any(_SHAPE_ACCOUNT(o) and o != owner for o in gone), next=0.0)
     if not st["found"] and st["i"] < len(st["files"]) and time.monotonic() >= st["next"]:
         end = time.monotonic() + OWNER_SCAN_SLICE_S
         while st["i"] < len(st["files"]) and not st["found"]:
             who = _traced_owner(*st["files"][st["i"]])
             st["i"] += 1
-            st["found"] = bool(_SHAPE_ACCOUNT(who)) and who not in st["siblings"] and not _same_person(who, owner)
+            st["found"] = bool(_SHAPE_ACCOUNT(who)) and who not in st["siblings"] and who != owner
             if time.monotonic() >= end:
                 break
         st["next"] = time.monotonic() + OWNER_SCAN_GAP_S
@@ -3571,11 +3566,11 @@ def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
     if not owner or (not valid and not _keep_damaged_owners()):
         return "wait", math.inf
     seen = seen if valid else []
-    if seen and _same_person(seen[-1]["owner"], owner):
+    if seen and seen[-1]["owner"] == owner:
         _OWNER_NOTICED.pop(owner, None)
         return "set", seen[-1].get("at")
     if not seen:
-        other = bool(prior) and not _same_person(prior, owner) or _other_owner(owner)
+        other = bool(prior) and prior != owner or _other_owner(owner)
         if other is None:
             return "wait", _OWNER_SCAN["started"]
         at = at if other else None
