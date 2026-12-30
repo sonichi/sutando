@@ -459,9 +459,9 @@ def _closing_line(closer: "re.Pattern", text: str, start: int) -> "re.Match | No
     at = start
     for found in closer.finditer(text, start):
         for ch in text[at:found.start()]:  # the state is carried on, so the text is read once
-            escaped = inside and not escaped and ch == "\\"
             if ch == '"' and not escaped:
                 inside = not inside
+            escaped = inside and not escaped and ch == "\\"
         at = found.start()
         if not inside and text[at - 1].isspace():
             return found
