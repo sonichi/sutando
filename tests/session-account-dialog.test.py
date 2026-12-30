@@ -581,6 +581,14 @@ class Engine(unittest.TestCase):
         self.assertIn("Copy to user@example\\.com \\(Acme Corp\\) and continue", pane.preds[-3])
         self.assertIn("Copy this session to user@example\\.com \\(Acme Corp\\)\\?", pane.preds[-1])
 
+    def test_on_a_screen_that_wraps_the_fourth_row_the_copy_row_is_answered_the_same_way(self):
+        pane = FakePane(org="Acme Corp", four=True)
+        drawn = pane.text
+        pane.text = lambda: word_wrap(drawn(), 70)
+        self.assertNotEqual(pane.text(), drawn())
+        self.assertEqual(pane.answer(), sag.ANSWERED)
+        self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
+
     def test_the_dont_ask_again_row_is_chosen_and_the_screen_after_it_answered(self):
         for caret in (0, 1, 2, 3):
             pane = FakePane(caret=caret, four=True)
@@ -1663,6 +1671,31 @@ class WrappedDrawings(unittest.TestCase):
             wrapped = word_wrap(whole, width)
             self.assertEqual(wrapped == whole, goes_on, width)
             self.assertEqual(self.covered_first(wrapped, got), goes_on, width)
+
+    def test_the_dont_ask_again_row_wrapped_at_110_is_read_as_the_one_row_it_is(self):
+        ours, theirs = "me@team.example (me@team.example's Organization)", "me@personal.example's Organization"
+        for caret in (0, 1, 2, 3):
+            whole = account_screen(email="me@personal.example", org=theirs, started=ours, four=True, caret=caret)
+            wrapped = word_wrap(whole, 110)
+            self.assertNotEqual(wrapped, whole)
+            d, plain = sag.parse(wrapped), sag.parse(whole)
+            self.assertEqual((d.rows, d.caret, d.started, d.shown), (plain.rows, plain.caret, plain.started, plain.shown))
+            self.assertEqual(sag.moves(d), sag.moves(plain))
+            self.assertIsNotNone(sag.enter_fence(PANE, d, sag.target(d)), "the copy row, drawn whole, is the one chosen")
+            self.assertIsNone(sag.enter_fence(PANE, d, 3), "the wrapped row itself never gets an Enter")
+
+    def test_a_wrapped_row_with_any_other_words_or_a_selection_inside_it_is_unreadable(self):
+        whole = account_screen(email="me@personal.example", org="Home", started="me@team.example (Team)", four=True)
+        lines = word_wrap(whole, 70).splitlines()
+        at = next(i for i, ln in enumerate(lines) if "don't ask again" in ln)
+        self.assertIsNotNone(sag.parse("\n".join(lines)))
+        end = lines[at + 1]
+        for changed in (end + " now", end.replace("Home", "Work"), "❯ " + end.strip(), ""):
+            self.assertIsNone(sag.parse("\n".join([*lines[:at + 1], changed, *lines[at + 2:]])), changed)
+        self.assertIsNone(sag.parse("\n".join([*lines[:at + 1], *lines[at + 2:]])), "its end is missing")
+        self.assertIsNone(sag.parse("\n".join([*lines[:at + 2], "    One more", *lines[at + 2:]])), "a row nobody knows")
+        # Any other row stays unreadable when it is wrapped: the copy row is the one an Enter is bound to.
+        self.assertIsNone(sag.parse(word_wrap(whole, 45)))
 
     def test_a_started_as_line_whose_end_wraps_onto_the_next_line_is_unreadable(self):
         lines = account_screen(email=self.TO, started=self.LEFT).splitlines()
