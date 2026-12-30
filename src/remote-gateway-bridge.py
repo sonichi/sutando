@@ -669,6 +669,37 @@ def _owns_unaddressed() -> bool:
     return owns_unaddressed(GATEWAY_INSTANCE, WS)  # noqa: F821
 
 
+def _routed_owner(ws: Path, names: list) -> str:
+    """The owner the routing record of a bridge running under one of `names` holds, or ""."""
+    import json
+    for name in names:
+        try:
+            owner = json.loads((ws / "state" / f"owner-routing{'.' + name if name else ''}.json").read_text()).get("owner")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if owner:
+            return str(owner)
+    return ""
+
+
+def _connection_owners() -> "tuple[set, set]":
+    """The owners of this install's other core connections: (those in use, the rest). One is in use unless it is
+    disabled, parked or its sign-in is refused; one still starting or briefly down is. A row that names no owner
+    is read from its bridge's routing record."""
+    from connections import alias_instances, read_rows, status_for
+    ws, mine = WS, GATEWAY_INSTANCE  # noqa: F821
+    live, gone = set(), set()
+    for row in read_rows(ws):
+        names = [row["instance"], *alias_instances(row)]
+        if row.get("worker") or mine in names:
+            continue
+        owner = row.get("owner_mxid") or _routed_owner(ws, names)
+        if owner:
+            st = status_for(row, ws)
+            (gone if st["state"] == "parked" or st["reason"] == "auth_rejected" else live).add(owner)
+    return live, gone
+
+
 def _stop_interrupt_enabled(environ=None) -> bool:
     """The agent-activity skill's Stop interrupt switch; off when it cannot be read."""
     try:
@@ -751,6 +782,7 @@ OWNER_DM_COMMAND = (_sutando_owner_dm_command
 OWNER_DM_COMMAND_ANSWERED = _sutando_owner_dm_command_answered if OWNER_DM_COMMAND else None
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
+OTHER_OWNERS = _connection_owners
 
 
 def _ag2space_serves_bare_room(room: str) -> bool:

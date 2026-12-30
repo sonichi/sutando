@@ -214,6 +214,11 @@ def card_pointer_body(title: str, host: str) -> str:
             "Open that card to choose; a reply to this message does not answer it.\n")
 
 
+def _no_pointer(ledger: dict) -> bool:
+    """The card was posted, or it is held because it was made for an earlier owner: its title is not the next one's."""
+    return ledger.get("revision", 0) > 0 or bool(ledger.get("before_owner"))
+
+
 def claim_pointer(manager, card_id: str, now: float) -> Optional[str]:
     """Under the HITL store lock, for a live card with no post recorded and no pointer sent: a claim
     already on it is credited this pass and saved (pending_questions_lease), before anything else,
@@ -222,7 +227,7 @@ def claim_pointer(manager, card_id: str, now: float) -> Optional[str]:
     grace. Returns that token, for the one claimant only."""
     with manager.store.locked():
         req = manager.get(card_id)
-        if req is None or req.terminal or manager.store.projection(card_id).get("revision", 0) > 0:
+        if req is None or req.terminal or _no_pointer(manager.store.projection(card_id)):
             return None
         subject = req.subject or {}
         if subject.get("pointer_sent_at"):
@@ -248,7 +253,7 @@ def _pointer_owed(manager, card_id: str, token: str):
     req = manager.get(card_id)
     if req is None or req.terminal or (req.subject or {}).get("pointer_claim") != token:
         return None
-    return None if manager.store.projection(card_id).get("revision", 0) > 0 else req
+    return None if _no_pointer(manager.store.projection(card_id)) else req
 
 
 def mark_pointer_sent(manager, card_id: str, token: str, now: float) -> None:
@@ -304,9 +309,11 @@ def send_card_pointers(questions, workspace: Path, now: Optional[float] = None, 
             results, name = pointer_target(manager, c[0], Path(workspace),
                                            proactive_filename(f"{q.get('ask_id') or c[0]}-pointer", None))
             with manager.store.locked():  # re-checked and written as one step against the store
-                if _pointer_owed(manager, c[0], token) is None:
+                owed = _pointer_owed(manager, c[0], token)
+                if owed is None:
                     continue  # posted, settled or re-claimed since the claim: no pointer
-                write_proactive(results, name, card_pointer_body(q.get("title", ""), host or host_label()))
+                write_proactive(results, name, card_pointer_body(q.get("title", ""), host or host_label()),
+                                owed.created_at)  # as old as the card: a next owner is not told its title
             mark_pointer_sent(manager, c[0], token, now)
             out.append((q.get("ask_id"), name))
         except Exception as e:  # noqa: BLE001
@@ -608,9 +615,16 @@ def build_card(ask_id: str, question: str, context: Optional[str], host: str,
         device={"id": f"{CARD_RUNTIME}:{ask_id}", "name": host}, req_id=new_id(), room=room)
 
 
-def write_proactive(results: Path, name: str, body: str) -> Path:
-    """Publish atomically: a drain claims proactive-*.txt on sight."""
-    return write_text_whole(Path(results) / name, body)
+def write_proactive(results: Path, name: str, body: str, written: Optional[float] = None) -> Path:
+    """Publish atomically: a drain claims proactive-*.txt on sight. `written`: the file's time, when the text is about
+    something older, so that the gateway judges it by that time."""
+    path = Path(results) / name
+    if written is None:
+        return write_text_whole(path, body)
+    staged = write_text_whole(path.with_name(f".{name}.staged"), body)
+    os.utime(staged, (written, written))
+    os.replace(staged, path)
+    return path
 
 
 def notify_macos(text: str) -> tuple:

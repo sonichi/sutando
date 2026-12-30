@@ -660,17 +660,26 @@ def emit_task(name: str, entry: dict) -> Path:
     # payloads stay immutable until retired. Serialize emitters per job.
     prefix = f"{cron_task_id.TASK_PREFIX}{_sanitize_name(name)}-"
     with _state_lock(TASKS_DIR / f".{prefix}emit"):
-        pending = sorted(
-            (p for p in TASKS_DIR.glob(f"{prefix}*.txt")
-             if p.name[len(prefix):-4].isdigit()),
-            key=lambda p: int(p.name[len(prefix):-4]),
-        )
-        for task_file in pending:
+        for task_file in cron_task_id.outstanding_tasks(TASKS_DIR, name):
             if _retired_if_answered(task_file):
                 continue
             print(f"cron-runner: coalesced {name!r} into outstanding {task_file.stem}", file=sys.stderr)
+            _record_fold(name, task_file.stem)
             return task_file
         return _emit_new_task(name, entry)
+
+
+def _record_fold(name: str, task_id: str) -> None:
+    """Publish the fold for health-check, which cannot tell one from a slot dropped as late."""
+    path = TASKS_DIR.parent / "state" / cron_task_id.FOLDS_FILE
+    try:
+        with _state_lock(path):
+            folds = _load_json(path, {})
+            folds = folds if isinstance(folds, dict) else {}
+            folds[name] = {"task": task_id, "at": time.time()}
+            _atomic_write_text(path, json.dumps(folds))
+    except OSError as exc:  # the record must never cost the fire
+        print(f"cron-runner: could not record the fold of {name!r}: {exc}", file=sys.stderr)
 
 
 def _retired_if_answered(task_file: Path) -> bool:

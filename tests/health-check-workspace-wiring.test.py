@@ -24,8 +24,8 @@ spec = importlib.util.spec_from_file_location("hc_wiring_test", MOD)
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
-def probe_with(state, detail="d"):
-    m.inspect_layout = lambda root: {"path": "p", "app_target": "t", "state": state, "detail": detail}
+def probe_with(state, detail="d", **more):
+    m.inspect_layout = lambda root: {"path": "p", "app_target": "t", "state": state, "detail": detail, **more}
     return m.check_workspace_wiring()
 
 # CONTROL: healthy layout adds no line.
@@ -41,6 +41,12 @@ for state in ("missing", "dangling", "wrong-target", "materialized-empty"):
     r = probe_with(state)
     check(f"{state} -> warn", (r or {}).get("status"), "warn")
 check("warn names the ensure remedy", "--ensure" in (r or {}).get("detail", ""), True)
+
+# No repair or restart helps when the link's target can't be read: the warning says what does.
+r = probe_with("unreadable", remedy="restore access to that folder or remove the link, then start again")
+check("unreadable -> warn", (r or {}).get("status"), "warn")
+check("unreadable names its own remedy", (r or {}).get("detail"),
+      "unreadable: d — restore access to that folder or remove the link, then start again")
 check("probe name is workspace-wiring", (r or {}).get("name"), "workspace-wiring")
 
 # Registered, not merely defined: a check no aggregate calls is a latent

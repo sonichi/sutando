@@ -9,7 +9,8 @@ Blocks (exit 2, the fix on stderr), each only where the host tool is the BSD one
   base64_file  GNU `base64 <file>`, with /usr/bin/base64 on macOS
   zsh_expansion     `${(f)x}`-style flagged zsh expansions, which Claude Code's own safety check cannot read
   rm_recursive_var  `rm -r` on an unquoted variable operand, same reason
-                    (these two: SHELL_TRAP_GUARD_UNREADABLE=0 turns them off)
+  dollar_brace      `$$` directly before `{`, also inside a heredoc: same reason
+                    (these three: SHELL_TRAP_GUARD_UNREADABLE=0 turns them off)
   live_checkout_git `git merge|commit|rebase|checkout|switch|reset --hard` whose effective repository is the
                     configured repo (--repo) on its main branch: the checkout the running programs load.
                     Use a worktree; `git pull --ff-only` and reads stay allowed (hooks/_live_checkout.py)
@@ -25,8 +26,9 @@ snapshot does. That probe runs at most once per SHELL_PATH_TTL (2s timeout, fail
 cached too) and is cached at ``<workspace>/state/guards/shell_path_cache.json``
 (``SHELL_TRAP_GUARD_SHELL_PATH_CACHE`` overrides); with no cache location it is skipped.
 
-A command named by path (`<dir>/timeout`) is checked against that path, not
-PATH: it is blocked only when it resolves to the BSD tool in /usr/bin.
+A command named by path (`<dir>/sed`) is checked against that path, not PATH: it is
+blocked only when it resolves to the BSD tool in /usr/bin. `<dir>/timeout` is never
+blocked: macOS has no BSD timeout, and a path that exists runs.
 
 Tokenizes with the shared ``_shell_scan`` scanner, so quoted text, comments and
 heredoc bodies are data rather than commands.
@@ -64,7 +66,7 @@ except Exception:
     _live_checkout = None  # the live-checkout rule is then off
 
 BLOCK, WARN = "blocked", "warned"
-UNREADABLE_RULES = ("zsh_expansion", "rm_recursive_var")
+UNREADABLE_RULES = ("zsh_expansion", "rm_recursive_var", "dollar_brace")
 ALL_RULES = ("timeout", "sed_inplace", "base64_file", "pgrep_self", "for_unquoted_var", "live_checkout_git") + UNREADABLE_RULES
 LOG_CMD_CHARS = 2000
 SHELL_PATH_TTL = 600
@@ -108,6 +110,8 @@ MSG = {
                      "a script file and run it with `bash file.sh`.",
     "rm_recursive_var": "`rm -r` on an unquoted variable path cannot be checked and stops at a permission prompt: write the "
                         "literal full path of what to remove, in its own command.",
+    "dollar_brace": "`$$` directly before `{` cannot be checked by Claude Code, even inside a quoted heredoc, and stops "
+                    "at a permission prompt: write that text with the Write or Edit tool, then run the file.",
     "for_unquoted_var": "`for x in $%s` does not word-split in zsh, so the loop runs once over the whole "
                         "output; use `for x in ${=%s}`, or `while IFS= read -r x; do ...; done <<< \"$%s\"` for lines.",
 }
@@ -346,7 +350,8 @@ def probes_for(pipes, tool):
 
 
 def check_timeout(words):
-    if _is_bsd(words, "timeout") and len(words) > 1:
+    # A path names its own binary, which runs if it exists; only the bare name depends on PATH.
+    if _base(words) == "timeout" and "/" not in words[0] and len(words) > 1:
         return MSG["timeout"]
     return None
 
@@ -433,6 +438,7 @@ def _outside_single_quotes(raw):
     return "".join(out)
 
 
+DOLLAR_BRACE = "$$" + "{"
 ZSH_EXPANSION_RE = re.compile(r"\$\{\(")
 RM_RECURSIVE_RE = re.compile(r"^-[A-Za-z]*[rR][A-Za-z]*$")
 
@@ -509,6 +515,9 @@ def analyze(cmd, rules=None, argv=(), cwd=None):
         msg = check_zsh_expansion(body)
         if msg:
             hits.append(("zsh_expansion", BLOCK, msg))
+    # The whole command: the prompt also appears when the text stands in a heredoc body.
+    if "dollar_brace" in rules and DOLLAR_BRACE in cmd:
+        hits.append(("dollar_brace", BLOCK, MSG["dollar_brace"]))
     if "for_unquoted_var" in rules:
         msg = check_for_unquoted(pipes, body)
         if msg:
