@@ -675,6 +675,37 @@ class CardsMadeBeforeTheCurrentOwner(unittest.TestCase):
         self.manager.store.save(again, self.manager.store.projection(req.id))
         self.assertEqual((self.pulse(), len(self.calls)), (1, 2), "its edit goes out")
 
+    def shown_elsewhere(self, room="!earlier:example.invalid"):
+        """A card the earlier owner was shown in their own DM, changed after the next one took over."""
+        self.record((self.owner, None))
+        req = self.made(3600)
+        self.assertEqual((self.pulse(), len(self.calls)), (1, 1))
+        self.record((self.PREVIOUS, None), (self.owner, B.time.time() - 10))
+        again = self.manager.store.load(req.id)
+        again.revision += 1
+        self.manager.store.save(again, {**self.manager.store.projection(req.id), "room_id": room})
+        self.calls.clear()
+        return req
+
+    def assert_the_change_is_held(self, room):
+        req = self.shown_elsewhere(room)
+        self.assertEqual((self.pulse(), self.calls), (0, []), "no edit, and no new card in its place")
+        self.assertEqual(self.manager.store.load(req.id).status, hs.STATUS_PENDING)
+        self.assertTrue(self.manager.needs_projection(req.id))
+
+    def test_the_edit_of_a_card_shown_to_the_earlier_owner_does_not_reach_the_next_one(self):
+        self.assert_the_change_is_held("!earlier:example.invalid")
+
+    def test_the_edit_of_a_card_whose_room_was_not_stored_is_held(self):
+        self.assert_the_change_is_held(None)
+
+    def test_a_notice_about_a_card_shown_to_the_earlier_owner_is_held(self):
+        req = self.shown_elsewhere()
+        payload = {"op": "message", "room_id": B._ROUTING["owner_dm"], "body": "still waiting",
+                   "extra_content": {hs.NOTICE_FIELD: {"notice": "reminder", "ids": [req.id]}}}
+        B._hold_backoff_reset()
+        self.assertEqual((B._hitl_sender(self.manager.store)(payload), self.calls), ({}, []))
+
     def test_a_card_unknown_to_the_store_or_a_pass_without_a_store_holds_nothing(self):
         self.assertIsNone(B._card_before_owner({"extra_content": {hs.WIRE_FIELD: {"id": "hitl_nope"}}}, self.manager.store))
         self.assertIsNone(B._card_before_owner({"extra_content": {hs.WIRE_FIELD: {"id": "hitl_nope"}}}, None))

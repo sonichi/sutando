@@ -2794,11 +2794,12 @@ _HITL_NOTICE_FIELD = "space.ag2.hitl_notice"
 
 def _card_before_owner(payload: dict, store) -> "str | None":
     """Why a card in `payload` that was made before the current owner took over is held, not shown, or None.
-    A card already shown (it has an event id) is left as it is; a held one stays open in the store."""
+    One already shown in the room this send goes to is left as it is; a held one stays open in the store."""
     for cid in _hitl_payload_ids(payload) if store is not None else []:
         req = store.load(cid)
-        if req is not None and not store.projection(cid).get("event_id") \
-                and _owner_verdict(_hitl_owner(), req.created_at):
+        led = store.projection(cid) if req is not None else {}
+        shown_here = bool(led.get("event_id") and led.get("room_id")) and led["room_id"] == payload.get("room_id")
+        if req is not None and not shown_here and _owner_verdict(_hitl_owner(), req.created_at):
             return f"card {cid} was made before this connection's owner took over; held, not shown"
     return None
 
