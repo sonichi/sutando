@@ -59,7 +59,7 @@ function assertMacOS() {
 		process.exit(1);
 	}
 }
-import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
+import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, joinWorkOrigins, setConversationClosingProbe, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
 import { callEndInstruction, createCallEndReporter, sessionEndTask } from './voice-session-end.js';
 import { announceOffline, OfflineNoticeStore } from './voice-offline-notice.js';
 import { framedSystem } from './inject-framing.js';
@@ -671,6 +671,7 @@ function resolveCurrentMode(): ModeState {
 }
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
+setConversationClosingProbe(() => goodbyeWindow.ending());
 const sessionTools = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
@@ -1056,6 +1057,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	const relayAgent = new RelayAgent({
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
+		joinOrigin: joinWorkOrigins,
+		onCall: () => { if (goodbyeWindow.ending()) goodbyeWindow.handingOver(Date.now()); },
 		store: voiceTaskStore,
 		speech: speechGate,
 		// The relay, not the voice model, decides whether a request is complete enough to submit.
@@ -1067,7 +1070,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
 		classify: relayChecks.classify,
-		notice: (text) => { sessionRef?.tryPublishSystemNotification(text); },
+		notice: (text) => {
+			if (goodbyeWindow.ending()) goodbyeWindow.refused(Date.now()); // the close waits for this sentence too
+			sessionRef?.tryPublishSystemNotification(text);
+		},
 		// A question for the user is said as live input once the model stops speaking, not queued as a notification.
 		ask: (text) => { relayAsk.ask(text); },
 		whenActive: () => (sessionRef ? whenSessionActive(sessionRef) : Promise.resolve()),

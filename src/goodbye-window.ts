@@ -16,7 +16,9 @@ export const REFUSAL_ANSWER_WAIT_MS = 6_000;
 export interface GoodbyeWindow {
 	/** A tool was refused in the window: the close waits for the answer to it (the next turn's end), within the cap. */
 	refused(now: number): void;
-	/** The close is waiting for the answer to a refusal. */
+	/** A request is being handed to the core in the window: the close waits for `refused` (what to say about it is known), within the same cap. */
+	handingOver(now: number): void;
+	/** The close is waiting for the answer to a refusal, or for a request to be handed over. */
 	holdClose(now: number): boolean;
 	/** A goodbye was recognized (either path). */
 	goodbye(): void;
@@ -50,12 +52,14 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 	let late = false;
 	let refusedAt: number | undefined;
 	let answered = false;
-	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; refusedAt = undefined; answered = false; };
+	let handing = false;
+	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; refusedAt = undefined; answered = false; handing = false; };
 	const waiting = () => carry && connectedAt !== undefined && !freshSpeech && clock() - connectedAt <= LATE_TRANSCRIPT_MS;
 	const belongs = () => open && (!carry || connectedAt === undefined || late);
 	return {
-		refused(now) { if (!open) return; refusedAt ??= now; answered = false; },
-		holdClose(now) { return refusedAt !== undefined && !answered && now < refusedAt + REFUSAL_ANSWER_WAIT_MS; },
+		refused(now) { if (!open) return; refusedAt ??= now; answered = false; handing = false; },
+		handingOver(now) { if (!open) return; refusedAt ??= now; handing = true; },
+		holdClose(now) { return refusedAt !== undefined && (handing || !answered) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS; },
 		goodbye() { closeAll(); open = true; pending = speaking; },
 		speechStarted() {
 			if (!speaking) { pendingBefore = pending; freshBefore = freshSpeech; }

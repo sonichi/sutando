@@ -14,6 +14,12 @@ export const CLOSING_REFUSAL = {
 	message: 'Nothing was done: the person has said goodbye and this conversation is closing. Tell them in one short sentence that it was not done and that they can ask again when they come back. Do not ask a question and do not try another tool for it.',
 };
 
+/** On a task handed to the core after the goodbye: the person has left, so nobody can correct a call or a message. */
+export const AFTER_GOODBYE_NOTE = 'Said after a goodbye, while the voice conversation was closing: the person has left it. Ask before you contact anyone, send, post, delete, buy or start a recording for it; everything else can be done now.';
+
+/** What the voice model is told once such a task is with the core. */
+export const AFTER_GOODBYE_HANDED_OVER = 'The person has said goodbye and this conversation is closing. Their last request was handed over to the core, not carried out. Tell them in one short sentence that it is handed over; if it would contact somebody, say as well that they will be asked first. Never say that you are calling, sending or doing it now. Do not ask a question and do not call work again.';
+
 /** The same tools, with an outward call answering CLOSING_REFUSAL (and telling `onRefused`) while `closing()` is true. */
 export function refuseOutwardWhileClosing<T extends { outward?: unknown; execute: (...a: never[]) => unknown }>(tools: readonly T[], closing: () => boolean, onRefused: () => void = () => {}): T[] {
 	return tools.map((t) => !t.outward ? t : {

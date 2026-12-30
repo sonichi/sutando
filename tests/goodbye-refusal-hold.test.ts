@@ -71,6 +71,31 @@ describe('the close of a goodbye after a refused tool', () => {
 		assert.equal(mayCloseNow(c.win, 2_000 + REFUSAL_ANSWER_WAIT_MS, 3_000), true);
 	});
 
+	it('a request being handed over holds the close past the end of its own turn, until it is said', () => {
+		const c = closing();
+		c.advance(1_000);
+		c.win.handingOver(c.now());
+		c.win.turnEnded(); // the turn that made the call ends at once
+		c.advance(3_300);
+		assert.equal(c.closedAt(), undefined, 'the core has not got it yet');
+		c.win.refused(c.now());
+		c.advance(4_600);
+		assert.equal(c.closedAt(), undefined, 'the sentence is still being said');
+		c.win.turnEnded();
+		c.advance(5_000);
+		assert.ok(c.closedAt()! <= 5_000);
+	});
+
+	it('a request that is never handed over closes at the cap', () => {
+		const c = closing();
+		c.advance(1_000);
+		c.win.handingOver(c.now());
+		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS - 1);
+		assert.equal(c.closedAt(), undefined);
+		c.advance(1_000 + REFUSAL_ANSWER_WAIT_MS + 250);
+		assert.notEqual(c.closedAt(), undefined);
+	});
+
 	it('a refusal outside a goodbye holds nothing', () => {
 		const win = createGoodbyeWindow(() => 0);
 		win.refused(0);
