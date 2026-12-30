@@ -90,18 +90,24 @@ async function startAgent(before: Record<string, string> = {}, breakOffOn = '') 
 	child.stderr?.on('data', (c) => { log += String(c); });
 	cleanups.push(() => { child.kill('SIGKILL'); rmSync(home, { recursive: true, force: true, maxRetries: 5 }); });
 	let client: WebSocket | undefined;
-	for (const end = Date.now() + 90_000; !client; await delay(300)) {
-		assert.ok(Date.now() < end && child.exitCode === null, `the agent did not start:\n${log.slice(-3000)}`);
-		const sock = new WebSocket(`ws://127.0.0.1:${port}/`);
-		client = await new Promise((r) => { sock.onopen = () => r(sock); sock.onerror = () => r(undefined); });
-	}
+	const connect = async () => {
+		client = undefined;
+		for (const end = Date.now() + 90_000; !client; await delay(300)) {
+			assert.ok(Date.now() < end && child.exitCode === null, `the agent did not start:\n${log.slice(-3000)}`);
+			const sock = new WebSocket(`ws://127.0.0.1:${port}/`);
+			client = await new Promise((r) => { sock.onopen = () => r(sock); sock.onerror = () => r(undefined); });
+		}
+	};
+	await connect();
 	cleanups.push(() => client?.close());
 	const file = (rel: string) => { try { return readFileSync(join(ws, rel), 'utf-8'); } catch { return ''; } };
 	await until('the conversation to be live', () => file('state/voice-lifecycle.json').includes('"live"'), 40_000)
 		.catch((e) => { throw new Error(`${e.message}\n${log.slice(-3000)}`); });
 	return {
-		google: google.state,
+		google: google.state, connect,
+		leave: async () => { const n = log.split('Client disconnected').length; client?.close(); await until('the client to be gone', () => log.split('Client disconnected').length > n); },
 		stop: async () => { child.kill('SIGTERM'); await until('the agent to stop', () => child.exitCode !== null || child.signalCode !== null); },
+		log: () => log,
 		mode: () => file('state/voice-mode.txt'),
 		stateFiles: () => readdirSync(join(ws, 'state')),
 		startMeeting: () => writeFileSync(join(ws, 'state', 'voice-mode.request'), 'meeting'),
@@ -124,6 +130,13 @@ describe('meeting mode with the built-in voice key', () => {
 		await until('the line in the note', () => t.note().includes('We ship on Friday.'));
 		assert.equal(t.mode(), 'meeting');
 
+		await delay(500);
+		const before = t.google.toModel;
+		await t.leave();
+		await t.connect();
+		await delay(1500);
+		assert.equal(t.google.toModel, before, 'a client that reconnects during the meeting is not greeted');
+
 		t.google.refuseNotes = true;
 		notes.ws.close(1011, 'internal error');
 		await until('the agent to say note-taking stopped', () => t.google.toModel.includes('Note-taking stopped, so meeting mode is off'));
@@ -137,6 +150,18 @@ describe('meeting mode with the built-in voice key', () => {
 		await until('the agent to say it cannot take notes', () => t.google.toModel.includes("I couldn't start taking notes, so meeting mode is off"));
 		assert.equal(t.mode(), 'active');
 		assert.equal(t.note(), '');
+	});
+
+	it('says so to a client that was gone when note-taking failed', { timeout: 240_000 }, async () => {
+		const t = await startAgent();
+		t.google.refuseNotes = true;
+		await t.leave();
+		t.startMeeting();
+		await until('the refused connection', () => t.google.notes[0]);
+		await until('meeting mode to be off', () => t.log().includes('could not be said yet'));
+		assert.ok(!t.google.toModel.includes("I couldn't start taking notes"));
+		await t.connect();
+		await until('the agent to say it cannot take notes', () => t.google.toModel.includes("I couldn't start taking notes"));
 	});
 
 	for (const [name, before] of [

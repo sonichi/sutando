@@ -165,6 +165,8 @@ export interface MeetingDictationDeps {
 	/** Called after an exit phrase, or note-taking giving up, returned the session to agent mode. */
 	onExitByVoice: () => void;
 	log: (msg: string) => void;
+	/** False while no client listens. */
+	clientConnected?: () => boolean;
 	now?: () => Date;
 }
 
@@ -181,8 +183,9 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	// replaced before that took it with it, so the fresh one gets it again.
 	let unacknowledged: string | null = null;
 	let meetingEnded = false;
-	// A notice no connection has taken yet; it goes out on the next one.
-	let undelivered: string | null = null;
+	// The sentence about a meeting that ended by itself, until the user can have heard it.
+	let notice: string | null = null;
+	let noticeSent = false;
 	let onSaid: (() => void) | null = null;
 	// The note and its header are written with the first line or once transcription is on,
 	// so an entry that fails leaves no empty heading behind.
@@ -230,7 +233,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 
 	async function enter(): Promise<void> {
 		if (deps.session.getTranscriptionMode() === 'transcription') return;
-		undelivered = null;
+		notice = null;
 		headerAt = now();
 		notePath = deps.notePathFor(meetingStamp(headerAt));
 		lines = [];
@@ -252,7 +255,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		deps.log(`[MeetingDictation] transcribing to ${notePath}`);
 	}
 
-	/** Has the model say one sentence; kept for the next connection when this one cannot take it. */
+	/** Has the model say one sentence; kept until a turn that says it ends with a client listening. */
 	async function tell(sentence: string, meeting?: { path: string | null; lines: string[] }): Promise<void> {
 		const say = `Meeting mode is off. Say exactly this, then end your turn: "${sentence}"`;
 		const context = meeting?.lines.length
@@ -262,10 +265,17 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 				{ marker: 'MEETING_TRANSCRIPT', payload: meeting.lines.join('\n').slice(-MAX_CARRIED_CHARS) },
 			)
 			: framedSystem(say);
-		unacknowledged = context;
 		meetingEnded = true;
-		undelivered = (await deps.session.injectText(context, { mode: 'live' })) ? null : context;
-		if (undelivered) deps.log('[MeetingDictation] the end of meeting mode could not be said yet');
+		notice = context;
+		noticeSent = false;
+		await sendNotice();
+		if (!noticeSent) deps.log('[MeetingDictation] the end of meeting mode could not be said yet');
+	}
+
+	async function sendNotice(): Promise<void> {
+		if (!notice || noticeSent || deps.clientConnected?.() === false) return;
+		noticeSent = true;
+		noticeSent = await deps.session.injectText(notice, { mode: 'live' });
 	}
 
 	async function exit(opts: { byVoice: boolean; request?: string; gaveUp?: boolean }): Promise<void> {
@@ -299,12 +309,13 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	 */
 	async function afterConnectionReplaced(): Promise<void> {
 		if (deps.session.getTranscriptionMode() !== 'agent') return;
-		unacknowledged ??= undelivered;
+		if (notice) {
+			noticeSent = false;
+			return sendNotice();
+		}
 		if (unacknowledged) {
 			deps.log('[MeetingDictation] connection replaced before the meeting-ended context was answered; sending it again');
-			const again = unacknowledged;
-			const delivered = await deps.session.injectText(again, { mode: 'live' });
-			undelivered = delivered ? null : again;
+			const delivered = await deps.session.injectText(unacknowledged, { mode: 'live' });
 			if (!delivered) deps.log('[MeetingDictation] meeting-ended context not delivered to the fresh connection');
 			return;
 		}
@@ -323,14 +334,18 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 			onSaid = said ?? null;
 			return tell(sentence);
 		},
-		/** Call when the session is active again on the same conversation. */
-		sayUndelivered: () => serial(async () => {
-			if (undelivered && (await deps.session.injectText(undelivered, { mode: 'live' }))) undelivered = null;
-		}),
+		/** Call when the session is active again on the same conversation, or a client is back. */
+		sayUnsaid: () => serial(sendNotice),
+		/** The client left, or the turn was talked over: a sentence still being said was not heard. */
+		sayingCutOff: () => {
+			noticeSent = false;
+		},
 		/** The model finished a turn (not an interrupted one): the meeting-ended context, if any, was taken in. */
 		noteModelTurnEnded: () => {
-			if (undelivered) return;
 			unacknowledged = null;
+			if (!notice) return;
+			if (!noticeSent) return void serial(sendNotice);
+			notice = null;
 			onSaid?.();
 			onSaid = null;
 		},
@@ -356,14 +371,14 @@ export interface MeetingSessionEvents {
  */
 export function restoreAfterFreshConnection(
 	events: MeetingSessionEvents,
-	md: Pick<ReturnType<typeof attachMeetingDictation>, 'noteModelTurnEnded' | 'afterConnectionReplaced' | 'sayUndelivered'>,
+	md: Pick<ReturnType<typeof attachMeetingDictation>, 'noteModelTurnEnded' | 'afterConnectionReplaced' | 'sayUnsaid' | 'sayingCutOff'>,
 	deferMs = 250,
 ): void {
 	const interrupted = new Set<string>();
 	let connectionReplaced = false;
 	events.subscribe('turn.interrupted', (e) => { if (e?.turnId) interrupted.add(String(e.turnId)); });
 	events.subscribe('turn.end', (e) => {
-		if (e?.turnId && interrupted.delete(String(e.turnId))) return;
+		if (e?.turnId && interrupted.delete(String(e.turnId))) return md.sayingCutOff();
 		md.noteModelTurnEnded();
 	});
 	events.subscribe('session.reconnectBoundary', () => { connectionReplaced = true; });
@@ -371,6 +386,6 @@ export function restoreAfterFreshConnection(
 		if (e?.toState !== 'ACTIVE') return;
 		const replaced = connectionReplaced;
 		connectionReplaced = false;
-		setTimeout(() => { void (replaced ? md.afterConnectionReplaced() : md.sayUndelivered()); }, deferMs);
+		setTimeout(() => { void (replaced ? md.afterConnectionReplaced() : md.sayUnsaid()); }, deferMs);
 	});
 }

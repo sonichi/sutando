@@ -1033,7 +1033,11 @@ async function main() {
 
 	const meetingTranscriber = new GeminiLiveTranscribeSTTProvider({
 		...transcriberSignIn(GEMINI_VOICE_API_KEY),
-		onFatal: () => { void meetingDictation?.transcriberGaveUp(); },
+		// bodhi still delivers last words for up to 500 ms after this; leaving sooner would drop them.
+		onFatal: () => {
+			const seq = meetingEntrySeq;
+			setTimeout(() => { if (seq === meetingEntrySeq) void meetingDictation?.transcriberGaveUp(); }, 700);
+		},
 		// The exit phrase names Sutando; without the hint it transcribes as "Siddhartha"/"Sutanu".
 		customVocabulary: ['Sutando'],
 		log: (m) => console.log(`${ts()} ${m}`),
@@ -1276,6 +1280,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			writeVoiceModeSentinel();
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
+		clientConnected: () => session.clientConnected,
 	});
 	// A fresh provider connection keeps only the recent conversation: meeting dictation restores the rest.
 	restoreAfterFreshConnection(session.eventBus, meetingDictation);
@@ -1769,6 +1774,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			// P7 D7.1: final ledger row for the departing epoch — written NOW
 			// (the crash-evidence rule: end-of-session-only flushes lose it).
 			audioHealth.onClientDisconnected();
+			meetingDictation?.sayingCutOff();
 			audioHealth.persistTick('final', false);
 			// Step 12/A9: client detach is a lifecycle transition (and may
 			// flip upstream backoff→idle now that no client is attached).
@@ -1803,6 +1809,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			// epoch value is minted on first heartbeat sight (nonce mapping).
 			goodbyeClientConnecting({ win: goodbyeWindow, itemsClear });
 			audioHealth.onClientConnected();
+			// The greeting's turn end says it first; this covers a greeting that stays silent.
+			setTimeout(() => { void meetingDictation?.sayUnsaid(); }, 5_000);
 			// Z3 fence: a REAL connection invalidates any pending
 			// probe/verifier idle-restore — the restore must never tear the
 			// upstream down under this client.

@@ -423,7 +423,7 @@ describe('a meeting that ends by itself is said out loud', () => {
 	function session() {
 		const handlers: Record<string, Array<(e: unknown) => void>> = {};
 		const emit = async (ev: string, e: unknown = {}) => { for (const h of handlers[ev] ?? []) h(e); await tick(5); };
-		const state = { mode: 'agent' as 'agent' | 'transcription', connected: true, left: 0 };
+		const state = { mode: 'agent' as 'agent' | 'transcription', connected: true, client: true, left: 0 };
 		const said: string[] = [];
 		const md = attachMeetingDictation({
 			session: {
@@ -434,7 +434,7 @@ describe('a meeting that ends by itself is said out loud', () => {
 				onDictationTranscript: () => () => {},
 			},
 			notePathFor: (d) => join(mkdtempSync(join(tmpdir(), 'meet-end-')), `meeting-${d}.md`),
-			onExitByVoice: () => { state.left++; }, log: () => {},
+			onExitByVoice: () => { state.left++; }, log: () => {}, clientConnected: () => state.client,
 		});
 		restoreAfterFreshConnection({ subscribe: (ev, h) => { (handlers[ev] ??= []).push(h); } }, md, 0);
 		return { md, emit, said, state };
@@ -496,10 +496,42 @@ describe('a meeting that ends by itself is said out loud', () => {
 		assert.equal(t.said.length, 1);
 		await t.emit('turn.interrupted', { turnId: 'turn_2' });
 		await t.emit('turn.end', { turnId: 'turn_2' });
-		assert.equal(heard, 0, 'cut off');
+		assert.equal(heard, 0, 'talked over');
 		await t.emit('turn.end', { turnId: 'turn_3' });
+		assert.equal(heard, 0, 'another answer is not the sentence');
+		assert.equal(t.said.length, 2, 'said again after that answer');
 		await t.emit('turn.end', { turnId: 'turn_4' });
+		await t.emit('turn.end', { turnId: 'turn_5' });
+		assert.equal(t.said.length, 2);
 		assert.equal(heard, 1);
+	});
+
+	it('the client leaves before the sentence is over: said again once it is back', async () => {
+		const t = session();
+		let heard = 0;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		t.state.client = false;
+		t.md.sayingCutOff();
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 0, 'nobody listened');
+		assert.equal(t.said.length, 1);
+		t.state.client = true;
+		await t.emit('turn.end', { turnId: 'greeting' });
+		assert.equal(t.said.length, 2);
+		await t.md.sayUnsaid();
+		assert.equal(t.said.length, 2, 'the fallback after a connect does not repeat it');
+		await t.emit('turn.end', { turnId: 'turn_3' });
+		assert.equal(heard, 1);
+	});
+
+	it('no client at all: nothing is sent until one is there', async () => {
+		const t = session();
+		t.state.client = false;
+		await t.md.tell(MEETING_NOT_STARTED_SAY);
+		assert.deepEqual(t.said, []);
+		t.state.client = true;
+		await t.md.sayUnsaid();
+		assert.equal(t.said.length, 1);
 	});
 
 	it('a new meeting drops a sentence about the last one that was never said', async () => {
