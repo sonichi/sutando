@@ -384,6 +384,8 @@ the time in a compact form.
 - The layout works at about 390px wide with no horizontal scroll: one column by default, and
   more columns only from a `min-width` media query. Use `<meta name="viewport"
   content="width=device-width, initial-scale=1">`.
+- A phone held sideways may show only the page's title between the app's own bars. That is a known
+  limit of the app around the page, not something a page can fix.
 - Touch targets are at least 44 by 44px. Every control works by tap and by keyboard. Nothing is
   hover-only: no actions revealed only on `:hover`, and no meaning carried only by tooltips.
 - Support light and dark: `color-scheme: light dark`, with colours in CSS variables and a
@@ -553,14 +555,16 @@ gives those until the viewer has allowed a first request to their agent. Take th
 
 - Offer only the agents with a `userId`.
 - With one, name it on the button: "Ask" and its name. With several, let the viewer choose. With none,
-  turn the button off and say that none of their agents is in this room.
+  say that none of their agents is in this room and leave a way to look again: an agent added
+  afterwards should be found without reloading the page.
 - **Look for agents only after a tap, never while the page opens.** The first call brings up the
   permission question. The current web app waits for the answer in `agent.list()` and refuses
   `members()` until then; the new one waits in `members()`. So call `agent.list()` first and
   `members()` second, as in the sample. Until then show a plain "Ask an agent" button.
-- **If the viewer says no, point to the bar above the app.** Pressing your button again doesn't
-  bring the question back; the Allow button in that bar does. Write: "Allow the member list in the
-  bar above, then press again." Don't treat a no as final. The current web app doesn't tell a no
+- **If the viewer says no, point to the permission bar.** Pressing your button again doesn't
+  bring the question back; the Allow button in that bar does. Don't say where the bar is: on a
+  phone it is at the bottom, not above the app. Write: "Allow the member list in the permission
+  bar, then press again." Don't treat a no as final. The current web app doesn't tell a no
   from a closed question: both come back as "no answer".
 - **"No answer"** means the question was closed, or the page has no way to ask here. A new tap may
   ask again; don't promise that it will.
