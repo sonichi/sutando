@@ -394,7 +394,7 @@ ensure_task_notifier() {
   # No resolution here: the watcher reads <workspace>/state/task-event-handler.json
   # itself and fswatches it for changes, so the launcher forwards only a genuine
   # operator pin (if one is already set) and nothing computed.
-  expected_version="$(sutando_files_version "${version_files[@]}")-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-s$(printf '%s' "${SUTANDO_STOP_INTERRUPT:-}" | cksum | awk '{print $1}')-mtype"
+  expected_version="$(sutando_files_version "${version_files[@]}")-h$(printf '%s' "${SUTANDO_TASK_EVENT_HANDLER:-}" | cksum | awk '{print $1}')-s$(printf '%s' "${SUTANDO_STOP_INTERRUPT:-}" | cksum | awk '{print $1}')-mtype-w$(printf '%s' "$WORKING_DIR" | cksum | awk '{print $1}')"
   if session_exists "$WATCHER_SESSION"; then
     active_version="$(
       tmux -S "$TMUX_SOCKET" show-environment -t "=$WATCHER_SESSION" \
@@ -410,6 +410,8 @@ ensure_task_notifier() {
   NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_VERSION=$expected_version")
   # A Codex core always types; pinned so a stale or global "alert" in the tmux server never reaches it.
   NOTIFIER_ENV_ARGS+=(-e "SUTANDO_STANDBY_MODE=type")
+  # The folder Codex shows in its footer; always set, so another core's value is never inherited.
+  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_CODEX_CWD=$WORKING_DIR")
   [ -n "${SUTANDO_TASK_EVENT_HANDLER:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_TASK_EVENT_HANDLER=$SUTANDO_TASK_EVENT_HANDLER")
   # The stop handler reads it in the watcher's environment; it is in the version, so a change restarts it.
   # Always set, empty included: an omitted one inherits whatever the tmux server's global env holds.

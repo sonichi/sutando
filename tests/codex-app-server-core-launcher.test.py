@@ -124,10 +124,10 @@ class Fixture:
         return self.h.run_launcher(*args, env_extra=env, launcher=LAUNCHER)
 
     def calls(self) -> str:
-        """The tmux calls, made comparable across two fixtures: the temp dir is replaced, and so is
-        the notifier version's file checksum, which covers the fixture's own paths."""
+        """The tmux calls, made comparable across two fixtures: the temp dir is replaced, and so are
+        the notifier version's checksums of the files and of the folder, which cover the fixture's own paths."""
         calls = self.h._tmux_calls().replace(str(self.tmp), "<TMP>")
-        return re.sub(r"(SUTANDO_NOTIFIER_VERSION=)\d+-\d+-", r"\1<FILES>-", calls)
+        return re.sub(r"(SUTANDO_NOTIFIER_VERSION=)\d+-\d+-(\S*-w)\d+", r"\1<FILES>-\2<FOLDER>", calls)
 
     def declaration(self) -> Path:
         return self.workspace / "state" / "codex-seat" / "sutando-core" / "host.json"
