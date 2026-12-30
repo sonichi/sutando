@@ -1,6 +1,6 @@
 /**
  * What the voice agent does when a person comes back to a conversation that goes on. After a real break it
- * gives one short sign that it is there; after a blip it says nothing. This module owns the limit, the
+ * gives one short sign that it is there; after a blip nothing is sent to the model at all. This module owns the limit, the
  * sentence and the moment: bodhi greets a client only when it attaches to a live upstream, so an upstream
  * that is dialed again for the client (parked, lost, reconnecting) is greeted here once it is live.
  */
@@ -114,9 +114,10 @@ export function createVoiceReturn(d: VoiceReturnDeps): VoiceReturn {
 			// After a restart the greeting is what tells the model the earlier conversation: it cannot be left out,
 			// so nothing is waited for.
 			const remembered = session.conversationContext.items.length > 0;
-			// A live upstream is greeted by bodhi, except a return that can wait: that one listens first.
 			const greets = !d.mustStayQuiet() && (goesOn ? signsReturn(away) : !live);
-			holding = greets && live && remembered;
+			// The model answers a note that asks for silence, so a return it remembers gets no greeting from bodhi:
+			// a blip, a meeting or a presentation is sent nothing, and the sign listens first.
+			holding = live && remembered && goesOn;
 			try { attach(); } finally { holding = false; }
 			if (greets) greetWhenLive(session, session.clientConnectionGeneration, remembered ? d.listenFirstMs ?? LISTEN_FIRST_MS : 0);
 		},

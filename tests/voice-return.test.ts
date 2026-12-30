@@ -118,11 +118,25 @@ for (const away of [10, 21, 59, 61]) test(`back after ${away} s on a live upstre
 	await r.listened(); assert.deepEqual(r.said(), []);
 });
 
-test('back after 5 s: told to stay silent', async () => {
+for (const away of [0.2, 3, 5, 9.9]) test(`back after ${away} s: the model is sent nothing, neither our note nor bodhi's own greeting`, async () => {
+	const r = await rig(); await hangUp(r, away, false); r.gate.length = 0;
+	r.attach(); assert.deepEqual(r.gate, [[true, 'ACTIVE']], 'bodhi asked whether to greet, and was told no');
+	await r.listened(); assert.deepEqual(r.sent, []);
+	assert.equal(r.ret.holdsAutoGreeting(), false);
+});
+
+test('back after 5 s, then the upstream is lost and dialed again: still nothing is said', async () => {
 	const r = await rig(); await hangUp(r, 5, false);
 	r.attach(); await r.listened();
-	const [text, ...more] = r.said();
-	assert.equal(more.length, 0); assert.match(text, /Stay completely silent/); assert.ok(!text.includes(RETURN_SIGN));
+	await r.park(); r.session.recoverUpstream({ reason: 'human-retry', skipContextInjection: false, holdSyntheticUntilFreshSpeech: false }); await r.dialed(); await r.listened();
+	assert.deepEqual(r.said(), []);
+});
+
+test('two short breaks that add up to more than 10 s are two blips; a real break after them gets its one sign', async () => {
+	const r = await rig(); await hangUp(r, 6, false);
+	r.attach(); r.pass(1); r.leave(); r.pass(7); r.attach(); await r.listened(); assert.deepEqual(r.sent, []);
+	r.pass(1); r.leave(); r.pass(10); r.attach(); await r.listened(); isSign(r.said());
+	await r.listened(); assert.deepEqual(r.said(), []);
 });
 
 test('back after 5 s on an upstream that was lost meanwhile: nothing is said', async () => {
@@ -142,7 +156,7 @@ test('bodhi keeps its recovery: its greeting is held only while a return attache
 test('a second window opened after a return is no return', async () => {
 	const r = await rig(); await hangUp(r, 20, false);
 	r.attach(); await r.listened(); isSign(r.said());
-	r.pass(30); r.attach(); await r.listened(); assert.match(r.said()[0], /Stay completely silent/);
+	r.pass(30); r.attach(); await r.listened(); assert.deepEqual(r.sent, []);
 });
 
 test('back after a minute on a parked upstream: one sign after the replayed history, none on a later redial', async () => {
@@ -208,10 +222,7 @@ for (const parked of [false, true]) {
 	for (const mode of ['meeting', 'presenter'] as const) test(`${where}: ${mode}: silent`, async () => {
 		const r = await rig({ mode }); await hangUp(r, 65, parked);
 		r.attach(); if (parked) await r.dialed();
-		// A live upstream is told to stay silent, at once, as before; a redialed one is told nothing.
-		const said = r.said(); assert.equal(said.length, parked ? 0 : 1);
-		if (!parked) { assert.ok(!said[0].includes(RETURN_SIGN)); assert.match(said[0], /Do NOT speak|Stay completely silent/); }
-		await r.listened(); assert.deepEqual(r.said(), []);
+		assert.deepEqual(r.said(), []); await r.listened(); assert.deepEqual(r.said(), []);
 	});
 	test(`${where}: after a goodbye it is a new conversation: the introduction, once`, async () => {
 		const r = await rig(); await hangUp(r, 65, parked); r.state.recent = '';
