@@ -155,7 +155,7 @@ def _read(call: agent_actions.Client, action: str, room: str, arguments: "dict |
         raise Unreadable(str(e)) from None
 
 
-# In the server's description of `plain`, word for word (its services/actions/room/operations.py, NAMES_NOTIFY_NOBODY). An older
+# In the server's description of `plain`, word for word: its side keeps this sentence for us. An older
 # server knows the option and still notifies a member whose name merely stands in the text, which no card can show.
 SAYS_WHO_IS_NOTIFIED = "A name that only stands in the text notifies nobody."
 

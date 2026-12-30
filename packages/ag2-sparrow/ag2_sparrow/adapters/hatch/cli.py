@@ -2045,6 +2045,11 @@ def _answer(args, read_body, silent: bool) -> int:
     if body is None:
         print(f"error: {why}", file=sys.stderr)
         return 2
+    if not silent:
+        body, waits = owner_ask.request(cfg, result_dir, task_dir, tid, instance, body)
+        if waits:
+            print(f"held: {tid} waits for your owner's card; the asker was told. Do nothing more for it")
+            return REPLY_POSTED
     labels = _answer_labels(args, silent)
     item = _delivered_item(cfg, tid, instance, item)
     if item is None:
