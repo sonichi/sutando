@@ -438,35 +438,65 @@ def task_body(text: str) -> str:
 
 # The product's two spellings in the broker's markers; either opens or closes a block.
 _MARKER_PRODUCTS = ("AG2 Space", "s.space")
+# Every block the server puts before a person's own words, in the order it writes them (a rank per kind).
+# Room metadata and the reply context are JSON records; the others are quoted text up to their closing line.
+_BLOCK_RANK = {"room metadata": 0, "reply context": 1, "page context": 2, "private side chat": 2,
+               "edit request": 3, "edit request refused": 3}
 _QUOTED_BLOCK = re.compile(
-    r"\[(?:AG2 Space|s\.space) (reply context|room metadata);([^\]\n]*)\]\s*")
+    r"\[(?:AG2 Space|s\.space) (" + "|".join(sorted(_BLOCK_RANK, key=len, reverse=True)) + r")(?:;([^\]\n]*))?\]\s*")
 _JSON_DECODER = json.JSONDecoder()
+# The fixed paragraph that follows a private side chat's block.
+_SIDE_CHAT_RULE = "This is a private conversation between you and your owner about that page."
 # The sender prefix the server puts before a message.
 SENDER_PREFIX_RE = re.compile(r"\A\[AG2Space\s[^\]]+\]\s*")
+
+
+def _skip_block(text: str, m: "re.Match") -> "tuple[int, dict | None, int] | None":
+    """(where the text after the block starts, its record when it has one, where that record ends)
+    for the block `m` opens; None when it is malformed."""
+    kind = m.group(1)
+    record, end = None, m.end()
+    if kind in ("room metadata", "reply context"):
+        try:
+            record, end = _JSON_DECODER.raw_decode(text, m.end())
+        except (ValueError, RecursionError):  # nested too deep to read is malformed too
+            return None
+        at = len(text) - len(text[end:].lstrip())
+        product = next((p for p in _MARKER_PRODUCTS if text.startswith(f"[End {p} {kind}]", at)), None)
+        if not isinstance(record, dict) or product is None:
+            return None
+    else:
+        found = [(i, p) for p in _MARKER_PRODUCTS if (i := text.find(f"\n[End {p} {kind}]", m.end() - 1)) >= 0]
+        if not found:
+            return None
+        at, product = min(found)
+        at += 1
+    after = at + len(f"[End {product} {kind}]")
+    rest = text[after:].lstrip()
+    if kind == "private side chat" and rest.startswith(_SIDE_CHAT_RULE):
+        stop = rest.find("\n\n")
+        rest = rest[stop:].lstrip() if stop >= 0 else ""
+    return len(text) - len(rest), record, end
 
 
 def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, str] | None]":
     """(where the message after the broker's quoted blocks starts, the reply-context
     record's (start, end, decoded record, label) or None); (None, None) when a block is malformed."""
-    pos, reply = len(text) - len(text.lstrip()), None
-    for kind in ("room metadata", "reply context"):
-        m = _QUOTED_BLOCK.match(text, pos)
-        if m is None or m.group(1) != kind:
-            continue
-        try:
-            record, end = _JSON_DECODER.raw_decode(text, m.end())
-        except (ValueError, RecursionError):  # nested too deep to read is malformed too
+    pos, reply, rank, seen = len(text) - len(text.lstrip()), None, -1, set()
+    while (m := _QUOTED_BLOCK.match(text, pos)) is not None:
+        kind = m.group(1)
+        if _BLOCK_RANK[kind] <= rank or (kind.startswith("edit request") and "page context" not in seen):
+            break
+        done = _skip_block(text, m)
+        if done is None:
             return None, None
-        tail = len(text) - len(text[end:].lstrip())
-        closer = next((f"[End {p} {kind}]" for p in _MARKER_PRODUCTS
-                       if text.startswith(f"[End {p} {kind}]", tail)), None)
-        if not isinstance(record, dict) or closer is None:
-            return None, None
-        pos = len(text) - len(text[tail + len(closer):].lstrip())
+        pos, record, end = done
+        rank = _BLOCK_RANK[kind]
+        seen.add(kind)
         if kind == "reply context":
             if not isinstance(record.get("sender"), str) or not isinstance(record.get("body"), str):
                 return None, None
-            reply = (m.end(), end, record, m.group(2))
+            reply = (m.end(), end, record, m.group(2) or "")
     return pos, reply
 
 

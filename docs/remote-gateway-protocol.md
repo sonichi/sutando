@@ -952,7 +952,7 @@ Instead of raw bytes, a gateway may hand the task body a media marker:
 The client resolves it locally: downloads the bytes (default 25 MB cap) and
 rewrites the marker to `[File attached: <local path>]` (`[Photo attached: …]`
 for `kind=m.image`) — the same inbound convention the other bridges use. Every
-marker in the leading row of the message's own text (after the sender prefix) is resolved, up to 10 attempts per task (a failed fetch counts); a marker later in the text, and any marker of a task that carries an `event_type`, stays as written;
+marker in the leading row of the message's own text (after the sender prefix) is resolved, up to 10 attempts per task (a failed fetch counts); a marker later in the text, and any marker of a task that carries an `event_type` other than `room.mention` (a person's own message), stays as written; the quoted blocks the server writes first (room metadata, reply context, page context, private side chat, edit request) are skipped, never read;
 any failure leaves that marker untouched, and one line after the text names the file and asks the agent to have it
 sent again. A file is refused only when the connection shows a cut: fewer bytes than announced, a broken chunk, or an
 empty body. The marker's `size=<bytes>` is the sender's word and only raises a doubt: when it differs, or when neither

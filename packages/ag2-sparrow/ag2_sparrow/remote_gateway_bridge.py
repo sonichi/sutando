@@ -8214,7 +8214,8 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None, task_id: str 
     tail_at, reply, own_row, replied_row, left = _media_markers(body, is_event)
     if tail_at is None:
         # A malformed quoted block: no part of it can be told from the sender's own text, so nothing is fetched.
-        _log("malformed reply-context block — no media fetched")
+        if MEDIA_MARKER_RE.search(body, 0, body.rfind("]") + 1):
+            _log("malformed quoted block — no media fetched")
         return body
     if left:
         _log(f"media marker(s) not followed: {task_id}, {left} marker(s), {'event task' if is_event else 'not at the start'}")
