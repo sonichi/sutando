@@ -2084,17 +2084,27 @@ def main() -> int:
     import connections as _conn
     _rows = [{"instance": "", "owner_mxid": "@a:x.example"}, {"instance": "lane2", "owner_mxid": "@b:x.example"},
              {"instance": "lane3", "owner_mxid": "@c:x.example"}, {"instance": "lane5", "owner_mxid": "@e:x.example"},
-             {"instance": "w", "owner_mxid": "@d:x.example", "worker": "w"}, {"instance": "lane4"}]
-    _states = {"lane2": "connected", "lane3": "parked"}
+             {"instance": "w", "owner_mxid": "@d:x.example", "worker": "w"}, {"instance": "lane4"},
+             {"instance": "lane6", "owner_mxid": "@f:x.example"}, {"instance": "lane7"}]
+    _states = {"lane2": ("connected", None), "lane3": ("parked", "disabled"), "lane6": ("failed", "auth_rejected")}
+    _routed = rtc.WS / "state" / "owner-routing.lane7.json"
+    _routed.parent.mkdir(parents=True, exist_ok=True)
+    _routed.write_text('{"owner": "@g:x.example"}')
     _saved_conn = (_conn.read_rows, _conn.status_for, rtc.GATEWAY_INSTANCE)
-    _conn.read_rows, _conn.status_for = (lambda ws=None: _rows), (lambda row, ws=None: {"state": _states.get(row["instance"], "pending")})
+    _conn.read_rows, _conn.status_for = (lambda ws=None: _rows), (
+        lambda row, ws=None: dict(zip(("state", "reason"), _states.get(row["instance"], ("pending", None)))))
     rtc.GATEWAY_INSTANCE = ""
     try:
         _owners = rtc._connection_owners()
+        _rows[0]["launch_keys"], rtc.GATEWAY_INSTANCE = ["AG2_REMOTE_TOKEN_S_DSPACE"], "s_dspace"
+        _owners_alias = rtc._connection_owners()
     finally:
+        _routed.unlink()
         _conn.read_rows, _conn.status_for, rtc.GATEWAY_INSTANCE = _saved_conn
-    check(_owners == ({"@b:x.example"}, {"@c:x.example", "@e:x.example"}),
-          "a connection in use is told from one parked or not connected; a worker's seat, a row with no owner and the lane's own are left out")
+    check(_owners == ({"@b:x.example", "@e:x.example", "@g:x.example"}, {"@c:x.example", "@f:x.example"}),
+          "a connection is in use, also while it starts, unless parked or refused; its owner is read from its routing "
+          "record when the row names none; a worker's seat and the lane's own are left out")
+    check(_owners_alias == _owners, "a primary running under its launch-key alias is not another connection")
     check(rtc.TASK_STATUS is rtc._ag2space_task_status, "the host supplies each task's published status")
     import json as _json
     _sidecar = rtc.WS / "state" / "agent-activity.phase.jsonl"

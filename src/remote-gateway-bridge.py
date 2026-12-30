@@ -669,14 +669,34 @@ def _owns_unaddressed() -> bool:
     return owns_unaddressed(GATEWAY_INSTANCE, WS)  # noqa: F821
 
 
+def _routed_owner(ws: Path, names: list) -> str:
+    """The owner the routing record of a bridge running under one of `names` holds, or ""."""
+    import json
+    for name in names:
+        try:
+            owner = json.loads((ws / "state" / f"owner-routing{'.' + name if name else ''}.json").read_text()).get("owner")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if owner:
+            return str(owner)
+    return ""
+
+
 def _connection_owners() -> "tuple[set, set]":
-    """The owners of this install's other core connections: (those whose bridge is connected, the rest)."""
-    from connections import read_rows, status_for
+    """The owners of this install's other core connections: (those in use, the rest). One is in use unless it is
+    disabled, parked or its sign-in is refused; one still starting or briefly down is. A row that names no owner
+    is read from its bridge's routing record."""
+    from connections import alias_instances, read_rows, status_for
     ws, mine = WS, GATEWAY_INSTANCE  # noqa: F821
     live, gone = set(), set()
     for row in read_rows(ws):
-        if row.get("owner_mxid") and not row.get("worker") and row["instance"] != mine:
-            (live if status_for(row, ws)["state"] == "connected" else gone).add(row["owner_mxid"])
+        names = [row["instance"], *alias_instances(row)]
+        if row.get("worker") or mine in names:
+            continue
+        owner = row.get("owner_mxid") or _routed_owner(ws, names)
+        if owner:
+            st = status_for(row, ws)
+            (gone if st["state"] == "parked" or st["reason"] == "auth_rejected" else live).add(owner)
     return live, gone
 
 
