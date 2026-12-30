@@ -1240,6 +1240,35 @@ class Answer(unittest.TestCase):
         self.assertEqual((got["rows"], got["closed"]), (None, None))
 
 
+class StatusBand(unittest.TestCase):
+    """Our own status band stands at column 0 between the transcript and the input box (claude-observer)."""
+
+    LABELED = "─" * 30 + " <session name> ─\n❯ \n" + "─" * 40 + "\n"
+    NOTE = " " * 40 + "✔ Update installed · /restart to apply\n"
+
+    def band(self, text):
+        return text + " " * (76 - len(text)) + "[-]\n"
+
+    def test_the_answer_is_found_above_the_band(self):
+        new = "❯ /model\n  ⎿  Kept model as Sonnet 5.6\n"
+        for now, then in (("Sutando: idle", "Sutando: idle"), ("Sutando: idle", "Sutando: thinking"),
+                          ("Sutando: usage limit reached", "Sutando: using a tool"), ("Sutando: API unavailable", "Sutando: idle")):
+            before = full("❯ hello\n" + self.band(then) + self.NOTE + self.LABELED)
+            after = full("❯ hello\n" + new + self.band(now) + self.NOTE + self.LABELED)
+            self.assertEqual(model_menu.answer(after, before), "Kept model as Sonnet 5.6", (now, then))
+
+    def test_any_other_line_at_column_0_is_still_not_understood(self):
+        new = "❯ /model\n  ⎿  Kept model as Sonnet 5.6\n"
+        before = full("❯ hello\n" + self.band("Sutando: idle") + self.LABELED)
+        for other in ("Sutando: idle", "Sutando thinking     [-]", "Sutando: idle  [-] more", "⏺ Sutando: idle      [-]", "Done."):
+            self.assertEqual(model_menu.answer(full("❯ hello\n" + new + other + "\n" + self.LABELED), before), "", other)
+
+    def test_the_band_is_one_description_for_both_readers(self):
+        import observer_band
+        import pool_supervise
+        self.assertIs(pool_supervise.SESSION_STATUS_ROW, observer_band.BAND_ROW)
+
+
 class LateNote(unittest.TestCase):
     """A note about the marked row that is drawn a while after the mark."""
 
