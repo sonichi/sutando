@@ -26,11 +26,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ... import _dirs, connect_bridge as cb, connect_common as cm, live_view, model_settings, task_io
+from ... import _dirs, connect_bridge as cb, connect_common as cm, live_view, model_settings, signin_watch, task_io
 from ...connect_bridge import EXTERNAL, UNIT
 from ...connect_common import EXIT_CHILD_HELD, EXIT_HELD, EXIT_UNUSABLE, RUN_TIMEOUT_S, Shape, _v
 from ...mcp_stdio import mcp_proxy_command
-from . import codex_connector
+from . import codex_connector, codex_models
 
 SHAPE = "codex-local"
 COMMAND = "ag2-sparrow-codex-local"
@@ -280,16 +280,21 @@ def connect(args) -> int:
         return EXIT_UNUSABLE
     if not args.base:
         args.parser.error("the following arguments are required: --base")
+    if args.device:
+        args.agent, problem = cb.device_agent(LOCAL, args.agent)
+        if problem:
+            print(f"error: {problem}; no approval was started", file=sys.stderr)
+            return EXIT_UNUSABLE
     return cb.fenced(args.agent, lambda: _connect(args))
 
 
 def _connect(args) -> int:
     seat, problem = cb.redeem_into_seat(args.base, args.code, args.trust_relay_host, lambda: connect_preflight(args),
-                                         LOCAL, args.agent)
+                                         LOCAL, args.agent, device=args.device)
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return EXIT_UNUSABLE
-    session = {k: v for k, v in vars(args).items() if k not in ("code", "trust_relay_host", "base")}
+    session = {k: v for k, v in vars(args).items() if k not in ("code", "trust_relay_host", "base", "device")}
 
     def installed() -> int:
         print(cm.served_setup_line(SETUP_VENDOR))
@@ -439,14 +444,19 @@ def list_cmd(_args) -> int:
 
 def model(args) -> int:
     """The app's settings page: the agent's model, and the owner's pick (`--set`), in the state the
-    model card keeps, within the card's allowlist; every next turn runs on the pick (model_settings)."""
+    model card keeps, among the models Codex last listed; every next turn runs on the pick (model_settings)."""
     local, problem = selected(args)
     cfg, problem = (None, problem) if problem else load_config(local)
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return EXIT_UNUSABLE
+    # The connector's own Codex home (child_env), never one from the app's environment.
+    home = signin_watch.codex_home({"CODEX_HOME": cfg.get("CODEX_HOME"), "HOME": os.environ.get("HOME")})
+    identity = signin_watch.codex_identity(home)
+    account = signin_watch.fingerprint(identity[:2]) if identity else None
     return model_settings.command(Path(cm.work_root(cfg)) / "state", args.set,
-                                  allowed=codex_connector.MODEL_ALLOWLIST)
+                                  trusted=lambda state: codex_models.read_for(state, account),
+                                  in_force=codex_models.in_force)
 
 
 def session_options(p) -> None:
@@ -508,8 +518,12 @@ def main(argv=None) -> int:
     c = sub.add_parser("connect", help="experimental, off in this release: refused unless enabled")
     c.add_argument("--experimental-connect", action="store_true", default=False, help=argparse.SUPPRESS)
     c.add_argument("--base", help="the s.space backend URL the code was issued by")
-    c.add_argument("--code", help="the one-time code from s.space (starts with acp.): - reads it from stdin; "
-                   "omitted, connect asks for it. A code given here is kept by ps and shell history")
+    how = c.add_mutually_exclusive_group()
+    how.add_argument("--code", help="the one-time code from s.space (starts with acp.): - reads it from stdin; "
+                     "omitted, connect asks for it. A code given here is kept by ps and shell history")
+    how.add_argument("--device", action="store_true", help="no code: print an approval link, and once the owner "
+                     "approves it in a browser write the agent's new token straight to its seat (the old one stops "
+                     "working); --agent defaults to the one agent installed here")
     c.add_argument("--agent", help="required: the Matrix ID (@name:server) of the agent the code was made for, as "
                    "the app's connect command names it; without it connect refuses and the code is not used")
     c.add_argument("--trust-relay-host", help="accept a relay URL on this host although it is not --base's host "
@@ -537,7 +551,7 @@ def main(argv=None) -> int:
                    "selector that names it").set_defaults(func=list_cmd)
     m = agent_option(sub.add_parser("model", help="print the agent's model as JSON (current, available, pending), "
                                                   "or pick the one every next turn runs on (--set)"))
-    m.add_argument("--set", metavar="ID", help="a model id on the card's allowlist")
+    m.add_argument("--set", metavar="ID", help="a model id Codex lists")
     m.set_defaults(func=model)
     args = ap.parse_args(argv)
     args.argv = list(sys.argv[1:] if argv is None else argv)

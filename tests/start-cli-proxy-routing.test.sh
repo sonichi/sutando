@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pins start-cli's proxy-routing policy: caller-set ANTHROPIC_BASE_URL wins; a
-# loaded proxy job OR a live app-supervised proxy process polls bounded for the
+# loaded proxy job, a live app-supervised proxy process OR a desktop host polls bounded for the
 # listener; a dead port is never wired.
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,9 +37,12 @@ printf '#!/bin/sh\nn=$(cat %s/probe-count 2>/dev/null || echo 0)\nn=$((n+1))\nec
 # budget runs instantly (bounded-budget semantics, not wall-clock, is the pin).
 printf '#!/bin/sh\nexit 1\n' > "$TMP/exp-never-bin/lsof"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/exp-never-bin/sleep"
-# exp-dead: job loaded, port dead, REAL sleep — used to prove caller-preset
-# launches skip the wait entirely (timing assert).
-printf '#!/bin/sh\nexit 1\n' > "$TMP/exp-dead-bin/lsof"
+# dead and exp-dead count their probes: the wait is a poll of lsof, so a launch that skips it
+# is one that never re-probes, however slow the machine.
+for d in dead-bin exp-dead-bin; do
+  printf '#!/bin/sh\necho probe >> %s/%s.probes\nexit 1\n' "$TMP" "$d" > "$TMP/$d/lsof"
+done
+probes() { if [ -f "$TMP/$1.probes" ]; then wc -l < "$TMP/$1.probes" | tr -d ' '; else echo 0; fi; }
 # app-*: no launchd job, but a proxy PROCESS is alive (pgrep 0) — the desktop
 # app supervises the proxy itself. app-late binds on the 4th probe; app-never never.
 mkdir -p "$TMP/app-late-bin" "$TMP/app-never-bin"
@@ -75,16 +78,13 @@ out="$(run_probe "$TMP/live-bin")"
 grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
 check $? "live proxy listener forwards ANTHROPIC_BASE_URL=http://localhost:7846"
 
-# 2. Dead port, not expected → unwired AND no wait (real sleep on PATH; the
-#    ≤5s elapsed bound trips if the 10s poll leaks onto this path).
-_t0=$(date +%s)
+# 2. Dead port, not expected → unwired AND no wait: one look at the port, never a poll.
 out="$(run_probe "$TMP/dead-bin")"
-_elapsed=$(( $(date +%s) - _t0 ))
 grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 [ $? -ne 0 ]
 check $? "dead proxy port omits ANTHROPIC_BASE_URL (never point the core at a dead port)"
-[ "$_elapsed" -le 5 ]
-check $? "proxy-less host does not wait (fast path, ${_elapsed}s elapsed)"
+[ "$(probes dead-bin)" = 1 ]
+check $? "proxy-less host does not wait (1 look at the port, saw $(probes dead-bin))"
 
 # 3. Caller preset → forwarded verbatim, not clobbered by the live-listener path.
 out="$(run_probe "$TMP/live-bin" ANTHROPIC_BASE_URL=http://example.test:1)"
@@ -124,14 +124,12 @@ grep -q <<<"$out" "SUTANDO_CORE_SESSION=1"
 check $? "unwired launch still proceeds (core env intact after budget exhaustion)"
 
 # 7. Caller preset + expected + dead port: the preset wins verbatim AND skips
-#    the wait entirely (real sleep on PATH — a wait would blow the time bound).
-_t0=$(date +%s)
+#    the wait entirely: the port is never looked at.
 out="$(run_probe "$TMP/exp-dead-bin" ANTHROPIC_BASE_URL=http://example.test:1)"
-_elapsed=$(( $(date +%s) - _t0 ))
 grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://example.test:1"
 check $? "caller preset still wins when the proxy is expected but down"
-[ "$_elapsed" -le 5 ]
-check $? "caller preset skips the wait (fast path, ${_elapsed}s elapsed)"
+[ "$(probes exp-dead-bin)" = 0 ]
+check $? "caller preset skips the wait (0 looks at the port, saw $(probes exp-dead-bin))"
 
 # 8. App-supervised + LATE listener: no launchd job, but the desktop app's proxy
 #    process is alive and binds on the 4th poll. The wait must apply here too.
@@ -150,6 +148,29 @@ grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 check $? "app-supervised + never-listener → core env stays unwired"
 grep -q "expected (proxy process running).*no proxy protection" "$TMP/stderr"
 check $? "app-supervised budget exhaustion warns instead of staying silent"
+
+# 9b. Desktop host, mid-restart: no launchd job and NO proxy process yet (the app
+#     stopped the old one and has not spawned the new one), listener binds on the
+#     4th poll. SUTANDO_APP_SUPPORT marks the app, which always supervises the proxy.
+mkdir -p "$TMP/gap-late-bin"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/gap-late-bin/launchctl"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/gap-late-bin/pgrep"
+sed "s#$TMP/probe-count#$TMP/gap-probe-count#g" "$TMP/exp-late-bin/lsof" > "$TMP/gap-late-bin/lsof"
+chmod +x "$TMP"/gap-late-bin/*
+rm -f "$TMP/gap-probe-count"
+out="$(run_probe "$TMP/gap-late-bin" SUTANDO_APP_SUPPORT="$TMP/app-support")"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
+check $? "desktop host, proxy not yet spawned + late listener → bounded wait wires the proxy"
+[ "$(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0)" -ge 4 ]
+check $? "desktop host path re-polled ($(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0) lsof probes)"
+# Same stubs without the desktop marker: still the no-wait fast path (one probe).
+rm -f "$TMP/gap-probe-count"
+out="$(run_probe "$TMP/gap-late-bin")"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
+[ $? -ne 0 ]
+check $? "non-desktop host with no proxy signal stays on the fast path (unwired)"
+[ "$(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0)" -le 2 ]
+check $? "non-desktop host did not poll ($(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0) lsof probes)"
 
 # 10. Recorder on (the manifest default): a live proxy is not wired.
 out="$(run_direct "$TMP/live-bin")"

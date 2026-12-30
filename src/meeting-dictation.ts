@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
 import { framedSystem } from './inject-framing.js';
+import { textSize } from './text-size.js';
 
 const EXIT_PATTERN =
 	/\b(?:(?:end|stop|exit|finish)\s+(?:the\s+)?(?:dictation|transcription|meeting(?:\s+mode)?|note[- ]?taking)|done\s+dictating|(?:the\s+)?meeting\s+is\s+over|(?:(?:switch|go|get)\s+(?:back\s+)?to\s+|back\s+to\s+)?(?:the\s+)?active\s+mode|sutando,?\s+come\s+back)\b/gi;
@@ -189,7 +190,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		if (partial || !text) return;
 		const command = findExitCommand(text);
 		if (command) {
-			deps.log(`[MeetingDictation] exit phrase heard: "${text}"`);
+			deps.log(`[MeetingDictation] exit phrase heard (${textSize(text)})`);
 			if (command.before) record(command.before);
 			if (command.following) record(command.following);
 			void serial(() => exit({ byVoice: true, request: command.after }));

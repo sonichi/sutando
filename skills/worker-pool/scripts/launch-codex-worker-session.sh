@@ -86,7 +86,9 @@ for dependency in codex tmux fswatch; do
   fi
 done
 if ! codex login status >/dev/null 2>&1; then
-  echo "launch-codex-worker-session: Codex is not authenticated" >&2
+  # The home codex itself read, which may differ from a signed-in ~/.codex.
+  checked_home="${CODEX_HOME:-$HOME/.codex}"
+  echo "launch-codex-worker-session: Codex is not authenticated in $checked_home (Sutando's Codex home). Sign in with: CODEX_HOME=\"$checked_home\" codex login" >&2
   exit 1
 fi
 if tmux -S "$SOCKET" has-session -t "=$SESSION" 2>/dev/null; then
@@ -212,7 +214,8 @@ elif ! node_bin="$(command -v node 2>/dev/null)"; then
   echo "launch-codex-worker-session: no node; no observer for $SESSION, phases stay lifecycle-only" >&2
 else
   tmux -S "$SOCKET" kill-session -t "=${SESSION}-observer" 2>/dev/null || true
-  tmux -S "$SOCKET" new-session -d -s "${SESSION}-observer" \
+  # The shared server hands every session the core's mark; this one is a worker's.
+  tmux -S "$SOCKET" new-session -d -s "${SESSION}-observer" -e SUTANDO_CORE_SESSION= \
     "$node_bin" "$REPO/src/agent/codex/cli/codex-observer.mjs" --engine "$REPO" --tmux-socket "$SOCKET" \
     --session "$SESSION" --workspace "$SUTANDO_WORKSPACE_DIR" --seat "$SUTANDO_INSTANCE_ID" 2>/dev/null \
     || echo "launch-codex-worker-session: observer for $SESSION did not start; phases stay lifecycle-only" >&2

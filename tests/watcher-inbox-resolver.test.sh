@@ -8,6 +8,8 @@ check() { if [ "$1" = "0" ]; then echo "  ok  $2"; pass=$((pass+1)); else echo "
 
 # shellcheck source=../src/inbox-resolve.sh
 source "$REPO/src/inbox-resolve.sh"
+# shellcheck source=../src/stop-child.sh
+source "$REPO/src/stop-child.sh"
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 WS="$TMP/ws"; INBOX="$WS/deliveries/w-test"
@@ -130,8 +132,7 @@ run_sweep() {
   pid=$!
   set +m
   for i in $(seq 1 40); do grep -q 'TASK_FILE:' "$outfile" 2>/dev/null && break; sleep 0.25; done
-  kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
-  wait "$pid" 2>/dev/null
+  stop_child_group "$pid"
   grep 'TASK_FILE:' "$outfile" 2>/dev/null | head -1
 }
 #    Sentinel and payload share a basename by construction, so a bare name can

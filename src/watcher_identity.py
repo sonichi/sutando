@@ -675,7 +675,8 @@ def main(argv=None) -> int:
         # Unobserved is two facts: gone, or unobservable — only the first
         # licenses cleanup. An observed process is never `dead`, whatever its argv.
         pid = as_pid(args[0])
-        if pid is not None:
+        # A watcher records a shell PID. On Windows a native PID lookup cannot confirm its exit.
+        if pid is not None and os.name != "nt":
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:

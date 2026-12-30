@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -36,6 +37,27 @@ from claude_code_fixtures import (  # noqa: E402
     task_io, task_io_lock_holder, TOKEN, unhold, UNPUBLISHED, verify_py, wait_for, wait_gone,
 )
 
+
+
+class SettleClock:
+    """A fake clock for stop_supervisor's settle window: sleeps advance it instead of waiting."""
+
+    def __init__(self):
+        self.start = self.t = 1000.0
+        self._patches = [mock.patch.object(cm, "_settle_clock", lambda: self.t),
+                         mock.patch.object(cm, "_settle_sleep", self.sleep)]
+
+    def sleep(self, s):
+        self.t += s
+
+    def __enter__(self):
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in self._patches:
+            p.stop()
 
 class ConnectRender(ConnectBase):
     def test_unit_and_plist_carry_the_marker_and_paths_only(self):
@@ -269,7 +291,7 @@ class ConnectInstall(ConnectBase):
         self.assertIn("rewritten: ", out)
         self.assertIn(self.ACQUIRED, out)
 
-    def test_install_on_macos_bootstraps_and_a_reinstall_boots_out_with_wait_first(self):
+    def test_install_on_macos_bootstraps_and_a_reinstall_boots_out_first(self):
         runner = self.runner()
         rc, out, err = self.install_with(runner, True, "--permission-mode", "default")
         self.assertEqual(rc, 0, err)
@@ -287,8 +309,8 @@ class ConnectInstall(ConnectBase):
         rc, out, _ = self.install_with(runner, True, "--permission-mode", "plan")
         self.assertEqual(rc, 0)
         self.assertEqual(runner.verbs("launchctl"), ["print", "bootout", "print", "print", "bootstrap", "print", "print"])
-        self.assertEqual(next(c for c in runner.calls if c[1] == "bootout"), ["launchctl", "bootout", "--wait", SERVICE_TARGET],
-                         "the single service target, the only form --wait applies to")
+        self.assertEqual(next(c for c in runner.calls if c[1] == "bootout"), ["launchctl", "bootout", SERVICE_TARGET],
+                         "the single service target, never a --wait the older launchctl refuses")
         self.assertEqual(runner.calls[0], ["launchctl", "print", SERVICE_TARGET])
         self.assertNotEqual(runner.pid(), first)
         self.assertIn(f"hold pid {runner.pid()}", out)
@@ -727,7 +749,7 @@ class ConnectUninstall(ConnectBase):
         mac = self.runner(registered=True)
         with mock.patch.object(cm, "is_macos", return_value=True), mock.patch.object(sm, "_run", side_effect=mac):
             rc, out, _ = self.main("uninstall")
-        self.assertEqual((rc, mac.calls), (0, [["launchctl", "print", SERVICE_TARGET], ["launchctl", "bootout", "--wait", SERVICE_TARGET],
+        self.assertEqual((rc, mac.calls), (0, [["launchctl", "print", SERVICE_TARGET], ["launchctl", "bootout", SERVICE_TARGET],
                                                ["launchctl", "print", SERVICE_TARGET]]))
 
     def test_uninstall_waits_a_bounded_time_for_the_root_to_free_after_the_stop(self):
@@ -738,7 +760,7 @@ class ConnectUninstall(ConnectBase):
         self.assertEqual(rc, 0, "the launcher reaps within the bound: " + err)
         self.assertFalse(cli.config_path().exists())
 
-    def test_launchd_boots_out_with_wait_and_requires_the_documented_not_found(self):
+    def test_launchd_boots_out_and_requires_the_documented_not_found(self):
         runner = self.runner()
         self.assertEqual(self.install_with(runner, True)[0], 0)
         runner.calls.clear()
@@ -746,7 +768,7 @@ class ConnectUninstall(ConnectBase):
             rc, out, err = self.main("uninstall")
         self.assertEqual(rc, 0, err)
         self.assertEqual(runner.verbs("launchctl"), ["print", "bootout", "print"])
-        self.assertEqual(runner.calls[1], ["launchctl", "bootout", "--wait", SERVICE_TARGET])
+        self.assertEqual(runner.calls[1], ["launchctl", "bootout", SERVICE_TARGET])
         self.assertFalse(cli.plist_path().exists() or cli.config_path().exists())
         self.assertLess(out.index(f"removed: {cli.plist_path()}"), out.index(f"removed: {cli.config_path()}"), "config last")
         plist = cli.plist_path()
@@ -755,15 +777,84 @@ class ConnectUninstall(ConnectBase):
                       {("launchctl", "bootout"): None, ("launchctl", "print"): None}):
             self.assertEqual(self.install_with(self.runner(), True)[0], 0)
             self.runners[-1].stop_session()
-            with mock.patch.object(sm, "_run", side_effect=Runner(table)), mock.patch.object(cm, "is_macos", return_value=True):
+            with mock.patch.object(sm, "_run", side_effect=Runner(table)), mock.patch.object(cm, "is_macos", return_value=True), \
+                    SettleClock():
                 rc, _, err = self.main("uninstall")
             self.assertEqual(rc, 1, table)
+            if table[("launchctl", "print")] == 0:
+                self.assertIn(f"still loaded {L.stop_timeout_s + cm.STOP_SETTLE_MARGIN_S:g} s after the stop (bootout: exit 0)", err)
             self.assertTrue(plist.exists() and cli.config_path().exists(), "kept after an unconfirmed stop")
-            self.assertIn(f"Manual recovery: 1. stop the job by hand: launchctl bootout --wait {SERVICE_TARGET}", err)
+            self.assertIn(f"Manual recovery: 1. stop the job by hand: launchctl bootout {SERVICE_TARGET}", err)
             self.assertIn(f"3. re-run {cli.COMMAND} uninstall", err)
             with mock.patch.object(sm, "_run", side_effect=Runner({("launchctl", "bootout"): 3, ("launchctl", "print"): NOT_LOADED})), \
                     mock.patch.object(cm, "is_macos", return_value=True):
                 self.assertEqual(self.main("uninstall")[0], 0, "bootout said no such process and print confirms it: absent")
+
+    def test_uninstall_stops_the_job_where_launchctl_has_no_bootout_wait(self):
+        """macOS 15's launchctl reads `--wait` as the target and refuses it; the job stays loaded."""
+        def bootout(cmd):
+            return (64, "", "Unrecognized target specifier.\n") if "--wait" in cmd else 0
+        runner = self.runner({("launchctl", "bootout"): bootout})
+        self.assertEqual(self.install_with(runner, True)[0], 0)
+        with mock.patch.object(sm, "_run", side_effect=runner), mock.patch.object(cm, "is_macos", return_value=True):
+            rc, _, err = self.main("uninstall")
+            hand = cm.stop_command(L)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("after the stop", err)
+        self.assertFalse(cli.plist_path().exists() or cli.config_path().exists())
+        self.assertEqual(bootout(hand.split()), 0, f"the manual recovery runs as shown there: {hand}")
+
+    def test_a_job_that_leaves_within_its_exit_bound_after_the_bootout_is_stopped(self):
+        """launchd gives a booted-out job ExitTimeOut to leave: loaded for 12 s, then gone, is a clean stop."""
+        runner = self.runner()
+        self.assertEqual(self.install_with(runner, True)[0], 0)
+        clock = SettleClock()
+        gone_at = []
+        def probe(cmd):
+            if any(c[1] == "bootout" for c in runner.calls) and not gone_at:
+                gone_at.append(clock.t + 12.0)
+            return NOT_LOADED if gone_at and clock.t >= gone_at[0] else 0
+        runner.table[("launchctl", "print")] = probe
+        with mock.patch.object(sm, "_run", side_effect=runner), mock.patch.object(cm, "is_macos", return_value=True), clock:
+            rc, _, err = self.main("uninstall")
+        self.assertEqual(rc, 0, err)
+        self.assertGreaterEqual(clock.t - clock.start, 12.0)
+        self.assertLess(clock.t - clock.start, L.stop_timeout_s + cm.STOP_SETTLE_MARGIN_S)
+        self.assertFalse(cli.plist_path().exists() or cli.config_path().exists())
+
+    def test_a_probe_that_hangs_or_times_out_keeps_waiting_and_never_passes_the_window(self):
+        """A hung `print` gets only the window's remainder; an unknown answer waits for absent, and the
+        files stay when the window ends on unknown."""
+        window = L.stop_timeout_s + cm.STOP_SETTLE_MARGIN_S
+        for absent_after in (2, None):
+            self.assertEqual(self.install_with(self.runner(), True)[0], 0)
+            self.runners[-1].stop_session()
+            clock, table, probes = SettleClock(), Runner({("launchctl", "bootout"): 0}), []
+            def run(cmd, timeout=30):
+                if cmd[1] == "print" and any(c[1] == "bootout" for c in table.calls):
+                    probes.append(timeout)
+                    if absent_after is not None and len(probes) > absent_after:
+                        table.calls.append(list(cmd))
+                        return subprocess.CompletedProcess(cmd, *NOT_LOADED)
+                    clock.t += timeout                     # hangs for its whole timeout, then could not answer
+                    table.calls.append(list(cmd))
+                    return None
+                return table(cmd, timeout)
+            with mock.patch.object(sm, "_run", side_effect=run), mock.patch.object(cm, "is_macos", return_value=True), clock:
+                rc, _, err = self.main("uninstall")
+            self.assertTrue(all(0 < t <= cm.RUN_TIMEOUT_S for t in probes), probes)
+            self.assertLessEqual(clock.t - clock.start, window + 1e-6, "no probe outlives the window")
+            if absent_after is None:
+                self.assertEqual(rc, 1)
+                self.assertIn(f"state {window:g} s after the stop is unknown (bootout: exit 0)", err)
+                self.assertTrue(cli.plist_path().exists() and cli.config_path().exists(), "kept on unknown")
+                with mock.patch.object(sm, "_run", side_effect=Runner({("launchctl", "bootout"): 3,
+                                                                     ("launchctl", "print"): NOT_LOADED})), \
+                        mock.patch.object(cm, "is_macos", return_value=True):
+                    self.assertEqual(self.main("uninstall")[0], 0)
+            else:
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(len(probes), absent_after + 1, "an unknown probe is waited past, not final")
 
     def test_a_live_holder_refuses_with_the_recovery_steps_verbatim(self):
         runner = self.runner()
@@ -1372,7 +1463,7 @@ class ConnectBranches(ConnectBase):
         self.assertEqual(cli.SHAPE, "claude-local")
         with mock.patch.object(cm, "is_macos", return_value=True):
             self.assertEqual(cm.job_name(L), cli.AGENT_LABEL)
-            self.assertEqual(cm.stop_command(L), f"launchctl bootout --wait {SERVICE_TARGET}")
+            self.assertEqual(cm.stop_command(L), f"launchctl bootout {SERVICE_TARGET}")
         with mock.patch.object(cm, "is_macos", return_value=False):
             self.assertEqual(cm.stop_command(L), f"systemctl --user stop {cli.SERVICE_NAME}")
 
@@ -1495,8 +1586,78 @@ class LockHelpers(unittest.TestCase):
                 task_io.acquire_lock("/nonexistent-root", "x", retry_s=0.3)
             self.assertEqual(len(calls) > 1, retried, (prior, len(calls)))
 
+    def _late_publisher(self, old_record):
+        """(root, process): the process holds the root's lock (with `old_record` in the folder if given) and
+        publishes as `first` on a line from its stdin."""
+        code = ("import sys, json; sys.path.insert(0, %r); from ag2_sparrow import holder_lock\n"
+                "r = holder_lock.acquire(%r, install_id=holder_lock.install_id())\n"
+                "old = json.loads(sys.argv[1])\n"
+                "if old: old['lock'] = {'dev': r.owner.lock_id[0], 'ino': r.owner.lock_id[1]}; "
+                "holder_lock._write_record(r.owner, old)\n"
+                "print('locked', flush=True); sys.stdin.readline()\n"
+                "holder_lock.publish(r.owner, 'first'); print('published', flush=True); sys.stdin.read()")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve() / "work"
+        root.mkdir()
+        p = subprocess.Popen([sys.executable, "-c", code % (str(PKG), str(root)), json.dumps(old_record)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline().strip(), "locked")
+        publisher = threading.Timer(0.3, lambda: (p.stdin.write("go\n"), p.stdin.flush()))
+        publisher.start()
+        self.addCleanup(publisher.cancel)
+        return root, p
+
+    def test_a_taker_meeting_a_holder_between_its_lock_and_its_record_refuses_by_the_published_record(self):
+        """Locked, not yet published: no retry_s is needed to wait for the record, so the refusal names the
+        holder, never 'record is unreadable'."""
+        root, p = self._late_publisher({})
+        with self.assertRaises(task_io.LockRefused) as got:
+            task_io.acquire_lock(str(root), "second")
+        self.assertEqual(p.stdout.readline().strip(), "published")
+        self.assertIn("is held by first pid %d" % p.pid, got.exception.line)
+
+    def test_a_dead_programs_old_record_is_waited_past_for_the_new_holders_record(self):
+        """A crashed holder's record still in the folder names nobody alive: the refusal names the program
+        that is starting, not the dead one."""
+        dead = subprocess.Popen(["sleep", "30"])
+        dead_start = task_io.start_time(dead.pid)
+        dead.kill()
+        dead.wait()
+        old = {"schema": 2, "adapter": "crashed", "pid": dead.pid, "start": dead_start, "host": holder_lock._host(),
+               "install_id": "i", "lock": {"dev": 1, "ino": 2}, "acquired_at": 1.0, "owner_pid": dead.pid,
+               "owner_start": dead_start, "consumer": None, "tombstone": None}
+        root, p = self._late_publisher(old)
+        self.assertIsInstance(holder_lock.read_holder(str(root)), holder_lock.Valid)
+        with self.assertRaises(task_io.LockRefused) as got:
+            task_io.acquire_lock(str(root), "second")
+        self.assertEqual(p.stdout.readline().strip(), "published")
+        self.assertIn("is held by first pid %d" % p.pid, got.exception.line)
+
+    def test_a_locked_root_that_never_gets_a_record_is_refused_after_the_grace(self):
+        with mock.patch.object(task_io, "UNPUBLISHED_GRACE_S", 0.2), \
+                mock.patch.object(holder_lock, "acquire", lambda *a, **k: holder_lock.Contended(holder_lock.Missing())):
+            t0 = time.monotonic()
+            with self.assertRaises(task_io.LockRefused) as got:
+                task_io.acquire_lock("/nonexistent-root", "x")
+        self.assertEqual(got.exception.code, 3)
+        self.assertTrue(0.2 <= time.monotonic() - t0 < 5)
+
+    def _own_lock_home(self):
+        """A lock folder only this test uses, here and in its holders: a holder of a deleted root whose
+        (dev, ino) key was given out again, in a parallel lane, cannot make a new root read held."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = tmp.name
+        patch = mock.patch.object(holder_lock, "_home", lambda: home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return home
+
     def test_lock_held_lock_holder_lock_path_and_lock_holder_pid(self):
         from ag2_sparrow import task_io
+        lock_home = self._own_lock_home()
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve() / "work"
             self.assertEqual(task_io.lock_held(str(root)), "free", "no root")
@@ -1504,7 +1665,7 @@ class LockHelpers(unittest.TestCase):
             self.assertEqual(task_io.lock_holder(str(root)), {})
             root.mkdir()
             self.assertEqual(task_io.lock_held(str(root)), "free", "no lock file yet")
-            holder = hold(str(root), "claude-local")
+            holder = hold(str(root), "claude-local", lock_home=lock_home)
             try:
                 self.assertEqual(task_io.lock_held(str(root)), "held")
                 rec = task_io.lock_holder(str(root))
@@ -1527,10 +1688,11 @@ class LockHelpers(unittest.TestCase):
 
     def test_a_stale_record_under_a_free_lock_reads_free(self):
         from ag2_sparrow import task_io
+        lock_home = self._own_lock_home()
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve() / "work"
             root.mkdir()
-            holder = hold(str(root))
+            holder = hold(str(root), lock_home=lock_home)
             os.kill(holder.pid, signal.SIGKILL)
             holder.wait(timeout=30)
             holder.stdin.close()

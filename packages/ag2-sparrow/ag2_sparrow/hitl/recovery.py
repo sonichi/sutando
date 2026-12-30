@@ -32,13 +32,19 @@ SWITCH_RUNTIME = "switch_runtime"
 RESTART_CORE = "restart_core"
 ESCAPE_PROMPT = "escape_prompt"
 REFRESH_OPTIONS = "refresh_options"
+# A session's "belongs to another account" screen: copy it once (verified on screen), copy it and keep
+# the owner's consent for that account pair, or leave the screen as it is.
+CONTINUE_ACCOUNT = "continue_account"
+CONTINUE_ACCOUNT_ALWAYS = "continue_account_always"
+LEAVE_ACCOUNT = "leave_account"
 # A model switch names an opaque token of one read of the runtime's own list (runtime_models),
 # never a model or a label; which tokens exist is that list's, checked before anything runs.
 _MODEL_KEY = re.compile(r"o[0-9a-f]{12}")
 # A runtime is named by a slug here; which runtimes exist is the engine's list
 # (core_recovery_state.RUNTIMES), checked before anything runs.
 _RUNTIME_ID = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
-_BARE = frozenset({RETRY_NOW, RESTART_CORE, ESCAPE_PROMPT, BUY_CREDITS, ADD_ACCOUNT, REFRESH_OPTIONS})
+_BARE = frozenset({RETRY_NOW, RESTART_CORE, ESCAPE_PROMPT, BUY_CREDITS, ADD_ACCOUNT, REFRESH_OPTIONS,
+                   CONTINUE_ACCOUNT, CONTINUE_ACCOUNT_ALWAYS, LEAVE_ACCOUNT})
 # An account is named by its opaque digest (core_recovery_state's), never an address or token.
 _ACCOUNT_ID = re.compile(r"^acct_[0-9a-f]{6}$")
 # Act on the core itself, so a worker seat's card never carries them.
@@ -58,7 +64,9 @@ RECORDED, DUPLICATE, NOT_RECORDED = "recorded", "duplicate", "not_recorded"
 SEAT_MODEL_SWITCH = "To switch its model, use Change on its Model row in its profile."
 
 _LABELS = {REFRESH_OPTIONS: "Refresh options", RETRY_NOW: "Retry now", RESTART_CORE: "Restart core", ESCAPE_PROMPT: "Escape and retry",
-           BUY_CREDITS: "Add usage credits", ADD_ACCOUNT: "Add another account"}
+           BUY_CREDITS: "Add usage credits", ADD_ACCOUNT: "Add another account",
+           CONTINUE_ACCOUNT: "Continue this once", CONTINUE_ACCOUNT_ALWAYS: "Continue, and don't ask again",
+           LEAVE_ACCOUNT: "Leave it"}
 
 
 def parse(action_id: Any) -> Optional[Tuple[str, Optional[str]]]:

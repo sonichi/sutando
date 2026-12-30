@@ -32,6 +32,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import errno
+import glob
 import hashlib
 import json
 import math
@@ -48,8 +49,10 @@ from typing import Callable, Optional
 
 try:
     from .file_lock import lock_fd
+    from .tried_time import counted_gap
 except ImportError:
     from file_lock import lock_fd
+    from tried_time import counted_gap
 
 CLAIMS_DIR = ".claims"
 LOCKS_DIR = ".claim-locks"
@@ -155,7 +158,7 @@ def _windows_api():
 
 def _windows_process_identity(pid: int) -> ProcessIdentity:
     unknown = ProcessIdentity(pid, OwnerState.UNKNOWN)
-    if not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid > 0xFFFFFFFF:
         return unknown
     try:
         api = _windows_api()
@@ -198,6 +201,14 @@ def process_identity(pid: int) -> ProcessIdentity:
     if linux is not None:
         return linux
     return _darwin_process_identity(pid)
+
+
+def pid_alive(pid: int) -> Optional[bool]:
+    """None when neither life nor death is confirmed."""
+    state = process_identity(pid).state
+    if state == OwnerState.UNKNOWN:
+        return None
+    return state == OwnerState.ALIVE
 
 
 def _darwin_process_identity(pid: int) -> ProcessIdentity:  # pragma: no cover - macOS-only; the Linux gate takes the /proc path
@@ -931,7 +942,7 @@ def park_unclaimed(root: Path, item_id: str, reason: str, reclaim_ttl_s: float =
                 _release_locked(Path(root), item_id, rec.drainer_id, force=True)
             if on_release is not None:
                 on_release(rec)
-        d.update(status="PARKED", reason=reason)
+        _park(d, reason)
         _write_item(Path(root), item_id, d)
         return True
 
@@ -988,10 +999,13 @@ def attempts_for(root: Path, item_id: str) -> int:
 
 @dataclass(frozen=True)
 class RetrySchedule:
+    """`window_s` is wall-clock time from the first try, or, with `tried_time`, only the time spent trying
+    (tried_time.py): asleep, or with the sender off, none passes."""
     window_s: float = 600.0
     initial_delay_s: float = 2.0
     max_delay_s: float = 30.0
     min_attempts: int = 5
+    tried_time: bool = False
 
     def __post_init__(self):
         if not all(math.isfinite(v) for v in (
@@ -1003,8 +1017,35 @@ class RetrySchedule:
             raise ValueError("minimum attempts must be a positive integer")
 
 
+# A reply sent under an id its server keeps for days, or a message of the agent's own that provably never
+# left: a resend cannot post it twice, so it outlasts a long outage. Any other send keeps the short default.
+REPLY_RETRY = RetrySchedule(window_s=86400.0, max_delay_s=900.0, tried_time=True)
+# A reply that goes out this long after it was written says when that was.
+LATE_REPLY_AFTER_S = 3600.0
+
+
+def written_at(written: float, now: float) -> str:
+    """`written` in this machine's local time, with the date when that is not today's: "7:50 PM" or
+    "December 24 at 7:50 PM"."""
+    then, today = time.localtime(written), time.localtime(now)
+    clock = f"{then.tm_hour % 12 or 12}:{then.tm_min:02d} {'PM' if then.tm_hour >= 12 else 'AM'}"
+    if then[:3] == today[:3]:
+        return clock
+    return f"{time.strftime('%B', then)} {then.tm_mday} at {clock}"
+
+
+def late_reply_note(written: "float | None", now: float) -> str:
+    """"(written at 7:50 PM)" for a reply more than LATE_REPLY_AFTER_S old, "" for any other."""
+    if written is None or not now - written > LATE_REPLY_AFTER_S:
+        return ""
+    when = written_at(written, now)
+    return f"(written {'on' if ' at ' in when else 'at'} {when})"
+
+
 def _retry_exhausted(retry: dict, now: float) -> bool:
-    return now >= retry["deadline"] and retry["failures"] >= retry.get("min_attempts", 5)
+    over = (retry["spent_s"] >= retry["deadline"] - retry["started_at"] if "spent_s" in retry
+            else now >= retry["deadline"])
+    return over and retry["failures"] >= retry.get("min_attempts", 5)
 
 
 def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
@@ -1016,15 +1057,17 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
         retry = {"started_at": now, "deadline": now + schedule.window_s,
                  "next_attempt_at": now, "failures": 0, "min_attempts": schedule.min_attempts,
                  "initial_delay_s": schedule.initial_delay_s,
-                 "max_delay_s": schedule.max_delay_s}
+                 "max_delay_s": schedule.max_delay_s,
+                 **({"spent_s": 0.0, "counted_at": now} if schedule.tried_time else {})}
         d["retry"] = retry
         _write_item(root, item_id, d)
     try:
         valid = (isinstance(retry, dict)
                  and all(math.isfinite(retry[k]) for k in (
                      "started_at", "deadline", "next_attempt_at", "initial_delay_s", "max_delay_s"))
-                 and retry["started_at"] <= retry["next_attempt_at"]
+                 and ("spent_s" in retry or retry["started_at"] <= retry["next_attempt_at"])
                  and retry["started_at"] < retry["deadline"]
+                 and 0 <= retry.get("spent_s", 0.0) < math.inf and math.isfinite(retry.get("counted_at", now))
                  and 0 < retry["initial_delay_s"] <= retry["max_delay_s"]
                  and isinstance(retry["failures"], int) and retry["failures"] >= 0
                  and isinstance(retry.get("min_attempts", 5), int)
@@ -1035,25 +1078,40 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
     if not valid:
         park_item(root, item_id, "invalid-retry-state")
         return False
-    if _retry_exhausted(retry, now):
+    if schedule.tried_time and "spent_s" not in retry:
+        # Written before this kind of send counted its time spent trying: once, it gets the schedule of today, and
+        # counts from here, as how much of its age was sleep is not known.
+        retry.update(deadline=retry["started_at"] + schedule.window_s, min_attempts=schedule.min_attempts,
+                     initial_delay_s=schedule.initial_delay_s, max_delay_s=schedule.max_delay_s,
+                     spent_s=0.0, counted_at=now)
+        _write_item(root, item_id, d)
+    if "spent_s" not in retry and _retry_exhausted(retry, now):
         park_item(root, item_id, "retry-window-exhausted")
         return False
-    return now >= retry["next_attempt_at"]
+    # By the time spent trying it is never parked here: a real try comes before the end. A pause longer than any
+    # planned one means the clock was set back.
+    return now >= retry["next_attempt_at"] or (
+        "spent_s" in retry and retry["next_attempt_at"] - now > retry["max_delay_s"])
 
 
 def retry_failed_locked(root: Path, item_id: str, now: float) -> None:
     """Persist failure accounting and the next eligible time under the claim lock."""
     d = _read_item(root, item_id)
     retry = d["retry"]
+    if "spent_s" in retry:
+        last = retry.get("counted_at", now)
+        retry["spent_s"] += counted_gap(last, now, retry["next_attempt_at"] - last)
+        retry["counted_at"] = now
     retry["failures"] += 1
     delay = min(retry["max_delay_s"],
                 retry["initial_delay_s"] * 2 ** min(retry["failures"] - 1, 30))
-    retry["next_attempt_at"] = (min(now + delay, retry["deadline"])
-                                if now < retry["deadline"] else now + delay)
+    left = (retry["deadline"] - retry["started_at"] - retry["spent_s"] if "spent_s" in retry
+            else retry["deadline"] - now)
+    retry["next_attempt_at"] = now + (min(delay, left) if left > 0 else delay)
     d["attempts"] = int(d.get("attempts", 0)) + 1
     d.pop("dispatching", None)  # a definite refusal: nothing is in doubt, in this same write
     if _retry_exhausted(retry, now):
-        d.update(status="PARKED", reason="retry-window-exhausted")
+        _park(d, "retry-window-exhausted")
     _write_item(root, item_id, d)
 
 
@@ -1065,11 +1123,18 @@ def note_attempt(root: Path, item_id: str) -> int:
     return d["attempts"]
 
 
+def _park(d: dict, reason: str) -> None:
+    """The one way an item ends without a delivery. One that may have been posted never ends as not delivered,
+    whatever ended it; `ended_by` keeps that."""
+    if "maybe_posted" in d and reason != "outcome-unknown":
+        d["ended_by"], reason = reason, "outcome-unknown"
+    d.update(status="PARKED", reason=reason)
+
+
 def park_item(root: Path, item_id: str, reason: str = "") -> None:
     """One write: a parked item carries no dispatch mark, so no crash can leave it unmarked and live."""
     d = _read_item(Path(root), item_id)
-    d["status"] = "PARKED"
-    d["reason"] = reason
+    _park(d, reason)
     d.pop("dispatching", None)
     _write_item(Path(root), item_id, d)
 
@@ -1087,7 +1152,7 @@ def withdraw_unsent(root: Path, item_id: str, matches: Callable[[str], bool]) ->
             return not d.get("unreadable")
         if d.get("status") in ("PARKED", "DELIVERED"):
             return True                             # refused, or already out: nothing left to take back
-        if (d.get("status") not in ("READY", "QUEUED") or dispatch_unsettled(d)
+        if (d.get("status") not in ("READY", "QUEUED") or dispatch_unsettled(d) or "maybe_posted" in d
                 or read_delivery_claim(root, item_id) is not None):
             return False
         _item_path(root, item_id).unlink()
@@ -1113,11 +1178,63 @@ def read_item(root: Path, item_id: str) -> Optional[dict]:
     return _read_item(Path(root), item_id)
 
 
+FIRST_ATTEMPTS_DIR = ".first-attempts"
+
+
+def _first_attempt_path(root: Path, item_id: str) -> Path:
+    return Path(root) / FIRST_ATTEMPTS_DIR / f"{_safe_key(item_id)}.json"
+
+
+def _read_first_attempt(p: Path) -> Optional[float]:
+    at = json.loads(p.read_text(encoding="utf-8")).get("at")
+    if type(at) not in (int, float) or not math.isfinite(at):
+        raise ValueError("first-attempt stamp is not a time")
+    return float(at)
+
+
+def note_first_attempt(root: Path, item_id: str, now: Optional[float] = None) -> Optional[float]:
+    """When a send of `item_id` was first attempted: stamped once, before its item may even exist
+    (publish refuses a record it did not write), so a restart keeps it. None when unreadable."""
+    p = _first_attempt_path(root, item_id)
+    try:
+        return _read_first_attempt(p)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        return None
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps({"item_id": item_id, "at": time.time() if now is None else now}),
+                       encoding="utf-8")
+        try:
+            os.link(tmp, p)                     # create-if-absent: the first writer's stamp stands
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+        return _read_first_attempt(p)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def forget_first_attempt(root: Path, item_id: str) -> None:
+    """Drop `item_id`'s first-attempt stamp once its result is settled."""
+    with contextlib.suppress(OSError):
+        _first_attempt_path(root, item_id).unlink(missing_ok=True)
+
+
 def effective_item_id(root: Path, item_id: str, no_send: bool) -> str:
-    """The item a result for `item_id` is delivered under: a suppressed close for an item already
-    delivered rides its own record."""
-    accepted = (read_item(root, item_id) or {}) if no_send else {}
-    return f"{item_id}.lease-close" if accepted.get("status") == "DELIVERED" else item_id
+    """The item a result for `item_id` is delivered under: a suppressed close for an item that is delivered
+    or parked rides its own record, so a reply given up on never keeps its task open."""
+    settled = (read_item(root, item_id) or {}) if no_send else {}
+    return f"{item_id}.lease-close" if settled.get("status") in ("DELIVERED", "PARKED") else item_id
+
+
+def closed_without_it(root: Path, item_id: str) -> bool:
+    """Whether the task of a parked item was closed since by a result that shows nothing: nobody waits for
+    the parked text any more."""
+    return (read_item(root, f"{item_id}.lease-close") or {}).get("status") == "DELIVERED"
 
 
 PROOF_VERSION = 1
@@ -1184,6 +1301,102 @@ def delivered_body_differs(root: Path, item_id: str, ready_body: Optional[str]) 
     except (TypeError, ValueError):
         return True
     return not isinstance(stored, dict) or stored.get("body") != ready_body
+
+
+# The outbox of the files that go with answers: what became of one is said in its answer, never as a lost reply.
+RESULT_FILES_ROOT = ".outbox-result-files"
+
+
+def items_of(root: Path, prefix: str) -> list[dict]:
+    """The item records whose id starts with `prefix`, without reading the others. One that cannot be parsed is
+    listed as PARKED `unreadable-item`, without its id."""
+    readable = _safe_key(prefix).rsplit(".", 1)[0]
+    found = []
+    for p in _items_dir(Path(root)).glob(f"{glob.escape(readable)}*.json"):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            d = None
+        if not isinstance(d, dict):
+            found.append({"status": "PARKED", "reason": UNREADABLE_ITEM})
+        elif str(d.get("item_id") or "").startswith(prefix):
+            found.append(d)
+    return found
+
+
+def note_done(root: Path, item_id: str, now: float) -> None:
+    """The work this item belonged to is finished: the same work done again is not this item's."""
+    with _item_lock(Path(root), item_id):
+        d = _read_item(Path(root), item_id)
+        _write_item(Path(root), item_id, {**d, "done_at": now})
+
+
+def note_block(root: Path, item_id: str, now: float) -> "tuple[int, float]":
+    """One more try of this item met a content filter's page. (how many by now, when the
+    first came), kept with the item, so a sender that makes one try per process counts on."""
+    with _item_lock(Path(root), item_id):
+        d = _read_item(Path(root), item_id)
+        kept = d.get("blocks")
+        count, first = kept if (isinstance(kept, list) and len(kept) == 2 and type(kept[0]) is int
+                                and type(kept[1]) in (int, float) and math.isfinite(kept[1])) else (0, now)
+        d["blocks"] = [count + 1, first]
+        _write_item(Path(root), item_id, d)
+    return count + 1, first
+
+
+# A repeat is safe only while the server still knows its key, which a restart of it ends: so soon, or not at all.
+REPEAT_WITHIN_S = 300.0
+
+
+def _running_clock() -> float:
+    """Seconds no clock change moves; they go on while the computer sleeps, and start again when it does.
+    On Linux only CLOCK_BOOTTIME counts the sleep, on a Mac CLOCK_MONOTONIC does."""
+    clock = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC", None))
+    return time.monotonic() if clock is None else time.clock_gettime(clock)
+
+
+def repeat_mark(now: float) -> dict:
+    """The date `too_late_to_repeat` reads, on both clocks."""
+    return {"at": now, "running": _running_clock()}
+
+
+def date_older_tries(d: dict) -> bool:
+    """For an item written before unclear answers were dated, which `refusals` tells: what its failed tries met is not
+    known, so it may have been posted at the first. Whether `d` was changed."""
+    if "refusals" in d:
+        return False
+    d["refusals"], retry = 0, d.get("retry")
+    if isinstance(retry, dict) and retry.get("failures") and "maybe_posted" not in d:
+        d["maybe_posted"] = repeat_mark(retry.get("started_at"))
+    return True
+
+
+def note_refusal(root: Path, item_id: str, now: float, maybe_posted: bool, counted: bool = True) -> int:
+    """How often this item was refused by now, tries that never connected apart; `maybe_posted`: this answer leaves
+    open whether it was posted. The first such one is dated, and its date stays. Not `counted`: no refusal."""
+    with _item_lock(Path(root), item_id):
+        d = _read_item(Path(root), item_id)
+        count = d["refusals"] = int(d.get("refusals", 0)) + counted
+        if counted and count == 1 and isinstance(d.get("retry"), dict):
+            d["retry"]["failures"] = 0      # somebody answers now: the pauses are short again
+        if maybe_posted:
+            d.setdefault("maybe_posted", repeat_mark(now))
+        _write_item(Path(root), item_id, d)
+        return count
+
+
+def too_late_to_repeat(d: dict, now: float) -> bool:
+    """Whether an item that may have been posted must not go out again. Either clock says so, also one that was
+    set back or started again, and a date that cannot be read."""
+    if "maybe_posted" not in d:
+        return False
+    try:
+        gaps = now - d["maybe_posted"]["at"], _running_clock() - d["maybe_posted"]["running"]
+        return not all(0 <= gap <= REPEAT_WITHIN_S for gap in gaps)
+    except (TypeError, KeyError):
+        return True
 
 
 def list_items(root: Path, status: Optional[str] = None) -> list[dict]:
@@ -1272,7 +1485,11 @@ def requeue_item_with_epoch(root: Path, item_id: str, *, reset_attempts: bool = 
         if reset_attempts:
             d["attempts"] = 0
             d.pop("retry", None)
+            d["refusals"] = 0
+        d.setdefault("refusals", 0)     # a person asked: not an older item whose tries are dated
         d.pop("dispatching", None)  # the operator's resend is deliberate
+        d.pop("maybe_posted", None)     # and goes under a key of its own
+        d.pop("ended_by", None)
         d["requeued_at"] = time.time()
         d["requeued_by"] = operator or "unknown"
         d["requeue_reason"] = reason or ""

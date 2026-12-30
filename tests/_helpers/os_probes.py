@@ -15,12 +15,24 @@ import os
 import shutil
 import subprocess
 import sys
+import unittest
+from pathlib import Path
 
 PS_SKIP_REASON = "`ps` is unavailable here, so the live-OS probe cannot run"
 SWIFTC_SKIP_REASON = (
     "the Swift probes build macOS-targeted sources, so they run only on macOS "
     "with a real toolchain"
 )
+
+
+def symlink_or_skip(link: Path, target: Path) -> None:
+    """Skip only when Windows denies the privilege to create this link."""
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        raise unittest.SkipTest("Windows requires permission to create symlinks") from exc
 
 
 def swiftc_usable() -> bool:

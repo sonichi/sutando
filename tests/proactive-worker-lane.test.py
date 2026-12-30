@@ -64,6 +64,14 @@ class Grammar(unittest.TestCase):
         self.assertEqual(pr.stamp_worker("proactive-5.txt", ""), "proactive-5.txt")
         self.assertEqual(pr.stamp_worker("/x/results/proactive-5.txt", W), f"proactive-5.by-{W}.txt")
 
+    def test_a_name_whose_time_is_over_is_claimed_by_no_lane_its_own_included(self):
+        import worker_lane
+        gate, until = worker_lane.claim_gate(W), 1_700_000_000
+        name = Path(pr.expiring_filename("x", until, "ag2space", W))
+        for now, claims in ((until - 1, True), (until, False)):
+            with mock.patch.object(pr.time, "time", return_value=now):
+                self.assertEqual(gate(name), claims)
+
     def test_a_malformed_worker_id_is_refused_not_spelled(self):
         for bad in ("Upper", "has space", "a" * 33, "-lead"):
             with self.assertRaises(ValueError):
@@ -193,6 +201,13 @@ class TheGatewayHost(unittest.TestCase):
                     with self.subTest(lane=lane, primary=primary, subject=card.subject):
                         self.assertIs(rgb.CARD_CLAIM(card), mine)
 
+    def test_a_card_claim_given_the_lanes_role_does_not_read_it_again(self):
+        rgb = self.rgb
+        card = mock.Mock(subject={}, room="", id="c0")
+        with mock.patch.object(rgb, "owns_unaddressed", side_effect=AssertionError("read again")):
+            rgb._LANE_WORKER = ""
+            self.assertEqual((rgb.CARD_CLAIM(card, True), rgb.CARD_CLAIM(card, False)), (True, False))
+
     def test_a_workers_card_no_lane_can_reach_is_logged_undeliverable_once(self):
         import connections as C
         rgb = self.rgb
@@ -261,6 +276,23 @@ class TheGatewayHost(unittest.TestCase):
         self.assertFalse(rgb.owner_directed_is_mine(self.file(STAMPED)), "an unanswerable host keeps the primary-only rule")
         rgb.OWNS_UNADDRESSED = lambda: True
         self.assertTrue(rgb.owner_directed_is_mine(self.file(PLAIN)), "the primary delivers every one")
+
+    def test_an_unnamed_primary_running_under_its_launch_key_alias_drains_unaddressed_results(self):
+        import connections as C
+        rgb = self.rgb
+        rgb.OWNS_UNADDRESSED, rgb.PROACTIVE_OWN_FILE = rgb._owns_unaddressed, None
+        row = dict(server="alpha.example", gateway_url="https://x", added_by="env", added_at="2026-11-01T00:00:00Z",
+                   verified=True, server_source="identity", primary=True, instance="", token_ref=C.PRIMARY_TOKEN_REF,
+                   launch_keys=["AG2_REMOTE_TOKEN_S_DSPACE"])
+        C.record_path(self.tmp).write_text(json.dumps({"schema_version": C.SCHEMA_VERSION, "connections": [row]}))
+        saved = rgb.GATEWAY_INSTANCE
+        self.addCleanup(setattr, rgb, "GATEWAY_INSTANCE", saved)
+        result = self.file("proactive-result-task-1-1.txt")
+        want = {"s_dspace": True, "": True, "other": False}
+        for inst, mine in want.items():
+            rgb.GATEWAY_INSTANCE = inst
+            with self.subTest(instance=inst):
+                self.assertIs(rgb.owner_directed_is_mine(result), mine)
 
 
 class ThePublisher(unittest.TestCase):

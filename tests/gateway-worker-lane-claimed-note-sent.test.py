@@ -44,6 +44,8 @@ os.environ.update({
 })
 
 from ag2_sparrow import remote_gateway_bridge as gb  # noqa: E402
+
+from _helpers.proactive_lane import known_owner, registry_reply  # noqa: E402
 import worker_lane as L  # noqa: E402
 
 FAILS: list[str] = []
@@ -61,9 +63,10 @@ def drain(ws: Path, own_file, passes: int = 1):
     posts: list[dict] = []
 
     def _fake_req(method, path, payload=None, timeout=None, **_kw):
-        if method == "POST":
+        reply = registry_reply(gb, method, path, payload, OWNER_DM)
+        if reply is None and method == "POST":
             posts.append(payload)
-        return {"ok": True, "event_id": "$evt"}
+        return reply or {"ok": True, "event_id": "$evt"}
 
     saved = (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.PROACTIVE_ROOM, gb._req, gb.PROACTIVE_CLAIM_GATE,
              gb.PROACTIVE_OWN_FILE, gb.OWNS_UNADDRESSED, gb._log)
@@ -73,8 +76,9 @@ def drain(ws: Path, own_file, passes: int = 1):
     gb.OWNS_UNADDRESSED = lambda: False
     gb._ROUTING.update(owner_dm=OWNER_DM, loaded=True, next=gb.time.time() + 3600)
     try:
-        for _ in range(passes):
-            gb._post_proactive()
+        with known_owner(gb):
+            for _ in range(passes):
+                gb._post_proactive()
     finally:
         (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.PROACTIVE_ROOM, gb._req, gb.PROACTIVE_CLAIM_GATE,
          gb.PROACTIVE_OWN_FILE, gb.OWNS_UNADDRESSED, gb._log) = saved

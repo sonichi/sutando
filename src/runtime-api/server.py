@@ -56,11 +56,10 @@ from rundir import (agent_id as _resolve_agent_id, instance_id,  # noqa: E402
 from dispatcher import RuntimeDispatcher  # noqa: E402
 from agents_view import AgentsView  # noqa: E402
 
-from delivery.readiness import read_ready_result  # noqa: E402
 from identity_source import (build_identity_view,  # noqa: E402
                              host_label as _host_label)
 
-from tasks_view import TasksView  # noqa: E402
+from tasks_view import TasksView, read_scanned_result  # noqa: E402
 from runtime_view import RuntimeView  # noqa: E402
 
 from schedules_view import SchedulesView  # noqa: E402
@@ -264,10 +263,9 @@ class RuntimeServer:
             interval = float(os.environ.get("SUTANDO_RESULT_POLL_S") or 0.2)
         except ValueError:
             interval = 0.2
-        # Seed only COMPLETE backlog: an unready name must stay unseen so it
-        # is still pushed when it fills, matching _emit_new_results.
-        seen = {f.name for f, _ts in tasks._result_files()
-                if read_ready_result(f) is not None}
+        # Leave unready or replaced entries for the next watcher pass.
+        seen = {path.name for path, mtime_ns in tasks._result_files()
+                if read_scanned_result(path, mtime_ns) is not None}
         while True:
             await asyncio.sleep(interval)
             await self._emit_new_results(tasks, seen)
@@ -400,17 +398,16 @@ class RuntimeServer:
             files = tasks._result_files()  # newest first
         except OSError:
             return
-        for f, ts in reversed([p for p in files if p[0].name not in seen]):
-            # readiness: unreadable/mid-write/empty = not-yet — the name only
-            # enters `seen` after a ready read, so a transient race retries
-            body = read_ready_result(f)
-            if body is None:
+        for path, mtime_ns in reversed(files):
+            if path.name in seen:
                 continue
-            seen.add(f.name)
-            # `ts` is the enumeration mtime; no second stat to lose to archival.
+            ready = read_scanned_result(path, mtime_ns)
+            if ready is None:
+                continue
+            body, ts = ready
+            seen.add(path.name)
             frame = notification_frame("task.result", {
-                "taskId": f.name.removesuffix(".txt"),
-                "result": body, "ts": ts})
+                "taskId": path.stem, "result": body, "ts": ts})
             for w in list(self._subscribers):
                 try:
                     w.write(frame)

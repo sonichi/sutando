@@ -87,7 +87,6 @@ where the review's finding was specifically the reminder/boundary/ledger.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -98,6 +97,10 @@ from pathlib import Path
 _SRC = str(Path(__file__).resolve().parent)
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
+try:
+    import fcntl
+except ImportError:
+    from file_lock import FLOCK as fcntl
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from workspace_default import resolve_workspace, status_read_path, write_status  # noqa: E402
@@ -335,8 +338,8 @@ def _result_dirs(results: Path, ts: float) -> list:
     walked whole; a turn cannot predate its own boundary.
     """
     archive = results / "archive"
-    # The archive holds month partitions AND a flat top level; a freshly
-    # delivered result lands flat, so scanning only the partitions misses it.
+    # Month partitions, plus the flat top level an older gateway wrote and the
+    # gateway's start-up partition has not folded in yet.
     dirs = [results, archive]
     # Same calendar as the writer, by its own helper: computing months here in
     # UTC missed the local-month partition either side of a boundary.

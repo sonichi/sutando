@@ -53,6 +53,9 @@ from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO / "src"))
+import private_file  # noqa: E402
+
+_WINDOWS = os.name == "nt"
 
 API_BASE = (os.environ.get("TWILIO_API_BASE") or "https://api.twilio.com").rstrip("/")
 VOICE_PATH = "/twilio/connect"     # the TwiML route conversation-server serves
@@ -119,9 +122,10 @@ def set_env_var(path: Path, key: str, value: str) -> None:
 
     A line break or NUL in the key or the value is refused (ValueError): a
     value such as "x\\nEVIL=1" would otherwise land as a second line. The key
-    must be an env-var name. The temp file is created at the final mode from
-    its first byte (O_CREAT|O_EXCL with the mode, then fchmod for the bits
-    the umask stripped), so a token is never readable by others in between.
+    must be an env-var name. The temp file is created owner-only from its
+    first byte (src/private_file.py: 0600 and then the file's own mode, or on
+    Windows a protected access list), so a token is never readable by others
+    in between.
     """
     if not _ENV_KEY.fullmatch(key):
         raise ValueError(f"set_env_var: key {key!r} is not an env-var name")
@@ -159,16 +163,24 @@ def set_env_var(path: Path, key: str, value: str) -> None:
         if at and not ending(lines[at - 1]):
             lines[at - 1] += nl
         lines.insert(at, new_line + nl)
-    tmp = real.with_name(f".{real.name}.{os.getpid()}.tmp")
     try:
-        os.unlink(tmp)   # a leftover of an interrupted run: ours by name
+        os.unlink(real.with_name(f".{real.name}.{os.getpid()}.tmp"))   # an older version's leftover
     except FileNotFoundError:
         pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    with os.fdopen(fd, "wb") as f:
-        os.fchmod(fd, mode)   # the umask can only have narrowed the creation mode
-        f.write("".join(lines).encode("utf-8", "surrogateescape"))
-    os.replace(tmp, real)
+    # A mode says nothing of access on Windows, so there the temp file is always asked private.
+    fd, tmp = private_file.open_temp(real, 0o600 if _WINDOWS else mode, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)   # the temp file is born 0600; the file's own mode is restored
+            f.write("".join(lines).encode("utf-8", "surrogateescape"))
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ---------- Twilio REST ----------

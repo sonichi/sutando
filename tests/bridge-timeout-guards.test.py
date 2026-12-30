@@ -175,7 +175,9 @@ def test_send_via_rest_bounded():
     # The bound lives in _rest_client (DiscordRestClient timeout=10); the
     # client's _default_transport is what passes it to urlopen.
     sys.path.insert(0, str(REPO / "src"))
+    from text_size import text_size
     g = {
+        "text_size": text_size,
         "TOKEN": "test-token",
         "_chunk_for_discord": lambda m: [m],
         "json": __import__("json"),

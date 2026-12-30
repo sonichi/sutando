@@ -137,14 +137,14 @@ OUT="$(_resolve_conflicts_keep_ours "origin/peer2" "$BK2" 2>&1)"
 [ -z "$(git diff --name-only --diff-filter=U)" ]
 check $? "write-failure: merge still concludes (preservation stays non-blocking)"
 grep -q OURS-ONLY dir/note.md; check $? "write-failure: our side still kept"
-printf '%s' "$OUT" | grep -q "could NOT preserve"
+grep -q "could NOT preserve" <<<"$OUT"
 check $? "write-failure: the failing path is named LOUDLY"
-printf '%s' "$OUT" | grep -q "NOT saved"
+grep -q "NOT saved" <<<"$OUT"
 check $? "write-failure: summary reports the failure"
 # Match EVERY known phrasing of the total-preservation claim, including the
 # pre-fix one — greping only the new wording passes vacuously against the old
 # code, which is the defect this whole PR is about.
-printf '%s' "$OUT" | grep -qE "each discarded incoming file is preserved|all [0-9]+ discarded incoming file"
+grep -qE "each discarded incoming file is preserved|all [0-9]+ discarded incoming file" <<<"$OUT"
 [ $? -ne 0 ]; check $? "write-failure: summary does NOT claim everything was preserved (any wording)"
 
 # --- BLOCKER 2 regression: the DEFAULT backup location is git-private, so no

@@ -41,7 +41,7 @@ if str(_PKG) not in sys.path:
 sys.path.insert(0, str(_TESTS))
 
 from _helpers.gateway_relay import Bridges, Relay  # noqa: E402
-from ag2_sparrow import outbox, remote_gateway_bridge as gw  # noqa: E402
+from ag2_sparrow import dedup_recovery, outbox, remote_gateway_bridge as gw  # noqa: E402
 
 CONTRACT = ["voice-outcome-v1"]
 OWNER = "@owner:ag2.space"
@@ -53,8 +53,7 @@ SKIP = "task-skip0000000000000"
 EMPTY_HOLDER = "task-0e5d1c2b3a4f5e6d7c"
 SIGNAL = {"v": 1, "cid": "cid-1", "route_attempt": 1,
           "source_root": "$root:ag2.space", "source_room": ROOM}
-UNVERIFIED = ("⚠️ The holder's delivery destination or sender could not be verified. "
-              "This question needs a direct answer.")
+UNVERIFIED = dedup_recovery.NOT_CONFIRMED
 
 # Every per-instance ledger the drain reads, named as the bridge names it.
 _LEDGERS = {"INFLIGHT_FILE": "remote-task-inflight", "TASK_ROOMS_FILE": "remote-task-rooms",
@@ -484,6 +483,17 @@ class NamedInstance(_Bridge):
              "dm_only": False}])
         self.assertTrue(self.accepted(ASK_B))
         self.assertEqual(gw._delivery_core().backend.root.name, ".outbox.dev")
+
+    def test_a_fold_that_names_its_holder_by_broker_id_sends_that_id(self):
+        # The task file's own `task_id:` header shows the broker id, without the instance.
+        holder = self.serve(voice_ask(ASK_A))
+        asker = self.serve(voice_ask(ASK_B))
+        self.answer(holder, "[REPLIED]")
+        self.answer(asker, f"[deduped: {ASK_A}]")
+        self.drain(asker)
+        self.assertEqual(self.broker.results(), [
+            {"id": ASK_B, "body": "", "consolidated_into": ASK_A, "capabilities": CONTRACT,
+             "dm_only": False}])
 
     def test_a_fold_into_a_re_ask_strips_the_instance_and_the_hash(self):
         ask = self.serve(voice_ask(ASK_A))

@@ -72,3 +72,17 @@ def has_session(socket: str, session: str, timeout: float = 10,
     except (OSError, subprocess.SubprocessError):
         return None
     return classify(r.returncode, getattr(r, "stderr", None))
+
+
+def tty_unread(path: str) -> bool:
+    """Whether input written to this terminal waits for its program to read it; False when that cannot be told."""
+    try:
+        import fcntl
+        import termios
+        fd = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            return any(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))
+        finally:
+            os.close(fd)
+    except (ImportError, OSError):
+        return False

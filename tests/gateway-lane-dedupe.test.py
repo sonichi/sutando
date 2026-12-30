@@ -16,7 +16,8 @@ Covers src/lane_dedupe.py and the gateway bridge's delegation to it:
      made while another connection holds a claim transaction open waits for it, then sees
      the key (fails with a deferred BEGIN);
   7. only same-tier copies are collapsed: lanes that disagree on the attested tier both
-     deliver, with one WARNING naming both lanes and tiers;
+     deliver, with one WARNING naming both lanes and tiers; a copy that is only read never
+     settles the one to answer;
   8. the loader installs the gate for a connection lane and never for a seat;
   9. owner lanes (connections.event_owner_lanes): another lane waits for the owner's claim and
      settles as its duplicate, the owner answers at once, and a claim that never comes is answered
@@ -402,6 +403,23 @@ def main():
     on_lane("sspace", "task-T6", source_message_id="$tier3", access_tier="team", collaborator=True, **room)
     check("a collaborator attestation is a different tier",
           (rgb.TASKS_DIR / "task-sspace~task-T6.txt").exists())
+
+    # 7b. A copy that is only read never stands in for the one to answer, whichever comes first.
+    for n, (read, asked) in enumerate((({"watch_mode": "observe"}, {}), ({"watch_mode": ""}, {}),
+                                       ({"room_watch": "observe", "sender_may_ask": False},
+                                        {"room_watch": "observe", "sender_may_ask": True}))):
+        for first in ("read", "asked"):
+            ev = dict(source_message_id=f"$ro{n}{first}", access_tier="owner", channel_kind="room", **room)
+            for lane, kind in (("", first), ("sspace", "asked" if first == "read" else "read")):
+                on_lane(lane, f"task-{kind}{n}{first}", **ev, **(read if kind == "read" else asked))
+            local = {k: f"{'' if k == first else 'task-sspace~'}task-{k}{n}{first}.txt" for k in ("read", "asked")}
+            check(f"the copy to answer is queued (read-only {n}, {first} first)", (rgb.TASKS_DIR / local["asked"]).exists())
+            check(f"a read-only copy is queued only when it came first ({n}, {first} first)",
+                  (rgb.TASKS_DIR / local["read"]).exists() is (first == "read"))
+    for lane in ("", "sspace"):
+        on_lane(lane, "task-RR", source_message_id="$rr", access_tier="owner", watch_mode="observe", **room)
+    check("two read-only copies are one task", (rgb.TASKS_DIR / "task-RR.txt").exists()
+          and not (rgb.TASKS_DIR / "task-sspace~task-RR.txt").exists())
 
     # 8. A seat bridge is another agent: the loader never installs the gate there.
     probe = (

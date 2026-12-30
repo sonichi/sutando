@@ -186,12 +186,27 @@ def process_snapshot() -> str | None:
                 check=False,
             )
             return result.stdout if result.returncode == 0 else None
-        if not is_windows():
+        rows = windows_process_rows(allow_partial=True)
+        if rows is None:
             return None
+        return "PID PPID ARGS\n" + "".join(
+            f"{pid} {ppid} {' '.join(command.splitlines())}\n" for pid, ppid, command in rows)
+    except Exception:
+        return None
+
+
+def windows_process_rows(*, allow_partial: bool = False) -> "list[tuple[int, int, str]] | None":
+    """Return (pid, parent, command line) rows, or None on a failed scan.
+
+    Windows hides the command line of an elevated process: such a Python has an empty one here.
+    `allow_partial` leaves those rows out and skips malformed records."""
+    if not is_windows():
+        return None
+    try:
         script = (
             "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); "
             "$rows = @(Get-CimInstance Win32_Process -ErrorAction Stop | "
-            "Where-Object { $_.CommandLine } | "
+            "Where-Object { $_.CommandLine -or $_.Name -like 'python*' } | "
             "Select-Object ProcessId, ParentProcessId, CommandLine); "
             "ConvertTo-Json -Compress -InputObject $rows"
         )
@@ -212,22 +227,50 @@ def process_snapshot() -> str | None:
         payload = json.loads(raw)
         records = payload if isinstance(payload, list) else [payload]
         rows: list[tuple[int, int, str]] = []
+        seen = set()
         for record in records:
-            if not isinstance(record, dict):
-                continue
-            command = record.get("CommandLine")
+            command = record.get("CommandLine") if isinstance(record, dict) else None
             if not isinstance(command, str) or not command.strip():
-                continue
+                if allow_partial:
+                    continue
+                command = ""
+            pid = int(record["ProcessId"])
+            if not allow_partial and (type(record["ProcessId"]) is not int or pid <= 0 or pid in seen):
+                return None
+            seen.add(pid)
             rows.append((
-                int(record["ProcessId"]),
+                pid,
                 int(record.get("ParentProcessId") or 0),
-                " ".join(command.splitlines()),
+                command,
             ))
         rows.sort(key=lambda row: row[0])
-        return "PID PPID ARGS\n" + "".join(
-            f"{pid} {ppid} {command}\n" for pid, ppid, command in rows)
+        return rows
     except Exception:
         return None
+
+
+def split_windows_command(line: str) -> "list[str] | None":
+    """Split a Windows command line using the system parser."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        split = ctypes.WinDLL("shell32", use_last_error=True).CommandLineToArgvW
+        free = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
+    except (OSError, AttributeError):
+        return None
+    split.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    split.restype = ctypes.POINTER(wintypes.LPWSTR)
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    parts = split(line, ctypes.byref(count))
+    if not parts:
+        return None
+    try:
+        return [parts[i] for i in range(count.value)]
+    finally:
+        free(parts)
 
 
 def probe_pids(pattern: str, *, timeout: float | None = None) -> tuple[list[str], bool]:
@@ -370,6 +413,40 @@ def is_port_in_use(port: int) -> bool:
 
 # ---------- Screen capture ----------
 
+_SCREEN_PREFLIGHT = "unset"
+
+
+def screen_capture_permitted() -> bool | None:
+    """True/False from CGPreflightScreenCaptureAccess, or None when unknowable.
+
+    Preflight only: never CGRequestScreenCaptureAccess and never a real capture,
+    both of which make macOS show the Screen Recording prompt.
+    """
+    global _SCREEN_PREFLIGHT
+    if _SCREEN_PREFLIGHT == "unset":
+        try:
+            import ctypes
+            import ctypes.util
+            _cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
+            _fn = _cg.CGPreflightScreenCaptureAccess
+            _fn.restype = ctypes.c_bool
+            _fn.argtypes = []
+            _SCREEN_PREFLIGHT = _fn
+        except Exception:
+            _SCREEN_PREFLIGHT = None
+    if _SCREEN_PREFLIGHT is None:
+        return None
+    try:
+        return bool(_SCREEN_PREFLIGHT())
+    except Exception:
+        return None
+
+
+def screen_capture_permission() -> str:
+    """'granted', 'denied' or 'unknown': screen_capture_permitted() as a word."""
+    return {True: "granted", False: "denied"}.get(screen_capture_permitted(), "unknown")
+
+
 def capture_screen(out_path: str, fmt: str = "png") -> bool:
     """Capture the entire primary display to `out_path`. Returns True on success.
 
@@ -392,6 +469,13 @@ def capture_screen(out_path: str, fmt: str = "png") -> bool:
             fmt_token = "Jpeg" if fmt in ("jpg", "jpeg") else "Png"
             safe = out_path.replace("'", "''")
             script = (
+                # Without this a display scaled above 100% loses its right and bottom part.
+                "$dpi = Add-Type -PassThru -Namespace Sutando -Name Dpi -MemberDefinition "
+                "'[DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr context); "
+                "[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'; "
+                # Windows 10 before 1703 has only the second one.
+                "$real = $false; try { $real = $dpi::SetProcessDpiAwarenessContext([IntPtr]-4) } catch {}; "
+                "if (-not $real) { [void]$dpi::SetProcessDPIAware() }; "
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "Add-Type -AssemblyName System.Drawing; "
                 "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
@@ -482,3 +566,12 @@ def open_with_default(target: str) -> None:
         subprocess.run(["xdg-open", target], timeout=5.0, capture_output=True, check=False)
     except Exception:
         pass
+
+
+if __name__ == "__main__":
+    # Shell callers ask without prompting: prints granted|denied|unknown, exit 0.
+    if sys.argv[1:] == ["screen-recording-permission"]:
+        print(screen_capture_permission())
+        sys.exit(0)
+    print("usage: sutando_platform.py screen-recording-permission", file=sys.stderr)
+    sys.exit(2)

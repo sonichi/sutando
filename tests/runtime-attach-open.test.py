@@ -39,12 +39,18 @@ class AttachTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(out["argv"],
                          ["tmux", "-S", "/run/q-001/tmux.sock",
-                          "attach-session", "-t", "sutando-core"])
+                          "attach-session", "-t", "=sutando-core"])
 
     def test_attach_missing_tmux_coords_fails_clearly(self):
         reg.write_manifest("q-002", backend="tmux")  # no socket/session
         self.assertFalse(reg.attach("q-002")["ok"])
         self.assertFalse(reg.attach("ghost")["ok"])  # not registered
+
+    def test_attach_refuses_a_session_that_addresses_a_window(self):
+        reg.write_manifest("q-003", backend="tmux", tmux_socket="/s", session="core:0")
+        out = reg.attach("q-003")
+        self.assertFalse(out["ok"])
+        self.assertIn("core:0", out["error"])
 
     def test_attach_rejects_non_tmux_backend(self):
         self.assertFalse(reg.attach_command(

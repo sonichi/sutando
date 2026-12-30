@@ -6,7 +6,8 @@ stdout: the heartbeat's `health` row. The broker
 refuses a whole heartbeat whose row is malformed, so a row that does not match its
 contract (alive: bool|null; motion: idle|moving|unknown; condition:
 healthy|abnormal|unknown; reason: a [a-z0-9-]{1,40} slug or null; since: epoch
-seconds or null) is dropped and logged, never sent. Empty stdout means no row.
+seconds or null) is dropped and logged, never sent. One more field is optional,
+resets_at: when a limit ends, in epoch seconds; any other value is left out. Empty stdout means no row.
 A row whose motion is unknown gets Sparrow's own (with_motion). This module owns
 that contract for every row the bridge sends; it names no adapter."""
 from __future__ import annotations
@@ -59,6 +60,8 @@ def validate(value) -> "tuple[dict | None, str | None]":
         return None, "reason must be a [a-z0-9-]{1,40} slug or null"
     if row["since"] is not None and not _epoch(row["since"]):
         return None, "since must be epoch seconds or null"
+    if _epoch(value.get("resets_at")):
+        row["resets_at"] = value["resets_at"]
     return row, None
 
 
@@ -129,10 +132,10 @@ class HealthCommand:
                 self._thread.start()
             return self._row
 
-    def refresh(self) -> "dict | None":
+    def refresh(self, timeout: float = TIMEOUT_S) -> "dict | None":
         """Run the command now and cache what it gave; any error clears the row."""
         try:
-            row, error = run(self.command, env=self.env() if self.env else None)
+            row, error = run(self.command, timeout, env=self.env() if self.env else None)
         except Exception as e:  # noqa: BLE001 — a dead refresh would pin the old row
             row, error = None, f"{type(e).__name__}: {e}"
         with self._lock:

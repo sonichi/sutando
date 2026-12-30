@@ -86,6 +86,7 @@ TURN_DONE = TurnPattern(
 _SHORT = re.compile(r"[01]s")
 _PROMPT = re.compile(r"^❯")
 _COMMAND_PROMPT = re.compile(r"^[❯›»]\s*/")
+_LOGIN_PROMPT = re.compile(r"^[❯›»]\s*/login(?:\s|$)")
 _RAN = re.compile(r"^[●⏺]")
 # Codex: a response or tool step is a `•` line at column 0; the spinner shares the glyph.
 CODEX = "codex"
@@ -164,6 +165,14 @@ def signed_in_since(text: Optional[str], runtime: Optional[str] = None) -> bool:
     """Does `text`, the pane below a login marker, show the CLI signed in again?
     "Login successful", the agent's own output, or a completed turn that did work."""
     return _signed_in_after(_rows(text), -1, runtime)
+
+
+def login_result_in(text: Optional[str], runtime: Optional[str] = None) -> bool:
+    """A "/login" prompt stands in `text` with its own "Login successful" row under it.
+    Without that prompt the row may be a quote, so it is no proof here."""
+    rows = _rows(text)
+    return any(_sign_in_row(rows, j, runtime) and _LOGIN_PROMPT.match(rows[max(_turn_start(rows, j, runtime), 0)][0])
+               for j in range(len(rows)))
 
 
 def _last_refusal(rows) -> Optional[int]:
