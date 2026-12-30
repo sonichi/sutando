@@ -40,9 +40,11 @@ class OwnerChange(unittest.TestCase):
         base.OutageTest.setUp(self)
         gw._OWNER_SCAN.clear()
         gw._OWNER_NOTICED.clear()
+        gw._RECORD_SINCE.clear()
         self.broken = ""
         self.addCleanup(gw._OWNER_SCAN.clear)
         self.addCleanup(gw._OWNER_NOTICED.clear)
+        self.addCleanup(gw._RECORD_SINCE.clear)
 
     def prime(self):
         """An unnamed primary read under its launch-key alias, as the connections record names it."""
@@ -410,6 +412,63 @@ class OwnerChange(unittest.TestCase):
         with patch.object(gw, "OTHER_OWNERS", side_effect=RuntimeError("no")):
             self.assertTrue(gw._other_owner(A))
         self.assertTrue([m for m in self.logs if "other connections' owners unknown" in m])
+
+    def routing_file(self, owner, mtime, private=True, identity=None):
+        """The owner routing record on disk, written at `mtime`, then read as the bridge reads it at its start."""
+        with patch.object(gw, "URL", "https://gw.example"), patch.object(gw.gateway_instance, "binding_digest",
+                                                                         lambda *_a, **_k: "digest"):
+            record = gw._routing_record(base.AGENT, gw.URL, base.OWNER_DM, private=private, owner=owner)
+            self.assertTrue(gw._durable_write(gw._routing_file(), json.dumps(record)))
+            os.utime(gw._routing_file(), (mtime, mtime))
+            gw._ROUTING.update(identity=identity or base.AGENT, gateway=gw.URL)
+            with patch.object(gw, "_reenroll_identity", lambda: identity or base.AGENT):
+                gw._load_routing()
+
+    def test_a_person_the_engine_already_recorded_as_owner_has_what_was_written_since_then_sent(self):
+        self.task(Z)
+        self.routing_file(B, START - 3 * DAY)
+        self.write(1, DAY)
+        self.write(2, 60)
+        self.write(3, 30 * DAY)
+        self.become(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": START - 3 * DAY}])
+        self.drain()
+        self.assertEqual((sorted(self.sent()), len(self.kept())), (["message 1", "message 2"], 1))
+
+    def test_after_a_reset_a_new_owners_record_dates_from_their_own_sign_in(self):
+        self.task(Z)
+        self.routing_file(B, START - 3600)
+        self.write(1, 7200)
+        self.write(2, 1800)
+        self.become(B)
+        self.drain()
+        self.assertEqual((self.sent(), len(self.kept())), (["message 2"], 1))
+
+    def test_a_routing_record_the_first_refresh_rewrites_still_gives_its_old_time(self):
+        self.task(Z)
+        self.routing_file(B, START - 3 * DAY)
+        self.routing_file(B, START)
+        self.become(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": START - 3 * DAY}])
+
+    def test_a_routing_record_that_does_not_count_gives_no_time_and_the_first_record_is_now(self):
+        self.task(Z)
+        for n, (owner, mtime, private, identity) in enumerate(((None, 0, 0, 0), (A, START - 3 * DAY, True, None),
+                                                               (B, START + 10 * DAY, True, None),
+                                                               (B, START - 3 * DAY, False, None),
+                                                               (B, START - 3 * DAY, True, "@other-agent:example.org"))):
+            with self.subTest(n=n):
+                gw._RECORD_SINCE.clear()
+                gw._owners_file().unlink(missing_ok=True)
+                if owner:
+                    self.routing_file(owner, mtime, private, identity)
+                gw._note_owner(B)
+                self.assertEqual(self.record(), [{"owner": B, "at": START}])
+
+    def test_with_no_other_person_a_routing_record_changes_nothing(self):
+        self.routing_file(B, START - 3 * DAY)
+        gw._note_owner(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": None}])
 
     def test_each_connection_keeps_its_own_record(self):
         self.become(A)

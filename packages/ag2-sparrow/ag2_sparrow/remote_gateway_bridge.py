@@ -3464,6 +3464,9 @@ def _load_routing() -> None:
     _ROUTING["persisted"] = on_disk
     _ROUTING["persisted_private"] = d.get("private") is True
     _ROUTING["persisted_owner"] = str(d.get("owner") or "") if on_disk else ""
+    if on_disk and d.get("private") is True and d.get("owner"):
+        with contextlib.suppress(OSError):  # the first time it is read: this process has not rewritten it yet
+            _RECORD_SINCE.setdefault(str(d["owner"]), _routing_file().stat().st_mtime)
     if not _ROUTING.get("checked_owner") and _ROUTING["owner_dm"] and _ROUTING["owner_dm"] == disk:
         _ROUTING["checked_owner"] = _ROUTING["persisted_owner"]  # a reading from disk comes with its owner
 
@@ -3476,6 +3479,8 @@ def _owners_file() -> Path:
 OWNER_SCAN_SLICE_S, OWNER_SCAN_GAP_S = 0.5, 0.5
 _OWNER_SCAN: dict = {}
 _OWNER_NOTICED: "dict[str, float]" = {}
+# When the owner routing record naming an owner was last written, as first read: that owner already was the owner then.
+_RECORD_SINCE: "dict[str, float]" = {}
 _BEFORE_OWNER = "before-owner"
 # The host's answer: (owners of this install's other connections in use, owners of its other connections not in use).
 OTHER_OWNERS: "Callable[[], tuple[set, set]] | None" = None
@@ -3573,7 +3578,7 @@ def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
         other = bool(prior) and prior != owner or _other_owner(owner)
         if other is None:
             return "wait", _OWNER_SCAN["started"]
-        at = at if other else None
+        at = min(at, _RECORD_SINCE.get(owner, at)) if other else None
     try:
         _owners_file().parent.mkdir(parents=True, exist_ok=True)
         done = _durable_write(_owners_file(), json.dumps(seen + [{"owner": owner, "at": at}]))
