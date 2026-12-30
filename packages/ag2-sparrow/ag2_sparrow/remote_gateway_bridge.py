@@ -3484,7 +3484,10 @@ def _load_routing() -> None:
 
 
 def _owners_file() -> Path:
-    return _STATE / "auth" / f"owners-seen{_INST_SUFFIX}.json"  # state/auth/ is kept through resets and restarts
+    """The record of whom this bridge's messages were for. Unaddressed messages belong to the install, so the
+    connection that delivers them now, whichever it is, reads and writes one record; any other keeps its own."""
+    name = "" if owns_unaddressed() else _INST_SUFFIX or ".unnamed"
+    return _STATE / "auth" / f"owners-seen{name}.json"  # state/auth/ is kept through resets and restarts
 
 
 # A slice of the owner scan reads for this long, and the next one waits this long, so the drain is never held longer.

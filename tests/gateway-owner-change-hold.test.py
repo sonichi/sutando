@@ -475,11 +475,48 @@ class OwnerChange(unittest.TestCase):
     def test_each_connection_keeps_its_own_record(self):
         self.become(A)
         primary = gw._owners_file()
-        with patch.object(gw, "_INST_SUFFIX", ".lane2"):
+        with patch.object(gw, "_INST_SUFFIX", ".lane2"), patch.object(gw, "OWNS_UNADDRESSED", lambda: False):
             self.assertNotEqual(gw._owners_file(), primary)
             gw._note_owner(B, A)
             self.assertEqual(self.record(), [{"owner": B, "at": START}])
         self.assertEqual(json.loads(primary.read_text()), [{"owner": A, "at": None}])
+
+    def on(self, lane, owner):
+        """The connection `lane`, whose owner is `owner`, is the one that delivers unaddressed messages now."""
+        for state in (gw._OWNER_SCAN, gw._OWNER_NOTICED, gw._RECORD_SINCE, gw._OWNER_TURN):
+            state.clear()  # each connection has its own bridge process
+        for name, value in dict(_INST_SUFFIX=lane, OWNS_UNADDRESSED=lambda: True,
+                                OTHER_OWNERS=lambda: ({A, B} - {owner}, set())).items():
+            patcher = patch.object(gw, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.now += 60
+        self.become(owner)
+
+    def test_when_another_connection_becomes_the_primary_one_its_owner_does_not_get_what_waited(self):
+        self.on(".two", B)
+        self.write(1, 0)
+        self.on("", A)
+        self.write(2, 0)
+        self.drain(2)
+        self.assertEqual((self.sent(), len(self.kept())), (["message 2"], 1))
+        self.assertEqual([e["owner"] for e in self.record()], [B, A])
+
+    def test_an_owner_who_returns_on_the_first_connection_does_not_get_what_waited_for_the_one_on_the_second(self):
+        self.on("", A)
+        self.on(".two", B)
+        self.write(1, 0)
+        self.on("", A)
+        self.drain(2)
+        self.assertEqual((self.sent(), len(self.kept())), ([], 1))
+        self.assertEqual([e["owner"] for e in self.record()], [A, B, A])
+
+    def test_a_connection_that_is_not_the_primary_one_never_writes_the_installs_record(self):
+        with patch.object(gw, "OWNS_UNADDRESSED", lambda: False):
+            names = {gw._owners_file().name}
+            with patch.object(gw, "_INST_SUFFIX", ".two"):
+                names.add(gw._owners_file().name)
+        self.assertEqual((len(names), gw._owners_file().name in names), (2, False))
 
     # -- fail closed ---------------------------------------------------------------------------------------
 
