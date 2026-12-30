@@ -57,7 +57,7 @@ async function run(state: string): Promise<{ workCalls: string[]; joke: 'work' |
 		name: 'main',
 		instructions: () => buildInstructions({
 			resolveCurrentMode: () => ({ mode: 'active', marker: '' }) as never, isMeetingActive: () => false, googleSearch: false,
-			resetSessionGates: () => {}, resetNoteViewingDebounce: () => {}, getRecentConversation: () => '', getSecondsSinceLastTurn: () => null,
+			resetSessionGates: () => {}, resetNoteViewingDebounce: () => {}, getRecentConversation: () => '', getSecondsAway: () => null,
 		}, { standIdentityJson: '{}', voiceContext: '', repoUrl: '', voiceAgentContext: '' }),
 		tools: [state === 'old' ? (() => { const { behavior: _b, ...rest } = workTool as unknown as Record<string, unknown>; return { ...rest, pendingMessage: OLD_PENDING }; })() : workTool],
 	} as unknown as MainAgent;
