@@ -346,6 +346,15 @@ app: which apps it needs, which are connected (from the cache), and the room kin
 Settings → Integrations; `card --switch` (or `await --switch`) arms a wait that resumes only once the
 app is signed in with a new account.
 
+**Any remote MCP server** (`connect https://mcp.example.com`) — the platform holds the sign-in, so no
+terminal and no restart: `connectors.py mcp-add '<https url>'` (owner's own DM task only) registers a
+pending connection, arms the same wait, and prints the Connect card to post (it names the connection by
+id; the owner's client shows the host and signs in, or takes an API key in a secure box). Once
+connected, its tools are `mcp-<slug>__<tool>` through `station_find` / `station_call`. A gateway answer
+of `connect_required` (with `mcp_connect`) or `reauth_required` for one is handled the same way
+(`mcp-add --connection <id>`, or `--error-file`); `not_granted` means the owner allows this agent in
+Settings → Integrations. `mcp-status [id|slug|host]` lists the owner's MCP connections.
+
 **Generate an image** — `skills/image-generation`: a picture, logo, hero image or mockup from a
 prompt. By default the owner's image-capable chat agent draws it: the ask is posted in the configured
 room (`IMAGE_WRITER_ROOM` / `IMAGE_WRITER_AGENT`, then an ordered fallback list, one at a time) and
