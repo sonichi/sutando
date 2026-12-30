@@ -521,6 +521,19 @@ class Unreadable(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.fired(cmd), set())
 
+    def test_two_dollars_before_a_brace_are_refused_also_inside_a_heredoc(self):
+        shape = "$$" + "{id}"
+        for cmd in ("python3 - <<'EOF'\ns = 'key: `%s`'\nEOF\nbash run.sh" % shape, "cat > a.ts <<EOF\n%s\nEOF" % shape,
+                    "echo '%s'" % shape, 'echo "%s"' % shape):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), {"dollar_brace"})
+        for cmd in ("echo $$", "python3 - <<'EOF'\ns = 'key: `${id}`'\nEOF\nbash run.sh", 'echo "$$-${id}"', "echo $$ {a,b}"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), set())
+        code, out, err = stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo '%s'" % shape}}))
+        self.assertEqual((code, out, len(err.strip().splitlines())), (2, "", 1))
+        self.assertIn("Write or Edit tool", err)
+
     def test_double_parentheses_are_left_alone(self):
         for cmd in ("for (( i=0; i<3; i++ )); do echo $i; done", "if (( a > 0 || b > 0 )); then echo yes; fi",
                     "(( i = 1 ))", "echo $(( 1 + 2 ))", "( ( sleep 2; echo ) | cat )",
