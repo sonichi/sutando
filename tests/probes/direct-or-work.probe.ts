@@ -53,7 +53,7 @@ async function run(say: string): Promise<{ verdict: 'work' | 'direct' | 'silent'
 		name: 'main',
 		instructions: () => buildInstructions({
 			resolveCurrentMode: () => ({ mode: 'active', marker: '' }) as never, isMeetingActive: () => false, googleSearch: false,
-			resetSessionGates: () => {}, resetNoteViewingDebounce: () => {}, getRecentConversation: () => '', getSecondsSinceLastTurn: () => null,
+			resetSessionGates: () => {}, resetNoteViewingDebounce: () => {}, getRecentConversation: () => '', getSecondsAway: () => null,
 		}, { standIdentityJson: '{}', voiceContext: '', repoUrl: '', voiceAgentContext: '' }),
 		tools: [workTool],
 	} as MainAgent;
