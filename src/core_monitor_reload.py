@@ -14,7 +14,8 @@ process, and on each later run retire one whose stamp differs, then start a new 
 
 A process probe that cannot answer (pgrep failing with anything but "no match", an unreadable
 command line, an unreadable ancestor) is never read as "absent" or "not ours": nothing is
-stopped and nothing is started, and one line says why.
+stopped and nothing is started, and one line says why. Windows has no pgrep or ps: its process
+table is read instead, a monitor that ended is started again, and one that runs is never replaced.
 
 `ensure` reads what is running, decides, stops, starts and confirms under one lock per socket
 and session (an flock on <workspace>/state/locks/, released when its holder dies), so two
@@ -38,6 +39,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -291,6 +293,8 @@ def _exited(pid: int) -> bool:
 def _argv(pid: int, exists=None, read=None, exited=_exited) -> Optional[List[str]]:
     """The argv of `pid`; None only when it is confirmed gone. Raises Indeterminate otherwise."""
     if read is None:
+        if os.name == "nt" and exists is None:
+            return _windows_argv(pid)
         from watcher_identity import proc_argv_vector as read
     argv = read(pid)
     if argv:
@@ -305,6 +309,32 @@ def _argv(pid: int, exists=None, read=None, exited=_exited) -> Optional[List[str
         raise Indeterminate(f"process {pid} could not be read ({type(e).__name__})")
     if exited(pid):
         return None
+    raise Indeterminate(f"the command line of process {pid} could not be read")
+
+
+def _windows_argvs() -> dict:
+    """pid -> argv from Windows' process table, for pgrep and ps, which it lacks. Raises Indeterminate
+    when the table cannot be read. A process whose command line is hidden from this user is not in it."""
+    from sutando_platform import process_snapshot
+    table = process_snapshot()
+    if table is None:
+        raise Indeterminate("the process table could not be read")
+    found = {}
+    for line in table.splitlines()[1:]:
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            found[int(parts[0])] = [w.replace('"', "") for w in re.findall(r'(?:"[^"]*"|[^ \t"])+', parts[2])]
+    return found
+
+
+def _windows_argv(pid: int) -> Optional[List[str]]:
+    """`_argv` on Windows: a process confirmed gone is None, so what cannot be read ends with its process."""
+    from outbox import pid_alive
+    if pid_alive(pid) is False:
+        return None
+    argv = _windows_argvs().get(pid)
+    if argv:
+        return argv
     raise Indeterminate(f"the command line of process {pid} could not be read")
 
 
@@ -357,6 +387,10 @@ def _retire(socket, session, out, version, pids, argv_of, kill, hold, lineage, w
         (current if _flag(argv, STAMP_FLAG) == version else stale).append(pid)
     if not stale:
         return STAY  # current, or a match that is no monitor: as before, nothing is started beside it
+    if os.name == "nt" and lineage is None:
+        say("  ⚠ core monitor is on older code; on Windows it is not replaced while it runs, a launch after "
+            "it ended starts the current one")
+        return STAY
     lineage = ancestors() if lineage is None else lineage
     if any(pid in lineage for pid in stale):
         say("  ⚠ core monitor is on older code but started this launch; the next launcher run replaces it")
@@ -387,6 +421,10 @@ def liveness_pattern(socket: str) -> str:
 def _pgrep(socket: str) -> Optional[List[int]]:
     """Pids matching the pattern; None when pgrep says nothing matches (exit 1). Any other
     exit, a pgrep that cannot run and output that is not a list of pids raise Indeterminate."""
+    if os.name == "nt":
+        return [pid for pid, argv in _windows_argvs().items()
+                if is_monitor(argv) and not _flag(argv, "--seat")
+                and _same_path(_flag(argv, "--socket"), socket)] or None
     import subprocess
     try:
         r = subprocess.run(["pgrep", "-f", liveness_pattern(socket)], capture_output=True, text=True, timeout=15)
