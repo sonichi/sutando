@@ -1281,7 +1281,7 @@ class BridgeDelegates(unittest.TestCase):
               "_write_owner_activity", "refresh_routing", "_durable_write", "_write_task",
               "_append_log_file", "_archive_task_file", "_archive_resolved_review",
               "_retry_review_control_results", "_post_proactive", "_recover_orphan_proactive",
-              "_retire_proactive", "_send_proactive", "_drop_staged", "_stop_run", "_unlink_reserve", "_read_ack_json",
+              "_retire_proactive", "_claim_proactive", "_send_proactive", "_drop_staged", "_stop_run", "_unlink_reserve", "_read_ack_json",
               "_withdraw_closed"}
 
     # Modules the bridge hands a move to, and every function in each that moves a file.

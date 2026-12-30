@@ -154,20 +154,21 @@ def crash_and_race() -> None:
     saved_log, saved_dir, saved_arch = gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR
     gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = (lambda line: None), ws / "results", ws / "results" / "archive"
     real_rename, calls = Path.rename, []
+    real_noreplace = gb.undelivered_quarantine.rename_noreplace
 
-    def dying(self, target):
+    def dying(src, target, log=None):
         if "-summarised-" in str(target):
             raise KeyboardInterrupt("crash")
-        return real_rename(self, target)
+        return real_noreplace(src, target, log)
 
-    Path.rename = dying
+    gb.undelivered_quarantine.rename_noreplace = dying
     try:
         try:
             gb._fold_backlog(sorted((ws / "results").glob("proactive-r*.txt")))
         except KeyboardInterrupt:
             calls.append("crashed")
     finally:
-        Path.rename = real_rename
+        gb.undelivered_quarantine.rename_noreplace = real_noreplace
     summaries = list((ws / "results").glob("proactive-backlog-*.txt"))
     check(calls == ["crashed"] and len(summaries) == 1, "d) the crash left the summary written")
     for c in (ws / "results").glob("proactive-r*.sending.*"):

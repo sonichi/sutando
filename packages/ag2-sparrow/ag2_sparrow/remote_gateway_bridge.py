@@ -9605,7 +9605,18 @@ def _hand_back(claim: Path, original: Path) -> None:
                      f"proactive {claim.name} could not be handed back ({diagnostics.describe(e)})")
 
 
-def _retire_proactive(claim: Path, original: Path, dest_dir: Path) -> bool:
+def _claim_proactive(f: Path) -> "Path | None":
+    """Claim `f` by an atomic rename to a pid-scoped unique name, so recovery can tell a live worker's
+    claim from a dead one's; None when another drain won it."""
+    claim = f.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")
+    try:
+        f.rename(claim)
+    except OSError:
+        return None
+    return claim
+
+
+def _retire_proactive(claim: Path, original: Path, dest_dir: Path, reason: str = "") -> bool:
     """Retire a claimed nudge that was NOT delivered, without destroying it.
 
     Used by the terminal non-delivery paths (withdrawn, parked, dead-lettered). Not
@@ -9617,7 +9628,8 @@ def _retire_proactive(claim: Path, original: Path, dest_dir: Path) -> bool:
     """
     try:
         # Never over an earlier copy: two bodies under one name are two retired generations.
-        names = (undelivered_quarantine.quarantine_name(original.stem, time.time_ns() + i) for i in range(64))
+        stem = f"{original.stem}-{reason}" if reason else original.stem
+        names = (undelivered_quarantine.quarantine_name(stem, time.time_ns() + i) for i in range(64))
         undelivered_quarantine.place_as(claim, dest_dir, names)
         return True
     except OSError as e:
@@ -9741,11 +9753,12 @@ def _fold_backlog(files: "list[Path]") -> None:
     same summary item; a claim that cannot be archived is handed back."""
     claimed = []
     for f in files:
-        claim = f.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")
         try:
             mtime = f.stat().st_mtime
-            f.rename(claim)
         except OSError:
+            continue
+        claim = _claim_proactive(f)
+        if claim is None:
             continue  # another drain has it
         text = read_ready_result(claim)
         if text is None or _proactive_route(text)[:2] != ("send", None):
@@ -9761,13 +9774,8 @@ def _fold_backlog(files: "list[Path]") -> None:
             for claim, f, _, _ in claimed:
                 _hand_back(claim, f)
             return
-    ARCHIVE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     for claim, f, _, _ in claimed:
-        try:
-            claim.rename(ARCHIVE_RESULTS_DIR / f"{f.stem}-summarised-{time.time_ns()}.txt")
-        except OSError as e:
-            _log(f"backlog file {f.name} not archived ({diagnostics.describe(e)}); handed back")
-            _hand_back(claim, f)
+        _retire_proactive(claim, f, ARCHIVE_RESULTS_DIR, "summarised")  # a failure hands the file back
     if claimed:
         _log(f"backlog: {len(claimed)} old owner messages summarised as {name}; the originals are in "
              f"{ARCHIVE_RESULTS_DIR} as <name>-summarised-<ns>.txt")
@@ -9837,12 +9845,8 @@ def _post_proactive() -> None:
                 and not _proactive_attachments(peek_text)):
             folded.append(f)            # only a plain text file: skip markers and attachments take the normal path
             continue
-        # pid-scoped claim: recovery can tell a live worker's in-flight claim
-        # from a dead one's (review blocker: bare .sending was stealable).
-        claim = f.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")  # unique: a retained claim is never replaced
-        try:
-            f.rename(claim)  # atomic claim; loser of a race just misses
-        except OSError:
+        claim = _claim_proactive(f)
+        if claim is None:
             continue
         # Re-read and re-route AFTER the claim, and act only on THIS result: the
         # peek may have seen a writer mid-write, so the read goes through the readiness gate.
