@@ -119,9 +119,9 @@ class Frame(Env):
         note = self.note(SERVER_LINE)
         lines = note.splitlines()
         self.assertEqual(lines[0], 'App "Lunch" in "Team" sent this by itself. You didn\'t press anything.')
-        self.assertRegex(lines[1], r'^Page: "Orders"\. Allowed by "@kim:s\.space" on 2026-12-\d\d \d\d:\d\d \S+\.$')
+        self.assertRegex(lines[1], r'^Page: "Orders"\. Allowed by "@kim:s\.space" on December \d\d, 2026, \d?\d:\d\d [AP]M \S+\.$')
         self.assertEqual(lines[2:5], ['It sent this text (every line starts with ">"):', "> Two orders", "> for today"])
-        self.assertEqual(lines[5], "Page link: https://s.space/\u2026")
+        self.assertEqual(lines[5], "Page link, if the page still exists: https://s.space/\u2026")
         self.assertEqual(lines[-1], f"Your agent's offer (not from the app): {OFFER}")
         print("\n--- note 1 ---\n" + note + "--- end ---")
 
@@ -152,7 +152,7 @@ class Frame(Env):
         self.assertIn("on 2000-01-01", lines[0])
         self.assertTrue(lines[0].startswith('App "Lunch\\" in \\"Other\\"'), lines[0])
         quoted = lines[lines.index('It sent this text (every line starts with ">"):') + 1:]
-        text_lines = quoted[:quoted.index("Page link: https://s.space/x")]
+        text_lines = quoted[:quoted.index("Page link, if the page still exists: https://s.space/x")]
         self.assertTrue(all(l.startswith(">") for l in text_lines), text_lines)
         self.assertIn('> He said "stop"', text_lines)
 
@@ -183,16 +183,16 @@ class Text(Env):
         self.assertNotIn("> l39", many)
 
     def test_the_link_field_is_shown_only_as_a_web_address(self):
-        self.assertNotIn("Page link:", self.note(server_line(link="not a link")))
-        self.assertNotIn("Page link:", self.note(server_line(link="javascript:alert(1)")))
-        self.assertIn("Page link: https://s.space/x", self.note(server_line()))
+        self.assertNotIn("Page link", self.note(server_line(link="not a link")))
+        self.assertNotIn("Page link", self.note(server_line(link="javascript:alert(1)")))
+        self.assertIn("Page link, if the page still exists: https://s.space/x", self.note(server_line()))
 
     def test_local_time_follows_the_tasks_zone(self):
         zone = qa.owner_zone("local_time: 2026-12-30T04:35:23-08:00 America/Los_Angeles\ntask: x\n")
-        self.assertEqual(qa.local_time("2026-12-30T12:45:00Z", zone), "2026-12-30 04:45 PST")
-        self.assertEqual(qa.local_time("2026-12-30T12:45:00Z", qa.owner_zone("task: x\n")), "2026-12-30 12:45 UTC")
+        self.assertEqual(qa.local_time("2026-12-30T12:45:00Z", zone), "December 30, 2026, 4:45 AM PST")
+        self.assertEqual(qa.local_time("2026-12-30T12:45:00Z", qa.owner_zone("task: x\n")), "December 30, 2026, 12:45 PM UTC")
         self.assertEqual(qa.local_time("2026-12-30T12:45:00Z", qa.owner_zone("local_time: x Nowhere/Zone\ntask: x\n")),
-                         "2026-12-30 12:45 UTC")
+                         "December 30, 2026, 12:45 PM UTC")
 
 
 class Strict(Env):

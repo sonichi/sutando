@@ -107,7 +107,8 @@ def owner_zone(task_text: str):
 
 def local_time(allowed_at: str, zone) -> str:
     when = datetime.datetime.strptime(allowed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-    return when.astimezone(zone).strftime("%Y-%m-%d %H:%M %Z")
+    here = when.astimezone(zone)
+    return f"{here:%B} {here.day}, {here.year}, {here.hour % 12 or 12}:{here:%M %p %Z}"
 
 
 def field(value: str) -> str:
@@ -159,8 +160,7 @@ def build_note(msg: dict, zone, offer: str, warning: str = "") -> str:
         lines.append("(Cut here; the rest is on the app's page.)")
     link = msg["link"].strip()
     if _LINK_RE.fullmatch(link):
-        lines.append(f"Page link: {link}")
-    lines.append("If the app or its page no longer exists, there is nothing to open there.")
+        lines.append(f"Page link, if the page still exists: {link}")
     if warning.strip():
         lines.append(f"Careful, from your agent: {warning.strip()}")
     lines.append(f"Your agent's offer (not from the app): {offer.strip()}")
