@@ -88,6 +88,21 @@ try {
     if ($receivedReconciler -ne (Join-Path $temp 'skills/schedule-crons/scripts/reconcile_launchd.py')) {
         throw 'Startup did not delegate to the installer with the skill capability'
     }
+    Install-WindowsSchedules $temp $true
+    if (Get-Content (Join-Path $temp 'src/received.txt') -Raw) { throw 'Schedules moved although no dispatcher will run their prompts' }
+
+    # A hidden console may use another code page. The wrapper must still find a non-English workspace.
+    $workspace = Join-Path $temp '工作区'
+    Copy-Item (Join-Path $repo 'src/cron-runner.ps1') (Join-Path $temp 'src')
+    Set-Content (Join-Path $temp 'src/workspace_default.py') "def resolve_workspace():`n    return r'$workspace'" -Encoding utf8NoBOM
+    Set-Content (Join-Path $temp 'src/cron-runner.py') "print('已运行')" -Encoding utf8NoBOM
+    $env:SUTANDO_TICK = Join-Path $temp 'src/cron-runner.ps1'
+    $env:SUTANDO_TICK_PYTHON = (Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    pwsh -NoProfile -NonInteractive -Command '[Console]::OutputEncoding = [Text.Encoding]::ASCII; & $env:SUTANDO_TICK -Python $env:SUTANDO_TICK_PYTHON; exit $LASTEXITCODE'
+    $log = Join-Path $workspace 'logs/cron-runner.log'
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $log) -or (Get-Content -LiteralPath $log -Raw) -notlike '*已运行*') {
+        throw 'The tick lost a non-English workspace path or its output'
+    }
     Write-Output 'PASS: Windows scheduler install, migration order, quoting, idempotence, foreign-task and failure guards'
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force

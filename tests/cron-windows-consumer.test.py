@@ -90,6 +90,26 @@ class WindowsConsumer(WindowsView):
                 self.assertIn('task: Return OK', tasks[0].read_text())
                 self.assertEqual(cron.run(now_epoch=1700000040), [])
 
+    def test_a_paused_schedule_does_not_run_and_resumes_at_its_next_slot(self):
+        with tempfile.TemporaryDirectory(prefix='cron paused ') as folder:
+            workspace = Path(folder)
+            config = workspace / 'crons.json'
+
+            def tick(epoch, **fields):
+                config.write_text(json.dumps([{
+                    'name': 'proof', 'cron': '* * * * *', 'launchd': True, 'prompt': 'Return OK', **fields,
+                }]))
+                return cron.run(now_epoch=epoch)
+
+            with patch.multiple(cron, WORKSPACE=workspace, CRONS_FILE=config,
+                                STATE_FILE=workspace / 'state/cron.json', TASKS_DIR=workspace / 'tasks'), \
+                    patch.object(cron, 'local_core_alive', return_value=True), \
+                    patch.object(cron, '_emit_cron_telemetry'):
+                self.assertEqual(tick(1700000040, disabled=True), [])
+                self.assertEqual(tick(1700000160, disabled=True), [])
+                self.assertEqual(tick(1700000190), [], 'a slot from the pause was replayed')
+                self.assertEqual(tick(1700000220), ['proof'])
+
     @unittest.skipUnless(os.name == 'nt', 'needs a real junction')
     def test_dispatcher_started_through_a_junction_is_accepted(self):
         import _winapi
@@ -107,6 +127,15 @@ class WindowsConsumer(WindowsView):
                     row = f'123 1 pwsh.exe -File "{alias / "src" / name}"\n'
                     with self.subTest(name=name), patch('sutando_platform.process_snapshot', return_value=row):
                         self.assertEqual(cron.local_core_alive(), expected)
+                # The runner works in its own checkout, so a relative path says nothing about the process.
+                previous = os.getcwd()
+                os.chdir(checkout)
+                try:
+                    row = '123 1 pwsh.exe -File src\\task-dispatcher.ps1\n'
+                    with patch('sutando_platform.process_snapshot', return_value=row):
+                        self.assertFalse(cron.local_core_alive())
+                finally:
+                    os.chdir(previous)
             os.rmdir(alias)
 
 
@@ -114,7 +143,7 @@ class WindowsShellJobs(WindowsView):
     def test_timeout_is_logged_with_the_result_of_the_tree_kill(self):
         stopped = Mock(returncode=0)
         cases = [
-            (stopped, 'process tree killed'), (Mock(returncode=128), 'process tree killed'),
+            (stopped, 'process tree killed'), (Mock(returncode=128), 'may still run (taskkill returned 128)'),
             (Mock(returncode=1), 'may still run (taskkill returned 1)'),
             (FileNotFoundError('no taskkill'), 'may still run (no taskkill)'),
             (subprocess.TimeoutExpired('taskkill', 60), 'may still run ('),
@@ -134,6 +163,17 @@ class WindowsShellJobs(WindowsView):
                 self.assertIn('slow exceeded 2s; ', log)
                 self.assertIn(expected, log)
                 self.assertIn('partial', log)
+
+    def test_output_that_stays_open_after_the_kill_is_reported(self):
+        with tempfile.TemporaryDirectory(prefix='cron drain ') as folder:
+            process = Mock(pid=4242)
+            process.communicate.side_effect = subprocess.TimeoutExpired('job', 2)
+            with patch.object(cron, 'STATE_FILE', Path(folder, 'state/cron.json')), \
+                    patch.object(cron.subprocess, 'Popen', return_value=process), \
+                    patch.object(cron.subprocess, 'run', return_value=Mock(returncode=0)):
+                self.assertEqual(cron._run_shell_job('slow', 'job', 2), 124)
+                log = cron._shell_log_path('slow').read_text()
+            self.assertIn('slow exceeded 2s; part of its process tree still holds its output open', log)
 
     @unittest.skipUnless(os.name == 'nt', 'needs real Windows processes')
     def test_timeout_stops_every_descendant_before_the_lock_is_released(self):

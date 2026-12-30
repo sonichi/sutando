@@ -61,6 +61,7 @@ sys.path.insert(0, str(SRC_DIR))
 from task_body_guard import confine_user_content  # noqa: E402
 from file_lock import lock_fd, unlock_fd  # noqa: E402
 import cron_task_id  # noqa: E402
+from cron_loop_policy import entry_is_paused  # noqa: E402
 
 try:
     from workspace_default import resolve_workspace  # type: ignore
@@ -372,7 +373,8 @@ def _same_windows_path(left: str, right: str) -> bool:
     if os.path.normcase(left) == os.path.normcase(right):
         return True
     try:
-        return os.path.samefile(left, right)
+        # A relative path would resolve against this checkout, not the one that the process runs from.
+        return os.path.isabs(left) and os.path.samefile(left, right)
     except OSError:
         return False
 
@@ -574,7 +576,7 @@ def _kill_windows_tree(process: "subprocess.Popen[str]") -> Optional[str]:
     try:
         code = subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=60, check=False).returncode
-        if code not in (0, 128):  # 128: the process had already exited
+        if code:  # Also when the shell had already exited (128): its children cannot be found then.
             problem = f"taskkill returned {code}"
     except (OSError, subprocess.TimeoutExpired) as exc:
         problem = str(exc)
@@ -615,6 +617,7 @@ def _run_shell_command(name: str, command: str, timeout_s: int = SHELL_COMMAND_T
                 stdout, stderr = process.communicate(timeout=10)
             except subprocess.TimeoutExpired:
                 stdout, stderr = "", ""
+                problem = problem or "part of its process tree still holds its output open"
             returncode = 124
             stderr = (stderr or "") + (
                 f"cron-runner: {name} exceeded {timeout_s}s; {problem or 'process tree killed'}\n"
@@ -834,6 +837,9 @@ def run(now_epoch: Optional[int] = None) -> list:
             name = entry.get("name")
             expr = entry.get("cron")
             if not name or not expr:
+                continue
+            if entry_is_paused(entry):
+                state[name] = now_epoch  # A resumed schedule starts at its next slot.
                 continue
             has_shell_command = "shell_command" in entry
             shell_command = entry.get("shell_command")

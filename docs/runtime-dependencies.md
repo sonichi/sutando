@@ -87,6 +87,10 @@ state before changing ownership, preventing replay of old actions. Close old
 session-scheduled copies when migrating a running installation to avoid duplicate
 fires. On later startups the skill skips OS-owned entries automatically.
 
+A paused entry (`disabled: true`) does not migrate, and the runner skips it. With
+`-SkipDispatcher`, nothing migrates, because prompts from the task need the
+dispatcher.
+
 Prompt-backed schedules wait for this installation's Windows task consumer;
 registration alone does not mean a message has been delivered. Shell-backed
 schedules use the existing independent shell runner. Tick output is recorded in
@@ -99,7 +103,9 @@ pwsh -NoProfile -File src/install-cron-runner-task.ps1 -Uninstall
 
 Installation/permission errors are reported by startup instead of claiming that
 schedules are active. Removing the task stops its ticks; it preserves schedule
-configuration and run state. Re-running normal startup reinstalls it.
+configuration and run state. Re-running normal startup reinstalls it. Stopping
+Sutando leaves the task active, so shell-backed schedules still run; uninstall it
+to stop them.
 
 ## Not required — macOS ships these
 

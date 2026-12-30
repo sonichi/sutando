@@ -72,8 +72,10 @@ if ($ValidateOnly) {
     $python = Resolve-SutandoPython
     $prefix = @()
     if ($python -eq 'py') { $prefix = @('-3') }
-    $pythonPath = & $python @prefix -c 'import sys; print(sys.executable)'
-    if ($LASTEXITCODE -ne 0 -or -not $pythonPath) { throw 'Cannot resolve Python executable.' }
-    Install-SutandoCronTask -Name $taskName -Runner $runner -Repo $repo -Python $pythonPath.Trim() -Reconciler $ReconcileScript
+    # Base64 keeps a non-English path intact, whatever encoding this console uses.
+    $encoded = & $python @prefix -c 'import base64, sys; print(base64.b64encode(sys.executable.encode()).decode())'
+    if ($LASTEXITCODE -ne 0 -or -not $encoded) { throw 'Cannot resolve Python executable.' }
+    $pythonPath = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded.Trim()))
+    Install-SutandoCronTask -Name $taskName -Runner $runner -Repo $repo -Python $pythonPath -Reconciler $ReconcileScript
     Write-Output "Registered $taskName (every minute and at logon; no expiry)."
 }

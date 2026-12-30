@@ -7,6 +7,8 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $repo
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
+# A hidden console can use another code page, which would garble a non-English workspace path.
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $workspace = & $Python -c 'import sys; sys.path.insert(0, sys.argv[1]); from workspace_default import resolve_workspace; print(resolve_workspace())' $PSScriptRoot
 if ($LASTEXITCODE -ne 0 -or -not $workspace) { throw 'Cannot resolve schedule storage.' }
 $workspace = $workspace.Trim()

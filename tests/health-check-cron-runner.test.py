@@ -13,6 +13,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
@@ -63,6 +64,32 @@ class CronRunnerHealthTest(unittest.TestCase):
             )
             self.assertEqual(check["status"], "down")
             self.assertIn("1 configured schedule(s)", check["detail"])
+
+    def test_schedules_that_never_migrate_are_not_orphans(self):
+        with tempfile.TemporaryDirectory() as td:
+            workspace = self._workspace(Path(td), [
+                {"name": "sync", "cron": "2 6 * * *", "prompt": "run", "owner": "worker-id"},
+                {"name": "watch", "cron": "2 6 * * *", "monitor": {"command": "run"}},
+                {"name": "digest", "cron": "2 6 * * *", "prompt": "run", "disabled": True},
+            ])
+            check = health.check_cron_runner(workspace, "test-host", "codex")
+            self.assertEqual(check["status"], "ok", check)
+
+    def test_windows_judges_the_scheduled_task_by_its_state_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            workspace = self._workspace(Path(td), [
+                {"name": "digest", "cron": "2 6 * * *", "prompt": "run", "launchd": True},
+            ])
+            state = workspace / "state" / "cron-runner-state.json"
+            state.parent.mkdir(parents=True)
+            state.write_text("{}")
+            os.utime(state, (100, 100))
+            windows = SimpleNamespace(**{**vars(os), "name": "nt"})
+            with mock.patch.object(health, "os", windows), \
+                    mock.patch.object(health, "check_launchd", side_effect=AssertionError("no launchd on Windows")):
+                fresh = health.check_cron_runner(workspace, "test-host", "claude", now=200)
+                stale = health.check_cron_runner(workspace, "test-host", "claude", now=400)
+            self.assertEqual((fresh["status"], stale["status"]), ("ok", "down"), (fresh, stale))
 
     def test_missing_launchd_service_is_down(self):
         with tempfile.TemporaryDirectory() as td:
