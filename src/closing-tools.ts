@@ -14,6 +14,6 @@ export const CLOSING_REFUSAL = {
 };
 
 /** The same tools, with an outward one answering CLOSING_REFUSAL while `closing()` is true. */
-export function refuseOutwardWhileClosing<T extends { outward?: boolean; execute: (...a: any[]) => any }>(tools: readonly T[], closing: () => boolean): T[] {
-	return tools.map((t) => !t.outward ? t : { ...t, execute: (...a: any[]) => (closing() ? CLOSING_REFUSAL : t.execute(...a)) });
+export function refuseOutwardWhileClosing<T extends { outward?: boolean; execute: (...a: never[]) => unknown }>(tools: readonly T[], closing: () => boolean): T[] {
+	return tools.map((t) => !t.outward ? t : { ...t, execute: (...a: Parameters<T['execute']>) => (closing() ? CLOSING_REFUSAL : t.execute(...a)) });
 }

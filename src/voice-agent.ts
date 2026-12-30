@@ -670,7 +670,8 @@ function resolveCurrentMode(): ModeState {
 	return resolveCurrentModeImpl({ meetingActive, presenterActive });
 }
 
-const mainAgentTools: ToolDefinition[] = refuseOutwardWhileClosing([workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools], () => goodbyeWindow.ending());
+const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
+const sessionTools = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending());
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
  *  a request the voice model routed to get_task_status still reaches the turn check. */
@@ -714,7 +715,7 @@ const mainAgent: MainAgent = {
 	// enable it once we find a reliable gate signal (probably after
 	// bodhi exposes a proper "user has actually spoken" signal under
 	// native audio).
-	tools: mainAgentTools,
+	tools: sessionTools,
 	googleSearch: VOICE_GOOGLE_SEARCH,
 	onEnter: async () => console.log(`${ts()} [Agent] Sutando ready`),
 	// Voice-driven close — strict version. User wants to be able to
@@ -1368,7 +1369,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// updateTools is on the private transport (GeminiLiveTransport), not VoiceSession.
 	// Applied on next reconnect — restricts what Gemini sees after the next transport cycle.
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	setSessionToolUpdater((tools) => (session as any).transport?.updateTools?.(tools), mainAgentTools);
+	setSessionToolUpdater((tools) => (session as any).transport?.updateTools?.(tools), sessionTools);
 	startVisionControlServer();
 
 	// Wire voice-failure classifier: when the Gemini Live transport closes

@@ -6,17 +6,19 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { QwenRealtimeTransport } from 'bodhi-realtime-agent';
 
+// Proof run for another host: CLOSING_TEST_PLATFORM=linux npx tsx --test --test-force-exit tests/closing-tools.test.ts
+if (process.env.CLOSING_TEST_PLATFORM) Object.defineProperty(process, 'platform', { value: process.env.CLOSING_TEST_PLATFORM });
 const workspace = mkdtempSync(join(tmpdir(), 'closing-tools-'));
 process.env.SUTANDO_TEST_MODE = '1';
 process.env.SUTANDO_WORKSPACE = workspace;
 after(() => rmSync(workspace, { recursive: true, force: true }));
 
 const { CLOSING_REFUSAL, refuseOutwardWhileClosing } = await import('../src/closing-tools.js');
-const { inlineTools } = await import('../src/inline-tools.js');
+const { inlineTools, forHostPlatform } = await import('../src/inline-tools.js');
 const room = await import('../skills/ag2space-voice/room-read.js');
 const actions = await import('../skills/ag2space-voice/room-actions.js');
 
-type Shown = { name: string; outward?: boolean; execute: (...a: any[]) => any };
+type Shown = { name: string; outward?: boolean; execute: (...a: never[]) => unknown };
 const deps = { client: () => null, currentRoom: () => null, index: {}, log: () => {} } as never;
 const zoom = (await import('../skills/zoom/tools.js')).tools as Shown[];
 // A sibling checkout's skills are scanned too and win by name: this repo's own zoom tools stand in for them.
@@ -44,7 +46,10 @@ const OUTWARD = [
 	'call_contact', 'join_gmeet', 'join_zoom', 'summon', 'send_message', 'add_comment', 'write_page', 'run_room_action',
 	'type_text', 'press_key', 'click', 'click_control', 'close_tab', 'open_url', 'open_file', 'delete_note',
 ];
-const unclassified = (tools: Shown[]) => tools.filter((t) => !t.outward && !SAFE.has(t.name)).map((t) => t.name);
+// A tool this host does not show (macOS-only elsewhere) may be missing; any other must be shown.
+const hidden = OUTWARD.filter((n) => forHostPlatform([{ name: n }]).length === 0);
+const expectedOutward = OUTWARD.filter((n) => !hidden.includes(n));
+const unclassified =(tools: Shown[]) => tools.filter((t) => !t.outward && !SAFE.has(t.name)).map((t) => t.name);
 
 describe('closing window: outward tools', () => {
 	it('every tool shown is marked outward or listed safe', () => {
@@ -57,7 +62,7 @@ describe('closing window: outward tools', () => {
 	});
 
 	it('marks exactly the outward tools', () => {
-		assert.deepEqual(shown.filter((t) => t.outward).map((t) => t.name).sort(), [...OUTWARD].sort());
+		assert.deepEqual(shown.filter((t) => t.outward).map((t) => t.name).sort(), [...expectedOutward].sort());
 		assert.deepEqual(shown.filter((t) => SAFE.has(t.name) && t.outward).map((t) => t.name), []);
 	});
 
@@ -78,14 +83,15 @@ describe('closing window: outward tools', () => {
 
 	it('the mark survives the wrapper, so a second wrap still refuses', async () => {
 		const wrapped = refuseOutwardWhileClosing(refuseOutwardWhileClosing(shown, () => true), () => true);
-		assert.deepEqual(wrapped.filter((t) => t.outward).map((t) => t.name).sort(), [...OUTWARD].sort());
+		assert.deepEqual(wrapped.filter((t) => t.outward).map((t) => t.name).sort(), [...expectedOutward].sort());
 		const call = wrapped.find((t) => t.name === 'call_contact')!;
-		assert.deepEqual(await call.execute({}), CLOSING_REFUSAL);
+		assert.deepEqual(await call.execute(), CLOSING_REFUSAL);
 	});
 
 	it('the flag is not sent to the model provider', () => {
 		const wrapped = refuseOutwardWhileClosing(shown, () => true);
-		const sent = new (QwenRealtimeTransport as any)({ apiKey: 'k', tools: wrapped }).buildToolsArray();
+		const transport = new QwenRealtimeTransport({ apiKey: 'k', tools: wrapped } as never) as unknown as { buildToolsArray(): Array<Record<string, unknown>> };
+		const sent = transport.buildToolsArray();
 		assert.equal(sent.length, wrapped.length);
 		assert.ok(!JSON.stringify(sent).includes('outward'));
 		assert.deepEqual(Object.keys(sent[0]).sort(), ['description', 'name', 'parameters', 'type']);
@@ -93,6 +99,7 @@ describe('closing window: outward tools', () => {
 
 	it('is applied to the voice agent tool table from the goodbye window', () => {
 		const source = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
-		assert.ok(source.includes('refuseOutwardWhileClosing([workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools], () => goodbyeWindow.ending())'));
+		assert.ok(source.includes('refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending())'));
+		assert.ok(source.includes('tools: sessionTools,'));
 	});
 });
