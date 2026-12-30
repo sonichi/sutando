@@ -1644,8 +1644,20 @@ class LockHelpers(unittest.TestCase):
         self.assertEqual(got.exception.code, 3)
         self.assertTrue(0.2 <= time.monotonic() - t0 < 5)
 
+    def _own_lock_home(self):
+        """A lock folder only this test uses, here and in its holders: a holder of a deleted root whose
+        (dev, ino) key was given out again, in a parallel lane, cannot make a new root read held."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = tmp.name
+        patch = mock.patch.object(holder_lock, "_home", lambda: home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return home
+
     def test_lock_held_lock_holder_lock_path_and_lock_holder_pid(self):
         from ag2_sparrow import task_io
+        lock_home = self._own_lock_home()
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve() / "work"
             self.assertEqual(task_io.lock_held(str(root)), "free", "no root")
@@ -1653,7 +1665,7 @@ class LockHelpers(unittest.TestCase):
             self.assertEqual(task_io.lock_holder(str(root)), {})
             root.mkdir()
             self.assertEqual(task_io.lock_held(str(root)), "free", "no lock file yet")
-            holder = hold(str(root), "claude-local")
+            holder = hold(str(root), "claude-local", lock_home=lock_home)
             try:
                 self.assertEqual(task_io.lock_held(str(root)), "held")
                 rec = task_io.lock_holder(str(root))
@@ -1676,10 +1688,11 @@ class LockHelpers(unittest.TestCase):
 
     def test_a_stale_record_under_a_free_lock_reads_free(self):
         from ag2_sparrow import task_io
+        lock_home = self._own_lock_home()
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve() / "work"
             root.mkdir()
-            holder = hold(str(root))
+            holder = hold(str(root), lock_home=lock_home)
             os.kill(holder.pid, signal.SIGKILL)
             holder.wait(timeout=30)
             holder.stdin.close()

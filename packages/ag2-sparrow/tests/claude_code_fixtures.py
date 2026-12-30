@@ -292,11 +292,16 @@ START_VERBS = ("restart", "start", "bootstrap", "kickstart")
 STOP_VERBS = ("stop", "bootout")
 
 
-def hold(root, name="first-launcher", script=STAND_IN, install=""):
-    """A lock holder in another process (holder_lock allows one acquisition per process)."""
-    p = subprocess.Popen([sys.executable, "-c", covered_code(script % ((str(PKG), install, str(root), name) if script is STAND_IN
-                                                                          else (str(PKG), str(root)) if script is UNPUBLISHED
-                                                                          else (str(PKG),)))],
+def hold(root, name="first-launcher", script=STAND_IN, install="", lock_home=""):
+    """A lock holder in another process (holder_lock allows one acquisition per process). `lock_home`
+    puts its lock under that folder instead of the shared passwd home."""
+    code = script % ((str(PKG), install, str(root), name) if script is STAND_IN
+                     else (str(PKG), str(root)) if script is UNPUBLISHED
+                     else (str(PKG),))
+    if lock_home:
+        code = ("import sys; sys.path.insert(0, %r); from ag2_sparrow import holder_lock\n"
+                "holder_lock._home = lambda: %r\n" % (str(PKG), str(lock_home))) + code
+    p = subprocess.Popen([sys.executable, "-c", covered_code(code)],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert p.stdout.readline().strip() == "held"
     return p
