@@ -50,7 +50,7 @@ export const SWITCH_BACK_REFUSAL = {
 /** The answer to an outward call after the model's own switch back to active mode, until the person confirms it. */
 export const SWITCH_UNCONFIRMED_REFUSAL = {
 	status: 'not_run',
-	instruction: 'Nothing was done: tools that act outside the conversation stay off until the user confirms the switch back to active mode. Ask them in one short sentence whether to go on: they confirm by typing, or by choosing Active in the menu. Call the tool again only once they have.',
+	instruction: 'Nothing was done: tools that act outside the conversation stay off until the user confirms the switch back to active mode. Tell them in one short sentence that they can confirm by typing or by choosing Active in the menu. Do not ask a question. Call the tool again only once they have.',
 };
 
 /** On a task handed to the core before the switch back to active mode is confirmed. */
