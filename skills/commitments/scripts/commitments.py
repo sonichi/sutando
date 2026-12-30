@@ -177,8 +177,8 @@ def local_when(iso) -> str:
 def _plain(rec: dict) -> str:
     text = " ".join(str(rec.get("summary") or "").split()).rstrip(".")
     if not text:
-        text = "a promise recorded without a shareable summary"
-    elif len(text) > SUMMARY_MAX:
+        return "a promise recorded without a shareable summary"
+    if len(text) > SUMMARY_MAX:
         text = text[:SUMMARY_MAX - 1].rstrip() + "…"
     waits = " ".join(str(rec.get("waits_on") or "").split()).rstrip(".")
     return f"{text} (waits on: {waits})" if waits else text
@@ -199,8 +199,9 @@ def _waited(rec: dict, name: str) -> str:
 
 def describe(rec: dict) -> str:
     """What a room or a notice may say about the row: its summary, never the ask's own words."""
-    text = rec.get("summary") or "details are on the recording host (`commitments.py list --all`)"
-    return f"{text} (waits on: {rec['waits_on']})" if rec.get("waits_on") else text
+    if not rec.get("summary"):
+        return "details are on the recording host (`commitments.py list --all`)"
+    return f"{rec['summary']} (waits on: {rec['waits_on']})" if rec.get("waits_on") else rec["summary"]
 
 
 def _self_mxid() -> str:

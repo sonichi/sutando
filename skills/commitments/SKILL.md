@@ -20,7 +20,7 @@ Time what only agents do (a read, a review, a small fix) in minutes from now. A 
 away names what it waits for: `add` refuses a `--deadline` (or a `time:` trigger without one) past
 `COMMITMENTS_FAR_DEADLINE_MIN` (120; 0 turns the check off) unless `--waits-on` says what it waits for
 (a person, a version cut-off, a freeze, a running check); reminders show it. One date per chain, set from
-the outcome backward. Never put private words in `--waits-on`: reminders show it. A time the owner named ("on Thursday at 9")
+the outcome backward. The reason is shown in `list` on this computer, and in a reminder or notice only for a row that has a `--summary`; a row without one shows none of it. The tool does not check the reason's words, so with a `--summary` they reach the room: keep private words out of it. A time the owner named ("on Thursday at 9")
 is a valid reason and is never moved: pass `--waits-on "the owner's own time"`. Only the recording
 computer keeps the reason; the shared table has no column for it, so another agent's view of a row shows
 the date without it.

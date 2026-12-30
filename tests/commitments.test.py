@@ -246,6 +246,22 @@ class FarDeadline(_Ws):
         self.assertEqual(self.rec(out.strip())["waits_on"], "the owner's own time")
         self.assertIn("the owner's own time", (SCRIPTS.parent / "SKILL.md").read_text())
 
+    def test_a_row_without_a_summary_shows_none_of_its_reason_in_a_room_text(self):
+        secret = "zebra-quartz-secret"
+        self.self_held()
+        bare = self.add(FIRE, "--waits-on", secret, summary=None)
+        rec = self.rec(bare)
+        texts = [commitments.describe(rec), commitments._plain(rec),
+                 commitments._overdue_text(rec, "the holder")]
+        self.assertTrue(all(secret not in t for t in texts), texts)
+        self.assertIn(secret, self.cli("list")[1])
+
+    def test_a_row_with_a_summary_still_shows_its_reason(self):
+        rec = self.rec(self.add(FIRE, "--waits-on", "the version cut-off"))
+        for text in (commitments.describe(rec), commitments._plain(rec),
+                     commitments._overdue_text(rec, "the holder")):
+            self.assertIn("waits on: the version cut-off", text)
+
     def test_a_near_date_needs_no_reason(self):
         rc, out, _ = self.try_add("--trigger", FIRE, "--deadline", self.at(90 * 60))
         self.assertEqual(rc, 0)
