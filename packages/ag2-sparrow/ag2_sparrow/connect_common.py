@@ -20,7 +20,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
-import fcntl
 import getpass
 import hashlib
 import http.client
@@ -46,6 +45,11 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import fcntl
+except ModuleNotFoundError:  # pragma: no cover - Windows, where file_lock.FLOCK answers the flock call
+    from .file_lock import FLOCK as fcntl
+
 from . import _dirs, diagnostics, gateway_credential_sources as _sources, gateway_instance, service_manager as _sm
 from . import agent_identity
 from . import setup_fetch, task_io
@@ -56,7 +60,9 @@ EXIT_HELD = 75          # another session holds this work root: a supervisor mus
 EXIT_RETRY = 76         # an operation held the agent lock past admission: the manager restarts later
 # Asks one launcher run to end for good (exit EXIT_HELD, which neither manager restarts). Ignored by default,
 # so a run that has not installed its handler yet is not killed (and restarted): the request is repeated.
-RETIRE_SIGNAL = signal.SIGURG
+# Windows has no such signal, and os.kill there ends the process whatever the number: None is never sent.
+RETIRE_SIGNAL = getattr(signal, "SIGURG", None)
+_STOP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, RETIRE_SIGNAL) if s is not None)
 EXIT_UNUSABLE = 2
 EXIT_CHILD_HELD = 1     # a child's own 75 is reported as this, so 75 means only "another holder"
 TERM_GRACE_S = 15.0
@@ -1115,8 +1121,13 @@ class agent_fence:
         return False
 
 
+def _holder_noun(rec: dict) -> str:
+    """What the lock record's pid is: connect's own process when it holds the root, else a launcher."""
+    return "connector" if rec.get("adapter") == CONNECT_HOLDER else "launcher"
+
+
 def holder_line(root: str) -> str:
-    """held by launcher pid N | held by an unrecorded holder | free | unknown (why). The flock is held
+    """held by launcher|connector pid N | held by an unrecorded holder | free | unknown (why). The flock is held
     by a launcher for its own life only, so a held lock names a live launcher or a holder between its
     flock and its record; a dead pid in the record under a held lock is the latter, never a child."""
     state = lock_held(root)
@@ -1125,7 +1136,7 @@ def holder_line(root: str) -> str:
     if state == "unknown":
         return f"unknown (the lock of {root} could not be probed)"
     rec = lock_holder(root)
-    return f"held by launcher pid {rec['pid']}" if rec.get("live") else "held by an unrecorded holder"
+    return f"held by {_holder_noun(rec)} pid {rec['pid']}" if rec.get("live") else "held by an unrecorded holder"
 
 
 def holder_words(root: str, labels: tuple, _rec=None) -> str:
@@ -1161,7 +1172,7 @@ def occupancy_line(shape: Shape, root: str, labels=None) -> str:
 
 def recovery_lines(shape: Shape, root: str) -> list:
     rec, lock = lock_holder(root), lock_path(root)
-    who = (f"kill {rec['pid']} (the launcher pid in the lock record)" if rec.get("live") else
+    who = (f"kill {rec['pid']} (the {_holder_noun(rec)} pid in the lock record)" if rec.get("live") else
            f"no live launcher is recorded; find the holder with: lsof {shlex.quote(lock or '<lock file>')}")
     return [f"Manual recovery: 1. stop the job by hand: {stop_command(shape)}",
             f"2. stop what holds the work root {root}: {who}",
@@ -1224,6 +1235,8 @@ def agent_lock_path(root) -> Path:
 def _open_agent_lock(path: Path) -> int:
     """The lock file's fd; OSError when its directory is not this user's own 0700 directory (a link,
     another owner, group or world access) or the file cannot be opened."""
+    if not hasattr(os, "geteuid"):
+        raise OSError(errno.ENOTSUP, "this system cannot show that only this user can use its directory")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     st = os.lstat(path.parent)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
@@ -1406,6 +1419,8 @@ _GONE, _OTHER = "has exited", "now names another process"
 def _signal_exact(pid: int, start: str, sig) -> str:
     """Signal `pid` only while it is the process that started at `start`: '' once sent, else why not.
     Where pidfds exist the check and the signal name one process, so a reused pid is never signalled."""
+    if sig is None:
+        return "cannot be asked to retire on this system"
     fd = None
     try:
         if hasattr(os, "pidfd_open"):
@@ -1626,7 +1641,7 @@ def _root_lock(shape: Shape, root: str) -> "tuple[str, str, bool]":
         return f"{root} is {holder_line(root)} and {job_name(shape)} is {manager}", manager, False
     if state == "held" and manager != "active":
         rec = lock_holder(root)
-        who = f"launcher pid {rec['pid']}" if rec.get("live") else "an unrecorded holder; lsof the lock file"
+        who = f"{_holder_noun(rec)} pid {rec['pid']}" if rec.get("live") else "an unrecorded holder; lsof the lock file"
         return (f"{root} is held by a session no job of {job_name(shape)} manages ({who}); stop it, then run "
                 "install again"), manager, False
     if state == "held":
@@ -1925,7 +1940,8 @@ def await_started() -> int:
                     why = _holder_problem(shape, root, rec, p)
                     undone = _undo_start(p) if why else ""
                     # A session that never held its root gets no bridge: what waited on it is withdrawn.
-                    undone += "".join(f"; {line}" for line in (f() for f in p.get("failed", ())) if why and line)
+                    if why:
+                        undone += "".join(f"; {line}" for line in (f() for f in p.get("failed", ())) if line)
             except Busy:
                 undone = _left_unlocked(p)
         if why:
@@ -2127,8 +2143,8 @@ def stop_handlers(state: dict) -> dict:
     def on_stop(signum, frame):
         state["sig"] = state["sig"] or signum
         state["retire"] = state.get("retire") or signum == RETIRE_SIGNAL
-    before = {sig: signal.signal(sig, on_stop) for sig in (signal.SIGTERM, signal.SIGINT, RETIRE_SIGNAL)}
-    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+    before = {sig: signal.signal(sig, on_stop) for sig in _STOP_SIGNALS}
+    if hasattr(signal, "SIGCHLD") and signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
         before[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     state["installed"] = True
     return before
@@ -2302,7 +2318,7 @@ def run_launchd(child_argv: list, popen=subprocess.Popen) -> int:
         if child.poll() is None:
             child.send_signal(signum)
             forwarded.append(signum)
-    previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT, RETIRE_SIGNAL)}
+    previous = {sig: signal.signal(sig, forward) for sig in _STOP_SIGNALS}
     try:
         rc = child.wait()
     finally:
@@ -3022,7 +3038,8 @@ def root_is_held(owner, root: str) -> bool:
     return stat.S_ISDIR(here.st_mode) and (here.st_dev, here.st_ino) == (held.st_dev, held.st_ino)
 
 
-_DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+# Without O_DIRECTORY (Windows) opening a directory is refused, so nothing is read or written through one.
+_DIR_OPEN = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 _FILE_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 

@@ -237,6 +237,14 @@ def main() -> int:
         out4 = _hc.check_stranded_destined_proactive()
         check("same aged file warns once presenter mode expires",
               out4["status"] == "warn", out4["detail"])
+        # A line whose time is over stays unclaimed on purpose; one that still has time left does not.
+        aged.unlink()
+        for name, status in (("proactive-expires-at-1700000000-x.to-ag2space.txt", "ok"), (f"proactive-expires-at-{int(_htime.time()) + 600}-x.to-ag2space.txt", "warn")):
+            (res / name).write_text("x")
+            _hos.utime(res / name, (_htime.time() - 7200,) * 2)
+            out5 = _hc.check_stranded_destined_proactive()
+            check(f"strand probe on {name}: {status}", out5["status"] == status, out5["detail"])
+            (res / name).unlink()
 
     if FAILS:
         print(f"\nFAILED {len(FAILS)}: {FAILS}", file=sys.stderr)

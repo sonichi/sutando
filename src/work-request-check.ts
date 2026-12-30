@@ -10,6 +10,9 @@
  * Any failure or delay lets the request through: the check never blocks work.
  */
 
+import { textSize } from './text-size.js';
+import { errorForLog } from './error-for-log.js';
+
 /** How long the core will take: a quick task is one lookup, command or message; a long one builds, writes, researches or generates a picture. */
 export type WorkLane = 'quick' | 'long';
 export type WorkCheck = { action: 'submit'; lane?: WorkLane } | { action: 'ask'; question: string } | { action: 'duplicate'; of: string };
@@ -205,7 +208,7 @@ async function geminiJson(opts: { apiKey: string; model: string; timeoutMs: numb
 		}
 		return { text, blocked: false };
 	} catch (err) {
-		opts.log?.(`[RelayAgent] ${opts.what} failed (${err instanceof Error ? err.message : String(err)})`);
+		opts.log?.(`[RelayAgent] ${opts.what} failed (${errorForLog(err)})`);
 		return { text: null, blocked: false };
 	} finally {
 		clearTimeout(timer);
@@ -221,7 +224,7 @@ export function createGeminiWorkCheck(opts: { apiKey: () => string | undefined; 
 		const { text } = await geminiJson({ apiKey, model, timeoutMs: opts.timeoutMs ?? WORK_CHECK_TIMEOUT_MS, prompt: workCheckPrompt(input), signal, log: opts.log, what: 'work check' });
 		if (text === null) return { action: 'submit' };
 		const verdict = parseWorkCheck(text, [...(input.openTasks ?? []), ...(input.answeredTasks ?? [])]);
-		opts.log?.(`[RelayAgent] work check: ${verdict.action}${verdict.action === 'ask' ? ` (${verdict.question})` : verdict.action === 'duplicate' ? ` of ${verdict.of}` : ''} in ${Date.now() - t0}ms`);
+		opts.log?.(`[RelayAgent] work check: ${verdict.action}${verdict.action === 'ask' ? ` (${textSize(verdict.question)})` : verdict.action === 'duplicate' ? ` of ${verdict.of}` : ''} in ${Date.now() - t0}ms`);
 		return verdict;
 	};
 }
@@ -238,8 +241,7 @@ export function createGeminiTurnClassifier(opts: { apiKey: () => string | undefi
 		if (r.text === null && r.blocked && opts.extraRules?.length) r = await ask();
 		if (r.text === null) return { action: 'none' };
 		const verdict = parseTurnVerdict(r.text, input.openTasks);
-		const detail = verdict.action === 'work' ? ` (${verdict.task})` : verdict.action === 'ask' ? ` (${verdict.question})` : verdict.action === 'duplicate' ? ` of ${verdict.of}` : '';
-		opts.log?.(`[RelayAgent] turn check: ${verdict.action}${detail} in ${Date.now() - t0}ms`);
+		opts.log?.(`[RelayAgent] turn check: ${verdict.action}${verdict.action === 'work' ? ` (${textSize(verdict.task)})` : verdict.action === 'ask' ? ` (${textSize(verdict.question)})` : verdict.action === 'duplicate' ? ` of ${verdict.of}` : ''} in ${Date.now() - t0}ms`);
 		return verdict;
 	};
 }

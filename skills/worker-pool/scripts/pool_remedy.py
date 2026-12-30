@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -585,6 +586,17 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
             or sup.classify_pane_text(capture.stdout, runtime) != ps.PANE_LIMIT
             or sup.pane_gate.pending_text(capture.stdout, sup.pane_gate.CLAUDE) != ""):
         return {"worker_id": worker_id, "outcome": "pane-changed-or-pending"}
+    # A worker switched to its own folders, but not restarted, still has the old inbox: a line would name no file. Looked at
+    # before the task is written, or every try would leave one more in a folder nobody reads.
+    import connections
+    own = connections.worker_dirs(worker_id, Path(workspace))
+    restart = {"worker_id": worker_id, "outcome": "restart-needed",
+               "why": "its session was started before the worker got its own folders"}
+    unread = {"worker_id": worker_id, "outcome": "inbox-unread", "why": "tmux did not say which inbox the session has"}
+    if own:
+        inbox = wc.session_inbox(socket, session, run)
+        if inbox is None or os.path.realpath(inbox) != os.path.realpath(own[0]):
+            return restart if inbox else unread
     ask = _sibling("pool_ask")
     try:
         delivery = ask.ask(workspace, worker_id,
@@ -598,7 +610,16 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
     task_id = delivery["task_id"]
     if sup.is_paused(workspace, worker_id) or suspension(workspace):
         return {"worker_id": worker_id, "outcome": "rearm-queued", "task_id": task_id}
-    prompt = f"Read {delivery.get('task_file') or pd.payload_path(Path(workspace), task_id)} and complete that routed recovery task."
+    # Short, so that it stays in one row: a line Claude Code breaks between words is typed and never sent. The session
+    # has both folders in its environment; the shared one holds the task, a worker's inbox there only a mark.
+    folder = Path(delivery.get("task_file") or pd.payload_path(Path(workspace), task_id)).parent
+    shared = folder == Path(workspace) / "tasks"
+    if not shared and not own:
+        # Switched just now, or its folders could not be read a moment ago: only the session's own inbox tells which.
+        inbox = wc.session_inbox(socket, session, run)
+        if inbox is None or os.path.realpath(inbox) != os.path.realpath(folder):
+            return {**(restart if inbox else unread), "task_id": task_id}
+    prompt = f"TASK_FILE: {'$SUTANDO_WORKSPACE_DIR/tasks' if shared else '$SUTANDO_TASKS_DIR'}/{task_id}.txt"
     try:
         sent = sup.pane_gate.deliver(prompt, session, runtime, socket_path=str(socket),
             refuse_if_pending=True, require_limit=True, runner=run,
@@ -609,13 +630,107 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
             "task_id": task_id, "send_code": sent.code}
 
 
-def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None) -> dict:
+REDELIVER_ASK = (
+    "Your usage limit has lifted. Deliveries that reached you while you were limited were not "
+    "announced again: process your outstanding deliveries now. Do not run core startup or core "
+    "schedules. Reply [no-send] when they are handled.")
+
+
+def redeliver_task_id(worker_id: str, released_at: float) -> str:
+    """The one wake task for this seat's release: a retry after an unclear outcome finds it."""
+    digest = hashlib.sha256(f"{worker_id}|{released_at!r}".encode()).hexdigest()[:18]
+    return f"task-redeliver-{digest}"
+
+
+def _seat_got(workspace, worker_id, task_id, folders: str) -> bool:
+    """Whether the wake task reached this seat: its sentinel or hold under the worker, or on its own
+    folders the task in its own inbox. A task the router sent elsewhere has none of these."""
+    ws = Path(workspace)
+    if folders == "own":
+        import connections
+        from local_task_protocol import find_archived_task
+        from task_archive import find_task_file
+        dirs = connections.worker_dirs(worker_id, ws)
+        if dirs is None:
+            return False
+        tasks, results = Path(dirs[0]), Path(dirs[1])
+        return (find_task_file(tasks, task_id) is not None or find_archived_task(tasks, task_id) is not None
+                or any((d / f"{task_id}.txt").is_file() for d in (results, results / "archive")))
+    return (pd.find(ws, worker_id, task_id) is not None
+            or pd.is_done_flag(pd.done_flag(ws, worker_id, task_id))
+            or pd.is_done_flag(pd.pending_flag(ws, worker_id, task_id)))
+
+
+def _wake_exists(workspace, worker_id, task_id, folders: str) -> bool:
+    """Whether this wake was already published, whatever became of it: queued, taken, answered or archived,
+    in the shared folders or the seat's own. A sentinel alone is a wake that died before it was published."""
+    import task_disposition as tdisp
+    return (tdisp.task_disposition(workspace, task_id) != tdisp.MISSING
+            or pd.is_done_flag(pd.done_flag(Path(workspace), worker_id, task_id))
+            or (folders == "own" and _seat_got(workspace, worker_id, task_id, folders)))
+
+
+def _owes_wake(workspace, worker_id) -> bool:
+    return (not sup.is_paused(workspace, worker_id) and worker_id in sup.supervised_workers(workspace)
+            and sup.work_outstanding(workspace, worker_id) is True)
+
+
+def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
+    """Re-offer a seat's owed work after its limit hold lifted: one fresh task through pool_ask,
+    which whichever watcher holds the inbox announces. Types nothing into the pane. Through
+    `pool_ask.wake`: target-only, and never interleaved with a folder switch of this seat, so the core
+    never gets it and the release stays owed until this seat holds it. Whether the wake exists and whether
+    work is still owed are read again under that lock, with the write, so overlapping sweeps publish one."""
+    import connections
+    released = sup.limit_released_at(workspace, worker_id)
+    if released is None:
+        return {"worker_id": worker_id, "outcome": "no-release"}
+    task_id = redeliver_task_id(worker_id, released)
+    folders = connections.worker_dirs_state(worker_id, Path(workspace))
+    if folders in ("migrating", "committing"):
+        return {"worker_id": worker_id, "outcome": "folders-switching", "task_id": task_id}
+    served = {"worker_id": worker_id, "outcome": "redelivered", "task_id": task_id, "released_at": released}
+    not_reached = {"worker_id": worker_id, "outcome": "not-reached", "task_id": task_id}
+    if _wake_exists(workspace, worker_id, task_id, folders):
+        return {**served, "already": True} if _seat_got(workspace, worker_id, task_id, folders) else not_reached
+    if not _owes_wake(workspace, worker_id):
+        return {"worker_id": worker_id, "outcome": "no-work-or-paused"}
+    socket, session = sup._open_tmux(workspace, worker_id)
+    runtime = wc.worker_runtime(workspace, worker_id)
+    if not socket or runtime is None:
+        return {"worker_id": worker_id, "outcome": "unsupported-or-no-session"}
+    text = wc.capture(socket, session, runner or subprocess.run)
+    if text is None or sup.classify_pane_text(text, runtime, workspace=workspace, socket=socket,
+                                              session=session) != ps.PANE_IDLE:
+        return {"worker_id": worker_id, "outcome": "pane-not-idle"}
+    ask = _sibling("pool_ask")
+
+    def admit(now_in: str) -> "dict | None":
+        if _wake_exists(workspace, worker_id, task_id, now_in):
+            return {"already": True, "reached": _seat_got(workspace, worker_id, task_id, now_in)}
+        return None if _owes_wake(workspace, worker_id) else {"why": "no-work-or-paused"}
+
+    try:
+        woke = ask.wake(workspace, worker_id, REDELIVER_ASK, task_id=task_id, admit=admit)
+    except (OSError, ValueError, ask.rt.RouterRefused) as exc:
+        return {"worker_id": worker_id, "outcome": "delivery-failed", "why": str(exc)}
+    if woke.get("why") == "folders-switching":
+        return {"worker_id": worker_id, "outcome": "folders-switching", "task_id": task_id}
+    if woke.get("why") == "no-work-or-paused":
+        return {"worker_id": worker_id, "outcome": "no-work-or-paused"}
+    if not woke.get("reached"):
+        return not_reached
+    return {**served, "already": True} if woke.get("already") else served
+
+
+def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None, redeliveries=()) -> dict:
     """Act on a tick's decisions. `recover` resumes the session; `rearm_watcher`
     ensures the inbox's supervisor, whose standby arms once no session watcher
     holds the inbox. A wedge card is raised and never acts on the session: only a
     dead session is ever respawned, and a logged-out one is carded for its /login
-    because a fresh session meets the same expired login. `escalate` is returned
-    untouched, because asking the owner is the core's, not a timer's."""
+    because a fresh session meets the same expired login. Each worker in `redeliveries` (beside
+    its decision, never instead of it) gets one fresh task for the limit release it is owed.
+    `escalate` is returned untouched, because asking the owner is the core's, not a timer's."""
     done = {}
     rearms = {}
     cards = {}
@@ -637,13 +752,22 @@ def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None) -> dict:
                                              runner=runner or subprocess.run)
         elif decision == ps.RETRY_LIMIT:
             rearms[worker_id] = retry_limit(workspace, repo, worker_id, runner=runner)
+            if rearms[worker_id]["outcome"] == "restart-needed":
+                # At once: no later try could wake it, and only the owner restarts a live worker.
+                rearms[worker_id]["card"] = wc.raise_card(workspace, worker_id, ps.CARD_RESTART,
+                                                          runner=runner or subprocess.run).get("outcome")
         elif decision == ps.REARM_WATCHER:
             rearms[worker_id] = ensure_supervisor(workspace, repo, worker_id,
                                                   runner=runner)
+    redelivered = {w: redeliver(workspace, repo, w, runner=runner)
+                   for w in redeliveries if not suspension(workspace)}
     sup.acknowledge_cards(workspace, [w for w, r in cards.items() if r.get("outcome") == "carded"])
+    sup.acknowledge_redelivered(workspace, {w: r["released_at"] for w, r in redelivered.items()
+                                            if r.get("outcome") == "redelivered" and "released_at" in r})
     return {"recoveries": done,
             "rearms": rearms,
             "cards": cards,
+            "redeliveries": redelivered,
             "escalations": sorted(w for w, d in decisions.items() if d == ps.ESCALATE)}
 
 
@@ -741,19 +865,20 @@ def _sweep(a, runner=None) -> int:
                          or (o.get("pane") == ps.PANE_WORKING
                              and previous and current != previous))):
                 recovered.add(w)
-    idle = {"recoveries": {}, "rearms": {}, "cards": {}, "escalations": []}
+    idle = {"recoveries": {}, "rearms": {}, "cards": {}, "redeliveries": {}, "escalations": []}
     escalations = sorted(w for w, d in tick["decisions"].items() if d == ps.ESCALATE)
     if not a.dry_run and not held:
         _repair_human_cards(a.workspace, tick)
     acted = ({**idle, "dry_run": True} if a.dry_run
              else {**idle, "escalations": escalations, "suspended": held} if held
-             else apply(a.workspace, a.repo, tick["decisions"]))
+             else apply(a.workspace, a.repo, tick["decisions"], redeliveries=tick.get(ps.REDELIVER, ())))
     if resumed is not None:
         acted["resume"] = resumed
     if not a.dry_run and not held and not suspension(a.workspace):
         acted["supervisors"] = ensure_supervisors(a.workspace, a.repo, tick["observations"])
         acted["input_watches"] = ensure_input_watches(a.workspace, a.repo, tick["observations"])
         acted["escapes"] = wc.drive_escapes(a.workspace)
+        acted["restarts"] = wc.drive_restarts(a.workspace, a.repo, runner=runner)
         clear = {w for w, o in tick["observations"].items()
                  if o.get("session_alive") is True and w not in tick.get("wedged", [])}
         now_asks = {w: ps.WEDGE_CARDS.get(k) for w, k in tick.get("wedge_kinds", {}).items()}

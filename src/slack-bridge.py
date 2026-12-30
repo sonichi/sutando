@@ -100,15 +100,17 @@ try:
 except Exception:  # pragma: no cover — best-effort telemetry
     def _emit_channel(*_a, **_k):  # type: ignore
         return None
-from result_markers import parse_markers  # noqa: E402
+from result_markers import parse_markers, for_asker  # noqa: E402
+from text_size import text_size  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record, task_text  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
 from policy.egress.result import (NOT_ALLOWED, NOT_FOUND, file_left_out_line, guard_proactive_for_destination,  # noqa: E402
                                   guard_result_for_tier, redirect_destination, request_words, resolve_route_tier)
 import local_task_protocol  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
+import private_file  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 from sutando_config import config_get  # noqa: E402
@@ -180,6 +182,7 @@ if channels_env.exists():
         # restore/sync, or an ACL-restricted file must NOT crash the bridge at
         # startup — the file may still be perfectly readable. Warn and continue.
         print(f"  [startup] warning: could not chmod 0600 {channels_env}: {e}", flush=True)
+    private_file.repair(channels_env)  # a mode is nothing on Windows; a no-op elsewhere
 if (not BOT_TOKEN or not APP_TOKEN) and channels_env.exists():
     for line in channels_env.read_text().splitlines():
         if line.startswith("SLACK_BOT_TOKEN=") and not BOT_TOKEN:
@@ -1792,13 +1795,20 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
 
 def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue."""
+    note = unsent_message.note_id(task_id)
+
+    def route() -> bool:
+        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True})
+
     def tell(line: str) -> bool:
-        if line not in unsent_message.SAID.values():
-            return unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
-        # Its route first: a line without one would never go out, and one that is out must not be written again.
-        note = unsent_message.note_id(task_id)
-        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True}) \
-            and unsent_message.note_as_answer(RESULTS_DIR, note, line)
+        if line in unsent_message.SAID.values():
+            # Its route first: a line without one would never go out, and one that is out must not be written again.
+            return route() and unsent_message.note_as_answer(RESULTS_DIR, note, for_asker(line, task_text(TASKS_DIR, task_id)))
+        # The owner hears it in his own DM; somebody else, only where they asked. A route that names nobody is somebody's.
+        return (target.get("access_tier") == "owner" or send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "slack", task_id, (target["channel"], target.get("thread_ts")),
+                    RESULTS_DIR / f"{note}.txt", route=route))) \
+            and unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
 
     def stop(what) -> None:
         print(f"[Slack] reply {task_id}: {what.value}, not sent again", flush=True)
@@ -1812,8 +1822,9 @@ def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "
     def let_go() -> None:
         if token is not None:
             _srd.release(RESULTS_DIR, token)
-    return unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
+    send = unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
                                about=task_id)
+    return send
 
 
 def _put_delivered_away(task_id: str, target: dict, result_file: Path) -> None:
@@ -1965,7 +1976,7 @@ def result_watcher():
                         send.failed(what, due=due)
                         continue
                     _srd.confirm(RESULTS_DIR, _send_tok, str(target["channel"]))
-                    print(f"  Replied to {target['channel']}: {reply_text[:80]}...", flush=True)
+                    print(f"  Replied to {target['channel']}: {text_size(reply_text)}", flush=True)
 
                 _put_delivered_away(task_id, target, result_file)
 
@@ -2036,7 +2047,7 @@ def result_watcher():
                                 mark_proactive_delivered(STATE_DIR, delivery_id)
                                 # Log where _send_reply posted: a [channel:] body never reaches the owner's DM.
                                 print(f"  [proactive] sent to {owner_id if dest == dm_channel else dest}: "
-                                      f"{parse_markers(safe).body[:80]}", flush=True)
+                                      f"{text_size(parse_markers(safe).body)}", flush=True)
                                 claim.unlink(missing_ok=True)
                                 send.done()
                                 continue

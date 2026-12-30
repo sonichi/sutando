@@ -128,6 +128,7 @@ from channel_auth_exit import exit_auth_rejected  # noqa: E402
 import discord_config  # noqa: E402  — Sutando workspace-local discord config (#1147)
 from util_paths import claude_home_path, personal_path, shared_personal_path, write_private_text  # noqa: E402
 import gateway_sessions  # noqa: E402
+import private_file  # noqa: E402
 from access_store import (  # noqa: E402  — single locked writer for access.json (#3318)
     mutate_access_file,
     read_access_for_transaction,
@@ -173,7 +174,8 @@ def _is_discord_channel_id(value: str) -> bool:
     """A snowflake, so a Telegram chat id or a Matrix room id can never be
     mistaken for one. Shape only — resolution stays with fetch_channel."""
     return value.isdigit() and 17 <= len(value) <= 20
-from result_markers import parse_markers, has_skip_action  # noqa: E402
+from result_markers import parse_markers, for_asker, has_skip_action  # noqa: E402
+from text_size import text_size  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
@@ -185,7 +187,8 @@ from policy.egress.result import (NO_FILE_NAMED, NOT_ALLOWED, collaborator_attac
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
-from dedup_recovery import asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import (asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record,  # noqa: E402
+                            task_text)
 from discord_addressee import is_addressed_in_shared_channel, reference_is_reply  # noqa: E402  # pragma: no cover — bridge not unit-imported; addressee logic is covered in discord_addressee.py
 from reply_chain import format_parent_reference, format_reply_chain, format_reply_chain_ids, format_reply_chain_truncation, should_fetch_reply_context, walk_reply_chain  # noqa: E402  # pragma: no cover — bridge not unit-imported; chain formatting is covered in reply_chain.py
 
@@ -373,6 +376,7 @@ if channels_env.exists():
         # restore/sync, or an ACL-restricted file must NOT crash the bridge at
         # startup — the file may still be perfectly readable. Warn and continue.
         print(f"  [startup] warning: could not chmod 0600 {channels_env}: {e}", flush=True)
+    private_file.repair(channels_env)  # a mode is nothing on Windows; a no-op elsewhere
 # env -> channel .env -> vault; shared policy so quoting rules cannot drift.
 from channel_token import resolve_channel_token  # noqa: E402
 import discord_proactive_send  # noqa: E402  — proactive text send-leg (5b stage 1)
@@ -3300,11 +3304,11 @@ async def _handle_discord_message(message, force=False):
     _mention_gate_admitted = False
 
     safe_log_text = redact_chat_body(text)   # the shared chain; see src/chat_redaction.py
-    print(f"  [msg] #{channel_name} @{username}: {safe_log_text[:80]} (mentions: {[str(m) for m in message.mentions]}, is_dm: {is_dm}, embeds: {len(message.embeds)}, type: {message.type}, ref: {message.reference is not None})", flush=True)
+    print(f"  [msg] #{channel_name} @{username}: {text_size(safe_log_text)} (mentions: {[str(m) for m in message.mentions]}, is_dm: {is_dm}, embeds: {len(message.embeds)}, type: {message.type}, ref: {message.reference is not None})", flush=True)
     # Debug: log message snapshots for forwarded messages
     if hasattr(message, 'message_snapshots') and message.message_snapshots:
         safe_snapshots = redact_chat_body(str(message.message_snapshots))  # pragma: no cover
-        print(f"  [debug] message_snapshots: {safe_snapshots}", flush=True)  # pragma: no cover
+        print(f"  [debug] message_snapshots: {text_size(safe_snapshots)}", flush=True)  # pragma: no cover
 
     # DMs: bot messages always require explicit @-mention (no channel config path).
     if is_dm and message.author.bot and client.user not in message.mentions:
@@ -3707,7 +3711,7 @@ async def _handle_discord_message(message, force=False):
             if parts:
                 fwd_text = "\n".join(parts)
                 text = (text + "\n" + fwd_text).strip() if text else fwd_text.strip()
-                print(f"  [forward] extracted: {redact_chat_body(text)[:100]}", flush=True)  # pragma: no cover
+                print(f"  [forward] extracted: {text_size(redact_chat_body(text))}", flush=True)  # pragma: no cover
 
     # Handle embeds (link previews, rich content, pasted images)
     embed_text = ""
@@ -3905,7 +3909,7 @@ async def _handle_discord_message(message, force=False):
     safe_detail_log = filter_chat_secrets(
         f"{redact_vault_commands(text)}{attachment_note}"
     ).text
-    print(f"  @{username}: {safe_detail_log}")
+    print(f"  @{username}: {text_size(safe_detail_log)}")
 
     # Determine access tier
     access_tier = "guest"
@@ -4911,10 +4915,22 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
             to_owner = line
         else:
             to_owner = unsent_message.about_an_answer(what, whose)
+        place = str(getattr(send.place, "id", ""))
+        # In a channel several people read: a line for somebody else begins with whoever asked. An agent would answer to it.
+        asker = None if tier == "owner" or isinstance(send.place, discord.DMChannel) or asked_by_agent(TASKS_DIR, task_id) \
+            else re.match(r"to (<@\d+>)", whose)
+        name = f"{asker[1]} " if asker else ""
+        if what is None and tier != "owner":
+            # Somebody else asked: one line for them, only there.
+            if place and not send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "discord", task_id, place,
+                    unsent_message.message_note(RESULTS_DIR, "discord", f"{task_id}-asker"), lead=f"[channel: {place}]\n{name}",
+                    big=send.a_file and unsent_message.too_big(send.error))):
+                return False
         if what is None or tier == "owner" and isinstance(send.place, discord.DMChannel):
             return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, to_owner)
         return send.once("line", lambda: unsent_message.note_as_message(
-            RESULTS_DIR, "discord", task_id, line, str(getattr(send.place, "id", "")) or None)) and (
+            RESULTS_DIR, "discord", task_id, name + for_asker(line, task_text(TASKS_DIR, task_id)), place or None)) and (
                 tier == "owner" and here or send.error is None or send.once("owner", lambda: unsent_message.note_as_message(
                     RESULTS_DIR, "discord", f"{task_id}-owner", to_owner)))
 
@@ -5339,7 +5355,7 @@ async def poll_results():
                         elif not fpath:
                             # EMPTY target = malformed, not a prose quotation.
                             # Unsurfaced, a file-only result retires with no output.
-                            await _say(channel, NO_FILE_NAMED)
+                            await _say(channel, for_asker(NO_FILE_NAMED, task_text(TASKS_DIR, task_id)))
                             print("  [file marker with EMPTY path — malformed, surfaced]", flush=True)
                         elif not os.path.isfile(fpath):
                             # Prose-quoted `[file:/path]` substrings extract
@@ -5360,7 +5376,7 @@ async def poll_results():
                     # would re-send on restart producing a duplicate.
                     _drd.confirm(RESULTS_DIR, _send_tok,
                                  str(getattr(channel, "id", "")))
-                    print(f"  Replied: {reply_text[:80]}...", flush=True)
+                    print(f"  Replied: {text_size(reply_text)}", flush=True)
                     # Observability: one delivered-reply event.
                     _emit_channel(
                         "discord", "out",
@@ -5889,7 +5905,7 @@ async def poll_proactive():
                                 await discord_one_try.post(dm, file_left_out_line(fpath, NOT_ALLOWED, True))
                                 _sent_any = True  # pragma: no cover
                                 print(f"  [proactive] REJECTED file: {fpath}", flush=True)
-                        print(f"  [proactive] sent to {owner_id}: {clean_text[:80]}")
+                        print(f"  [proactive] sent to {owner_id}: {text_size(clean_text)}")
                         _proactive_fence().confirm(f)
                         send.done()
                     except Exception as e:  # pragma: no cover — live send path
@@ -6392,9 +6408,8 @@ def _send_via_rest(channel_id: str, message: str, reply_to: str = ""):
             # 2xx without a readable id: COMMITTED, so this must not report a
             # failure — that invites the retry that duplicates the message.
             print(f"message_id unavailable (chunk {i}/{len(chunks)}) — sent, not addressable")
-    suffix = "..." if len(message) > 80 else ""
     chunk_note = f" ({len(chunks)} chunks)" if len(chunks) > 1 else ""
-    print(f"Sent to {channel_id}: {message[:80]}{suffix}{chunk_note}")
+    print(f"Sent to {channel_id}: {text_size(message)}{chunk_note}")
 
 
 def _edit_via_rest(channel_id: str, message_id: str, message: str):
@@ -6418,8 +6433,7 @@ def _edit_via_rest(channel_id: str, message_id: str, message: str):
     if receipt.outcome is not DeliveryOutcome.CONFIRMED and not committed:
         print(f"Edit failed: {receipt.detail}")
         sys.exit(1)
-    suffix = "..." if len(message) > 80 else ""
-    print(f"Edited {channel_id}/{message_id}: {message[:80]}{suffix}")
+    print(f"Edited {channel_id}/{message_id}: {text_size(message)}")
 
 
 from body_file import MAX_BODY_BYTES, read_body_file as _read_body_file  # noqa: E402  — shared owner of the --body-file bounds

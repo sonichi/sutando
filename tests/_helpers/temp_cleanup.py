@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 
 # A Unix socket's path may have 104 characters. macOS's own temp folder takes half of them, so a test
 # process there gets its folder in /tmp: one more level would leave too few for the names tests add.
@@ -59,6 +60,26 @@ def _keep_track(path: str) -> str:
     made = os.lstat(path)
     _made.append((os.path.abspath(path), made.st_dev, made.st_ino))
     return path
+
+
+def folder_without(mark: str, prefix: str) -> str:
+    """A new folder, removed at exit, whose path does not hold `mark`: for a test that looks for it in what a
+    program prints. tempfile draws its names, this process's own folder's too, from letters that can spell it."""
+    if not mark.isalnum() or mark.isdigit() or mark in prefix:
+        raise ValueError(f"{mark!r}: a mark needs a letter that {prefix!r} and digits do not make")
+    tried = []
+    for parent in dict.fromkeys((tempfile.gettempdir(), "/tmp", CALLER_TEMP, "/var/tmp")):
+        path = os.path.join(parent, f"{prefix}{uuid.uuid4().int % 10 ** 12:012}")
+        if mark in path:
+            tried.append(f"{parent}: its path holds {mark!r}")
+            continue
+        try:
+            os.mkdir(path, 0o700)
+        except OSError as e:    # missing, or a sandbox that allows only its own temp folder
+            tried.append(f"{parent}: {e.strerror}")
+            continue
+        return _keep_track(path)
+    raise RuntimeError(f"no temp folder whose path is free of {mark!r}: set TMPDIR to one. Tried " + "; ".join(tried))
 
 
 def _new_root(mkdtemp) -> str:

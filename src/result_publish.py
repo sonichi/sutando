@@ -22,7 +22,9 @@ Owner-facing cron output goes through a channel-bound result instead (a task
 with a destination header, or a proactive result routed to the owner's channel);
 `--allow-undeliverable` publishes anyway. A skip-marked body for such a task is
 published straight into the month's `results/archive/`: the same missing bridge is
-the one that would otherwise retire it, so a live copy stays in `results/` forever.
+the one that would otherwise retire it, so a live copy stays in `results/` forever. For the same
+reason its task file is moved into `tasks/archive/<YYYY-MM>/`, or the session watcher's startup
+sweep would re-emit the answered task and a silence monitor would read it as overdue.
 
 An installed skill may declare a `result_gate` (skills/MANIFEST.md): for a task's result
 (`task-*.txt`) the CLI runs each gate's `check(path, text)` on the body before publishing, and
@@ -45,6 +47,10 @@ A result read by anyone but the owner that tells which account this install is s
 with the reason (exit 4); a second one for the same task is replaced by one fixed line
 (`policy/egress/account_identity`).
 
+A task's result that the bridge would keep from its reader is refused with the kind of thing in the way,
+never its text (exit 4): held afterwards, it would look sent to the agent. `--owner-review` publishes it
+anyway: in a gateway room the owner then decides (`policy/egress/result.py` is the one check).
+
 The CLI refuses an empty or blank body, and gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
 `STDIN_WAIT_S`; once the first byte is there it waits for the end, however slowly the rest comes.
 
@@ -66,7 +72,7 @@ __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED"
            "ResultGateUnavailable", "result_gates", "proactive_result_gates", "apply_result_gates",
            "is_task_result", "is_proactive_result", "stage_text",
            "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
-           "result_labels_for", "read_stdin", "NoStdin", "main"]
+           "retire_task_file", "held_back", "result_labels_for", "read_stdin", "NoStdin", "main"]
 
 STAGED_SUFFIX = ".tmp"
 EXIT_PUBLISHED_UNCONFIRMED = 3
@@ -337,6 +343,31 @@ def retired_path(path: str | Path, text: str) -> Path | None:
     return dest
 
 
+def retire_task_file(path: str | Path, log=print) -> bool:
+    """Move the task file behind an unrouted cron result published for `path` into `tasks/archive/<YYYY-MM>/`.
+
+    A skip-marked body is archived unsent, so no bridge reads it and none archives its task either;
+    left in `tasks/` the task reads as unanswered. Only the bare `<id>.txt` moves: a claimed or
+    quarantined variant is held by someone else. True when the file left the live queue. False when
+    there was nothing to move (task already archived, held, or routed) or the move failed, which is
+    logged: the result is published by then, so a lingering task file must not fail the command."""
+    task_id = _unrouted_cron_task(path)
+    if task_id is None:
+        return False
+    _, _, archive, wsd = _helpers()
+    try:
+        workspace = wsd.resolve_workspace(migrate=False).resolve()
+        home = _task_home(task_id, workspace)
+        src = Path(home["tasks"]) / f"{task_id}.txt"
+        if not src.is_file():
+            return False
+        return archive.archive_file(src, "tasks", task_id, tasks_dir=Path(home["tasks"]) / "archive",
+                                    results_dir=Path(home["results"]) / "archive", log=log)
+    except Exception as exc:  # noqa: BLE001 — the result is already published
+        log(f"result_publish: warning: {task_id}'s task file stays in tasks/: {exc}")
+        return False
+
+
 class ResultGateUnavailable(RuntimeError):
     """A declared result gate cannot run; the body waits until it can."""
 
@@ -462,6 +493,52 @@ def _told_before(path) -> bool:
     return False
 
 
+def _result_guard():
+    """(the bridge's check, its secret scanner); None for the scanner lets the check load the engine's own."""
+    try:
+        from . import team_result_guard
+        from .chat_secret_filter import filter_chat_secrets
+        return team_result_guard, filter_chat_secrets
+    except ImportError:
+        from policy.egress import result
+        return result, None
+
+
+def held_back(path, text: str) -> str:
+    """Why the bridge would hold this task's result back from its reader, in plain words; "" when it would not.
+
+    The bridge's own check with the bridge's inputs, and after the same first question: what goes to the owner's
+    DM instead of the room is not checked. What only the bridge knows is let through: whether this room or
+    Discord channel admits a collaborator's files, and a scanner that does not load here."""
+    guard, secret_filter = _result_guard()
+    protocol, _, archive, wsd = _helpers()
+    task_id = archive.task_id_from_filename(Path(path).name)
+    if task_id is None:
+        return ""
+    tasks = _task_home(task_id, wsd.resolve_workspace(migrate=False).resolve())["tasks"]
+    task = archive.find_task_file(tasks, task_id) or protocol.find_archived_task(tasks, task_id)
+    if task is None:
+        return ""
+    tier = guard.resolve_access_tier(task)
+    if tier == guard.TIER_UNREADABLE:
+        return ""
+    task_text = guard.task_text_of(tasks, task_id)
+    if guard.result_refused_by_room(task_text, text):
+        return ""
+    scan = guard.sensitive_data_filter_enabled(task, tier)
+    headers = protocol.parse_task_headers(task_text).headers
+    discord_collaborator = headers.get("source") == "discord" and headers.get("collaborator") == "true"
+    verdict = guard.classify_result_for_tier(
+        text, tier, Path(__file__).resolve().parents[1], secret_filter=secret_filter, scan_sensitive_data=scan,
+        allow_attach=not scan or discord_collaborator, attach_roots=(str(Path(path).parent / task_id),),
+        asked=guard.request_words(tasks, task_id))
+    if verdict.kind != guard.VERDICT_LEAK or str(verdict.reason).startswith(guard.SCANNER_UNAVAILABLE):
+        return ""
+    return {guard.INTERNAL_ERROR_DETAIL: "it shows a full path or an error message from this computer",
+            "result delivery control marker": "it attaches a file, or sends itself to another room with [channel:]",
+            }.get(verdict.reason, f"it has something that looks private ({verdict.reason})")
+
+
 def _labels_module():
     try:
         from . import result_labels
@@ -495,19 +572,21 @@ def result_labels_for(text: str, title=None, outcome=None, parent=None) -> "tupl
 
 
 _USAGE = ("usage: result_publish.py [--allow-undeliverable] [--title TEXT] [--outcome TEXT]"
-          " [--parent TASK_ID] [--result-gate PATH] [--machine-notice] <path>"
+          " [--parent TASK_ID] [--result-gate PATH] [--machine-notice] [--owner-review] <path>"
           "   (body on stdin)")
 
 
 def _parse(args: list[str]):
-    """(path, allow, title, outcome, parent, gate, machine), or None for a malformed command line."""
-    allow, machine, flags, paths = False, False, {}, []
+    """(path, allow, title, outcome, parent, gate, machine, review), or None for a malformed command line."""
+    allow, machine, review, flags, paths = False, False, False, {}, []
     it = iter(args)
     for a in it:
         if a == "--allow-undeliverable":
             allow = True
         elif a == "--machine-notice":
             machine = True
+        elif a == "--owner-review":
+            review = True
         elif a in ("--title", "--outcome", "--parent", "--result-gate"):
             value = next(it, None)
             if value is None or a in flags:
@@ -520,7 +599,7 @@ def _parse(args: list[str]):
     if len(paths) != 1:
         return None
     return (paths[0], allow, flags.get("--title"), flags.get("--outcome"), flags.get("--parent"),
-            flags.get("--result-gate"), machine)
+            flags.get("--result-gate"), machine, review)
 
 
 def _seat_refusal(path: Path) -> "tuple[str | None, int]":
@@ -569,7 +648,7 @@ def _main(argv: list[str]) -> int:
     if parsed is None:
         print(_USAGE, file=sys.stderr)
         return 2
-    path, allow, title, outcome, parent, gate, machine = parsed
+    path, allow, title, outcome, parent, gate, machine, review = parsed
     rel = Path(path)
     if not rel.is_absolute() and (len(rel.parts) != 2 or rel.parts[0] != "results" or rel.parts[1] in (".", "..")):
         # A relative path is anchored to the workspace; anything but results/<name> lands where no lane reads.
@@ -633,6 +712,18 @@ def _main(argv: list[str]) -> int:
                                                 for a in _helpers()[1].parse_markers(text).actions
                                                 if a.kind in ("redirect", "thread")]
         text, title, outcome = "".join(lead) + account.FIXED_LINE, None, None
+    if is_task_result(path) and not (machine or review):
+        try:
+            held = held_back(path, text)
+        except Exception as exc:  # noqa: BLE001 - the bridge checks again; a reply never waits on this
+            print(f"result_publish: warning: held-back check not run ({type(exc).__name__})", file=sys.stderr)
+            held = ""
+        if held:
+            print(f"result_publish: refused, the bridge would not show this answer to its reader: {held}; "
+                  "nothing was published. Say it without that and publish again, or pass --owner-review to publish it "
+                  "as it is: in a gateway room your owner then decides, elsewhere the reader sees only a notice",
+                  file=sys.stderr)
+            return EXIT_RESULT_GATE_REFUSED
     reason = None if allow else undeliverable_reason(path, text)
     if reason:
         print(f"result_publish: refused, {reason}: nothing would deliver this body; send it "
@@ -644,6 +735,7 @@ def _main(argv: list[str]) -> int:
     if dest is not None:
         # Nothing delivers a retired body, so it carries no Activity labels.
         publish_text(dest, text)
+        retire_task_file(path, log=lambda m: print(m, file=sys.stderr))
         print(f"result_publish: published {Path(path).name} to {dest.parent} instead of results/: "
               "a cron task with no channel_id or chat_id has no bridge, so nothing would retire "
               "this skipped body from the live directory")

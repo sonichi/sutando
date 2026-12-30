@@ -55,8 +55,82 @@ RETENTION_HOURS = int(config_get("RETENTION_HOURS", "24"))
 DRY_RUN = (config_get("DRY_RUN", "") or "").strip().lower() not in ("", "0", "false", "no")
 
 
+STILL_OPEN = "still open by a writer"
+
+
 class OpenWriterCheckUnavailable(Exception):
-    """`lsof` could not be consulted, so no file can be proven closed."""
+    """The kernel could not confirm which candidates are open."""
+
+
+def _windows_name(path: Path) -> str:
+    name = os.path.abspath(path)
+    if name.startswith(("\\\\?\\", "\\\\.\\")):
+        return name
+    return "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+
+
+def _windows_held_open(paths: "list[Path]") -> "set[Path]":
+    """An exclusive read conflicts even with a writer that permits renames."""
+    held = set()
+    try:
+        import _winapi as win
+
+        for path in paths:
+            try:
+                handle = win.CreateFile(_windows_name(path), win.GENERIC_READ, 0, 0, win.OPEN_EXISTING, 0, 0)
+            except OSError as exc:
+                if exc.winerror in (32, 33):  # sharing or lock violation
+                    held.add(path)
+                elif exc.winerror not in (2, 3):  # missing file or path
+                    raise
+            else:
+                win.CloseHandle(handle)
+    except (ImportError, AttributeError, OSError, ValueError) as exc:
+        raise OpenWriterCheckUnavailable(str(exc)) from exc
+    return held
+
+
+def _windows_move(path: Path, seen: os.stat_result, target: Path) -> "str | None":
+    """Check and rename through one handle that shares nothing, so no writer gets in between.
+    Returns why the file stays, or None once moved; an existing target is an error."""
+    import ctypes
+    import msvcrt
+    import _winapi as win
+
+    try:
+        handle = win.CreateFile(_windows_name(path), win.GENERIC_READ | 0x10000,  # DELETE
+                                0, 0, win.OPEN_EXISTING, 0, 0)
+    except OSError as exc:
+        if exc.winerror in (32, 33):
+            return STILL_OPEN
+        if exc.winerror in (2, 3):
+            return "gone since the listing"
+        raise
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except BaseException:
+        win.CloseHandle(handle)
+        raise
+    try:
+        now = os.fstat(fd)
+        same_file = os.path.samestat(now, seen)
+        if not same_file or (now.st_size, now.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
+            return "changed since the listing"
+        name = _windows_name(target)
+        size = len(name.encode("utf-16-le"))
+
+        class RenameInfo(ctypes.Structure):
+            _fields_ = [("replace", ctypes.c_uint32), ("root", ctypes.c_void_p),
+                        ("length", ctypes.c_uint32), ("name", ctypes.c_wchar * (size // 2 + 1))]
+
+        info = RenameInfo(0, None, size, name)
+        rename = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+        rename.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        if not rename(handle, 3, ctypes.byref(info), ctypes.sizeof(info)):  # FileRenameInfo
+            raise ctypes.WinError(ctypes.get_last_error())
+        return None
+    finally:
+        os.close(fd)
 
 
 def paths_held_open(paths: "list[Path]") -> "set[Path]":
@@ -78,12 +152,14 @@ def paths_held_open(paths: "list[Path]") -> "set[Path]":
     actually answers "is anyone still writing this?" is the open-descriptor
     table, so ask the kernel instead of guessing from content.
 
-    Batched into ONE lsof call: the flood this script exists to prevent was 142
+    Windows checks sharing per file. Unix batches one lsof call: the flood was 142
     files (post-mortem 2026-04-15), and one subprocess per candidate would turn
     a startup-path sweep into 142 spawns.
     """
     if not paths:
         return set()
+    if sys.platform == "win32":
+        return _windows_held_open(paths)
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     try:
         # -F pn = machine-readable field output: `p<pid>` lines then `n<name>`
@@ -148,7 +224,7 @@ def sweep(results: Path) -> int:
     moved = 0
     errors = 0
     skipped_open = 0
-    candidates: "list[Path]" = []
+    candidates: "dict[Path, os.stat_result]" = {}
     for f in results.iterdir():
         if not f.is_file():
             continue
@@ -188,7 +264,7 @@ def sweep(results: Path) -> int:
                 continue
         except (OSError, UnicodeDecodeError):
             continue
-        candidates.append(f)
+        candidates[f] = st
 
     # Prove the producer is done before moving anything. FAIL CLOSED: if the
     # open-descriptor table cannot be consulted, nothing is archived this run.
@@ -205,7 +281,7 @@ def sweep(results: Path) -> int:
     check_failed = False
     if candidates:
         try:
-            held = paths_held_open(candidates)
+            held = paths_held_open(list(candidates))
         except OpenWriterCheckUnavailable as e:
             check_failed = True
             print(
@@ -226,7 +302,7 @@ def sweep(results: Path) -> int:
             reason = (
                 "open-writer check unavailable"
                 if check_failed
-                else "still open by a writer"
+                else STILL_OPEN
             )
             print(f"  [retention] skipping {f.name} — {reason}")
             skipped_open += 1
@@ -238,7 +314,14 @@ def sweep(results: Path) -> int:
         if not archive_dir.exists():
             archive_dir.mkdir(parents=True, exist_ok=True)
         try:
-            f.rename(archive_dir / f.name)
+            if sys.platform == "win32":
+                stays = _windows_move(f, candidates[f], archive_dir / f.name)
+                if stays:
+                    print(f"  [retention] skipping {f.name} — {stays}")
+                    skipped_open += stays == STILL_OPEN
+                    continue
+            else:
+                f.rename(archive_dir / f.name)
             moved += 1
         except Exception as e:
             print(f"  [retention] failed to archive {f.name}: {e}", file=sys.stderr)

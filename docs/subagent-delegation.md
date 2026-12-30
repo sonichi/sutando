@@ -53,7 +53,9 @@ choose a more expensive model.
   When the subagent will answer a queued task, first run
   `python3 src/task_delegation.py mark <task-file> --ttl <seconds>` so neither the Stop hook nor
   `scripts/unanswered-tasks.py` reports that task until the TTL expires (default 1800 s, max 4 h);
-  past it, or once the task file is rewritten for a new turn, the task blocks again. Publishing the
+  past it, or once the task file is rewritten for a new turn, the task blocks again. The task-watch
+  Mod doesn't send the task again meanwhile either, however often a turn is cut off; if the session's process ends, its agents
+  end with it and the marker no longer counts for the Mod. Publishing the
   task's result through `src/result_publish.py` clears the marker.
 - **Codex core** — Codex's built-in multi-agent tools: `spawn_agent`, then `wait_agent` with a short
   timeout at the checkpoint, and `close_agent` when done. They come from the `multi_agent` feature;
@@ -72,10 +74,10 @@ token, which callers pass unchanged to `release`. `delegated_at` remains the
 wall-clock timestamp used for TTL and task-rewrite checks. Repeating that timestamp
 does not give a previous holder permission to remove a replacement marker.
 
-The replacement-preservation guarantee requires compare-and-unlink serialization
-with `fcntl.flock`. Without `fcntl`, including on Windows, writers are not
-serialized: tokens remain unique, but a concurrent replacement can still land
-between a release's comparison and removal.
+Writers hold the store lock from the ownership check through replacement or
+removal. Readers can open a marker without that lock. If Windows denies access
+while a reader has it open, the writer keeps the lock and retries up to three
+times at 20 ms intervals. A persistent error reaches the caller.
 
 Legacy markers without `lease_token` keep their TTL and holder behavior, and a
 finite numeric timestamp token can still release such a marker. Once the field

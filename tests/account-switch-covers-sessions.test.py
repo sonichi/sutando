@@ -105,6 +105,35 @@ class Covers(Switch):
         self.assertTrue(signin_moves.covers(got, None, "me@personal.example", ""))
         self.assertFalse(signin_moves.covers(got, "me@team.example", "me@personal.example", ""), "a team's account draws its name")
 
+    def test_two_organisations_of_one_address_go_on_only_when_the_screen_is_the_confirmed_switch(self):
+        """The "another organization" title: a clear screen is answered, any other keeps the owner's card."""
+        me, team, own = "me@example.com", "Org A", "me@example.com's Organization"
+        def got(org, from_org):
+            return {"status": "expected", "by": "tap", "confirmed": True, "email": me, "org": org, "ref": "r",
+                    "from_email": me, "from_org": from_org}
+        to_personal, to_team = got(own, team), got(team, own)
+        cases = ((to_personal, f"{me} ({team})", me, True), (to_team, me, f"{me} ({team})", True),
+                 (to_personal, me, f"{me} ({team})", False),   # drawn before the switch: the account left
+                 (to_team, me, me, False), (to_personal, me, me, False),   # which organisation is not said
+                 (to_team, f"{me} ({team})", me, False), (got("", team), f"{me} ({team})", me, False))
+        for info, start, shown, want in cases:
+            text = "\n".join(["  This session belongs to another organization", "", f"  Started as    {start}",
+                              f"  Logged in as  {shown}", "", "  \u276f Exit Claude Code", "    Change login",
+                              f"    Copy to {shown} and continue",
+                              f"    Continue, and don't ask again for {start} \u2192 {shown}", "",
+                              "  Enter to confirm \u00b7 Esc to exit"])
+            def lookup(_script, _ws, _seat, account):
+                return {**info, "approved": signin_moves.covers(info, account.start, account.email, account.org)}
+            sent = []
+            with self.subTest(start=start, shown=shown, org=info["org"]):
+                answered, _memo, card = M.account_dialog_step(
+                    {}, self.ws, "x", "/s", "core", "", "claude", "blocked-human", sag.KIND, text,
+                    lookup=lookup, answer=lambda *a: sent.append(a) or sag.ANSWERED, now=NOW)
+                self.assertEqual((answered, bool(sent)), (want, want))
+                if not want:
+                    self.assertEqual(card["why"], M.NEW_PAIR)
+                    self.assertTrue(card["account"], "the card names both accounts, so it has its buttons")
+
     def test_the_grid_of_start_and_destination_accounts_by_what_the_screen_draws(self):
         """Each account is personal, in a team or not known; the screen draws its own organisation, another or none."""
         def own(kind, email):
@@ -232,9 +261,57 @@ class Covers(Switch):
     def test_the_pair_the_owner_confirms_names_no_personal_organisation(self):
         pairs = signin_moves.move_pairs(A, B)
         self.assertEqual({p[2] for p in pairs}, {""}, "the screen leaves a personal organisation out")
-        self.assertEqual(pairs[0][:2], ("from@example.com", "to@example.com"))
+        self.assertEqual([p[:2] for p in pairs], [(START_A, "to@example.com")], "the organisation left, and no other account")
         again = signin_moves.move_pairs(A, B_WORK)
         self.assertEqual({p[2] for p in again}, {"Org B"})
+
+    def test_a_kept_approval_is_for_the_account_the_owner_left_and_no_other_of_that_address(self):
+        personal = {**A, "organizationUuid": "org-pers", "organizationName": "from@example.com's Organization"}
+        for left, asked, other in ((A, START_A, "from@example.com"), (personal, "from@example.com", START_A)):
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                self.assertEqual(signin_moves.approve_move(ws, signin_moves.move_pairs(left, B), left, B), 1)
+                self.assertTrue(signin_moves.approved(ws, asked, "to@example.com", ""), asked)
+                for start in (other, "from@example.com (Org C)"):
+                    self.assertFalse(signin_moves.approved(ws, start, "to@example.com", ""), (asked, start))
+                self.assertFalse(signin_moves.approved(ws, asked, "to@example.com", "Org B"), "another organisation there")
+
+    def test_a_kept_approval_between_two_organisations_of_one_address_leaves_the_personal_one_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws, there = Path(tmp), {**A, "organizationUuid": "org-dddd", "organizationName": "Org D"}
+            self.assertEqual(signin_moves.approve_move(ws, signin_moves.move_pairs(A, there), A, there), 1)
+            self.assertTrue(signin_moves.approved(ws, START_A, "from@example.com", "Org D"))
+            self.assertFalse(signin_moves.approved(ws, "from@example.com", "from@example.com", "Org D"))
+            self.assertFalse(signin_moves.approved(ws, START_A, "from@example.com", ""))
+
+    def test_an_address_alone_saved_by_an_earlier_version_is_asked_again(self):
+        file = self.ws.joinpath(*signin_moves.FILE)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for dest in ("to@example.com", "from@example.com"):
+            for beside in (True, False):
+                with self.subTest(dest=dest, beside=beside):
+                    bare, named = ("from@example.com", dest, "Beta"), (START_A, dest, "Beta")
+                    kept = [bare, named] if beside else [bare]
+                    file.write_text(json.dumps({"v": 1, "folders": {}, "pairs": [
+                        {"start": a, "dest": b, "org": c, "at": 100} for a, b, c in kept]}))
+                    self.assertFalse(signin_moves.approved(self.ws, *bare), "it may stand for a named organisation")
+                    self.assertEqual(signin_moves.approved(self.ws, *named), beside)
+                    signin_moves.approve_pair(self.ws, *named, now=200)
+                    self.assertFalse(signin_moves.approved(self.ws, *bare), "approving the organisation is not approving it")
+                    signin_moves.approve_pair(self.ws, *bare, now=300)
+                    self.assertTrue(signin_moves.approved(self.ws, *bare), "the owner was asked, and approved it itself")
+                    signin_moves.approve_pair(self.ws, *named, now=400)
+                    self.assertTrue(signin_moves.approved(self.ws, *bare), "and that yes stays")
+
+    def test_a_destination_without_its_organisation_saved_by_an_earlier_version_is_asked_again(self):
+        file = self.ws.joinpath(*signin_moves.FILE)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        pair = (START_A, "to@example.com", "")
+        file.write_text(json.dumps({"v": 1, "folders": {}, "pairs": [
+            {"start": pair[0], "dest": pair[1], "org": pair[2], "at": 100}]}))
+        self.assertFalse(signin_moves.approved(self.ws, *pair), "the organisation may not have been known")
+        signin_moves.approve_pair(self.ws, *pair, now=200)
+        self.assertTrue(signin_moves.approved(self.ws, *pair))
 
     def test_the_session_account_command_says_which_way_it_was_approved(self):
         import account_card
@@ -365,6 +442,45 @@ class RealTmux(Switch):
                 self.sock, pane, pred, key, ans)) if False else mock.patch.object(M, "_held", lambda what: False):
             return M.account_dialog_step(memo or {}, self.ws, str(self.script), self.sock, "sutando-core", seat,
                                          "claude", "blocked-human", sag.KIND, got[0], True, now=now)
+
+    def step_with(self, just_before_enter):
+        """What one tick sent, `just_before_enter(tty)` run after its last read and before Enter."""
+        tty = subprocess.run(["tmux", "-S", self.sock, "display-message", "-p", "-t", "=sutando-core:0", "#{pane_tty}"],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        real, sent = M.send_fenced, []
+
+        def send(sock, pane, pred, key, answer=False):
+            if key == "Enter" and not any(k == "Enter" for k, _ in sent):
+                just_before_enter(tty)
+            sent.append((key, real(sock, pane, pred, key, answer)))
+            return sent[-1][1]
+        with mock.patch.object(M, "send_fenced", send):
+            self.step()
+        return sent
+
+    def printed(self, text):
+        def run(tty):
+            with open(tty, "w") as out:
+                out.write(text)
+            self.wait("(y/n)")
+        return run
+
+    def test_a_prompt_or_a_resize_after_the_last_read_gets_no_enter(self):
+        def resize(*size):
+            return lambda tty: subprocess.run(["tmux", "-S", self.sock, "resize-window", "-t", "=sutando-core:0", *size],
+                                              check=True, capture_output=True, timeout=10)
+        for name, change in (("under it", self.printed("\r\n  Delete all files? (y/n) ")),
+                             ("scrolling", self.printed("\r\n" * 40 + "  Delete all files? (y/n) ")),
+                             ("wider", resize("-x", "140")), ("taller", resize("-y", "34"))):
+            with self.subTest(name):
+                self.cli()
+                self.assertEqual(self.step_with(change)[-1], ("Enter", "not-sent"), self.screen())
+                self.assertNotIn(b"\r", self.keys())
+
+    def test_a_change_that_leaves_cursor_scroll_and_size_alone_is_not_detected(self):
+        self.cli()
+        sent = self.step_with(self.printed("\x1b7\r\n\r\n  Delete all files? (y/n) \x1b8"))
+        self.assertIn(("Enter", "sent"), sent)
 
     def test_the_whole_flow_without_an_organisation_goes_on_by_itself(self):
         self.cli()

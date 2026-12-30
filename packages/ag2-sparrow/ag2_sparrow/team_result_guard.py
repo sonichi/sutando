@@ -20,8 +20,10 @@ journaled, rather than refused.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -256,6 +258,8 @@ def open_confined_attachment(path, root) -> int:
     if any(part in ("", ".", "..") for part in components):
         raise ValueError("invalid attachment path")
 
+    if not hasattr(os, "O_DIRECTORY"):
+        raise OSError(errno.ENOTSUP, "attachments cannot be confined to a directory on this system")
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root_fd = os.open(trusted_root, directory_flags)
     current_fd = root_fd
@@ -680,7 +684,8 @@ def _walk(path) -> "int | None":
     # a file on the way (ENOTDIR); None only when genuinely absent below a real, readable directory.
     path = path if isinstance(path, Path) else Path(path)
     root = _namespace_root(path)
-    steps = [root, *reversed([a for a in path.parents if root in a.parents]), path]
+    below = [] if root == path else list(itertools.takewhile(lambda a: a != root, path.parents))
+    steps = [root, *reversed(below), path]
     for step in dict.fromkeys(steps):
         try:
             status = os.lstat(step)

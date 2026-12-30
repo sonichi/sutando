@@ -367,6 +367,9 @@ When the served task carries a `lease_id` (the broker's lease generation, fresh
 on every serve), the ack echoes it — also on a retry after a restart, since the
 pending-ack ledger keeps it — and a `404 {"reason": "stale lease generation"}`
 retires that ack the same way; a task served without one is acked without the key.
+The client posts one ack for each lease: once an ack is accepted, it posts no other for that task
+and lease. So a server must never serve a task twice under the same lease; the client would stay
+silent on the second.
 An `ack_first` task is not in the pending-ack ledger: its manifest entry is its
 retry record, because an accepted ack must also publish it, and its `404` is
 decided with the task's status rather than retired (see `GET /v1/tasks`).
@@ -388,9 +391,17 @@ body: { "id": "ask-…", "body": "", "consolidated_into": "ask-…",
         "capabilities": ["voice-outcome-v1"], "dm_only": false }  // an honoured fold
 body: { "id": "ask-…", "body": "", "status": "failed",
         "capabilities": ["voice-outcome-v1"], "dm_only": false }  // a relay ask's refused result
+body: { "id": "task-123", "status": "rejected", "error_code": "agent_storage_full" }  // never stored here
 ```
 
-**The voice-outcome contract (`capabilities`, `dm_only`).** Every result carries
+**`rejected` (a message this client cannot store).** Sent for a task it never acked and holds nowhere, in the serve
+where storing it failed for the fourth time or later, at least two minutes after the first. `error_code` is
+`agent_storage_full`, `agent_access_denied`, `agent_storage_error`, `agent_text_error` or `agent_intake_error`. It
+goes after every ack of that poll and within seconds of it, or not at all: it has no outbox item and no retry, and
+the next serve decides again. The count is kept on disk; where even that can't be written, a client that starts anew
+for each poll never reaches the limit. An `ack_first` task, a wake and a later generation are never rejected.
+
+**The voice-outcome contract (`capabilities`, `dm_only`).** Every result but such a `rejected` one carries
 `"capabilities": ["voice-outcome-v1"]` and an explicit boolean `dm_only`: `true`
 when the body carries `[dm-only]` anywhere (a standalone marker line is stripped
 from `body`; an inline mention stays in it), `false` otherwise, a skip and a fold
@@ -705,7 +716,7 @@ part is dropped, and beats without it for the next hour. Examples:
   carries one writer-owned line saying what became of the earlier attempt, from what the bridge
   recorded: its answer delivered (a real receipt, not one the broker settled by refusing it), its
   result undelivered but its own `room.message.send` messages sent, unknown (the journal cannot be
-  read, or the earlier run's entry has aged out of the ledger), or not delivered. So the core never takes it for a redelivery it already answered. The run
+  read, or the earlier run's entry has aged out of the ledger), or not delivered. So the core never takes it for a redelivery it already answered, and one whose answer was not delivered may use what an earlier turn of the session found. The run
   is published only once that can be read; until then it stays owed and its held serve is kept.
   A wake is a new run too, even under the same generation; a replay of the same episode reuses
   its run and publishes nothing. The same episode served again under a new lease is held like any
@@ -775,6 +786,10 @@ open (`waiting_input` + `no_send`). A wake (the same task re-served with
 `wake.resolved_blockers` after the answer) runs once per `blocker_episode_id`
 (`state/relay-wake-episodes.json`): it is queued again under the same id, with each answer appended
 to the task's line as quoted room data, and it is acked at the same generation into a new turn.
+When a resolved blocker carries `thread_root` (the thread its answer was given in), that id ends the
+quoted answer; anything that is not an event id is left out. It is information only: the server decides
+where the turn's result is posted, and the result names no thread. A server that sends no
+`thread_root` changes nothing.
 Its result rides its own outbox item `<id>.wake-<episode>`, so the first attempt's delivered record
 neither blocks nor stands in for it. A wake served while an earlier attempt of the same id is still settling here
 (its result unarchived, its task still queued, or its id still to retire) is left unacked until
@@ -1467,6 +1482,8 @@ snapshot/injected-command selection, validation and reason grammar are unchanged
 A valid independent report with failures and age at most 35 minutes sets
 `condition: abnormal`, `reason: health-check`, and `since: checked_at`, preserving
 `alive` and `motion` from that source. Without a source, they remain null/unknown.
+A source row that is already abnormal for a reason only a person ends (signed out,
+out of usage or credits, waiting for a permission or an answer) is sent as it is.
 Passing, stale or invalid reports leave the source row unchanged. The broker
 derives `needs_attention: false` for `health-check`; the bridge does not send a
 new attention field. A diagnostic condition change participates in the existing

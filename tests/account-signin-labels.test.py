@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("account_card_suite", ROOT / "tests" / "account-card.test.py")
 suite = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(suite)
+del suite.ACCT_B["organizationName"]  # these tests are about a sign-in whose organisation is not known
 acc, ac = suite.acc, suite.ac
 labels, signins = acc.signin_labels, acc.signins
 
@@ -264,9 +265,12 @@ class ListForTheDesktop(TwoOrganisations):
         rc, out = cli(signins, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "list"])
         self.assertEqual(rc, 0)
         self.assertEqual(out, {"ok": True, "current": self.ka, "saved": [
-            {"key": self.ka, "label": self.team_name, "current": True, "dead": False},
-            {"key": self.kown, "label": self.own_name, "current": False, "dead": False},
-            {"key": self.kb, "label": "bob@work.io", "current": False, "dead": False}]})
+            {"key": self.ka, "label": self.team_name, "current": True, "dead": False,
+             "email": "alice@example.com"},
+            {"key": self.kown, "label": self.own_name, "current": False, "dead": False,
+             "email": "alice@example.com"},
+            {"key": self.kb, "label": "bob@work.io", "current": False, "dead": False,
+             "email": "bob@work.io"}]})
         self.assertEqual(len({s["label"] for s in out["saved"]}), len({s["key"] for s in out["saved"]}))
 
 
@@ -405,7 +409,9 @@ class ThreeAlike(suite.WorkerBase):
         self.assertEqual({k: got[k] for k in self.rest}, {k: self.name[k] for k in self.rest})
         self.assertEqual({i["reply"] for i in items[2:4]}, {"Use " + self.name[k] for k in self.rest})
         rc, out = self.tap("Use " + self.name[self.rest[0]], eid)
-        self.assertEqual((rc, out["say"]), (0, acc.WORKER_ASK.format(label=self.name[self.rest[0]])))
+        ask = acc.WORKER_ASK.format(label=self.name[self.rest[0]])
+        self.assertEqual((rc, out["say"][:len(ask)]), (0, ask))
+        self.assertIn(f"in use now, {self.name[self.mine]}, and the one you picked, {self.name[self.rest[0]]},", out["say"])
         self.assertEqual(self.open_asks()[suite.WID]["key"], self.rest[0])
 
     def test_names_are_numbered_over_the_whole_list_not_the_part_shown(self):

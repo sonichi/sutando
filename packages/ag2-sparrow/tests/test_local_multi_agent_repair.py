@@ -218,8 +218,29 @@ class Round7(MultiBase):
         runner.root = str(self.root_of(ALPHA))
         rc, out, err = self.run_cli(adapter, *shlex.split(repair)[1:])
         self.assertEqual(rc, 0, out + err)
-        self.assertTrue(bridge.active and unit.exists(), out)
+        self.assertTrue(unit.exists(), out)
+        self.assertTrue(bridge.active, out)
     test_a_session_that_never_holds_its_root_gets_no_bridge = per_manager(_no_bridge_without_a_session)
+
+    def _a_late_session(self, adapter):
+        """A launcher that takes the root after the install gave up waiting, and before it undoes the start, counts:
+        nothing it needs is undone, so its bridge runs. By order: the first look is told nothing once the root is held."""
+        a = job(adapter, ALPHA)
+        look, looks = cm._fresh_holder, []
+
+        def too_early(shape, root, before, wait_s=None):
+            looks.append((wait_s, look(shape, root, before, wait_s) is not None))
+            return None if wait_s is None else look(shape, root, before, wait_s)
+        for what in ("a fresh install", "a reinstall"):
+            with self.subTest(what), mock.patch.object(cm, "_fresh_holder", side_effect=too_early):
+                looks.clear()
+                rc, out, err = self.install(adapter, ALPHA)
+                self.assertEqual(looks, [(None, True), (0, True)], "it is there only at the second look")
+                self.assertEqual((rc, err), (0, ""), out)
+                self.assertIn("acquired the expected root", out)
+                self.assertTrue(cm.supervisor_path(cb.bridge_shape(a)).exists(), "its bridge's unit file stays")
+                self.assertTrue(self.host.bridges[a.job].active and self.host.launchers[a.job].alive())
+    test_a_session_that_holds_its_root_just_after_the_limit_gets_its_bridge = per_manager(_a_late_session)
 
     def _no_declaration_without_a_session(self, adapter):
         """Under sparrowd, likewise: a fresh install declares no bridge; a reinstall withdraws the declaration, so

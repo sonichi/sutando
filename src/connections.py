@@ -129,6 +129,8 @@ PROBE_TIMEOUT_S = 15
 STOP_TIMEOUT_S = 8
 # How long `promote` waits for the new bridge to report a gateway poll; outlasts its first long poll.
 CONNECT_TIMEOUT_S = 60
+# Match the gateway health window when Windows cannot observe the writer.
+GATEWAY_POLL_MAX_AGE_S = 180
 VAULT_PROBE_WAIT_S = 2  # outlasts a chat interception's brief write, never a hung holder
 # How long `launch` holds the record lock waiting for its child to take the bridge lease.
 LEASE_TIMEOUT_S = 20
@@ -1570,9 +1572,7 @@ def owns_unaddressed(instance: str, workspace: Optional[Path] = None) -> bool:
     owner, _from = unaddressed_owner(workspace)
     if owner is None:
         return not instance
-    if not owner["instance"]:
-        return not instance
-    return bool(instance) and instance in [owner["instance"]] + alias_instances(owner)
+    return instance in [str(owner["instance"])] + alias_instances(owner)
 
 
 def _owner_dm_as(row: Mapping[str, object], inst: str, workspace: Optional[Path]) -> str:
@@ -1616,7 +1616,8 @@ def is_owner_dm(room: str, workspace: Optional[Path] = None) -> bool:
 
 def unaddressed_owner(workspace: Optional[Path] = None) -> "tuple[Optional[dict], Optional[dict]]":
     """(the row whose bridge owns unaddressed messages, the designated row it was handed from or None).
-    Designated: the primary row. A designated lane with no owner DM can only hold them, so they go
+    Designated: the primary row. A designated lane with no owner DM can only hold them (one checked DM
+    under its instance or launch-key aliases; two that disagree count as none), so they go
     to the first enabled lane whose bridge is running (a fresh lane record) and has one (the
     unsuffixed lane first, then by name). Only a lane serving the same owner (`owner_mxid`, where
     both rows name one) may take them. With none, the designated lane keeps them.
@@ -1628,7 +1629,7 @@ def unaddressed_owner(workspace: Optional[Path] = None) -> "tuple[Optional[dict]
     designated = next((r for r in rows if r["primary"]), None)
     if designated is None:
         return None, None
-    if _has_owner_dm(designated, workspace):
+    if len(_lane_owner_dms(designated, workspace)) == 1:
         return designated, None
     owner = designated.get("owner_mxid")
     # A worker's own identity never takes them: it answers only what is addressed to it.
@@ -1791,14 +1792,16 @@ def connection_for_room(room_id: Optional[str], workspace: Optional[Path] = None
 
 
 def serves_bare_room(instance: str, room_id: str, workspace: Optional[Path] = None) -> bool:
-    """Whether the core lane `instance` serves `room_id`, an id that names no server: the row
-    `connection_for_room` acts through there, else the only row; with neither, the unsuffixed bridge."""
-    row = connection_for_room(room_id, workspace, environ={})
+    """Whether the core lane `instance` serves `room_id`, an id that names no server: the row whose checked owner DM
+    it is, as no other agent is in that room; else the row `connection_for_room` acts through there, else the only
+    row; with none, the unsuffixed bridge."""
+    try:
+        rows = _core_rows(_read(record_path(workspace)))
+    except (SchemaError, OSError):
+        rows = []
+    row = next((r for r in rows if room_id in _lane_owner_dms(r, workspace)), None) \
+        or connection_for_room(room_id, workspace, environ={})
     if row is None:
-        try:
-            rows = _core_rows(_read(record_path(workspace)))
-        except (SchemaError, OSError):
-            rows = []
         if len(rows) != 1:
             return not instance
         row = rows[0]
@@ -2012,7 +2015,8 @@ def promote(instance: str, *, repo: Path, logs_dir: Path, environ: Optional[Mapp
                     spawn=spawn, python=python)
     try:
         with _records_lock(workspace):  # stop and start in one hold: the lane keeper starts lanes under it
-            if not was_primary and not _connected_bridge(snapshot, workspace):
+            # A possibly connected bridge gets the normal wait without a preemptive stop.
+            if not was_primary and _connected_bridge(snapshot, workspace) == 0:
                 # A stop that signals and then is refused has still taken it down: rollback restarts it.
                 undo["relaunched"] = any(bridge_pid(i, workspace) for i in [instance] + alias_instances(snapshot))
                 _stop_row(snapshot, workspace, kill)
@@ -2080,15 +2084,20 @@ def promote(instance: str, *, repo: Path, logs_dir: Path, environ: Optional[Mapp
     return out
 
 
-def _connected_bridge(row: Mapping[str, object], workspace: Optional[Path]) -> int:
-    """The pid of the row's bridge when it holds the lease and its own status says connected; else 0."""
+def _connected_bridge(row: Mapping[str, object], workspace: Optional[Path]) -> Optional[int]:
+    """Connected lease holder, 0 for no match, None when its last poll needs confirmation."""
     inst = str(row["instance"])
     try:
         pid = bridge_pid(inst, workspace)
     except BridgeLeaseIndeterminate:
         return 0
     sidecar = _sidecar(inst, workspace)
-    return pid if pid and sidecar.get("pid") == pid and sidecar.get("connected") and not _writer_gone(sidecar) else 0
+    if not pid or sidecar.get("pid") != pid or not sidecar.get("connected"):
+        return 0
+    connected = _reported_connection(sidecar, _writer_gone(sidecar))
+    if connected is None:
+        return None
+    return pid if connected else 0
 
 
 def _promote_legacy(workspace: Optional[Path], kill, park: bool = False, *,
@@ -2135,7 +2144,8 @@ def _await_connected(instance: str, pid: int, workspace: Optional[Path], timeout
     while True:
         sidecar = _sidecar(instance, workspace)
         if pid and sidecar.get("pid") == pid:
-            if sidecar.get("connected"):
+            if sidecar.get("connected") and (os.name != "nt" or
+                                             _reported_connection(sidecar, _writer_gone(sidecar))):
                 return
             if derive_state(sidecar, {})[1] == "auth_rejected":
                 raise NewPrimaryNotConnected(instance, "auth_rejected")
@@ -3758,23 +3768,47 @@ def derive_state(sidecar: Mapping[str, object], launch: Mapping[str, object],
     return "disconnected", None
 
 
-def _writer_gone(sidecar: Mapping[str, object]) -> bool:
-    """Pid liveness of the sidecar's writer: gone when its pid is free or now names a process that
-    started at another time. A hung writer is alive; anything unprovable is not gone."""
+def _writer_gone(sidecar: Mapping[str, object]) -> Optional[bool]:
+    """True for exit or PID reuse. None when Windows cannot observe the writer."""
     pid = sidecar.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        return False
+        return None if os.name == "nt" else False
+    alive = True
+    if os.name == "nt":
+        from outbox import pid_alive
+        alive = pid_alive(pid)
+        if alive is False:
+            return True
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
     started = sidecar.get("proc_start")
     if not isinstance(started, str) or not started:
-        return False
+        return None if alive is None else False
     now = workspace_lock.proc_start(pid)
-    return now is not None and not workspace_lock.same_start(started, now)
+    if now is not None and not workspace_lock.same_start(started, now):
+        return True
+    return None if os.name == "nt" and (alive is None or now is None) else False
+
+
+def _reported_connection(sidecar: Mapping[str, object], gone: Optional[bool]) -> Optional[bool]:
+    """An unobservable writer needs a recent successful poll to confirm a positive flag."""
+    if "connected" not in sidecar:
+        return None
+    if gone or not sidecar["connected"]:
+        return False
+    if gone is None:
+        from gateway_serving import FUTURE_SKEW_S, safe_num
+        polled = safe_num(sidecar.get("last_ok_ts"), nonneg=True)
+        if sidecar["connected"] is not True or polled is None:
+            return None
+        if not -FUTURE_SKEW_S <= time.time() - polled <= GATEWAY_POLL_MAX_AGE_S:
+            return None
+    return True
 
 
 def _failure_is_past(launch: Mapping[str, object], sidecar: Mapping[str, object], holders: list) -> bool:
@@ -3810,9 +3844,11 @@ def status_for(row: Mapping[str, object], workspace: Optional[Path] = None) -> d
     for key in IDENTITY_FIELDS:
         out.setdefault(key, None)
     state, reason = derive_state(sidecar, launch, out["disabled"], out["parked"],
-                                 writer_alive=not gone)
-    out["status"] = {"connected": bool(sidecar["connected"]) if "connected" in sidecar else None,
-                     "last_ok_ts": sidecar.get("last_ok_ts")}
+                                 writer_alive=gone is not True)
+    connected = _reported_connection(sidecar, gone)
+    if state == "connected" and connected is None:
+        state = "pending"
+    out["status"] = {"connected": connected, "last_ok_ts": sidecar.get("last_ok_ts")}
     out["state"] = state
     out["reason"] = reason
     out["launched_at"] = launch.get("ts")
@@ -4297,6 +4333,9 @@ def _exited_while_waited(pid: int) -> bool:
 def _no_longer_our_child(pid: int) -> bool:
     """Whether our child's pid is gone from the kernel or now names another parent's process (reaped,
     then reused); False when either probe cannot answer."""
+    if os.name == "nt":
+        from outbox import pid_alive
+        return pid_alive(pid) is False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

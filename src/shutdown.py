@@ -48,7 +48,10 @@ def _sentinel_path() -> Path:
 @contextlib.contextmanager
 def _locked():
     """The sentinel's path, under an flock on `shutdown.sentinel.lock` shared by its writers here."""
-    import fcntl
+    try:
+        import fcntl
+    except ModuleNotFoundError:
+        from file_lock import FLOCK as fcntl
     p = _sentinel_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p.with_name(p.name + ".lock"), "a") as fh:

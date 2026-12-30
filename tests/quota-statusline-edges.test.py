@@ -161,10 +161,10 @@ class _Proc:
 
 class SessionConfigHooks(Tmp):
     def test_kill_group_tolerates_a_gone_group_and_a_stuck_wait(self):
-        sch._kill_group(_Proc())  # no such group; wait times out
+        sch.kill_group(_Proc())  # no such group; wait times out
         with mock.patch.object(sch, "WINDOWS", True):
             p = _Proc()
-            sch._kill_group(p)
+            sch.kill_group(p)
             self.assertTrue(p.killed)
 
     def test_budget_spent_and_unstartable_hooks_are_skipped(self):

@@ -99,7 +99,11 @@ STEP=0.25
 send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" "$@"; }
 # on_row <text> <printf format>: the tmux query for the first screen row that reads <text> behind nothing but a prompt glyph.
 # Nothing for a text with other characters than these. look keeps its answer in ROW.
-on_row() { case "$1" in ''|' '*|*' '|*[!A-Za-z0-9\ /_.-]*) ;; *) printf "$2" "#{C/r:^[^A-Za-z0-9/]*${1//./[.]}\$}" ;; esac; }
+on_row() {
+  case "$1" in ''|' '*|*' '|*[!A-Za-z0-9\ /_.:~\[\]\$-]*) return ;; esac
+  local s="${1//\[/[[]}"; s="${s//\$/[\$]}"
+  printf "$2" "#{C/r:^[^A-Za-z0-9/]*${s//./[.]}\$}"
+}
 # look <text the composer must hold> <known|dialog> [limit]: whether a key may go now, off ONE fresh screen and its cursor
 # (pane_gate.py may_key). SEEN is its word, "may" for yes; WHY, COUNT (characters held) and AT (pane, pid, cursor, mode) go with it.
 look() {
@@ -148,7 +152,7 @@ unstage() {
   key_when "$held" dialog "" "${bs[@]}" || return 1
   echo "tmux-send-line: removed '${held:0:60}' from the composer" >&2
 }
-# Takes the line out of a composer that holds exactly it: 0 once it stands there no more, 1 with why (WHY) when it does or
+# Takes the line out of a composer that holds exactly it: 0 once our keys took it out, 1 with why (WHY) when it does or
 # may. Looked at again only while the whole line is there: what else stands in the box, a beginning of it too, is a person's.
 clear_own() {
   local t0=$SECONDS went="" last="it could not be read"
@@ -156,7 +160,8 @@ clear_own() {
   while [ $((SECONDS - t0)) -lt "$DRAW_S" ]; do
     look "$LINE" dialog
     case "$SEEN" in
-      empty) return 0 ;;
+      # Emptied by our keys, or --clear-own asks no more than that. Else our line may have been sent: never "removed".
+      empty) [ -n "$went$CLEAROWN" ] && return 0; WHY="it is empty, but not by our keys"; return 1 ;;
       unread) ;;
       more) WHY="it holds other text"; return 1 ;;
       # Past our keys a beginning of the line may be the box still being drawn; anything else is new text, ours is gone.
@@ -208,7 +213,8 @@ if [ -n "$STRICT" ]; then
   TYPED=1
   person() { echo "tmux-send-line: somebody types behind '$LINE': no Enter, and nothing is removed" >&2; exit 9; }
   withheld() {
-    case "$SEEN" in may|moved|ended|below) W="$WHY"; S="$SEEN"
+    # After a look that got no answer too: clear_own looks for itself, and removes only a box that holds exactly the line.
+    case "$SEEN" in may|moved|ended|below|unread) W="$WHY"; S="$SEEN"
       clear_own && { echo "tmux-send-line: Enter withheld ($S: $W); '$LINE' was removed again" >&2; exit 10; }; SEEN="$S"; WHY="$W" ;; esac
     echo "tmux-send-line: pane changed after the write ($SEEN: $WHY) — '$LINE' typed, Enter withheld" >&2; exit 9
   }

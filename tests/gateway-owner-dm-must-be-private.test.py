@@ -20,6 +20,7 @@ there, including the daily morning briefing and the email-triage digest (#4259).
   m) an owner-mention DM goes to the owner DM read at send time (positive control)
   n) a pre-fix bound record naming the real DM, unmarked -> confirmed, marked private, delivered;
      the written record is stable (no further write on the next drain); one whose room went shared is cleared
+  r) a remembered review room that someone else joined since is not used again
 
 Loads src/remote-gateway-bridge.py in-process with an isolated workspace and a
 fake `_req`. Run: python3 tests/gateway-owner-dm-must-be-private.test.py
@@ -178,8 +179,17 @@ def main() -> int:
     ws = workspace(); gw = Gateway(DM); gw.unreadable.add(DM); mod = load(ws, gw)
     mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
     mod._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": "!kept:example.org", "private": True}))
+    gw.members["!kept:example.org"] = [AGENT, OWNER]
     mod._gateway_owner()
     check(mod._owner_review_dm(OWNER) == "!kept:example.org", "i) a cache marked private is reused")
+
+    ws = workspace(); gw = Gateway(DM); mod = load(ws, gw)
+    mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    mod._gateway_owner()
+    check(mod._owner_review_dm(OWNER) == DM, "r) premise: reviews go to the private owner DM, which is remembered")
+    gw.members[DM].append("@intruder:example.org")
+    mod._gateway_owner()
+    check(mod._owner_review_dm(OWNER) == CREATED, "r) once someone else is in it, a review goes to a new private room")
 
     ws = workspace(); gw = Gateway(DM); mod = load(ws, gw)
     drain(mod, ws, "proactive-morning-6.txt")

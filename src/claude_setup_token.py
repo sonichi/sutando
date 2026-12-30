@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -36,6 +35,10 @@ from pathlib import Path
 from typing import Callable, Mapping, MutableMapping, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import fcntl
+except ModuleNotFoundError:
+    from file_lock import FLOCK as fcntl
 
 import claude_account  # noqa: E402
 import vault_intercept  # noqa: E402

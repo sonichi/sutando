@@ -3,6 +3,7 @@ retry-whole on a rejected send, dedupe keys stable per (requirement, revision).
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -527,6 +528,60 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.mgr.store.projection(req.id)["event_id"], "$ev1")
         self.assertEqual(self.mgr.resolve(req.id), [])  # a late click: already answered
         self.assertEqual(self.live(), [])
+
+    def _reads(self, act):
+        """File names `act` reads as text, in order."""
+        names, read = [], Path.read_text
+
+        def counted(path, *a, **k):
+            names.append(path.name)
+            return read(path, *a, **k)
+        with mock.patch.object(Path, "read_text", counted):
+            act()
+        return names
+
+    def _aged(self, seconds=60):
+        """The live records as they were `seconds` ago: old enough to be kept between passes."""
+        for p in self.root.glob("hitl_*.json"):
+            at = p.stat().st_mtime - seconds
+            os.utime(p, (at, at))
+
+    def test_an_idle_pulse_reads_each_live_record_once_and_an_unchanged_one_not_again(self):
+        reqs = [self.mgr.create(make_req(kind="choice", guard=f"g{i}")) for i in range(4)]
+        project(self.mgr, self.send, ROOM)
+        self._aged()
+        self.assertEqual(len(self.live()), len(reqs))
+        idle = lambda: self.assertEqual(pending_ids(HitlManager(HitlStore(self.root))), [])  # noqa: E731
+        self.assertEqual(sorted(self._reads(idle)), [f"{i}.json" for i in self.live()])
+        self.assertEqual(self._reads(idle), [])
+
+    def test_a_record_another_process_changed_is_seen_by_the_next_pulse(self):
+        a, b = (self.mgr.create(make_req(kind="choice", guard=g)) for g in ("a", "b"))
+        project(self.mgr, self.send, ROOM)
+        self._aged()
+        self.assertEqual(pending_ids(self.mgr), [])
+        HitlManager(HitlStore(self.root)).resolve(b.id)
+        self.assertEqual(self._reads(lambda: self.assertEqual(pending_ids(self.mgr), [b.id]))[0], f"{b.id}.json")
+        project(self.mgr, self.send, ROOM)
+        self.assertEqual(pending_ids(self.mgr), [])
+        self.assertEqual(self.live(), [a.id])
+
+    def test_a_record_saved_a_moment_ago_is_read_again_whatever_its_file_clock_says(self):
+        req = self.mgr.create(make_req(kind="choice"))
+        project(self.mgr, self.send, ROOM)
+        pending_ids(self.mgr)
+        idle = lambda: self.assertEqual(pending_ids(self.mgr), [])  # noqa: E731
+        self.assertEqual(self._reads(idle), [f"{req.id}.json"])
+
+    def test_an_unreadable_record_is_skipped_and_named_on_every_pulse(self):
+        req = self.mgr.create(make_req(kind="choice"))
+        (self.root / "hitl_broken.json").write_text("{")
+        self._aged()
+        for _ in range(2):
+            with self.assertLogs("hitl.store", "WARNING") as told:
+                self.assertEqual(pending_ids(self.mgr), [req.id])
+            self.assertIn("hitl_broken.json", told.output[0])
+            self.assertEqual(self.mgr.store.last_skipped, ("hitl_broken.json",))
 
     def test_all_no_longer_returns_archived(self):
         done = self.settled()
@@ -1341,7 +1396,7 @@ class NoFloatOnTheWireTests(unittest.TestCase):
         for payload in sent.sent:
             self.assertEqual(_floats_at(payload), [], payload)
         wire = sent.sent[0]["extra_content"][WIRE_FIELD]
-        self.assertEqual(wire["expires_at"], "1793110319.208562")
+        self.assertEqual(wire["expires_at"], 1793110320)   # a whole second, rounded up
         self.assertEqual(wire["subject"]["input"],
                          {"timeout": "1.5", "retries": 3, "argv": ["0.25", "x"],
                           "nested": {"deep": [{"at": "1793110319.5"}]}})

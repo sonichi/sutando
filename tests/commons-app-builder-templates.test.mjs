@@ -108,6 +108,33 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const settle = async (n = 24) => { for (let i = 0; i < n; i += 1) await tick(); };
 
 /* ------------------------------------------------------------- fake bridge */
+/* artifact.state as the host keeps it: every key has a revision, a missing one too; a save with an
+ * old expected_revision is refused; one operation_id is applied once. */
+const fail = (code, refused, more) => Object.assign(new Error(code), { code, refused }, more);
+const stateStore = (start = {}) => {
+  const values = new Map(Object.entries(start)), revs = new Map(), done = new Map(), fns = [];
+  let n = 0;
+  const change = async (k, options, apply) => {
+    const op = options.operation_id || 'op' + (n += 1);
+    if (done.has(op)) return done.get(op);
+    if ('expected_revision' in options && options.expected_revision !== (revs.get(k) || 'r0')) throw fail('REVISION_CONFLICT', true);
+    apply();
+    revs.set(k, 'r' + (n += 1));
+    const answer = { key: k, exists: values.has(k), value: values.get(k), revision: revs.get(k) };
+    done.set(op, answer);
+    fns.forEach((fn) => fn());
+    return answer;
+  };
+  return {
+    get: async (k) => values.get(k),
+    read: async (k) => ({ key: k, exists: values.has(k), value: values.has(k) ? values.get(k) : null, revision: revs.get(k) || 'r0' }),
+    set: (k, v, options = {}) => change(k, options, () => values.set(k, v)),
+    delete: (k, options = {}) => change(k, options, () => values.delete(k)),
+    keys: async () => [...values.keys()],
+    all: async () => Object.fromEntries(values),
+    on: (k, fn) => { fns.push(fn); return () => {}; },
+  };
+};
 const fakeArtifact = (opts = {}) => {
   const calls = [];
   const rows = opts.rows || [];
@@ -116,7 +143,6 @@ const fakeArtifact = (opts = {}) => {
   let writeAnswers = (opts.writeAnswers || []).slice();
   const answer = () => (writeAnswers.length ? writeAnswers.shift() : { ok: true });
   const snap = () => ({ id: 'd1', name: opts.dbName, props, rows });
-  const state = new Map(Object.entries(opts.state || {}));
   return {
     calls,
     snapshot: snap,
@@ -131,14 +157,7 @@ const fakeArtifact = (opts = {}) => {
         if (opts.consent === false) throw new Error('page permission required');
         return cell && cell[0] === '@me:x' ? 'u1' : null;
       },
-      state: {
-        get: async (k) => state.get(k),
-        set: async (k, v) => { state.set(k, v); return { ok: true }; },
-        delete: async (k) => { state.delete(k); return { ok: true }; },
-        keys: async () => [...state.keys()],
-        all: async () => Object.fromEntries(state),
-        on: () => () => {},
-      },
+      state: stateStore(opts.state),
       emit: () => {},
       on: () => () => {},
       pages: { list: async () => [], read: async () => null },
@@ -420,7 +439,7 @@ const GAME_PROPS = [
 ];
 const mv = (id, game, seat, row, col) => ({ id, cells: { Game: game, Seat: seat, Row: row, Col: col } });
 const gameOpts = (over = {}) => ({ dbName: 'Game — Moves', props: GAME_PROPS, ...over });
-const SEATED = { 'seat.X': { id: 'u1', name: 'Tester' }, 'seat.O': { id: 'u2', name: 'Opponent' } };
+const SEATED = { seats: { X: { id: 'u1', name: 'Tester' }, O: { id: 'u2', name: 'Opponent' } } };
 
 {
   const r = await run('turn-game', gameOpts({ rows: [], state: {} }));
@@ -1089,9 +1108,8 @@ const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
   const held = new Promise((ok) => { release = ok; });
   const base = fakeArtifact(gameOpts({ rows: [], state: {} }));
   const sets = [];
-  const store = new Map();
-  base.art.state.set = async (k, v) => { sets.push(k); await held; store.set(k, v); return { ok: true }; };
-  base.art.state.get = async (k) => store.get(k);
+  const save = base.art.state.set;
+  base.art.state.set = async (k, v, o) => { sets.push(Object.keys(v).filter((x) => v[x]).join()); await held; return save(k, v, o); };
   const html = readFileSync(join(TPL, 'turn-game', 'page.html'), 'utf8');
   const dom = makeDom(html);
   const sandbox = { window: { artifact: base.art, addEventListener: () => {} }, document: dom.document,
@@ -1110,7 +1128,7 @@ const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
   await settle(20);
   check('game/one-viewer-cannot-claim-both-seats', () => {
     assert.equal(clicked, false, 'the second seat button was refused');
-    assert.deepEqual(sets, ['seat.X'], 'only one seat written: ' + JSON.stringify(sets));
+    assert.deepEqual(sets, ['X'], 'only one seat written: ' + JSON.stringify(sets));
   });
 }
 /* turn-game: a removed database stays removed. */
@@ -1294,10 +1312,10 @@ for (const [template, opts] of [['tracker', trackerOpts({ rows: [] })], ['planne
 }
 /* turn-game: a failed seat claim or release reports it — the post-save re-render clears notes,
  * so the message has to be shown after it. This regressed when that re-render was added. */
-for (const [label, failing] of [['claim', 'set'], ['release', 'delete']]) {
-  const state = failing === 'delete' ? { 'seat.X': { id: 'u1', name: 'Tester' } } : {};
+for (const label of ['claim', 'release']) {
+  const state = label === 'release' ? { seats: { X: { id: 'u1', name: 'Tester' }, O: null } } : {};
   const base = fakeArtifact(gameOpts({ rows: [], state }));
-  base.art.state[failing] = async () => { throw new Error('storage refused the seat'); };
+  base.art.state.set = async () => { throw new Error('storage refused the seat'); };
   const html = readFileSync(join(TPL, 'turn-game', 'page.html'), 'utf8');
   const dom = makeDom(html);
   const sandbox = { window: { artifact: base.art, addEventListener: () => {} }, document: dom.document,
@@ -1308,12 +1326,105 @@ for (const [label, failing] of [['claim', 'set'], ['release', 'delete']]) {
   new vm.Script(scriptOf(html)).runInContext(sandbox);
   await settle();
   const btn = dom.byId.get('seats').buttons()
-    .find((b) => (failing === 'set' ? b.textContent === 'Play as X' : /^Leave seat/.test(b.textContent)));
+    .find((b) => (label === 'claim' ? b.textContent === 'Play as X' : /^Leave seat/.test(b.textContent)));
   assert.ok(btn, `the ${label} button exists`);
   btn.click();
   await settle(20);
   check(`game/failed-seat-${label}-is-reported`, () =>
     assert.match(dom.body.textContent, /storage refused the seat/, dom.body.textContent.slice(0, 160)));
+}
+
+/* turn-game: a seat has one holder and a person one seat, whoever presses when. The pages share one
+ * store; `gate` holds every save until each page has read, so all of them decide on the old seats. */
+const seatPages = async (people, { gate = 0, start = {}, wrap = (x) => x } = {}) => {
+  const store = stateStore(start);
+  let waiting = 0, open = null;
+  const all = new Promise((ok) => { open = ok; });
+  const pages = [];
+  for (const [id, name] of people) {
+    const base = fakeArtifact(gameOpts({ rows: [], me: { id, name, kind: 'human' } }));
+    const set = async (...a) => { waiting += 1; if (waiting >= gate) open(); await all; return store.set(...a); };
+    base.art.state = wrap({ ...store, set });
+    const html = readFileSync(join(TPL, 'turn-game', 'page.html'), 'utf8');
+    const dom = makeDom(html);
+    const sandbox = { window: { artifact: base.art, addEventListener: () => {} }, document: dom.document,
+      location: { hash: '' }, setTimeout: (fn) => setTimeout(fn, 0), clearTimeout, Promise, Date, Number, Math, String,
+      Object, Array, JSON, console, RegExp, Error };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    new vm.Script(scriptOf(html)).runInContext(sandbox);
+    pages.push(dom);
+  }
+  await settle();
+  const press = (i, text) => pages[i].byId.get('seats').buttons().find((b) => b.textContent === text).click();
+  const text = (i) => pages[i].body.textContent;
+  return { store, press, text, seats: async () => (await store.read('seats')).value };
+};
+{
+  const g = await seatPages([['u1', 'Ann'], ['u2', 'Ben']], { gate: 2 });
+  g.press(0, 'Play as X'); g.press(1, 'Play as X');
+  await settle(60);
+  const got = await g.seats();
+  const lost = got.X.name === 'Ann' ? 1 : 0;
+  check('game/one-seat-one-holder', () => {
+    assert.equal(got.O, null);
+    assert.match(g.text(lost), new RegExp(got.X.name + ' took X first'));
+    assert.doesNotMatch(g.text(1 - lost), /first\./);
+  });
+}
+{
+  const g = await seatPages([['u1', 'Ann'], ['u2', 'Ben']], { gate: 2 });
+  g.press(0, 'Play as X'); g.press(1, 'Play as O');
+  await settle(60);
+  const got = await g.seats();
+  check('game/both-seats-at-once-keeps-both', () => assert.deepEqual([got.X.name, got.O.name], ['Ann', 'Ben']));
+}
+{
+  const g = await seatPages([['u1', 'Ann'], ['u1', 'Ann']], { gate: 2 });
+  g.press(0, 'Play as X'); g.press(1, 'Play as O');
+  await settle(60);
+  const got = await g.seats();
+  check('game/one-person-on-two-devices-gets-one-seat', () => {
+    assert.equal([got.X, got.O].filter(Boolean).length, 1, JSON.stringify(got));
+    assert.match(g.text(0) + g.text(1), /You have a seat already/);
+  });
+}
+{
+  const both = { seats: { X: { id: 'u1', name: 'Ann' }, O: { id: 'u2', name: 'Ben' } } };
+  const g = await seatPages([['u1', 'Ann'], ['u2', 'Ben']], { gate: 2, start: both });
+  g.press(0, 'Leave seat X'); g.press(1, 'Leave seat O');
+  await settle(60);
+  const got = await g.seats();
+  check('game/leaving-together-frees-both', () => assert.deepEqual({ ...got }, { X: null, O: null }));
+}
+/* The save lands but its answer is lost: the same operation is sent again, and nobody is told no. */
+{
+  const ops = [];
+  const g = await seatPages([['u1', 'Ann']], { wrap: (state) => ({ ...state,
+    set: async (k, v, o) => {
+      const options = { operation_id: 'first', ...o };
+      ops.push(options.operation_id + ' ' + options.expected_revision);
+      await state.set(k, v, options);
+      if (ops.length === 1) throw fail('STATE_REQUEST_TIMEOUT', false, { draft: { operation_id: 'first' } });
+    } }) });
+  g.press(0, 'Play as X');
+  await settle(60);
+  const got = await g.seats();
+  check('game/lost-answer-sends-the-same-save-again', () => {
+    assert.deepEqual(ops, ['first r0', 'first r0']);
+    assert.equal(got.X.name, 'Ann');
+    assert.doesNotMatch(g.text(0), /STATE_|first\.|already/);
+  });
+}
+{
+  const g = await seatPages([['u1', 'Ann']], { wrap: ({ read: _read, ...state }) => state });
+  g.press(0, 'Play as X');
+  await settle(60);
+  const got = await g.seats();
+  check('game/an-old-client-takes-no-unsafe-seat', () => {
+    assert.equal(got, null);
+    assert.match(g.text(0), /newer version of s\.space/);
+  });
 }
 
 /* ============== Codex review of e8058a2f: a throw must not lock the page ===== */

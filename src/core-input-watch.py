@@ -379,6 +379,7 @@ _FENCE_NOT_SENT = (1, 2, 75)
 #: and every worker ask at once, and each send holds the one guard for that server.
 _SENDER_WAIT_S, _SENDER_RETRY_S = 20.0, 0.2
 _PANE_IDENT = "#{pane_id} #{pane_pid} #{pane_current_command}"
+_PANE_IDENT_DRAWN = " ".join([_PANE_IDENT] + ["#{%s}" % name for name in sag.DRAWN])
 
 
 def read_identified(socket, session, runner=subprocess.run):
@@ -388,18 +389,18 @@ def read_identified(socket, session, runner=subprocess.run):
     if not target:
         return None
     try:
-        r = runner(["tmux", "-S", socket, "display-message", "-p", "-t", target, _PANE_IDENT, ";",
-                    "capture-pane", "-p", "-t", target, ";", "display-message", "-p", "-t", target, _PANE_IDENT],
+        r = runner(["tmux", "-S", socket, "display-message", "-p", "-t", target, _PANE_IDENT_DRAWN, ";",
+                    "capture-pane", "-p", "-t", target, ";", "display-message", "-p", "-t", target, _PANE_IDENT_DRAWN],
                    capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
     lines = (r.stdout or "").splitlines() if r.returncode == 0 else []
     if len(lines) < 2 or lines[0] != lines[-1]:
         return None
-    m = re.fullmatch(r"(%\d+) (\d+) (\S{1,64})", lines[0])
+    m = re.fullmatch(r"(%\d+) (\d+) (\S{1,64}) (\d+) (\d+) (\d+) (\d+) (\d+)", lines[0])
     if not m:
         return None
-    return "\n".join(lines[1:-1]), sag.Pane(m.group(1), int(m.group(2)), m.group(3))
+    return "\n".join(lines[1:-1]), sag.Pane(m.group(1), int(m.group(2)), m.group(3), tuple(map(int, m.groups()[3:])))
 
 
 _PANE_IDENT_W = _PANE_IDENT + " #{pane_width}"
@@ -532,6 +533,10 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
             sag.close_flow(workspace, memo["card"].get("ref"), seat_name, now=now)
         card = {**memo["card"], "retrying": waiting} if retry else memo["card"]
         return False, memo, card  # this screen was handled: no lookup or key until it changes (or a retry is due)
+    if d is None:
+        # `prompt` went through the composer filters, which drop a caret row drawn grey: read the pane itself.
+        fresh = read_with_width(socket, session)
+        d = sag.parse(fresh[0]) if fresh else None
     second = d is not None and d.stage in sag.SECOND
     org = sag.org_of(d) if d else None
     account = sag.Account("", d.email, org) if second and org is not None else sag.account_of(d) if d else None
@@ -1901,7 +1906,7 @@ def quota_step(quota, limited, text, now=None, note="", switched=False):
         done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
                          credits=core_quota_notice.credits_offered(text, quota.workspace), note=note,
                          **({"switched": True} if switched else {})) \
-            if limited else quota.cleared()
+            if limited else quota.cleared(by_screen=True)
     except Exception as exc:  # noqa: BLE001
         done = f"quota-failed ({type(exc).__name__})"
     if done:
@@ -2213,7 +2218,7 @@ def main():
         quota = core_quota_notice.QuotaNotice(
             workspace, "Claude Code",
             core_quota_notice.card_sender([_sys.executable, a.quota_card_script], workspace, _log), _log,
-            runtime="claude")
+            runtime="claude", signin=lambda: core_limit_hold.account_fingerprint(core_limit_hold.launch_folder(workspace)))
     auto_account = None
     if a.quota_card_script and os.path.isfile(a.quota_card_script):
         auto_account = core_quota_notice.AutoSwitch(core_quota_notice.auto_asker(

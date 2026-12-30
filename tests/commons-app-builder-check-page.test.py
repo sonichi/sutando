@@ -54,6 +54,25 @@ for rule, bad in [
     got = cp.check(bad)
     check(f"error-{rule}", not got["ok"] and rule in rules(got, "errors"))
 
+# A conditional write is refused, not held: no retry, but the viewer has to be told.
+PLAIN = "await db.createRow(id, {Name: art.me.name});"
+CLAIM = GOOD.replace(PLAIN, "await db.createRow(id, {Name: f(art.me.name)}, {ifVersion: v});").replace(
+    "/waiting for the viewer/.test(r.reason)", "r.code === 'CONSENT_REQUIRED'")
+check("conditional-write-needs-no-retry", cp.check(CLAIM)["ok"])
+for label, page in [
+    ("no-consent-check", CLAIM.replace("CONSENT_REQUIRED", "X")),
+    ("one-plain-write", CLAIM.replace("await db.read(id);", "await db.read(id); await db.write(id, 'r', 'Name', 'x');")),
+    ("ifversion-in-a-string", CLAIM.replace("{ifVersion: v}", "'ifVersion'")),
+    ("ifversion-outside-the-call", CLAIM.replace(", {ifVersion: v});", "); const o = {ifVersion: v};")),
+]:
+    check(f"consent-retry-{label}", "consent-retry" in rules(cp.check(page), "errors"))
+GUIDE = (_ROOT / "skills" / "commons-app-builder" / "GUIDE.md").read_text(encoding="utf-8")
+SAMPLE = [b.split("```")[0] for b in GUIDE.split("```js\n") if "async function claim(" in b.split("```")[0]]
+check("guide-has-one-claim-sample", len(SAMPLE) == 1)
+start = GOOD.index("  const r = await db.createRow")
+page = GOOD[:start] + GOOD[GOOD.index("})();</script>"):].replace("</script>", "\n" + SAMPLE[0] + "</script>")
+check("guide-claim-sample-passes", cp.check(page)["ok"])
+
 for label, snippet in [
     ("line-comment", "// {call}\n"),
     ("block-comment", "/* {call} */"),
@@ -122,6 +141,10 @@ no_database = GOOD.replace("db.onChange(id, () => {});", "").replace(
     "const r = await db.createRow(id, {Name: art.me.name});", "const r = {ok: true};")
 check("database-mentioned-only-in-string-needs-no-subscription",
       "live-updates" not in rules(cp.check(no_database), "warnings"))
+raced = cp.check(GOOD.replace("await art.ready;", "await Promise.race([art.ready, new Promise((ok) => setTimeout(ok, 10000))]);"))
+check("warning-ready-timeout", raced["ok"] and "ready-timeout" in rules(raced, "warnings"))
+check("race-of-something-else-no-ready-warning", "ready-timeout" not in rules(cp.check(
+    GOOD.replace("await art.ready;", "await art.ready; await Promise.race([probe(), pause(400)]);")), "warnings"))
 check("body-size-warns", "body-size" in rules(cp.check(GOOD + " " * cp.MAX_BODY_BYTES), "warnings"))
 
 with tempfile.TemporaryDirectory() as tmp:

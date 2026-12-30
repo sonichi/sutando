@@ -21,6 +21,10 @@ from .result_markers import split_owner_ask
 SWITCH = "OWNER_REQUEST_CARDS"
 # Who may cause a card: OWNER_AND_COLLABORATORS unless the owner of the agent widened it.
 OWNER_AND_COLLABORATORS, EVERYBODY = "owner_and_collaborators", "everybody"
+# WORDING: the listener's own words on a card. It goes up with any change of them, and a yes to a card of another wording
+# still counts. ACTS: what the listener does on a yes. It goes up with any change of that, and the owner is asked again.
+WORDING, ACTS = 1, 1
+YES_DAYS = owner_question.EXPIRES_S // (24 * 3600)
 WHY_MAX, MESSAGE_MAX, NAME_MAX, PROMPT_MAX = 600, 200, 80, 2000
 PER_DAY, OPEN_EACH, OPEN_ALL, CARDS_MAX = 3, 1, 5, 2
 ASKED = "I've asked my owner."
@@ -32,16 +36,23 @@ NOT_ASKED = "This needs my owner's OK, and I couldn't ask them. Please ask them 
 NOT_FOUND = "I couldn't look up what this is about"
 NO_CHAT = "I couldn't find a chat with them"
 NOT_SHOWN = "I can't show them clearly enough what this is about"
+FORMATS = "this server might show the message in the room differently from the card"
 LIMITS = {"day": "I can't put another question from you to my owner today.",
           "sender": "I'm still waiting for my owner's answer to your last request, so I haven't asked about this one.",
           "all": "I can't put this to my owner right now. Please ask again later."}
 AGAIN = "You said yes before, but it has changed since. This is how it is now:"
 AGAIN_UNSURE = "You said yes before. I can't confirm whether it was done, and it has changed since. This is how it is now:"
+AGAIN_ACT = "You said yes before, but what I do on a yes has changed since. This is how it is now:"
 
 _FIELD = re.compile(r"[ \t]*(do|target|new_name|to|text|why):(.*)", re.DOTALL)
 _SHAPES = {"remove": {"do", "target"}, "rename": {"do", "target", "new_name"}, "send": {"do", "to", "text"}}
 _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
-_MAY_NOTIFY = re.compile(r"\][(:]|@[^\s:@]+:[^\s:]+|matrix\.to|@room\b", re.IGNORECASE)
+# Who a message notifies: the whole room, a full id, and a short name as the server's own pattern finds one, here also
+# before a colon (a mail address is none). `plain` changes nothing of that, and an agent that is named gets the message as a task.
+_NOTIFIES = re.compile(r"@room\b|@[^\s:@]+:[^\s:]+|(?<![\w./#=+\-@])@([a-z0-9._=/+\-]+)(?![\w\-/+=@]|\.[\w\-])", re.IGNORECASE)
+# Links a client shows as other words than their address: Markdown's, matrix.to, and the link pages of the spaces, each
+# named `to.` before its server, whichever server that is. A host written with %, with other letters than ASCII or with xn-- for them could be any.
+_OTHER_WORDS = re.compile(r"\][(:]|://[^\s/?#]*(?:%|[^\x00-\x7f]|(?<![\w-])xn--)|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
 # States in which this install still waits for the owner, or acts: an equal request joins them.
 _RUNNING = ("sending", "unknown", "open", "approved", "doing", "held")
 
@@ -122,8 +133,10 @@ def _plain(text: str) -> None:
     if any(seen(line) != line or line != line.rstrip() for line in text.split("\n")):
         raise owner_question.NotAsked("the text holds hidden characters or spaces at the end of a line, which I can't show them. Joined emojis have such "
                                       "characters, and so do some words in Persian and several Indian languages")
-    if _MAY_NOTIFY.search(text):
-        raise owner_question.NotAsked("the text holds a link hidden behind words, or a mention")
+    if _OTHER_WORDS.search(text):
+        raise owner_question.NotAsked("the text holds a link that they would see as other words than its address")
+    if _NOTIFIES.search(text):
+        raise owner_question.NotAsked("the text names somebody with an @, which would notify them, and the card can't show that")
 
 
 def who_asks(headers: dict, agent: str) -> str:
@@ -152,20 +165,22 @@ def _reach(facts: dict) -> str:
     return f"{first} {older} {guests}"
 
 
-def sentence(act: dict, facts: dict) -> list:
-    """The listener's own lines, from the act and the facts alone, and the yes button."""
+def sentence(act: dict, facts: dict, edited: str = "") -> list:
+    """The listener's own lines, from the act and the facts alone. `edited`: the time of the last edit in the words of a
+    card that went out."""
+    about = f" Another room has the same name. This one's topic is “{facts['topic']}”." if facts.get("topic") else ""
     if act["do"] == "send":
         if "person" in facts:
-            return [f"Send this message to “{facts['person']}” (account {facts['account']}).", "Only the two of us are in that chat."]
-        about = f" Its topic is “{facts['topic']}”." if facts.get("topic") else ""
+            return [f"Send this message to “{facts['person']}” (account {facts['account']}).", f"Only “{facts['person']}” and I are in that chat."]
         return [f"Send this message to the room “{facts['room']}”.{about}", _reach(facts)]
     thing = f"the {facts.get('kind', 'page')} “{facts['title']}” in “{facts['room']}”" + (
-        f", last edited {facts['edited']}" if "edited" in facts
+        f", last edited {edited or owner_target.local(facts['edited'])}" if "edited" in facts
         else f", the {_nth(facts['place'])} of {facts['alike']} with this name" if "place" in facts else "")
     if act["do"] == "remove":
-        return [f"Remove {thing}.", "I can't undo this. Its text stays stored in the room, and pages under it stay."]
+        built = " PDFs built from it are deleted." if facts.get("builds") else ""
+        return [f"Remove {thing}.{about}", f"I can't undo this. Its text stays stored in the room, and pages under it move to the top level.{built}"]
     comma = "," if "edited" in facts or "place" in facts else ""
-    return [f"Rename {thing}{comma} to “{act['new_name']}”.",
+    return [f"Rename {thing}{comma} to “{act['new_name']}”.{about}",
             *([f"“{facts['room']}” already has a page called “{facts['taken']}”."] if "taken" in facts else [])]
 
 
@@ -177,23 +192,41 @@ def button(act: dict, facts: dict) -> str:
 
 def _until(now: float) -> str:
     at = datetime.fromtimestamp(now + owner_question.EXPIRES_S).astimezone()
-    return f"Open until {at.day} {at:%B %Y}, {at.hour % 12 or 12}:{at:%M %p} ({at:%Z})."
+    return f"Open until {at.day} {at:%B %Y}, {at.hour % 12 or 12}:{at:%M %p} ({at:%Z}). After a yes I have {YES_DAYS} days to do it."
 
 
-def _quoted(text: str) -> list:
-    return [f"> {line}".rstrip() for line in text]
+def _quoted(text) -> list:
+    """Each line as a quote. An empty one keeps its space: without it a client shows the bare sign."""
+    return [f"> {line.rstrip()}" for line in text]
 
 
 def message_on(card: str) -> str:
-    """The text to send, read back from the card's own lines."""
+    """The text to send, read back from the card's own lines. It has to read the cards of an earlier WORDING too."""
     lines = card.partition("\nThe message:\n")[2].split("\n")
     return "\n".join(line[2:] for line in itertools.takewhile(lambda line: line.startswith(">"), lines))
 
 
 def words(record: dict, facts: dict, now: float) -> dict:
-    """The card as it goes out now: `prompt` and `options`. NotAsked when it doesn't fit whole."""
+    """The card as it goes out now: `prompt` and `options`, and what `as_shown` makes them from again. NotAsked when it doesn't fit whole."""
+    said = {"until": _until(now), "edited": owner_target.local(facts["edited"]) if "edited" in facts else ""}
+    return {**_card(record, facts, **said), **said, "wording": WORDING, "acts": ACTS}
+
+
+def as_shown(record: dict) -> bool:
+    """Whether the card the owner answered says what `record` holds now. Its words are made anew, so a yes never counts
+    for something else than what the card showed."""
+    if record.get("wording") != WORDING:        # an update came between: the text of a message still has to be the card's
+        return record["act"]["do"] != "send" or message_on(record["prompt"]) == record["act"]["text"]
+    try:
+        card = _card(record, record["facts"], record.get("until") or "", record.get("edited") or "")
+    except (KeyError, owner_question.NotAsked):
+        return False
+    return card == {k: record.get(k) for k in card}
+
+
+def _card(record: dict, facts: dict, until: str, edited: str) -> dict:
     act = record["act"]
-    lines = [record["asker"], *([record["again"]] if record.get("again") else []), *sentence(act, facts), _until(now)]
+    lines = [record["asker"], *([record["again"]] if record.get("again") else []), *sentence(act, facts, edited), until]
     if act["do"] == "send":
         lines += ["", "The message:", *_quoted(act["text"].split("\n"))]
     if record.get("message"):
@@ -223,6 +256,8 @@ def renewed(call: agent_actions.Client, host: owner_question.Host, tid: str, rec
     stand is asked again with its own words. NotAsked when no card can name the thing any more."""
     try:
         seen = owner_target.read(call, record["act"], record["agent"], record["owner"], record.get("bound"))
+        if record["act"]["do"] == "send" and not owner_target.sends_as_written(call, seen.bound["room"]):
+            raise owner_question.NotAsked(FORMATS)
     except (owner_target.Gone, owner_target.Unreadable) as e:
         raise owner_question.NotAsked(NOT_FOUND, str(e)) from None
     except owner_target.Unfit as e:

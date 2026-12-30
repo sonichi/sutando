@@ -390,7 +390,7 @@ class ClosedUnread(unittest.TestCase):
         self.assertEqual(len(self.notes()), 2)
 
     def test_more_than_twenty_are_named_by_room_and_the_rest_come_in_the_next_note(self):
-        tids = [self.served(channel_id=f"!{n % 3}:x", user_id=f"@p{n % 2}:x") for n in range(40)]
+        tids = [self.served(channel_id=f"!{n % 3}:x", user_id=f"@p{n % 2}:x", **({"timestamp": ""} if n == 3 else {})) for n in range(40)]
         quiet = self.served(channel_id="!quiet:x")
         file = gw.TASKS_DIR / f"{quiet}.txt"
         file.write_text(file.read_text().replace("\ntask: ", "\nwatch_mode: observe\ntask: ", 1))
@@ -503,6 +503,10 @@ class ClosedUnread(unittest.TestCase):
         mine = self.served(channel_id="!core:x")
         delivered(mine, "core", ".txt")
         want[mine] = ""
+        want[self.served(requested_worker="core")] = ""
+        kept = self.served(channel_id="!bound:x")       # the router gave it to the core before the room was bound
+        delivered(kept, "core", ".accepted")
+        want[kept] = ""
         (gw._STATE / "bindings.json").write_text(json.dumps({"bindings": {"!bound:x": "w6", "!set:x": ["w7", "w8"], "!core:x": "core"}}))
         self.addCleanup((gw._STATE / "bindings.json").unlink, True)
         with mock.patch.object(gw, "_tell_closed_unread"):

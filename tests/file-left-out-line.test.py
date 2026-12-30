@@ -74,10 +74,10 @@ class Case(unittest.TestCase):
 
 
 class Discord(Case):
-    def answer(self, body, place, tier="owner", other=None):
+    def answer(self, body, place, tier="owner", other=None, asker=""):
         db = self.load("discord")
         root = Path(tempfile.mkdtemp(dir=self.dir))
-        orig = H.ORIG.replace("access_tier: owner", f"access_tier: {tier}")
+        orig = H.ORIG.replace("access_tier: owner", f"{asker}access_tier: {tier}")
         results, _ = H._seed(db, str(root), "", orig)
         (results / f"{H.TID}.txt").write_text(body)
 
@@ -117,6 +117,9 @@ class Discord(Case):
         self.answer("Here it is\n[file: ]", place)
         self.assertEqual(place.said, ["Here it is", "I meant to attach a file here, but didn't say which one. "
                                                     "Ask me if something is missing."])
+        place = Place(4242)
+        self.answer("Here it is\n[file: ]", place, asker="sender_kind: agent\n")
+        self.assertEqual(place.said[1:], ["I meant to attach a file here, but didn't say which one."], "an agent is asked nothing")
 
 
 class Place:
@@ -149,6 +152,15 @@ class Telegram(Case):
                 self.assertEqual(said, ["Here it is", want])
                 self.no_path(said)
 
+    def test_a_file_that_is_not_named_asks_an_agent_nothing(self):
+        tg = self.load("telegram")
+        for kind, more in (("", " Ask me if something is missing."), ("sender_kind: agent\n", "")):
+            (self.dir / "task-1.txt").write_text(f"id: task-1\nsource: telegram\nchat_id: 5\nuser_id: 5\n{kind}task: hi\n")
+            said = []
+            with mock.patch.object(tg, "api", lambda _m, **k: said.append(k["text"]) or {"ok": True}), \
+                    mock.patch.object(tg, "TASKS_DIR", self.dir), contextlib.redirect_stdout(io.StringIO()):
+                tg.send_reply("5", "[file: ]", task_id="task-1")
+            self.assertEqual(said, ["I meant to attach a file here, but didn't say which one." + more])
 
     def test_a_guess_or_a_damaged_list_gives_no_name(self):
         tg = self.load("telegram")

@@ -64,10 +64,12 @@ except Exception:  # pragma: no cover — best-effort telemetry
     def _emit_channel(*_a, **_k):  # type: ignore
         return None
 import local_task_protocol  # noqa: E402
-from result_markers import parse_markers
+import private_file  # noqa: E402
+from result_markers import parse_markers, for_asker
+from text_size import text_size
 from message_chunking import chunk_plain_text  # plain transport: byte-identical chunking  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record, task_text  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
 
@@ -117,6 +119,7 @@ if channels_env.exists():  # pragma: no cover — telegram import path not drive
         # restore/sync, or an ACL-restricted file must NOT crash the bridge at
         # startup — the file may still be perfectly readable. Warn and continue.
         print(f"  [startup] warning: could not chmod 0600 {channels_env}: {e}", flush=True)
+    private_file.repair(channels_env)  # a mode is nothing on Windows; a no-op elsewhere
     for line in channels_env.read_text().splitlines():
         if "=" in line and not line.startswith("#"):
             k, v = line.split("=", 1)
@@ -290,6 +293,15 @@ def _owner_reads_alone(chat_id) -> bool:
         return False
 
 
+def _own_messages_go_to(chat_id) -> bool:
+    """Whether this is the chat the owner's messages from here go to, a guess at the owner included."""
+    try:
+        access = json.loads(ACCESS_FILE.read_text())
+        return str(chat_id) == str(_resolve_proactive_owner_id(config_get_env_first("SUTANDO_DM_OWNER_ID", ""), access))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return _owner_reads_alone(chat_id)
+
+
 def tofu_onboard(sender_id, username):
     """First-time auto-onboard: write access.json with this sender as owner.
 
@@ -436,7 +448,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
     text_chunks = len(chunks)
     delivered_ok = True
     files_sent = 0
-    shown, error = 0, None
+    shown, error, big = 0, None, False
 
     def sent(resp) -> bool:
         """Count what the person can see now; keep why the first part that failed did."""
@@ -482,6 +494,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
                 files_sent += 1
                 print(f"  Sent file: {fpath}", flush=True)
             else:
+                big = unsent_message.too_big(error)
                 print(f"  Send file failed: {fpath}", flush=True)
         elif os.path.isfile(fpath):
             say(file_left_out_line(fpath, NOT_ALLOWED, _owner_reads_alone(chat_id)))
@@ -489,7 +502,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
         elif not fpath:
             # An EMPTY target is malformed, not a prose quotation — surface it,
             # or a file-only result is retired with zero user-visible output.
-            say(NO_FILE_NAMED)
+            say(for_asker(NO_FILE_NAMED, task_text(TASKS_DIR, task_id) if task_id else None))
             print("  file marker with EMPTY path — malformed, surfaced", flush=True)
         else:
             # Prose-quoted `[file:/path]` substrings extract as markers
@@ -498,7 +511,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
             # rationale as discord-bridge:poll_results.
             print(f"  file marker, file not found — likely a prose quotation: {fpath}", flush=True)
 
-    summary = {"text_chunks": text_chunks, "files_sent": files_sent, "ok": delivered_ok}
+    summary = {"text_chunks": text_chunks, "files_sent": files_sent, "ok": delivered_ok, "big": big}
     return summary if delivered_ok else {**summary, "fate": unsent_message.fate(shown, error)}
 
 
@@ -509,9 +522,18 @@ def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "uns
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue. `routes`
     is the bridge's list of answers it waits for; the chat of one that is tried again goes back into it."""
     def say(line: str) -> bool:
+        def there(words: str) -> bool:
+            return unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), words)
         if line in unsent_message.SAID.values():
-            return unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), line)
-        return unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)
+            return there(for_asker(line, task_text(TASKS_DIR, task_id)))
+        own = _own_messages_go_to(chat_id)
+        if own and send.big:
+            line = unsent_message.about_a_big_file("telegram")
+        # Never two lines in one chat: whoever asked in another one than the owner's messages go to hears it there.
+        return (own or send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "telegram", task_id, chat_id,
+                    RESULTS_DIR / f"{unsent_message.note_id(task_id, chat_id)}.txt", big=send.big))) \
+            and unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)
 
     def stop(what) -> None:
         print(f"[Telegram] reply {task_id}: {what.value}, not sent again", flush=True)
@@ -521,7 +543,9 @@ def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "uns
 
     def wait() -> None:
         routes[task_id] = chat_id
-    return unsent_message.Send(result_file, RESULTS_DIR, "telegram", _TRIES, again=wait, busy=wait, stop=stop, say=say, about=task_id)
+    send = unsent_message.Send(result_file, RESULTS_DIR, "telegram", _TRIES, again=wait, busy=wait, stop=stop, say=say, about=task_id)
+    send.big = False            # whether its last try was refused for a file over the limit
+    return send
 
 
 def _recover_orphan_sending_files() -> int:
@@ -985,7 +1009,7 @@ def main():  # pragma: no cover
                 safe_detail_log = filter_chat_secrets(
                     f"{redact_vault_commands(text)}{attachment_note}"
                 ).text
-                print(f"  @{username}{forward_note}: {safe_detail_log}")
+                print(f"  @{username}{forward_note}: {text_size(safe_detail_log)}")
 
                 # Reply/parent context. Telegram embeds the full replied-to
                 # message when this is a reply — capture it (+ message ids) so a
@@ -1222,7 +1246,7 @@ def main():  # pragma: no cover
                                     data={"text_chunks": _s["text_chunks"], "file_count": _s["files_sent"]},
                                 )
                             if _s.get("ok"):
-                                print(f"  [proactive] sent to {owner_id}: {text[:80]}")
+                                print(f"  [proactive] sent to {owner_id}: {text_size(text)}")
                                 f.unlink(missing_ok=True)
                                 send.done()
                                 continue
@@ -1285,7 +1309,10 @@ def main():  # pragma: no cover
                 try:
                     # send_reply takes every marker out itself and sends the files: the one way a message goes out.
                     _tier = pending_task_tiers.get(task_id, "unknown")
-                    _s = send_reply(chat_id, reply_text, task_id=task_id)
+                    # In a group several people read: a line about an answer is a reply to its question.
+                    about = unsent_message.asked_by_note(task_id) if int(chat_id) < 0 else None
+                    _s = send_reply(chat_id, reply_text, task_id=task_id, reply_to=_asked_in(about) if about else None)
+                    send.big = _s.get("big", False)
                     delivered_ok = _s["ok"]
                     sent_files = _s["files_sent"]
                     what = _s.get("fate")
@@ -1303,7 +1330,7 @@ def main():  # pragma: no cover
                             data={"task_id": task_id, "text_chunks": _s["text_chunks"], "file_count": sent_files},
                         )
                     if delivered_ok:
-                        print(f"  Replied to {chat_id}: {parsed.body[:80]}...", flush=True)
+                        print(f"  Replied to {chat_id}: {text_size(parsed.body)}", flush=True)
                 except Exception as e:
                     print(f"[Telegram] Reply error: {e}", flush=True)
                 if not delivered_ok:

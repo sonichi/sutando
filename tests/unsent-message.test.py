@@ -85,11 +85,13 @@ def load(name):
     return module
 
 
+import dedup_recovery  # noqa: E402
 import proactive_recovery as pr  # noqa: E402
 import unsent_message as um  # noqa: E402
 
 sb, tb, db = load("slack-bridge"), load("telegram-bridge"), load("discord-bridge")
 import slack_result_delivery as srd  # noqa: E402
+from policy.egress import account_identity  # noqa: E402
 
 BACKEND = srd.DesignAClaimBackend
 PARTLY, UNSURE = um.SAID[um.Fate.PARTLY], um.SAID[um.Fate.UNCONFIRMED]
@@ -137,6 +139,13 @@ def http(code):
     return urllib.error.HTTPError("https://api.invalid", code, "x", {}, io.BytesIO(b"{}"))
 
 
+REAL_FSYNC = os.fsync
+
+
+def no_flush(_fd):
+    """One function for every set-up, so that a case which sets up again can still tell that its own patch is gone."""
+
+
 class Stop(BaseException):
     """Ends a loop; not an Exception, so no handler takes it for a failure."""
 
@@ -158,6 +167,13 @@ class Base(unittest.TestCase):
         um._UNTOLD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear(), pr._MINE.clear(), pr._TO_GO.clear()
         self.dies_after = None      # the bridge ends right after this text was taken by the service
         pr._HELD.clear()
+        nobody = account_identity.Known((), ())     # what a hermetic run reads anyway, but it looks on every send
+        patches = [mock.patch.object(account_identity, "known", lambda *a, **k: nobody)]
+        if os.fsync is REAL_FSYNC:      # not over a case's own fault: several set up again while one is on
+            patches.append(mock.patch.object(os, "fsync", no_flush))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
         for name, fn in (("time", lambda: self.now), ("sleep", self.sleep)):
             p = mock.patch("time." + name, fn)
             p.start()
@@ -271,6 +287,12 @@ class Base(unittest.TestCase):
         with mock.patch.object(pr, "flush_folder", flush):
             yield
 
+    def assert_pauses(self, at):
+        """Six tries or more, at these times, none before the pause after the one before it was over."""
+        self.assertGreaterEqual(len(at), 6, "it is tried again")
+        early = [(n, b - a) for n, (a, b) in enumerate(zip(at, at[1:])) if b - a < min(2.0 ** n, um.PACE_MAX_S) - 0.001]
+        self.assertEqual(early, [], "(try, seconds until the next)")
+
     def said(self):
         return [what for _, _, what in self.chat]
 
@@ -285,6 +307,7 @@ class Base(unittest.TestCase):
 class Slack:
     """Reply in thread 1.1 of channel C0ASK1234; the owner's DM is D0OWNER."""
     where, owner = ("C0ASK1234", "1.1"), ("D0OWNER", None)
+    module = sb
 
     def setUp(self):
         super().setUp()
@@ -310,6 +333,18 @@ class Slack:
         sb.pending_replies[tid] = {"channel": self.where[0], "thread_ts": self.where[1], "submitted_at": self.now,
                                    "access_tier": "owner"}
 
+    def test_a_route_without_a_level_is_somebody_elses(self):
+        self.answer("task-1", "The answer")
+        del sb.pending_replies["task-1"]["access_tier"]
+        self.broken = lambda kind, what: self.refusal() if what == "The answer" else None
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertIn((*self.where, um.not_here()), self.chat)
+
+    def somebody_else_asks(self, tid, text):
+        self.answer(tid, text)
+        sb.pending_replies[tid]["access_tier"] = "team"
+        return self.where
+
     def run_for(self, seconds):
         self.end, self.pace = self.now + seconds, min(60.0, max(1.0, seconds / 400))      # a day in some hundred passes
         with self.assertRaises(Stop):
@@ -329,6 +364,7 @@ class Slack:
 
 class Telegram:
     where = owner = (4242, None)
+    module = tb
 
     def setUp(self):
         super().setUp()
@@ -350,9 +386,48 @@ class Telegram:
             p.start()
             self.addCleanup(p.stop)
 
-    def answer(self, tid, text):
-        (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: 4242\naccess_tier: owner\ntask: hi\n")
+    def answer(self, tid, text, chat=4242):
+        (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: {chat}\naccess_tier: owner\ntask: hi\n")
         (self.results / f"{tid}.txt").write_text(text)
+
+    def test_the_owner_too_reads_that_his_file_was_too_big(self):
+        doc = self.results / "big.pdf"
+        doc.write_text("x")
+        self.answer("task-1", f"[file: {doc}]")
+        self.broken = lambda kind, what: http(413) if kind == "file" else None
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertEqual(self.said(), [um.about_a_big_file("telegram")])
+
+    def test_a_file_that_is_too_big_is_said_as_that(self):
+        for body, words in (("[file: PLAN]", um.about_a_big_file("telegram")), ("The answer", um.not_here())):
+            self.setUp()
+            doc = self.results / "big.pdf"
+            doc.write_text("x")
+            there = self.ask("task-1", text=body.replace("PLAN", str(doc)))
+            self.broken = lambda kind, what: http(413) if kind == "file" or what == "The answer" else None
+            self.run_for(um.REFUSED_FOR_S + 300)
+            self.assertEqual([m[2] for m in self.chat if m[:2] == there], [words])
+
+    def test_in_a_group_the_line_is_a_reply_to_the_question(self):
+        for chat, quoted in ((-1001, 55), (77, None)):
+            self.setUp()
+            self.answer("task-1", "The answer", chat)
+            self.headers("task-1", "user_id: 7\nsource_message_id: 55")
+            self.broken = lambda kind, what: self.refusal() if what == "The answer" else None
+            real, replies = tb.send_reply, []
+            with mock.patch.object(tb, "send_reply", lambda c, t, **k: replies.append((c, t.strip(), k.get("reply_to"))) or real(c, t, **k)):
+                self.run_for(um.REFUSED_FOR_S + 300)
+            self.assertIn((chat, um.not_here(), quoted), replies)
+
+    def somebody_else_asks(self, tid, text):
+        self.answer(tid, text, 77)
+        return 77, None
+
+    def test_an_access_file_that_cannot_be_read_names_the_owner_by_the_setting_only(self):
+        with mock.patch.object(tb, "ACCESS_FILE", self.ws / "gone.json"):
+            self.assertFalse(tb._own_messages_go_to(4242))
+            with mock.patch.object(tb, "config_get_env_first", lambda *a: "4242"):
+                self.assertTrue(tb._own_messages_go_to(4242))
 
     def run_for(self, seconds):
         self.end, self.pace = self.now + seconds, min(60.0, max(1.0, seconds / 400))      # a day in some hundred passes
@@ -475,6 +550,145 @@ class Chat:
                 self.assertEqual([(p, w) for p, _, w in self.chat], [(self.owner[0], um.given_up(self.name))])
                 self.assertIn("The answer", self.kept()[0])
                 self.assertEqual(self.left(), [])
+
+    def test_somebody_else_whose_answer_did_not_go_out_hears_it_once_where_they_asked(self):
+        for error, waits in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S)):
+            for the_place_too in (False, True):
+                for owner_line_waits in (False, True):
+                    with self.subTest(error=repr(error), the_place_too=the_place_too, owner_line_waits=owner_line_waits):
+                        self.setUp()
+                        there = self.somebody_else_asks("task-1", "The answer")
+                        never = ("The answer", um.not_here()) if the_place_too else ("The answer",)
+                        self.broken = lambda kind, what, error=error, never=never: error if what in never else None
+                        real, asked = um._write_once, []
+
+                        def write(target, words, real=real, asked=asked, waits=owner_line_waits):
+                            asked.append(words)
+                            return real(target, words) if not waits or words == um.not_here() or len(asked) > 4 else False
+                        with mock.patch.object(um, "_write_once", write):
+                            self.run_for(2 * waits + 3600)
+                        self.assertEqual(sorted(self.chat, key=str), sorted(
+                            ([] if the_place_too else [(*there, um.not_here())]) + [(*self.owner, um.given_up(self.name))], key=str))
+                        self.assertEqual((asked.count(um.not_here()), self.left()), (1, []))
+
+    def headers(self, tid, extra):
+        """The task as its bridge writes it: who asked, and where."""
+        task = self.tasks / f"{tid}.txt"
+        task.write_text(task.read_text().replace("task: hi", f"{extra}\ntask: hi"))
+
+    def ask(self, tid, who="U1", text=None):
+        # The files' own times are the real clock's, which this test's clock is far ahead of.
+        for where, name in ((dedup_recovery, "ASK_AGAIN_EVERY_S"), (um, "_ASKERS_KEPT_S")):
+            p = mock.patch.object(where, name, 1e9)
+            p.start()
+            self.addCleanup(p.stop)
+        there = self.somebody_else_asks(tid, text or f"The answer {tid}")
+        self.headers(tid, f"user_id: {who}\nchannel_id: {there[0]}")
+        return there
+
+    def test_the_lost_answers_of_one_person_in_one_outage_are_one_line_with_their_number(self):
+        for n in range(4):
+            there = self.ask(f"task-{n}")
+        self.ask("task-9", "U2")
+        end = self.now + um.RETRY_FOR_S + 3 * 3600
+        self.broken = lambda kind, what: OFFLINE if self.now < end else None
+        self.run_for(um.RETRY_FOR_S + 4 * 3600)
+        self.assertEqual(sorted(m[2] for m in self.chat if m[:2] == there),
+                         ["I couldn't send 4 of my answers here. Please ask me again.", um.not_here()])
+        self.assertEqual([m[2] for m in self.chat if m[:2] == self.owner], [um.given_up(self.name)] * 5)
+        self.assertEqual(self.left(), [])
+
+    def test_somebody_is_asked_to_ask_again_once_an_hour(self):
+        self.broken = lambda kind, what: self.refusal() if what.startswith("The answer") else None
+        there = self.ask("task-1")
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.ask("task-2")
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertEqual([m[2] for m in self.chat if m[:2] == there], [um.not_here(), "I couldn't send my answer here."])
+
+    def test_a_line_that_could_not_be_counted_or_noted_loses_nobody(self):
+        there = self.ask("task-1")
+        self.ask("task-2")
+        end = self.now + um.RETRY_FOR_S + 3 * 3600
+        self.broken = lambda kind, what: OFFLINE if self.now < end else None
+        real, failed = pr.write_flushed, []
+
+        def write(target, text, place):
+            if place is os.replace and len(failed) < 3:         # each step fails, some more than once
+                failed.append(target.name)
+                raise OSError(errno.ENOSPC, "no space left")
+            return real(target, text, place)
+        with mock.patch.object(pr, "write_flushed", write):
+            self.run_for(um.RETRY_FOR_S + 4 * 3600)
+        self.assertEqual(len(failed), 3)
+        said = [m[2] for m in self.chat if m[:2] == there]
+        self.assertTrue(said in ([um.not_here(2)], [um.not_here(), "I couldn't send my answer here."],
+                                 ["I couldn't send my answer here.", um.not_here()]), said)
+
+    def test_an_answer_that_could_not_be_counted_in_the_waiting_line_is_tried_again(self):
+        for tid in ("task-1", "task-2", "task-3"):
+            self.ask(tid)
+        line = lambda tid: self.results / f"note-{tid}.txt"
+        tell = lambda tid: um.tell_asker(self.results, self.tasks, self.name, tid, "here", line(tid))
+        self.assertTrue(tell("task-1"))
+        with mock.patch.object(pr, "write_flushed", side_effect=OSError(errno.ENOSPC, "no space left")):
+            self.assertFalse(tell("task-2"), "the answer is held, and only its line is tried again")
+        self.assertEqual(line("task-1").read_text(), um.not_here() + "\n")
+        real = pr.write_flushed
+        with mock.patch.object(pr, "write_flushed", lambda t, *a: real(t, *a) if t == line("task-1") else (_ for _ in ()).throw(OSError("full"))):
+            self.assertTrue(tell("task-2"))                     # counted, but that could not be noted
+        self.assertTrue(tell("task-3"))
+        self.assertEqual((line("task-1").read_text(), line("task-3").exists()), (um.not_here(2) + "\n", False), "one too few, nobody is left out")
+
+    def test_an_answer_that_is_counted_is_not_counted_twice_after_a_crash(self):
+        for tid in ("task-1", "task-2"):
+            self.ask(tid)
+        new = lambda tid: self.results / f"note-{tid}.txt"
+        tell = lambda tid: um.tell_asker(self.results, self.tasks, self.name, tid, "here", new(tid))
+        self.assertEqual([tell("task-1"), tell("task-2"), tell("task-2"), tell("task-1")], [True] * 4)
+        self.assertEqual((new("task-1").read_text(), new("task-2").exists()), (um.not_here(2) + "\n", False))
+        new("task-1").unlink()                                  # it went out
+        self.assertTrue(tell("task-2") and not new("task-2").exists(), "counted in the one that is out")
+        self.ask("task-3")
+        self.assertTrue(tell("task-3") and new("task-3").exists(), "the next one has a line of its own")
+        record, = (self.results / um._ASKERS).iterdir()
+        os.utime(record, (0, 0))
+        self.ask("task-4", "U2")
+        self.assertTrue(tell("task-4") and not record.exists(), "old records go")
+
+    def test_an_agent_is_not_asked_to_ask_again_for_an_answer_that_may_have_arrived_either(self):
+        for kind, words in (("sender_kind: agent", "I couldn't confirm that my last message arrived."), ("priority: normal", UNSURE)):
+            self.setUp()
+            there = self.somebody_else_asks("task-1", "The answer")
+            self.headers("task-1", kind)
+            self.broken = lambda kind, what: TIMEOUT if what == "The answer" else None
+            self.run_for(900)
+            self.assertEqual([m[2] for m in self.chat if m[:2] == there], [words])
+
+    def test_a_line_that_is_out_and_could_not_be_put_away_counts_nobody_any_more(self):
+        there = self.ask("task-1")
+        self.broken = lambda kind, what: self.refusal() if what.startswith("The answer") else None
+        real = self.module.archive_file
+
+        def stays(path, *a, **k):               # the line's own file cannot be moved
+            return None if Path(path).name.startswith("note-") else real(path, *a, **k)
+        with mock.patch.object(self.module, "archive_file", stays):
+            self.run_for(um.REFUSED_FOR_S + 300)
+            first, = self.results.glob("note-*.txt")
+            self.assertEqual([m[2] for m in self.chat if m[:2] == there], [um.not_here()])
+            self.ask("task-2")
+            self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertEqual([m[2] for m in self.chat if m[:2] == there], [um.not_here(), "I couldn't send my answer here."])
+        self.assertEqual(first.read_text().strip(), um.not_here())
+
+    def test_an_agent_whose_answer_did_not_go_out_is_not_asked_to_ask_again(self):
+        there = self.somebody_else_asks("task-1", "The answer")
+        task = self.tasks / "task-1.txt"
+        before = task.read_text() if task.exists() else "id: task-1\ntask: hi\n"
+        task.write_text(before.replace("task: hi", "sender_kind: agent\ntask: hi"))
+        self.broken = lambda kind, what: self.refusal() if what == "The answer" else None
+        self.run_for(um.REFUSED_FOR_S * 2 + 3600)
+        self.assertEqual([m for m in self.chat if m[:2] == there], [(*there, "I couldn't send my answer here.")])
 
     def cut_off(self, text, own):
         """A send, then the bridge ends before it put the message away, then a restart."""
@@ -891,6 +1105,21 @@ class Chat:
                 self.assertTrue(limit <= at[-1] - at[0] <= limit + um.RETRY_PAUSE_MAX_S + 60, at[-1] - at[0])
                 at.clear()
             self.both("The answer", broken, check, limit + 1800)
+
+    def test_a_failed_message_is_not_tried_again_before_its_pause_is_over(self):
+        for error in (OFFLINE, self.refusal()):
+            at = []
+
+            def broken(kind, what, error=error, at=at):
+                if what != "The answer":
+                    return None
+                at.append(self.now)
+                return error
+
+            def check(own, at=at):
+                self.assert_pauses(at)
+                at.clear()
+            self.both("The answer", broken, check, 200)
 
     def setUp(self):
         super().setUp()
@@ -1488,6 +1717,12 @@ class Discord(Base):
                         self.assertEqual((len(self.told()), self.told()[0].split("\n")[0], [k for k in self.kept() if "The answer" in k] != []),
                                          (1, "1 answer from a call is older than a day and wasn't sent; ask me for it." if old else um.given_up("discord"), True))
                         self.assertNotIn("The answer", self.said())
+
+    def test_a_failed_message_is_not_tried_again_before_its_pause_is_over_on_any_way(self):
+        for way in self.ROUTES:
+            for fails in ("refused", "offline"):
+                with self.subTest(way=way, fails=fails):
+                    self.assert_pauses(self.discord_tries(way, fails, 200, 60))
 
     def test_a_channel_that_may_have_it_is_not_followed_by_the_dm(self):
         """A message of its own for a channel: refused there it goes to the DM, as before; unclear there, it does not."""

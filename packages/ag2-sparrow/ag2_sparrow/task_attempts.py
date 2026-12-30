@@ -104,6 +104,7 @@ WAKE_NO_ANSWER = (
     "No answer is not a yes: do not do what you asked about. Finish what does not depend on it, and say in the "
     "result what still waits")
 WAKE_SEVERAL = "is one of several that closed"
+_THREAD_ROOT_RE = re.compile(r"\$[A-Za-z0-9._~:/+=-]{1,254}")
 # What a closed question says when no answer came with it; the outcomes are the server's own words.
 NO_ANSWER = {
     "expired": "no answer: the question expired unanswered",
@@ -119,8 +120,11 @@ RERUN_RULES = {
     "not_delivered": (
         "This is a NEW generation of this task, re-issued by the broker; it is NOT a redelivery of a "
         "message already answered. The earlier attempt's answer was never delivered (the broker "
-        "refused it as late), so nobody has seen it. Do the task again and write a full answer to this "
-        "task's result file; do not end it with `[no-send]` because it was answered before."),
+        "refused it as late), so nobody has seen it. If you worked on it earlier in this session, use what "
+        "you found, check what is already done, do what is missing, and repeat nothing with an effect "
+        "outside (a message, a push, a payment); if not, do the task from the start. If you can't tell, "
+        "first check what is already there. Either way write a full answer to this task's result file; do "
+        "not end it with `[no-send]` because it was answered before."),
     "posted_in_room": (
         "This is a NEW generation of this task, re-issued by the broker; it is NOT a redelivery. The "
         "earlier attempt's result was never delivered, but the messages it sent with "
@@ -1484,7 +1488,8 @@ def compare_with_server(records: "dict | None", local_wire_tids, server_tasks: l
 
 def make_durable(path: Path) -> None:
     """Sync an existing file and its directory entry; OSError when either cannot be."""
-    with open(path, "rb") as fh:
+    # Windows flushes only a file opened for writing.
+    with open(path, "r+b" if os.name == "nt" else "rb") as fh:
         os.fsync(fh.fileno())
     agent_turn._fsync_dir(path.parent)
 
@@ -1499,7 +1504,8 @@ def write_if_absent(path: Path, text: str, claim: "Callable[[list], bool] | None
         with os.fdopen(fd, "wb") as fh:
             fh.write(text.encode("utf-8"))
             fh.flush()
-            os.fchmod(fh.fileno(), mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
         if claim is not None and not claim(file_identity(Path(tmp))):
             return False
@@ -1545,6 +1551,13 @@ def _said(answer: dict) -> str:
     return f"answered {_quoted(answer.get('text') or '')}"
 
 
+def _answer_thread(blocker: dict) -> "str | None":
+    """The thread a question was answered in, as the server names it; None without an answer or for
+    anything that is not an event id."""
+    root = blocker.get("thread_root")
+    return root if type(root) is str and _THREAD_ROOT_RE.fullmatch(root) and _answers(blocker) else None
+
+
 def render_wake(text: str, wake: dict) -> str:
     """The task text with each resolved blocker appended as room data, on the task's one line."""
     parts = []
@@ -1553,6 +1566,9 @@ def render_wake(text: str, wake: dict) -> str:
             continue
         said = "; ".join(_said(a) for a in _answers(b)) or NO_ANSWER.get(
             str(b.get("outcome")), "no answer: the question closed without one")
+        thread = _answer_thread(b)
+        if thread:          # last, so a reader of the line without it still finds every other part
+            said += f", in thread {_quoted(thread)}"
         parts.append(f"question_id {_quoted(b.get('question_id'))}, outcome {_quoted(b.get('outcome'))}, "
                      f"answered_by {_quoted(b.get('answered_by'))}: {said}")
     if not parts:

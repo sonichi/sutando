@@ -10,6 +10,7 @@ Run: python3 tests/claude-task-notifier-gate.test.py
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -25,6 +26,7 @@ BUSY_FOOTER = _h.BUSY_FOOTER
 BUSY_STATUS = _h.BUSY_STATUS
 DRAFT_FOOTER = _h.DRAFT_FOOTER
 IDLE_FOOTER = _h.IDLE_FOOTER
+NOTIFIER = _h.NOTIFIER
 TRUST_GATE_PANE = _h.TRUST_GATE_PANE
 
 
@@ -172,8 +174,20 @@ class EventDispatchTests(FakeTmuxHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("TYPE", self.sendkeys_log_text(),
                           "an unsent owner draft in the composer must never be typed over")
+        # No key at all: an Enter alone would send the owner's unfinished text.
+        self.assertEqual(self.sendkeys_log_text(), "")
+        self.assertEqual(self.pane_file.read_text(), DRAFT_FOOTER + "\n")
         self.assertFalse((self.results_dir / "task-m.txt").exists(),
                           "a task blocked on a draft composer must stay queued, not consumed")
+
+    def test_composer_draft_blocks_the_nudge(self):
+        self.pane_file.write_text(DRAFT_FOOTER + "\n")
+        result = subprocess.run(["/bin/bash", str(NOTIFIER), "--nudge"], env=self._env(),
+                                cwd=str(self.root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("nudge: composer not empty", result.stderr)
+        self.assertEqual(self.sendkeys_log_text(), "")
+        self.assertEqual(self.pane_file.read_text(), DRAFT_FOOTER + "\n")
 
     def test_an_abnormal_banner_holds_the_task(self):
         # Parked on an API error: the one state a running turn is not. Hold.

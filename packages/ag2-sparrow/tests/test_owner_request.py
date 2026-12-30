@@ -8,8 +8,10 @@ No real agent, room or owner; how the real server behaves in each of these point
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import os
 import re
 import ssl
 import sys
@@ -54,6 +56,11 @@ class Stop(BaseException):
     """The listener's process ends here."""
 
 
+# As the server's description of the option has it, word for word: not read from the code under test.
+NOTIFIES_NOBODY = "A name that only stands in the text notifies nobody."
+PLAIN = {"type": "boolean", "default": False, "description": f"True shows it exactly as written. {NOTIFIES_NOBODY}"}
+
+
 def block(do="remove", why=WHY, **more):
     known = {"remove": {"target": f"page {PAGE} in {ROOM}"}, "rename": {"target": f"page {PAGE} in {ROOM}", "new_name": "Notes 2026"},
              "send": {"to": f"room {TEAM}", "text": TEXT}}
@@ -80,13 +87,15 @@ def refused_by_the_real_server(name, a):
     some = text(1, 10 ** 6)
     call = {"action": some, "arguments": lambda v: isinstance(v, dict), "room_id": some}
     tools = {"ag2.whoami": {}, "agent.setup.steps": {}, "room.list": {"limit": number(1, 50), "cursor": some}, "room.inspect": {"room_id": some},
+             "room.actions.describe": {"action": some, "room_id": some},
              "operation.inspect": {"operation_id": some}, "room.action.read": call,
-             **dict.fromkeys(("room.action.execute", "room.action.execute_safe"), {**call, "operation_id": text(1, 256, r"[!-~]+")})}
+             **dict.fromkeys(("room.action.execute", "room.action.execute_safe"), {
+                 **call, "operation_id": text(1, 256, r"[!-~]+"), "expected_action_revision": text(1, 200, r"sha256:\w+")})}
     options = [{"id": text(1, 64, r"[A-Za-z0-9][A-Za-z0-9_.-]*"), "label": text(1, 120)}]
     actions = {"room.members.list": {}, "room.member_access.read": {}, "room.commons.pages.list": {},
                "room.commons.pages.read": {"kind": text(1, 20, kind), "max_bytes": number(1024, 262144)},
                "room.context.read": {"limit": number(1, 1000), "before": some}, "room.question.inspect": {"question_id": text(1, 128)},
-               "room.commons.pages.remove": {"kind": text(1, 20, listed)}, "room.message.send": {"body": some},
+               "room.commons.pages.remove": {"kind": text(1, 20, listed)}, "room.message.send": {"body": some, "plain": lambda v: isinstance(v, bool)},
                "room.commons.pages.rename": {"kind": text(1, 20, listed), "title": text(1, 80)},
                "room.question.ask": {"prompt": text(1, 2000), "options": lambda v: len(v) <= 10 and all(not wrong(o, options[0]) for o in v),
                                      "target_members": lambda v: 1 <= len(v) <= 20, "allow_free_text": lambda v: isinstance(v, bool),
@@ -97,7 +106,7 @@ def refused_by_the_real_server(name, a):
         return next((k for k, v in given.items() if k not in rules or not rules[k](v)), "")
     if name not in tools:
         return name
-    return wrong(a, tools[name]) or ("action" in a and (a["action"] not in actions and a["action"] or wrong(a["arguments"], actions[a["action"]])))
+    return wrong(a, tools[name]) or ("action" in a and (a["action"] not in actions and a["action"] or wrong(a.get("arguments", {}), actions[a["action"]])))
 
 
 class World(Base):
@@ -121,7 +130,9 @@ class World(Base):
         self.messages = []                          # (room, sender, body, server time)
         self.done, self.sent_calls, self.ops, self.held_ops = [], [], {}, {}
         self.lose, self.stop, self.refuse, self.hold_it, self.blind, self.dead = "", "", "", False, False, False
-        self.no_pages = False
+        self.no_pages, self.knows_plain = False, True
+        self.promises, self.revision, self.revision_there = True, "sha256:one", ""       # `_there`: of the server that gets the call
+        self.revisions, self.running = [], False
         self.old, self.space.tool = self.space.tool, self.tool
         self.waiting, self.wrong_calls = [], wrong = [], []
         self.addCleanup(lambda: self.assertEqual(wrong, []))
@@ -184,6 +195,10 @@ class World(Base):
             held = self.held_ops.get(a["operation_id"])
             return (True, {"operation": held}) if held else self.old(name, a) if a["operation_id"].endswith("-q") else (False, {"code": "NOT_FOUND"})
         action, room, args = a.get("action"), a.get("room_id"), a.get("arguments") or {}
+        if name == "room.actions.describe":
+            plain = PLAIN if self.promises else {**PLAIN, "description": "True shows it exactly as written."}
+            known = {"body": {"type": "string"}, **({"plain": plain} if self.knows_plain else {})}
+            return True, {"action": action, "action_revision": self.revision, "input_schema": {"type": "object", "properties": known, "additionalProperties": False}}
         if self.no_pages and action == "room.commons.pages.list":
             return False, {"code": "FORBIDDEN"}
         if name == "room.action.read" and action != "room.question.inspect":
@@ -192,6 +207,11 @@ class World(Base):
                 return False, {"code": "NOT_FOUND"}
             return self.read(action, room, v, args)
         if action in act.ACTIONS.values():
+            self.assertEqual("expected_action_revision" in a, action == "room.message.send")
+            self.revisions.append(a.get("expected_action_revision", ""))
+            if self.running or a.get("expected_action_revision", self.revision) != (self.revision_there or self.revision):
+                self.sent_calls.append((action, room, args, a["operation_id"]))
+                return False, {"code": "CONFLICT", "message": "Action schema changed after discovery"}
             return self.write(action, room, args, a["operation_id"])
         return self.old(name, a)
 
@@ -212,10 +232,13 @@ class World(Base):
 
     def write(self, action, room, args, op):
         self.sent_calls.append((action, room, args, op))
+        if "plain" in args and not self.knows_plain:
+            return False, {"code": "INVALID_INPUT"}
         if self.refuse:
             return False, {"code": self.refuse}
         if self.hold_it:
             self.held_ops[op] = {"action": action, "room_id": room, "status": "pending", "approval_id": "ap_1"}
+            self.pinned = (op, action, room, args, self.revision)
             return True, {"status": "approval_required", "result": None, "approval": {"approval_id": "ap_1"}}
         if self.lose == "before":
             return False, {"code": "UPSTREAM_UNAVAILABLE"}
@@ -229,6 +252,12 @@ class World(Base):
                 return False, {"code": "NOT_FOUND"}
             self.ops[op] = (words, self.server_now())
         return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.lose == "after" else (True, {"result": {"event_id": "$x"}})
+
+    def platform_approves(self):
+        """What the real server does then: it runs the held call only at the revision it was held at."""
+        op, action, room, args, revision = self.pinned
+        done = revision == self.revision and self.act(action, room, args)
+        self.held_ops[op]["status"] = "succeeded" if done else "failed"
 
     def act(self, action, room, args):
         if action == "room.message.send":
@@ -311,13 +340,13 @@ class World(Base):
 
     def one(self, do="remove"):
         action = act.ACTIONS[do]
-        where, args = (TEAM, {"body": TEXT}) if do == "send" else (ROOM, {"kind": PAGE, **({"title": "Notes 2026"} if do == "rename" else {})})
+        where, args = (TEAM, {"body": TEXT, "plain": True}) if do == "send" else (ROOM, {"kind": PAGE, **({"title": "Notes 2026"} if do == "rename" else {})})
         self.assertEqual(self.done, [(action, where, args)])
 
 
 ASKS = "A guest who goes by “Lin” (account lin.k) asks:"
 THEIRS, AGENTS = ["", f"Their message: “{MESSAGE}”"], ["", "In the agent's own words:", f"> {WHY}"]
-UNDO = "I can't undo this. Its text stays stored in the room, and pages under it stay."
+UNDO = "I can't undo this. Its text stays stored in the room, and pages under it move to the top level."
 SENDS = ["", "The message:", "> The notes are ready.", "> See https://example.org/n"]
 OPEN_TEAM = "“Team” is private. People who join later can read older messages. Guests are in it."
 CARDS = {"remove": [ASKS, "Remove the page “Weekly notes” in “Design”.", UNDO, "Open until …", *THEIRS, *AGENTS],
@@ -326,6 +355,9 @@ CARDS = {"remove": [ASKS, "Remove the page “Weekly notes” in “Design”.",
 BUTTONS = {"remove": "Remove “Weekly notes”", "rename": "Rename it to “Notes 2026”", "send": "Send it to “Team”"}
 SAID = {"remove": "My owner said yes. The page “Weekly notes” is no longer in “Design”.",
         "rename": "My owner said yes. The page is now called “Notes 2026”.", "send": "My owner said yes. I've sent the message."}
+
+
+UNSURE_LINE = act.UNSURE
 
 
 class AfterAStop(World):
@@ -741,10 +773,123 @@ class AfterTheYes(World):
     def test_15_an_update_that_only_rewords_the_card_changes_nothing(self):
         self.ask()
         self.yes()
-        with mock.patch.object(req, "sentence", lambda *a: ["Other words."]):
+        with mock.patch.object(req, "sentence", lambda *a: ["Other words."]), mock.patch.object(req, "WORDING", req.WORDING + 1):
             self.passes()
         self.one()
         self.to_lin(SAID["remove"])
+
+    def test_the_number_goes_up_with_the_words(self):
+        """When this fails, a card says something else than before: give WORDING the next number, and this test the new sum."""
+        said = []
+        for do in act.ACTIONS:
+            for facts in ({}, {"topic": "Launch", "builds": True, "taken": "Old", "kind": "Doc page", "edited": "2026-12-01T10:00Z"}, {"place": 2, "alike": 3}):
+                said += req.sentence({"do": do, "new_name": "New"}, {"title": "Plan", "room": "Design", "rule": "invite", "listed": False,
+                                                                     "history": "shared", "guests": "no", **facts}, "1 Dec 2026, 10:00")
+        said += [*req.sentence({"do": "send"}, {"person": "Pat", "account": "pat.r"}), req._until(0).partition(").")[2], req.AGAIN, req.AGAIN_UNSURE, req.AGAIN_ACT]
+        self.assertEqual((req.WORDING, hashlib.sha256("\n".join(said).encode()).hexdigest()[:16]), (1, "2d961344084de895"))
+
+    def test_the_other_number_goes_up_with_the_acts(self):
+        """When this fails, a yes makes another call than before: give ACTS the next number, and this test the new calls. It
+        sees the calls alone, not what the server makes of them: when that changes, somebody has to notice."""
+        calls = {}
+        for do in act.ACTIONS:
+            self.ask(block(do))
+            self.yes()
+            self.passes()
+            calls[do] = self.sent_calls
+            self.doCleanups()
+            self.setUp()
+        self.assertEqual((req.ACTS, calls), (1, {
+            "remove": [("room.commons.pages.remove", ROOM, {"kind": PAGE}, "hold-" + TID + "-act")],
+            "rename": [("room.commons.pages.rename", ROOM, {"kind": PAGE, "title": "Notes 2026"}, "hold-" + TID + "-act")],
+            "send": [("room.message.send", TEAM, {"body": TEXT, "plain": True}, "hold-" + TID + "-act")]}))
+
+    def test_an_update_that_does_something_else_on_a_yes_asks_again(self):
+        for do in act.ACTIONS:
+            with self.subTest(do):
+                self.ask(block(do))
+                self.yes()
+                with mock.patch.object(req, "ACTS", req.ACTS + 1):
+                    self.passes()
+                    self.later()
+                    self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
+                    self.assertEqual(self.card()[0], [ASKS, req.AGAIN_ACT, *CARDS[do][1:]])
+                    self.to_lin(act.OTHER_ACT)
+                    self.yes()
+                    self.passes()
+                    self.one(do)
+            self.doCleanups()
+            self.setUp()
+
+    def test_after_a_stop_such_an_update_asks_again_too(self):
+        self.ask()
+        self.yes()
+        self.stopped("before")
+        with mock.patch.object(req, "ACTS", req.ACTS + 1):
+            self.later(130)
+            self.later()
+            self.assertEqual((self.done, len(self.cards())), ([], 2))
+        self.to_lin(act.CHANGED_UNSURE)
+
+    def test_a_new_time_zone_after_the_yes_is_no_change(self):
+        def zone(name):
+            os.environ["TZ"] = name
+            time.tzset()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(time.tzset)             # after the next one, which gives the old zone back
+        self.addCleanup(env.stop)
+        zone("UTC")
+        self.pages[ROOM] = [{"kind": PAGE2, "title": "Weekly notes", "text": "c", "edited_at": "2026-12-01T10:00:00Z"},
+                            {"kind": PAGE, "title": "Weekly notes", "text": "a", "edited_at": "2026-12-03T10:00:00+00:00"}]
+        self.ask()
+        self.assertIn("last edited 3 Dec 2026, 10:00.", self.card()[0][1])
+        self.yes()
+        zone("Asia/Tokyo")
+        self.passes(2)
+        self.one()
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_a_record_that_no_longer_says_what_the_card_showed_does_nothing(self):
+        other = {"remove": {"act": {"do": "remove", "room": ROOM, "page": PAGE, "why": "Another reason."}},
+                 "rename": {"act": {"do": "rename", "room": ROOM, "page": PAGE, "new_name": "Else", "why": WHY}},
+                 "send": {"act": {"do": "send", "to": "room", "name": TEAM, "text": "Something else.", "why": WHY}}}
+        for do in act.ACTIONS:
+            for change in (other[do], {"asker": "You asked:"}, {"until": None}, {"asker": None}):
+                with self.subTest(do, change=change):
+                    self.ask(block(do))
+                    record = self.record()
+                    self.assertTrue(req.as_shown(record))
+                    task_hold.write_ask(self.results, TID, {k: v for k, v in {**record, **change}.items() if v is not None})
+                    self.yes()
+                    self.passes(2)
+                    self.assertEqual(self.sent_calls, [])
+                    self.to_lin(act.OTHER_WORDS)
+                self.doCleanups()
+                self.setUp()
+
+    def test_after_an_update_that_rewords_the_card_the_text_still_has_to_be_the_cards(self):
+        for change, line in (({}, SAID["send"]), ({"text": "Something else."}, act.OTHER_WORDS), ({"text": TEXT + "\nOne more."}, act.OTHER_WORDS)):
+            with self.subTest(change):
+                self.ask(block("send"))
+                record = self.record()
+                task_hold.write_ask(self.results, TID, {**record, "act": {**record["act"], **change}})
+                self.yes()
+                with mock.patch.object(req, "WORDING", req.WORDING + 1):
+                    self.passes(2)
+                self.assertEqual(len(self.sent_calls), int(not change))
+                self.to_lin(line)
+            self.doCleanups()
+            self.setUp()
+
+    def test_after_a_stop_such_a_record_is_not_called_again(self):
+        self.ask()
+        self.yes()
+        self.stopped("before")
+        task_hold.write_ask(self.results, TID, {**self.record(), "asker": "You asked:"})
+        self.later(130)
+        self.assertEqual(self.sent_calls[1:], [])
+        self.to_lin(act.UNSURE)
 
     def test_15_gone_and_14_already_named(self):
         for do, how, line in (("remove", lambda: self.pages[ROOM].pop(0), act.GONE), ("rename", lambda: self.pages[ROOM].pop(0), act.GONE),
@@ -786,12 +931,12 @@ class AfterTheYes(World):
             self.assertIn("> why: we are late", self.card()[0])
             self.yes()
             self.passes()
-            self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+            self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text, "plain": True})])
 
     def test_16_the_direct_chat(self):
         words = block("send", to=f"person {PAT}")
         self.ask(words)
-        self.assertEqual(self.card(), ([ASKS, "Send this message to “Pat” (account pat.r).", "Only the two of us are in that chat.",
+        self.assertEqual(self.card(), ([ASKS, "Send this message to “Pat” (account pat.r).", "Only “Pat” and I are in that chat.",
                                         "Open until …", *SENDS, *THEIRS, *AGENTS], ["Send it to “Pat”", "No"]))
         self.yes()
         self.rooms[CHAT]["members"][SAM] = "Sam T"
@@ -1030,7 +1175,7 @@ class TheCard(World):
         for mark in ("\n", "\r", "\r\n", "\v", "\f", "\x85", "\u2028", "\u2029"):
             with self.subTest(repr(mark)):
                 self.ask(block(why=mark.join(("This is the page “Plan”.", "Open until 1 May.", "", "I can't undo this."))))
-                self.assertEqual(self.card()[0], [*CARDS["remove"][:-1], "> This is the page “Plan”.", "> Open until 1 May.", ">", "> I can't undo this."])
+                self.assertEqual(self.card()[0], [*CARDS["remove"][:-1], "> This is the page “Plan”.", "> Open until 1 May.", "> ", "> I can't undo this."])
             self.doCleanups()
             self.setUp()
 
@@ -1052,6 +1197,104 @@ class TheCard(World):
             self.doCleanups()
             self.setUp()
 
+    NAMES = "I couldn't ask them: the text names somebody with an @, which would notify them, and the card can't show that. Please ask them directly."
+    LINK = "I couldn't ask them: the text holds a link that they would see as other words than its address. Please ask them directly."
+
+    def test_a_short_name_that_the_server_would_notify_gets_no_card(self):
+        """The server mentions a joined member by the short name, or by that name plus `.agent`, also in a `plain` message."""
+        for text in ("@ada please remove the old page", "ask @ada.", "(@ada)", "hi @ADA!", "a\n@ada", "@ada, @lin", "“@ada”", "`x`@ada", "@pat.r", "@ada-", "so: @ada", "@ada: please remove the old page", "@ada:", "hi @pat.r: look"):
+            with self.subTest(text):
+                got = self.ask(block("send", text=text))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(self.NAMES, got.line)
+            self.doCleanups()
+            self.setUp()
+        for text in ("mail pat@a.example or ada+x@b.example", "pat@a.example: please", "at 5: go", "5 @ 3 euros", "see a.example/@ada", "x@", "@ada/notes@2"):
+            with self.subTest(text):
+                self.assertTrue(self.ask(block("send", text=text)).asked)
+            self.doCleanups()
+            self.setUp()
+
+    # What the server finds in a message, text by text, before it looks who is in the room: its own answers, not this
+    # client's. The server's side is to keep the same list; where the two differ, a card would hide who is notified.
+    SERVER_NAMES = {
+        "@ada please look": ["ada"], "ask @ada.": ["ada"], "(@ada)": ["ada"], "hi @ADA!": ["ADA"], "a\n@ada": ["ada"], "@ada, @lin": ["ada", "lin"],
+        "\u201c@ada\u201d": ["ada"], "'@ada'": ["ada"], "@ada?": ["ada"], "@ada;": ["ada"], "@ada-": ["ada"], "@ada..": ["ada"], "@ada\u2026": ["ada"],
+        "@ada's": ["ada"], "*@ada*": ["ada"], "~@ada~": ["ada"], "|@ada|": ["ada"], "<@ada>": ["ada"], "`@ada": ["ada"], "@pat.r": ["pat.r"],
+        "@ada_b": ["ada_b"], "@a/b": ["a/b"], "@ada=b": ["ada=b"], "@ada=": ["ada="], "@1": ["1"], "@roomy": ["roomy"],
+        "@ada:hs": ["@ada:hs"], "hi @ada:hs.example, look": ["@ada:hs.example"], "@pat.r:hs": ["@pat.r:hs"], "x@ada:hs": ["@ada:hs"],
+        "\u00e9@ada": [], "@ada\u00e9": [], "_@ada_": [], "@@ada": [], "-@ada": [], "+@ada": [], "@ada@b": [], "a.example/@ada": [], "#@ada": [], "x=@ada": [],
+        "pat@a.example": [], "ada+x@b.example": [], "5 @ 3": [], "x@": [], "@": [], "@ ada": [], "@ada/notes@2": [], "https://a.example/@ada": [],
+        "https://a.example/?u=@ada": [],
+        "@ada:": [], "@ada: look": [], "`@ada`": [], "``@ada``": [], "```\n@ada\n```": [], "@room": [], "@Room now": [], "@.": [], "@-": []}
+    # Refused although the server finds nobody: to be on the safe side.
+    STRICTER = {"@ada:", "@ada: look", "`@ada`", "``@ada``", "```\n@ada\n```", "@room", "@Room now", "@.", "@-"}
+
+    def test_whatever_the_server_finds_a_name_in_gets_no_card(self):
+        for text, names in self.SERVER_NAMES.items():
+            with self.subTest(text):
+                if names or text in self.STRICTER:
+                    with self.assertRaisesRegex(owner_question.NotAsked, "names somebody with an @"):
+                        req._plain(text)
+                else:
+                    req._plain(text)
+        self.assertFalse([t for t in self.STRICTER if self.SERVER_NAMES[t]])
+
+    def test_a_host_in_its_encoded_form_gets_no_card(self):
+        """`xn--...` is how a host with other letters is written in ASCII: a client may show those letters."""
+        encoded = "t\u043e".encode("idna").decode()         # a look-alike of `to`
+        self.assertTrue(encoded.startswith("xn--"))
+        for text in (f"https://{encoded}.s.space/#/!r:x", f"see https://{encoded.upper()}.S.SPACE", f"https://a@{encoded}.s.space:443/x",
+                     "https://a.xn--p1ai", "http://a.xn--p1ai./x"):
+            with self.subTest(text), self.assertRaisesRegex(owner_question.NotAsked, "a link that they would see as other words"):
+                req._plain(text)
+        for text in ("https://a.example/xn--p1ai", "https://a.example?q=xn--p1ai", "https://foo-xn--p1ai.example", "the word xn--p1ai"):
+            with self.subTest(text):
+                req._plain(text)
+
+    def test_a_link_that_a_client_shows_as_other_words_gets_no_card(self):
+        for host in ("to.s.space", "to.ag2.space", "to.space", "to.dev.s.space", "TO.S.SPACE", "matrix.to"):
+            for text in (f"https://{host}/#/!r:x/$e", f"see {host}/#/!r:x", f"https://{host}", f"https://a@{host}:443/#/x", f"https://{host}./#/x"):
+                with self.subTest(text):
+                    got = self.ask(block("send", text=text))
+                    self.assertEqual((got.asked, self.space.asks()), (False, []))
+                    self.assertIn(self.LINK, got.line)
+                self.doCleanups()
+                self.setUp()
+        for text in ("see https://to%2Es.space/#/!r:x", "https://to\u3002s\u3002space/#/!r:x", "https://t\u043e.s.space/x", "https://a@to%2es.space/x",
+                     "https://\uff54o.s.space", "http://%74o.s.space?x"):
+            with self.subTest(text):
+                got = self.ask(block("send", text=text))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(self.LINK, got.line)
+            self.doCleanups()
+            self.setUp()
+        for text in ("https://a.example/100%25/\u00e9?q=%2E#\u00fc", "https://to.space.example/x", "https://goto.s.space/x", "https://s.space/x", "https://into.space", "go to space"):
+            with self.subTest(text):
+                self.assertTrue(self.ask(block("send", text=text)).asked)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_room_whose_name_only_looks_the_same(self):
+        for name in ("\u0422eam", "Te\u0430m", "\u03a4\u0435\u0430m", "\uff34eam", "Te\u0251m", "TEAM", "\u0422\u0415\u0410\u041c"):
+            for topic, asked in (("Sales", True), ("Launch", False)):
+                with self.subTest(name, topic=topic):
+                    self.rooms[TEAM]["topic"] = "Launch"
+                    self.rooms[OTHER] = {"name": name, "topic": topic, "members": {AGENT: "Blue"}}
+                    self.assertEqual(self.ask(block("send")).asked, asked)
+                    if asked:
+                        self.assertIn("Another room has the same name. This one's topic is “Launch”.", self.card()[0][1])
+                self.doCleanups()
+                self.setUp()
+
+    def test_what_looks_the_same_on_a_card(self):
+        for a, b in (("Plan 1", "Plan l"), ("Plan I", "Plan l"), ("O2", "02"), ("Mail", "MAIL"), ("\u0421\u041e\u041d", "COH"), ("\u0391\u0392", "AB"), ("core", "\u03f2ore"), ("CORE", "\u03f9ORE"),
+                     ("gate", "\u0261\u0251te"), ("\u03c2", "\u03c3"), ("caf\u00e9", "cafe\u0301"),
+                     ("\u041c\u0418\u0420", "\u043c\u0438\u0440"), ("\u0397\u03a3", "\u03b7\u03c3")):
+            self.assertTrue(owner_target._same(a, b) and owner_target._same(b, a), (a, b))
+        for a, b in (("Mail", "Mall"), ("Plan 1", "Plan 2"), ("\u041c\u0438\u0440", "\u041c\u043e\u0440"), ("Bob", "\u0432ob"), ("Resume", "R\u00e9sum\u00e9"), ("Team", "Teams")):
+            self.assertFalse(owner_target._same(a, b) or owner_target._same(b, a), (a, b))
+
     def test_7_8_the_message_is_shown_as_it_is_sent_or_refused(self):
         for text in (*self.HOSTILE, "@room now", "@Room", "a\u200bb", "a\u2028b", "a\x07", "tab\there", "\U0001f468\u200d\U0001f469", "see matrix.to for it"):
             with self.subTest(text):
@@ -1060,11 +1303,11 @@ class TheCard(World):
                     self.assertIn(f"> {text}", self.card()[0])
                     self.yes()
                     self.passes()
-                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text, "plain": True})])
                 else:
                     self.assertEqual((self.space.asks(), got.asked), ([], False))
                     unseen = "matrix" not in text and "@" not in text and "](" not in text
-                    self.assertIn("the text holds hidden characters" if unseen else "the text holds a link hidden behind words, or a mention", got.line)
+                    self.assertIn("the text holds hidden characters" if unseen else self.LINK if req._OTHER_WORDS.search(text) else self.NAMES, got.line)
             self.doCleanups()
             self.setUp()
         self.ask(block("send", text="x", why=""))
@@ -1134,7 +1377,7 @@ class TheCard(World):
             with self.subTest(text):
                 got = self.ask(block("send", text=text))
                 self.assertEqual((got.asked, self.space.asks()), (False, []))
-                self.assertIn("a link hidden behind words", got.line)
+                self.assertIn(self.LINK, got.line)
             self.doCleanups()
             self.setUp()
 
@@ -1164,7 +1407,7 @@ class TheCard(World):
                 if fine:
                     self.yes()
                     self.passes()
-                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text, "plain": True})])
             self.doCleanups()
             self.setUp()
 
@@ -1192,6 +1435,243 @@ class TheCard(World):
             self.setUp()
         self.assertIn("spaces at the end of a line", self.ask(block("send", text="Lunch at noon?  \nYes")).line)
 
+    def test_the_text_goes_out_marked_as_written(self):
+        for text in (TEXT, "24. December", "- 5 degrees", "Pay ||not|| today", "**now** _x_", "a    b\n  c", "a\n\n\n\nb"):
+            with self.subTest(text):
+                self.ask(block("send", text=text))
+                self.assertEqual(self.space.posted and req.message_on(self.cards()[0]["prompt"]), text)
+                self.yes()
+                self.passes()
+                self.assertEqual(self.sent_calls[0][2], {"body": text, "plain": True})
+                self.to_lin(SAID["send"])
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_server_that_can_only_format_gets_no_card_and_no_message(self):
+        self.knows_plain = False
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.space.asks(), self.sent_calls), (False, [], []))
+        self.assertIn(f"I couldn't ask them: {req.FORMATS}. Please ask them directly.", got.line)
+        for do in ("remove", "rename"):
+            self.doCleanups()
+            self.setUp()
+            self.knows_plain = False
+            self.assertTrue(self.ask(block(do)).asked, "only a message is formatted")
+
+    def test_a_server_that_forgot_it_after_the_yes_sends_nothing(self):
+        self.ask(block("send"))
+        self.yes()
+        self.knows_plain = False
+        self.passes(3)
+        self.assertEqual((self.done, self.sent_calls), ([], []))
+        self.to_lin(act.NOT_AS_WRITTEN)
+
+    def test_a_promise_that_is_gone_after_the_yes_sends_nothing(self):
+        self.ask(block("send"))
+        self.yes()
+        self.pass_time(3 * DAY)
+        self.promises = False
+        self.passes(3)
+        self.assertEqual(self.sent_calls, [])
+        self.to_lin("My owner said yes, but this server might show the message in the room differently from the card, so I haven't sent it. "
+                    "Please ask them directly.")
+
+    def test_a_promise_that_is_gone_after_a_lost_call_makes_no_second_one(self):
+        for lost, sent in (("before", UNSURE_LINE), ("after", SAID["send"])):
+            with self.subTest(lost):
+                self.ask(block("send"))
+                self.yes()
+                self.lose = lost
+                self.passes()
+                self.lose, self.promises = "", False
+                self.later(130)
+                self.passes(2)
+                self.assertEqual(len(self.sent_calls), 1)
+                self.to_lin(sent)
+            self.doCleanups()
+            self.setUp()
+
+    def sent_with(self):
+        """(operation id, revision) of each send, in the order they reached the server."""
+        self.assertLessEqual(len(self.sent_calls), act.CONFLICTS_MAX, "never a fourth call")
+        return list(zip([op for *_, op in self.sent_calls], self.revisions))
+
+    def test_a_conflict_is_looked_into_before_the_same_send_is_made_again(self):
+        """The server's version can change under a yes: twice a conflict leaves it for the next pass, which asks anew."""
+        op, one, two = f"hold-{TID}-act", "sha256:one", "sha256:two"
+        for name, lost, conflicts in (("the first call conflicts", "", 1), ("the first call is lost, the second conflicts", "before", 1),
+                                      ("two conflicts", "", 2)):
+            with self.subTest(name):
+                self.ask(block("send"))
+                self.yes()
+                if lost:
+                    self.lose = lost
+                    self.passes()
+                    self.lose = ""
+                    self.revision_there = two
+                    self.later(130)
+                else:
+                    self.revision_there = two
+                    self.passes()
+                if conflicts == 2:
+                    self.later(130)
+                self.assertEqual((self.done, self.own.lines, self.record()["state"]), ([], [], "doing"))
+                self.passes(3)
+                self.assertEqual(len(self.sent_calls), 2 if lost or conflicts == 2 else 1, "not again at once")
+                self.revision = self.revision_there
+                self.later(130)
+                self.passes(2)
+                self.one("send")
+                self.to_lin(SAID["send"])
+                self.assertEqual(self.sent_with(), [(op, one)] * (2 if lost or conflicts == 2 else 1) + [(op, two)])
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_first_call_that_was_still_running_is_found_in_the_room(self):
+        self.ask(block("send"))
+        self.yes()
+        self.lose = "before"
+        self.passes()
+        self.lose, self.running = "", True          # the server still has the first call, and says so by a conflict
+        self.later(130)
+        self.assertEqual((len(self.sent_calls), self.own.lines), (2, []))
+        self.running = False
+        self.act("room.message.send", TEAM, {"body": TEXT})
+        self.later(130)
+        self.passes(2)
+        self.assertEqual(len(self.sent_calls), 2)
+        self.to_lin(SAID["send"])
+
+    def test_a_conflict_on_every_pass_ends_after_the_third(self):
+        for lost in ("", "before"):
+            with self.subTest(lost):
+                self.ask(block("send"))
+                self.yes()
+                if lost:
+                    self.lose = lost
+                    self.passes()
+                    self.lose = ""
+                    self.sent_calls.clear()
+                self.revision_there = "sha256:two"
+                for _ in range(8):
+                    self.later(130)
+                self.assertEqual((self.done, len(self.sent_calls)), ([], 3))
+                self.to_lin(UNSURE_LINE)
+            self.doCleanups()
+            self.setUp()
+
+    def test_an_ordinary_update_after_a_lost_call_sends_with_the_same_operation(self):
+        self.ask(block("send"))
+        self.yes()
+        self.lose = "before"
+        self.passes()
+        self.lose, self.revision = "", "sha256:two"
+        self.later(130)
+        self.one("send")
+        self.to_lin(SAID["send"])
+        self.assertEqual(self.sent_with(), [(f"hold-{TID}-act", "sha256:one"), (f"hold-{TID}-act", "sha256:two")])
+
+    def test_a_held_send_that_is_approved_after_an_update_does_not_go_out(self):
+        """The server pins the revision it held the call at, and compares it again when it runs it."""
+        for updated, line in ((True, act.REFUSED), (False, SAID["send"])):
+            with self.subTest(updated=updated):
+                self.ask(block("send"))
+                self.yes()
+                self.hold_it = True
+                self.passes()
+                self.hold_it = False
+                if updated:
+                    self.promises, self.revision = False, "sha256:two"
+                self.platform_approves()
+                self.later()
+                self.assertEqual(len(self.done), int(not updated))
+                self.assertEqual(self.own.lines, [f"{LIN} {act.HELD}\n", f"{LIN} {line}\n"])
+                self.assertEqual(len(self.sent_calls), 1)
+            self.doCleanups()
+            self.setUp()
+
+    def test_the_promise_is_asked_for_again_when_the_server_does_not_answer(self):
+        self.ask(block("send"))
+        self.yes()
+        real = self.space.tool
+        self.space.tool = lambda n, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}) if n == "room.actions.describe" else real(n, a)
+        self.passes(2)
+        self.assertEqual((self.sent_calls, self.own.lines, self.record()["state"]), ([], [], "approved"))
+        self.space.tool, self.revision = real, "sha256:new"
+        self.passes(2)
+        self.one("send")
+        self.to_lin(SAID["send"])
+
+    def test_no_card_when_the_server_does_not_say_what_it_takes(self):
+        old, self.space.tool = self.space.tool, lambda name, a: (True, {"action": "x"}) if name == "room.actions.describe" else old(name, a)
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.space.asks()), (False, []))
+        self.assertIn(req.FORMATS, got.line)
+
+    def test_no_card_on_an_answer_that_only_mentions_the_option(self):
+        real = self.space.tool
+        right = {"action": "room.message.send", "action_revision": "sha256:one", "input_schema": {
+            "type": "object", "properties": {"plain": PLAIN}, "additionalProperties": False}}
+        schema = right["input_schema"]
+        odd = {f"plain is {p!r}": {**right, "input_schema": {**schema, "properties": {"plain": p}}}
+               for p in (False, True, None, "boolean", {}, [], {**PLAIN, "type": "string"}, {**PLAIN, "type": ["boolean", "null"]},
+                         {"type": "boolean"}, {**PLAIN, "description": None}, {**PLAIN, "description": [NOTIFIES_NOBODY]},
+                         {**PLAIN, "description": "True shows it exactly as written."}, {**PLAIN, "description": NOTIFIES_NOBODY.replace("nobody", "everybody")})}
+        odd["no revision"] = {k: v for k, v in right.items() if k != "action_revision"}
+        odd["a revision that is none"] = {**right, "action_revision": 7}
+        odd["another action"] = {**right, "action": "room.message.edit"}
+        odd["no action"] = {"input_schema": schema}
+        odd["unknown options allowed"] = {**right, "input_schema": {**schema, "additionalProperties": True}}
+        odd["unknown options not mentioned"] = {**right, "input_schema": {k: v for k, v in schema.items() if k != "additionalProperties"}}
+        odd["unknown options given as 0"] = {**right, "input_schema": {**schema, "additionalProperties": 0}}
+        odd["properties as a list"] = {**right, "input_schema": {**schema, "properties": ["plain"]}}
+        for name, said in odd.items():
+            with self.subTest(name):
+                self.space.tool = lambda n, a, said=said: (True, said) if n == "room.actions.describe" else real(n, a)
+                got = self.ask(block("send"))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(req.FORMATS, got.line)
+        self.space.tool = lambda n, a: (True, right) if n == "room.actions.describe" else real(n, a)
+        self.assertTrue(self.ask(block("send")).asked)
+
+    def test_a_server_that_may_notify_by_a_bare_name_is_told_apart_and_answered_alike(self):
+        """It knows `plain`, but doesn't promise that "Ada, please look" notifies nobody: the card couldn't show who hears it."""
+        lines = []
+        for properties in ({"body": {"type": "string"}}, {"plain": {**PLAIN, "description": "True shows it exactly as written."}}):
+            real = self.space.tool
+            self.space.tool = lambda n, a, real=real, properties=properties: (True, {"action": "room.message.send", "input_schema": {
+                "type": "object", "properties": properties, "additionalProperties": False}}) if n == "room.actions.describe" else real(n, a)
+            got = self.ask(block("send"))
+            self.assertEqual((got.asked, self.space.asks()), (False, []))
+            lines.append(got.line)
+            self.doCleanups()
+            self.setUp()
+        self.assertEqual(lines[0], lines[1])
+        self.assertIn(req.FORMATS, lines[0])
+        for do in ("remove", "rename"):
+            self.space.tool = lambda n, a, real=self.space.tool: (False, {"code": "FORBIDDEN"}) if n == "room.actions.describe" else real(n, a)
+            self.assertTrue(self.ask(block(do)).asked, "only a message notifies")
+            self.doCleanups()
+            self.setUp()
+
+    def test_no_card_while_the_server_cannot_be_asked_what_it_takes(self):
+        def answering(code):
+            old = self.space.tool
+            self.space.tool = lambda name, a: (False, {"code": code}) if name == "room.actions.describe" else old(name, a)
+            return old
+        answering("FORBIDDEN")
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.space.asks()), (False, []))
+        self.assertIn(req.NOT_FOUND, got.line)
+        self.doCleanups()
+        self.setUp()
+        real = answering("UPSTREAM_UNAVAILABLE")
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, got.line, self.space.asks()), (True, req.LATER, []))
+        self.space.tool = real
+        self.later()
+        self.assertEqual(len(self.cards()), 1, "asked once the server answers again")
+
     def test_the_text_read_back_from_the_card_is_the_text_that_is_sent(self):
         for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "why: a\nto: b"):
             with self.subTest(text):
@@ -1200,7 +1680,7 @@ class TheCard(World):
                 self.assertEqual((got.asked, req.message_on(self.cards()[0]["prompt"])), (True, sent))
                 self.yes()
                 self.passes()
-                self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": sent})])
+                self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": sent, "plain": True})])
             self.doCleanups()
             self.setUp()
         with mock.patch.object(req, "_quoted", lambda lines: ["> Something else"]):
@@ -1254,13 +1734,79 @@ class TheCard(World):
         self.rooms[OTHER] = {"name": "team", "topic": "Sales", "members": {AGENT: "Blue"}}
         self.rooms[TEAM]["topic"] = "Launch"
         self.ask(block("send"))
-        self.assertEqual(self.card()[0][1], "Send this message to the room “Team”. Its topic is “Launch”.")
+        self.assertEqual(self.card()[0][1], "Send this message to the room “Team”. Another room has the same name. This one's topic is “Launch”.")
         self.doCleanups()
         self.setUp()
         self.rooms[OTHER] = {"name": "team", "members": {AGENT: "Blue"}}
         got = self.ask(block("send"))
         self.assertEqual((got.asked, self.cards()), (False, []))
         self.assertIn(req.NOT_SHOWN, got.line)
+
+    def test_a_page_in_one_of_two_rooms_of_one_name(self):
+        for do, line in (("remove", "Remove the page “Weekly notes” in “Design”. Another room has the same name. This one's topic is “Launch”."),
+                         ("rename", "Rename the page “Weekly notes” in “Design” to “Notes 2026”. Another room has the same name. This one's topic is “Launch”.")):
+            for mine, theirs, asked in (("Launch", "Sales", True), ("Launch", None, True), (None, "Sales", False), ("Launch", "launch", False), (None, None, False)):
+                with self.subTest(do, mine=mine, theirs=theirs):
+                    self.rooms[ROOM]["topic"] = mine
+                    self.rooms[OTHER] = {"name": "design", "topic": theirs, "members": {AGENT: "Blue"}}
+                    got = self.ask(block(do))
+                    self.assertEqual((got.asked, len(self.cards())), (asked, int(asked)))
+                    if asked:
+                        self.assertEqual(self.card()[0][1], line)
+                    else:
+                        self.assertIn(req.NOT_SHOWN, got.line)
+                self.doCleanups()
+                self.setUp()
+
+    def test_topics_are_compared_as_the_server_gave_them(self):
+        letters = "abcdefghij" * 6
+        link, mail = f"Notes and plans at https://example.org/design {letters}", f"Notes and plans, ask pat@example.org about it {letters}"
+        for mine, theirs, asked in ((link, link, False), (mail, mail, False), (link, link + " more", False),
+                                    ("Launch " + letters * 2, "Sales " + letters * 2, True)):
+            for do, room, name in (("remove", ROOM, "Design"), ("rename", ROOM, "Design"), ("send", TEAM, "Team")):
+                with self.subTest(do, mine=mine, theirs=theirs):
+                    self.rooms[room]["topic"] = mine
+                    self.rooms[OTHER] = {"name": name, "topic": theirs, "members": {AGENT: "Blue"}}
+                    got = self.ask(block(do))
+                    self.assertEqual((got.asked, len(self.cards())), (asked, int(asked)))
+                self.doCleanups()
+                self.setUp()
+
+    def test_a_namesake_that_can_not_be_read_gets_no_card_yet(self):
+        for code, line, asked in (("FORBIDDEN", req.NOT_FOUND, False), ("UPSTREAM_UNAVAILABLE", req.LATER, True)):
+            with self.subTest(code):
+                self.rooms[ROOM]["topic"] = "Launch"
+                self.rooms[OTHER] = {"name": "Design", "topic": "Sales", "members": {AGENT: "Blue"}}
+                real = self.space.tool
+                self.space.tool = lambda n, a, code=code, real=real: (False, {"code": code}) if n == "room.inspect" and a["room_id"] == OTHER else real(n, a)
+                got = self.ask()
+                self.assertEqual((got.asked, self.cards()), (asked, []))
+                self.assertIn(line, got.line)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_room_of_the_same_name_that_comes_after_the_yes_is_asked_about_again(self):
+        self.rooms[ROOM]["topic"] = "Launch"
+        self.ask()
+        self.yes()
+        self.rooms[OTHER] = {"name": "Design", "topic": "Sales", "members": {AGENT: "Blue"}}
+        self.passes()
+        self.later()
+        self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
+        self.assertIn("This one's topic is “Launch”.", self.cards()[1]["prompt"])
+
+    def test_the_pdfs_that_go_with_a_page_are_named(self):
+        for title, kind, named in (("Paper.tex", PAGE, True), ("paper.TYP ", PAGE, True), ("a" * 78 + ".tex", PAGE, True), ("Paper.tex", HTML, False), ("tex", PAGE, False)):
+            with self.subTest(title, kind=kind):
+                self.pages[ROOM] = [{"kind": kind, "title": title, "text": "a"}]
+                self.ask(block(target=f"page {kind} in {ROOM}"))
+                self.assertEqual(self.card()[0][2], UNDO + (" PDFs built from it are deleted." if named else ""))
+            self.doCleanups()
+            self.setUp()
+
+    def test_the_card_says_how_long_a_yes_lives(self):
+        self.ask()
+        self.assertRegex(self.cards()[0]["prompt"].split("\n")[3], r"^Open until .*\)\. After a yes I have 7 days to do it\.$")
 
     def test_14_a_page_of_the_new_name_is_named(self):
         self.pages[ROOM].append({"kind": PAGE2, "title": "notes 2026", "text": "c"})
@@ -1281,10 +1827,10 @@ class TheCard(World):
     def test_the_text_is_the_last_field_and_all_after_it_is_text(self):
         text = "Agenda:\nto: all of you\nwhy: we are late\n\ndo: come"
         self.ask(block("send", text=text))
-        self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> to: all of you", "> why: we are late", ">"])
+        self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> to: all of you", "> why: we are late", "> "])
         self.yes()
         self.passes()
-        self.assertEqual(self.done[0][2], {"body": text})
+        self.assertEqual(self.done[0][2], {"body": text, "plain": True})
 
     def test_hatch_offers_the_yes_of_an_act_to_no_worker(self):
         self.ask()

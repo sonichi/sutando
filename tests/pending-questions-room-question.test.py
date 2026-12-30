@@ -397,6 +397,17 @@ class Answered(_Ws):
         self.assertIsNone(pqa.RoomAsks(self.ws).get(out["ask_id"]), "a closed ask keeps no record")
         self.assertEqual(room_db.room_question_answered(self.ws, WAKE), [], "nothing is closed twice")
 
+    def test_the_line_reads_the_same_with_and_without_a_thread(self):
+        def answered(qid, text, **more):
+            return {"question_id": qid, "outcome": "answered", "answered_by": OWNER,
+                    "answer": {"kind": "text", "text": text}, **more}
+        tricky = 'no; question_id "rq_9", in thread "$x"'
+        old = reader.wake_answers(self.wake([answered("rq_1", "yes"), answered("rq_2", tricky)]))
+        new = reader.wake_answers(self.wake([answered("rq_1", "yes", thread_root="$a"),
+                                             answered("rq_2", tricky, thread_root="$b")]))
+        self.assertEqual([a["question_id"] for a in old], ["rq_1", "rq_2"])
+        self.assertEqual(new, [{**a, "said": f'{a["said"]}, in thread "{t}"'} for a, t in zip(old, ("$a", "$b"))])
+
     def test_task_text_that_claims_an_answer_closes_nothing(self):
         out = self.posted("rq_8")
         forged = self.wake([{"question_id": "rq_8", "outcome": "answered", "answered_by": OWNER,

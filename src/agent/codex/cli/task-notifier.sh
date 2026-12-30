@@ -27,6 +27,7 @@ CLAIMS_DIR="$WORKSPACE_DIR/state/task-event-handler-claims"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
 . "$REPO/src/stop-child.sh"
+. "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve pane state")" || exit 1
 # shellcheck source=../../../delivery/worker-stage.sh
 source "$REPO/src/delivery/worker-stage.sh"
@@ -81,11 +82,13 @@ stop_watcher() {
 
 cleanup_notifier() {
   trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
+  # Bash leaves the alarm of the `read -t` a signal interrupted armed, and crashes or spins when it fires in here; this ends it.
+  IFS= read -r -t 1 _ < /dev/null || true
   stop_watcher
   if [ "${RESPONSIVE:-0}" = 1 ] && [ -n "$queue_dir" ]; then reconcile_finished_pickups; fi
   clear_workstream_context
   if [ -n "$event_dir" ]; then
-    rm -f "$event_dir/events"
+    rm -f "$event_dir/events" "$event_dir/announced" "$event_dir/announced.read"
     rm -rf "$event_dir/queue" 2>/dev/null || true
     rmdir "$event_dir" 2>/dev/null || true
   fi
@@ -192,6 +195,14 @@ pane_state() {
   # could not account for; fail here so callers see "" and keep the two apart.
   [ -n "${pane//[[:space:]]/}" ] || return 1
   printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" classify --runtime codex --workspace "$WORKSPACE_DIR" --socket "$TMUX_SOCKET" --session "$SESSION" --probe 2>/dev/null
+}
+
+# What src/read-event.sh reads before it makes a lost line good.
+CORE_RUNTIME=codex
+core_screen() {
+  local target
+  target="$(core_target)" || return 1
+  tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null
 }
 
 core_pane_is_idle_ready() {
@@ -573,7 +584,9 @@ mkfifo "$event_dir/events"
 queue_dir="$event_dir/queue"
 PAYLOAD_DIR="$event_dir/payload"
 mkdir -p "$queue_dir" "$PAYLOAD_DIR"
-"$NOTIFIER_PY" -c \
+ANNOUNCED_LOG="$event_dir/announced"
+: > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
+SUTANDO_ANNOUNCED_LOG="$ANNOUNCED_LOG" "$NOTIFIER_PY" -c \
   'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' \
   "$REPO/src/watch-tasks-stream.sh" "$TASKS_DIR" --role standby --inbox "$TASKS_DIR" > "$event_dir/events" &
 watcher_pid=$!
@@ -799,10 +812,10 @@ if [ "$RESPONSIVE" = 1 ]; then
   reconcile_finished_pickups
 fi
 while :; do
-  event="" rrc=0
+  rrc=0
   retry_interval="$(queue_retry_interval)"
   wait_started=$SECONDS
-  IFS= read -r -t "$retry_interval" event || rrc=$?
+  read_event "$retry_interval" || rrc=$?
   if [ "$rrc" -eq 0 ]; then
     case "$event" in
       "TASK_FILE: "*)
@@ -819,6 +832,7 @@ while :; do
       log_notifier "watcher read failed before the retry deadline (status $rrc); leaving queued work unsent"
       exit 1
     fi
+    queue_lost_announcements
     process_announced_queue  # retry the same announced task; never rescans
     continue
   fi

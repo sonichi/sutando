@@ -8,6 +8,7 @@
 import { createGeminiTurnClassifier, createGeminiWorkCheck } from './work-request-check.js';
 import type { TurnClassifier, WorkCheck, WorkCheckInput, WorkLane, WorkRequestCheck } from './work-request-check.js';
 import type { RelayCheckChoice } from './voice-config.js';
+import { textSize } from './text-size.js';
 
 const CJK = /[㐀-鿿豈-﫿]/;
 
@@ -108,7 +109,7 @@ export function ruleWorkCheck(i: WorkCheckInput): WorkCheck {
 export function createRuleWorkCheck(opts: { log?: (m: string) => void } = {}): WorkRequestCheck {
 	return async (input) => {
 		const v = ruleWorkCheck(input);
-		opts.log?.(`[RelayAgent] work check (rules): ${v.action}${v.action === 'ask' ? ` (${v.question})` : v.action === 'duplicate' ? ` of ${v.of}` : v.lane ? ` ${v.lane}` : ''}`);
+		opts.log?.(`[RelayAgent] work check (rules): ${v.action}${v.action === 'ask' ? ` (${textSize(v.question)})` : v.action === 'duplicate' ? ` of ${v.of}` : v.lane ? ` ${v.lane}` : ''}`);
 		return v;
 	};
 }

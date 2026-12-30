@@ -7,7 +7,13 @@ Nothing here reads what a sign-in prints. Stdlib only.
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: file_lock.FLOCK answers the flock call
+    try:
+        from .file_lock import FLOCK as fcntl
+    except ImportError:
+        from file_lock import FLOCK as fcntl
 import json
 import os
 import re

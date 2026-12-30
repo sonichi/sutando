@@ -273,6 +273,41 @@ class Decide(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
                 self.assertNotEqual(clh.read_hold(self.ws), before)
 
+    @unittest.skipIf(os.name == "nt", "the pool's account move does not load on Windows")
+    def test_a_seats_continue_record_has_one_lock_with_the_pools_account_move(self):
+        import fcntl
+        import queue
+        import threading
+        from unittest import mock
+        sys.path.insert(0, str(REPO / "skills" / "worker-pool" / "scripts"))
+        import pool_account_move as pam
+        name, flock = clh._seat_file(clh.SEAT_CONTINUE_FILE, "worker-w1"), fcntl.flock
+        for held, wanted in ((clh._state_lock, pam._seat_lock), (pam._seat_lock, clh._state_lock)):
+            with self.subTest(held=held.__name__):
+                asked, entered, main = queue.Queue(), threading.Event(), threading.current_thread()
+
+                def ask(fd, kind):
+                    if threading.current_thread() is main or kind == fcntl.LOCK_UN:
+                        return flock(fd, kind)
+                    try:
+                        flock(fd, kind | fcntl.LOCK_NB)
+                        asked.put((kind, "free"))
+                    except BlockingIOError:
+                        asked.put((kind, "held"))
+                        flock(fd, kind)
+
+                def enter():
+                    with wanted(self.ws, name):
+                        entered.set()
+                with mock.patch.object(fcntl, "flock", ask):
+                    with held(self.ws, name):
+                        other = threading.Thread(target=enter)
+                        other.start()
+                        self.assertEqual(asked.get(timeout=60), (fcntl.LOCK_EX, "held"))
+                        self.assertFalse(entered.is_set())
+                    other.join(60)
+                self.assertTrue(entered.is_set())
+
     def test_a_recorded_action_step_waits_for_the_guard_and_keeps_the_status_it_finds(self):
         import threading
         now = 1_800_000_000.0
@@ -607,6 +642,34 @@ class EdgePaths(unittest.TestCase):
         past = clh.parse_reset("resets Jan 2, 9am (UTC)", at)
         self.assertEqual(past, datetime(2027, 1, 2, 9, 0, tzinfo=timezone.utc).timestamp())
         self.assertIsNotNone(clh.parse_reset("resets 9am (Not/AZone)", at))
+
+    def test_a_clock_time_that_has_just_passed_is_todays(self):
+        def at(hour, minute, second=0, day=17):
+            return datetime(2026, 10, day, hour, minute, second, tzinfo=timezone.utc).timestamp()
+        text, today, tomorrow = "You've hit your session limit · resets 8:30am (UTC)", at(8, 30), at(8, 30, day=18)
+        for now, want in ((at(3, 40), today), (at(8, 29, 59), today), (at(8, 30), today), (at(8, 30, 2), today),
+                          (at(9, 29, 59), today), (at(9, 30), tomorrow), (at(16, 0), tomorrow)):
+            self.assertEqual(clh.parse_reset(text, now), want, datetime.fromtimestamp(now, timezone.utc))
+        # The hold does not wait for a reset that has passed: it tries again within minutes.
+        limit = clh.classify_text(text, at(8, 30, 2))
+        self.assertEqual(clh._hold_until(limit, 1, at(8, 30, 2)), at(8, 30, 2) + clh.BACKOFF_BASE_S)
+
+    def test_a_clock_time_that_has_just_passed_stays_last_nights_after_midnight(self):
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo("America/Los_Angeles")
+
+        def at(year, month, day, hour, minute):
+            return datetime(year, month, day, hour, minute, tzinfo=zone).timestamp()
+        text = "You've hit your session limit · resets %s (America/Los_Angeles)"
+        # Read on an ordinary day, then on the 23-hour and the 25-hour one, when the clocks change after the reading.
+        for before, day in (((2026, 10, 17), (2026, 10, 18)), ((2027, 3, 13), (2027, 3, 14)), ((2026, 10, 31), (2026, 11, 1))):
+            last, tonight = (lambda h, m, d=before: at(*d, h, m)), (lambda h, m, d=day: at(*d, h, m))
+            for clock, now, want in (("11:50pm", (0, 20), last(23, 50)), ("11:01pm", (0, 0), last(23, 1)),
+                                     ("11:50pm", (0, 50), tonight(23, 50)), ("10:50pm", (0, 20), tonight(22, 50)),
+                                     ("11:50pm", (3, 30), tonight(23, 50)), ("12:10am", (0, 20), tonight(0, 10))):
+                with self.subTest(day=day, clock=clock, now=now):
+                    self.assertEqual(clh.parse_reset(text % clock, tonight(*now)), want)
+        self.assertEqual(clh.parse_reset(text % "12:10am", at(2026, 10, 18, 23, 50)), at(2026, 10, 19, 0, 10))
 
     def test_record_shapes(self):
         now = 1_800_000_000.0
@@ -1506,6 +1569,22 @@ class ModelSwitchWayOut(unittest.TestCase):
         while any(self._alive(p) for p in left) and time.monotonic() < end:
             time.sleep(0.05)
         self.assertEqual([p for p in left if self._alive(p)], [], "no helper process is left behind")
+
+    def test_a_hanging_helper_is_unknown_on_windows_too_which_has_no_process_groups(self):
+        import signal
+        import subprocess
+        from unittest import mock
+        import session_config_hooks as hooks
+        import sutando_config
+        repo, kill, ended = self.fake_repo("exec sleep 30\n"), os.kill, []
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.object(clh, "_RESOLVE_TIMEOUT_S", 0.5), mock.patch.object(hooks, "WINDOWS", True), \
+                mock.patch.object(subprocess.Popen, "kill", lambda p: ended.append(p.pid) or kill(p.pid, 9)), \
+                mock.patch.dict(vars(os)), mock.patch.dict(vars(signal)):
+            del os.killpg, signal.SIGKILL
+            self.assertIsNone(clh._launch_config_dir())
+        self.assertEqual(len(ended), 1)
+        self.assertFalse(self._alive(ended[0]))
 
     def test_the_seat_is_resolved_again_only_when_its_inputs_change(self):
         from unittest import mock
