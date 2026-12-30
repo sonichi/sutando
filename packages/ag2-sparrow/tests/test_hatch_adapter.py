@@ -269,7 +269,20 @@ class Base(unittest.TestCase):
             # Its group too: the helpers it runs are its children. One a test started, that test kills and reaps.
             if proc.detached and proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(10)
+                self.wait_group_gone(proc.pid)
             proc.wait(10)
+
+    @staticmethod
+    def wait_group_gone(pgid, seconds=5):
+        """A killed child may still finish one write after its parent is reaped."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):  # macOS: PermissionError while only zombies are left
+                return
+            time.sleep(0.01)
 
     def hook_ran(self, age_s=0, sha=None, state=None):
         """The stamp the hook script writes each run, `age_s` old, for script `sha`."""
