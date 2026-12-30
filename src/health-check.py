@@ -11659,13 +11659,10 @@ def _waiting_phrase(inbox: Path) -> str:
     return "1 task is waiting" if n == 1 else f"{n} tasks are waiting"
 
 
-def _process_alive(pid: int) -> Optional[bool]:
-    """Return None when Windows cannot verify the heartbeat process."""
+def _process_alive(pid: int) -> bool:
+    """Whether `pid` is a running process we may signal (kill -0)."""
     if pid <= 0:
         return False
-    if os.name == "nt":
-        from outbox import pid_alive
-        return pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -11696,12 +11693,7 @@ def fix_claude_task_notifier() -> str:
     if recorded != "claude":
         return f"not repaired — the live core records a different runtime ({recorded or 'unreadable'})"
     core_pid = heartbeat.get("pid")
-    if os.name == "nt" and core_pid and core_pid == heartbeat.get("heartbeat_pid"):
-        return "not repaired — the heartbeat identifies its writer instead of the core"
-    alive = _process_alive(core_pid) if isinstance(core_pid, int) and not isinstance(core_pid, bool) else False
-    if alive is None:
-        return "not repaired — the heartbeat's core process could not be verified"
-    if not alive:
+    if not isinstance(core_pid, int) or isinstance(core_pid, bool) or not _process_alive(core_pid):
         return f"not repaired — the heartbeat's core process (pid {core_pid}) is not running"
     current = check_claude_task_notifier()
     if current["status"] == "ok":

@@ -47,7 +47,6 @@ _SRC = _HERE.parents[2] / "src"
 import cli_wedge as cw  # noqa: E402  (src/ is on the path via pool_delivery)
 from delivery import pane_gate, task_dispatch as td  # noqa: E402
 from task_disposition import SPENT, task_disposition  # noqa: E402
-import observer_band  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 
 STATE_REL = Path("state") / "pool-supervision.json"
@@ -218,7 +217,7 @@ DURATION = re.compile(r"(?<![\d.])(?<![↓↑] )\d+[hms](?!\s*tokens)")
 # A clock in h:mm or mm:ss form ("1:02", "12:04:09"), which DURATION does not read.
 CLOCK = re.compile(r"(?<![\d.:])\d{1,2}(?::\d{2}){1,2}(?![\d:])")
 # The claude-observer band just over the composer, drawn at column 0 ("Sutando: compacting      [-]").
-SESSION_STATUS_ROW = observer_band.BAND_ROW
+SESSION_STATUS_ROW = re.compile(r"^Sutando: (?P<state>[a-z][a-z ]{0,40}?)\s+\[[-+]\]$")
 # The band's labels for a running turn; "starting" precedes a seat's first turn.
 _RUNNING_STATE = re.compile(r"(?:thinking|using a tool|compacting)$")
 

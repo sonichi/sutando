@@ -154,7 +154,7 @@ def _clean(value, name: str, required: bool = True) -> Optional[str]:
 
 
 def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
-        link=None, deadline=None, summary=None, waits_on=None) -> dict:
+        link=None, deadline=None, summary=None) -> dict:
     from commitments_triggers import parse  # noqa: PLC0415
     spec = parse(trigger)
     if deadline:
@@ -164,7 +164,7 @@ def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
            "trigger_kind": spec.kind, "trigger": spec.text, "action": _clean(action, "do"),
            "status": "open", "deadline": deadline or None, "created_at": now_iso(), "fired_at": None,
            "done_at": None, "from_task": _clean(from_task, "from"), "rev": 1, "synced_rev": 0,
-           "summary": _clean(summary, "summary", False), "waits_on": _clean(waits_on, "waits-on", False)}
+           "summary": _clean(summary, "summary", False)}
 
     def _add(records):
         ids = {r.get("id") for r in records}

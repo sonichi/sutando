@@ -443,45 +443,6 @@ class RealTmux(Switch):
             return M.account_dialog_step(memo or {}, self.ws, str(self.script), self.sock, "sutando-core", seat,
                                          "claude", "blocked-human", sag.KIND, got[0], True, now=now)
 
-    def step_with(self, just_before_enter):
-        """What one tick sent, `just_before_enter(tty)` run after its last read and before Enter."""
-        tty = subprocess.run(["tmux", "-S", self.sock, "display-message", "-p", "-t", "=sutando-core:0", "#{pane_tty}"],
-                             capture_output=True, text=True, timeout=10).stdout.strip()
-        real, sent = M.send_fenced, []
-
-        def send(sock, pane, pred, key, answer=False):
-            if key == "Enter" and not any(k == "Enter" for k, _ in sent):
-                just_before_enter(tty)
-            sent.append((key, real(sock, pane, pred, key, answer)))
-            return sent[-1][1]
-        with mock.patch.object(M, "send_fenced", send):
-            self.step()
-        return sent
-
-    def printed(self, text):
-        def run(tty):
-            with open(tty, "w") as out:
-                out.write(text)
-            self.wait("(y/n)")
-        return run
-
-    def test_a_prompt_or_a_resize_after_the_last_read_gets_no_enter(self):
-        def resize(*size):
-            return lambda tty: subprocess.run(["tmux", "-S", self.sock, "resize-window", "-t", "=sutando-core:0", *size],
-                                              check=True, capture_output=True, timeout=10)
-        for name, change in (("under it", self.printed("\r\n  Delete all files? (y/n) ")),
-                             ("scrolling", self.printed("\r\n" * 40 + "  Delete all files? (y/n) ")),
-                             ("wider", resize("-x", "140")), ("taller", resize("-y", "34"))):
-            with self.subTest(name):
-                self.cli()
-                self.assertEqual(self.step_with(change)[-1], ("Enter", "not-sent"), self.screen())
-                self.assertNotIn(b"\r", self.keys())
-
-    def test_a_change_that_leaves_cursor_scroll_and_size_alone_is_not_detected(self):
-        self.cli()
-        sent = self.step_with(self.printed("\x1b7\r\n\r\n  Delete all files? (y/n) \x1b8"))
-        self.assertIn(("Enter", "sent"), sent)
-
     def test_the_whole_flow_without_an_organisation_goes_on_by_itself(self):
         self.cli()
         acted, memo, card = self.step()

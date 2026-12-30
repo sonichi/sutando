@@ -257,8 +257,8 @@ class AccountScreenOnRealTmux(unittest.TestCase):
         sys.path.insert(0, str(REPO / "src"))
         from delivery import session_account_gate as sag
         ident = self.tmux("display-message", "-p", "-t", f"={name}:0",
-                          " ".join(["#{pane_id} #{pane_pid} #{pane_current_command}"] + ["#{%s}" % n for n in sag.DRAWN])).stdout.split()
-        return sag, sag.Pane(ident[0], int(ident[1]), ident[2], tuple(map(int, ident[3:]))), sag.parse(self.capture(name))
+                          "#{pane_id} #{pane_pid} #{pane_current_command}").stdout.split()
+        return sag, sag.Pane(ident[0], int(ident[1]), ident[2]), sag.parse(self.capture(name))
 
     @staticmethod
     def copy_rows(org):
@@ -400,8 +400,8 @@ class AccountScreenOnRealTmux(unittest.TestCase):
         sys.path.insert(0, str(REPO / "src"))
         from delivery import session_account_gate as sag
         self.start(self.BOXED)
-        ident = self.tmux("display-message", "-p", "-t", "=core:0", " ".join(["#{pane_id} #{pane_pid} #{pane_current_command}"] + ["#{%s}" % n for n in sag.DRAWN])).stdout.split()
-        pane = sag.Pane(ident[0], int(ident[1]), ident[2], tuple(map(int, ident[3:])))
+        ident = self.tmux("display-message", "-p", "-t", "=core:0", "#{pane_id} #{pane_pid} #{pane_current_command}").stdout.split()
+        pane = sag.Pane(ident[0], int(ident[1]), ident[2])
         d = sag.parse(self.capture())
         self.assertIsNotNone(d, self.capture())
         self.assertEqual((d.stage, d.email, d.caret), (sag.ACCOUNT, "o.brien+x@example.com", 0))
@@ -410,7 +410,7 @@ class AccountScreenOnRealTmux(unittest.TestCase):
         self.assertEqual(subprocess.run(down, capture_output=True, text=True, timeout=30).returncode, 0)
         self.assertEqual(self.received(), b"\x1b[B")
         enter = sag.enter_fence(pane, d, 0)  # the recorder never redraws: the drawn selection is row 0
-        other = sag.enter_fence(sag.Pane(pane.pane_id, pane.pid + 1, pane.command, pane.drawn), d, 0)
+        other = sag.enter_fence(sag.Pane(pane.pane_id, pane.pid + 1, pane.command), d, 0)
         r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, other, "Enter", account_answer=True),
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)

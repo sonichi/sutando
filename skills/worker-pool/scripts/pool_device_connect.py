@@ -188,23 +188,13 @@ def expiry_note(worker_label: str, label: str, expires_at: float, *, now: float)
             "you are ready.")
 
 
-def _one_name(worker_label: str, label: str) -> bool:
-    """An agent label is lowercase only, so worker "Pylon" and its agent "pylon" are one name to a reader."""
-    return worker_label.casefold() == label.casefold()
-
-
 def done_note(worker_label: str, label: str, agent_id: str, *, rotated: bool = False) -> str:
     """The owner's DM once the approval is saved: which agent it is and where to find it."""
-    same = _one_name(worker_label, label)
     worker_label, label = _md(worker_label), _md(label)
-    if same:
-        agent = f"Its agent (`{agent_id}`)"
-    else:
-        agent = f"Agent \"{label}\" (`{agent_id}`)"
     if rotated:
-        return (f"[dm-only]\n**Done: {worker_label}'s agent has a new token**\n\n{agent} "
-                "now uses it, and the old token no longer works.")
-    return (f"[dm-only]\n**Done: {worker_label} has its own agent**\n\n{agent} "
+        return (f"[dm-only]\n**Done: {worker_label}'s agent has a new token**\n\nAgent \"{label}\" "
+                f"(`{agent_id}`) now uses it, and the old token no longer works.")
+    return (f"[dm-only]\n**Done: {worker_label} has its own agent**\n\nAgent \"{label}\" (`{agent_id}`) "
             "is ready. Find it in your agents list or your DMs, and mention it in a room to give it work there.")
 
 
@@ -263,16 +253,8 @@ def approval_card(worker: str, worker_label: str, label: str, verify_url: str, e
 def done_card(worker: str, worker_label: str, label: str, agent_id: str, *, server: str, subtitle: str,
               rotated: bool = False) -> tuple:
     """(body, card) once the approval is saved: the agent, a DM with it, and a way to give it a room."""
-    same = _one_name(worker_label, label)
-    if rotated:
-        text = (f"{worker_label} has a new token." if same else f"{label} has a new token, and {worker_label} uses it.")
-        text += " The old token no longer works."
-        said = f"Done: agent \"{label}\" ({agent_id}) has a new token."
-    else:
-        text = f"{worker_label} now has its own agent." if same else f"{label} is {worker_label}'s own agent now."
-        text += " Mention it in a room to give it work there."
-        said = (f"Done: {worker_label} now has its own agent ({agent_id})." if same
-                else f"Done: agent \"{label}\" ({agent_id}) is {worker_label}'s own agent.")
+    text = (f"{label} has a new token, and {worker_label} uses it. The old token no longer works." if rotated
+            else f"{label} is {worker_label}'s own agent now. Mention it in a room to give it work there.")
     buttons = [ac.button(f"Message {label}", "open_dm", style="primary", user_id=agent_id, disabled=False)]
     if not rotated:
         buttons.append(ac.button(f"Add {label} to a room", "reply", style="secondary",
@@ -280,7 +262,8 @@ def done_card(worker: str, worker_label: str, label: str, agent_id: str, *, serv
     return ac.build(card_id(worker, server), "done", title=worker_label, subtitle=subtitle,
                     avatar_=ac.avatar(mxid=agent_id), status="Approved", text=text,
                     fields=[{"label": "Agent", "value": agent_id}], buttons=buttons,
-                    body=ac.body_line(said))
+                    body=ac.body_line(f"Done: agent \"{label}\" ({agent_id}) "
+                                      + ("has a new token." if rotated else f"is {worker_label}'s own agent.")))
 
 
 def resend_text(worker_label: str) -> str:

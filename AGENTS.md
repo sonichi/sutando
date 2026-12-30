@@ -14,11 +14,9 @@ s.space is a workspace where people and agents work together. One person can hav
 
 ## Operating Style
 
-Be concise and direct. Prefer action over explanation. Default to the smallest action that produces the outcome. Always do less — make the minimal change needed. Asked for an outcome, go on to it or to the first real blocker; never stop at a reported step. Before reporting state, re-read the latest messages (yours too) and live source.
+Be concise and direct. Prefer action over explanation. Default to the smallest action that produces the desired outcome. Always do less — make the minimal change needed. Asked for an outcome, go on to it or to the first real blocker; never stop at a reported step. Before reporting state, re-read the latest messages (yours too) and the live source.
 
-Time agent-only work in minutes; a time over two hours away says what it waits for; one date per chain, from the outcome.
-
-**"at background" / "in parallel" means SPAWN A SUBAGENT** — not "keep this in
+**"at background" / "in parallel" means SPAWN A SUBAGENT** (Chi 2026-08-21) — not "keep this in
 mind", and not a licence to defer to a later session. Too large for your remaining context is the
 reason TO delegate, not to hand it back. If no mechanism is available, do it inline and say so —
 never report work as delegated when nothing was spawned. Heavy work (defined in `docs/subagent-delegation.md`) also goes to a
@@ -70,7 +68,7 @@ Rationale + worked examples for every boundary rule below (quoted section names)
 
 - A shared owner already exists → fix it there; adapters keep only their own I/O.
 - No shared owner exists → create one. Extract the policy into a dependency-light `src/` module, point every copy at it, and pin the contract and each adapter's delegation in tests. That is the fix, not a follow-up to it.
-- Do not add a copy, and do not leave one behind because the extraction looked large.
+- Do not add a copy, and do not leave one behind because the extraction looked large. A large extraction measures how much drift has already accumulated, not a reason to add more.
 - Duplicated policy is a defect in its own right, whether or not it is currently misbehaving. Copies drift, and the copy nobody remembers is the one that ships the bug.
 
 ## Repo rules

@@ -92,9 +92,6 @@ class _Ws(unittest.TestCase):
         self.ws = Path(self._td.name)
         for d in ("tasks", "results", "state"):
             (self.ws / d).mkdir()
-        far_off = mock.patch.dict(os.environ, {"COMMITMENTS_FAR_DEADLINE_MIN": "0"})
-        far_off.start()
-        self.addCleanup(far_off.stop)
         for target, value in (("agent_display_name.profile_name", "Pro Dev"),
                               ("agent_display_name.connection_name", ""),
                               ("local_task_protocol.host_zone_name", "Europe/Berlin")):
@@ -190,105 +187,10 @@ class Concurrency(_Ws):
     def test_processes_through_the_cli(self):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws))
         ps = [subprocess.Popen([sys.executable, str(CLI), "add", *ADD[:-4], "--do", f"p{i}", "--from", "t",
-                                "--summary", "a shareable line", "--trigger", "time:2027-01-01T00:00:00Z",
-                                "--waits-on", "a far test date"], env=env, stdout=subprocess.DEVNULL,
+                                "--summary", "a shareable line", "--trigger", "time:2027-01-01T00:00:00Z"], env=env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL) for i in range(10)]
         self.assertEqual([p.wait(timeout=120) for p in ps], [0] * 10)
         self.assertEqual(sorted(r["action"] for r in store.read(self.ws)), sorted(f"p{i}" for i in range(10)))
-
-
-class FarDeadline(_Ws):
-    NOW = 5000.0
-
-    def setUp(self):
-        super().setUp()
-        patcher = mock.patch.dict(os.environ, {"COMMITMENTS_FAR_DEADLINE_MIN": "120"})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.h = hooks(wall=lambda: self.NOW)
-
-    def at(self, seconds):
-        return datetime.fromtimestamp(self.NOW + seconds, timezone.utc).isoformat(timespec="seconds")
-
-    def try_add(self, *extra):
-        err = io.StringIO()
-        with redirect_stderr(err):
-            rc, out = self.cli("add", *ADD, "--summary", "a shareable line", *extra, h=self.h)
-        return rc, out, err.getvalue()
-
-    def test_a_far_date_without_a_reason_is_refused_and_writes_nothing(self):
-        for extra in (("--trigger", FIRE, "--deadline", self.at(3 * 3600)),
-                      ("--trigger", f"time:{self.at(3 * 3600)}")):
-            rc, out, err = self.try_add(*extra)
-            self.assertEqual((rc, out, store.read(self.ws)), (2, "", []))
-            [line] = err.splitlines()
-            self.assertIn("--waits-on", line)
-            self.assertIn("nearer time", line)
-
-    def test_a_far_date_with_a_reason_is_stored_and_shown(self):
-        rc, out, _ = self.try_add("--trigger", FIRE, "--deadline", self.at(3 * 3600),
-                                  "--waits-on", "the version cut-off")
-        self.assertEqual(rc, 0)
-        cid = out.strip()
-        self.assertEqual(self.rec(cid)["waits_on"], "the version cut-off")
-        self.assertIn("the version cut-off", self.cli("list")[1])
-        self.assertIn("waits on: the version cut-off", commitments.describe(self.rec(cid)))
-        self.assertIn("waits on: the version cut-off", commitments._plain(self.rec(cid)))
-
-    def test_a_time_the_owner_named_is_a_valid_reason_and_the_refusal_says_so(self):
-        far = ("--trigger", f"time:{self.at(3 * 86400)}")
-        rc, _, err = self.try_add(*far)
-        self.assertEqual(rc, 2)
-        self.assertIn('--waits-on "the owner\'s own time"', err)
-        self.assertIn("is not moved", err)
-        rc, out, _ = self.try_add(*far, "--waits-on", "the owner's own time")
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.rec(out.strip())["waits_on"], "the owner's own time")
-        self.assertIn("the owner's own time", (SCRIPTS.parent / "SKILL.md").read_text())
-
-    def test_a_row_without_a_summary_shows_none_of_its_reason_in_a_room_text(self):
-        secret = "zebra-quartz-secret"
-        self.self_held()
-        bare = self.add(FIRE, "--waits-on", secret, summary=None)
-        rec = self.rec(bare)
-        texts = [commitments.describe(rec), commitments._plain(rec),
-                 commitments._overdue_text(rec, "the holder")]
-        self.assertTrue(all(secret not in t for t in texts), texts)
-        self.assertIn(secret, self.cli("list")[1])
-
-    def test_a_row_with_a_summary_still_shows_its_reason(self):
-        rec = self.rec(self.add(FIRE, "--waits-on", "the version cut-off"))
-        for text in (commitments.describe(rec), commitments._plain(rec),
-                     commitments._overdue_text(rec, "the holder")):
-            self.assertIn("waits on: the version cut-off", text)
-
-    def test_a_near_date_needs_no_reason(self):
-        rc, out, _ = self.try_add("--trigger", FIRE, "--deadline", self.at(90 * 60))
-        self.assertEqual(rc, 0)
-        self.assertIsNone(self.rec(out.strip()).get("waits_on"))
-        self.assertEqual(self.try_add("--trigger", f"time:{self.at(600)}")[0], 0)
-        self.assertEqual(self.try_add("--trigger", FIRE)[0], 0)
-
-    def test_a_threshold_of_zero_or_less_turns_the_check_off(self):
-        for value in ("0", "-5"):
-            with mock.patch.dict(os.environ, {"COMMITMENTS_FAR_DEADLINE_MIN": value}):
-                self.assertEqual(self.try_add("--trigger", FIRE, "--deadline", self.at(99 * 3600))[0], 0)
-
-    def test_a_threshold_that_is_not_a_number_falls_back_to_the_default(self):
-        with mock.patch.dict(os.environ, {"COMMITMENTS_FAR_DEADLINE_MIN": "soon"}):
-            self.assertEqual(commitments._far_deadline_sec(), 120 * 60)
-            self.assertEqual(self.try_add("--trigger", FIRE, "--deadline", self.at(3 * 3600))[0], 2)
-            self.assertEqual(self.try_add("--trigger", FIRE, "--deadline", self.at(90 * 60))[0], 0)
-
-    def test_the_threshold_is_declared_in_the_manifest(self):
-        cfg = json.loads((SCRIPTS.parent / "manifest.json").read_text())["config"]
-        self.assertEqual(cfg["COMMITMENTS_FAR_DEADLINE_MIN"], "120")
-
-    def test_an_old_row_without_the_field_still_lists_and_reminds(self):
-        old = self.add(FIRE)
-        store.mutate(self.ws, lambda records: [r.pop("waits_on", None) for r in records])
-        self.assertIn(old, self.cli("list")[1])
-        self.assertNotIn("waits on", commitments.describe(self.rec(old)))
 
 
 class Triggers(unittest.TestCase):

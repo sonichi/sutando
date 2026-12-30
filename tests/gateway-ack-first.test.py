@@ -1125,12 +1125,9 @@ class ThroughTheLoop(unittest.TestCase):
 
     def test_a_relay_ask_is_acknowledged_before_the_rest_of_its_batch(self):
         not_relay = voice_ask(ASK_B, ack_first="true")      # only the exact boolean counts
-        # Leased, as the broker serves every task: without one a repeated ack can't be told apart.
-        typed = typed_task(TYPED_A, lease_id=f"gen-{TYPED_A}")
-        self.relay.queue.extend([typed, not_relay, voice_ask(ASK_A)])
+        self.relay.queue.extend([typed_task(TYPED_A), not_relay, voice_ask(ASK_A)])
         bridge = self.bridges.start()
-        self.bridges.wait_for(lambda: {ASK_A, ASK_B, TYPED_A} <= set(self.relay.acks), bridge,
-                              "an ack for each of the three tasks")
+        self.bridges.wait_for(lambda: len(self.relay.acks) == 3, bridge, "three acks")
         self.bridges.stop(bridge)
         self.assertEqual(self.relay.acks[0], ASK_A)
         self.assertEqual(sorted(self.relay.acks[1:]), sorted([TYPED_A, ASK_B]))

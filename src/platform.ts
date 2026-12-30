@@ -17,7 +17,8 @@
  */
 
 import { execSync, execFile, execFileSync, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { mkdirSync, existsSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { resolveMacosNotifications } from './sutando_config.js';
 
 export type SupportedPlatform = 'darwin' | 'win32' | 'linux';
@@ -210,6 +211,43 @@ export function isPortInUse(port: number): boolean {
 		const r = spawnSync('netstat', ['-ano'], { timeout: 5_000, encoding: 'utf-8', windowsHide: true });
 		const needle = `:${port} `;
 		return (r.stdout || '').split('\n').some(line => line.includes(needle) && line.toUpperCase().includes('LISTENING'));
+	}
+	return false;
+}
+
+// ---------- Screen capture ----------
+
+/**
+ * Capture the entire primary display to `outPath`. Returns true on success.
+ * `format` is 'png' or 'jpg'. The Windows backend uses System.Drawing via
+ * PowerShell; the macOS backend uses /usr/sbin/screencapture.
+ */
+export function captureScreen(outPath: string, format: 'png' | 'jpg' = 'png'): boolean {
+	try {
+		mkdirSync(dirname(outPath), { recursive: true });
+	} catch {}
+	if (isMacOS()) {
+		const typeFlag = format === 'jpg' ? 'jpg' : 'png';
+		const r = spawnSync('screencapture', ['-x', '-t', typeFlag, outPath], { timeout: 5_000 });
+		return r.status === 0 && existsSync(outPath);
+	}
+	if (isWindows()) {
+		const fmt = format === 'jpg' ? 'Jpeg' : 'Png';
+		const safe = outPath.replace(/'/g, "''");
+		const script =
+			`Add-Type -AssemblyName System.Windows.Forms; ` +
+			`Add-Type -AssemblyName System.Drawing; ` +
+			`$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; ` +
+			`$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; ` +
+			`$g = [System.Drawing.Graphics]::FromImage($bmp); ` +
+			`$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); ` +
+			`$bmp.Save('${safe}', [System.Drawing.Imaging.ImageFormat]::${fmt}); ` +
+			`$g.Dispose(); $bmp.Dispose();`;
+		const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+			timeout: 10_000,
+			windowsHide: true,
+		});
+		return r.status === 0 && existsSync(outPath);
 	}
 	return false;
 }

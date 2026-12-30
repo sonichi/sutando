@@ -16,7 +16,6 @@ import { CartesiaSTTProvider } from '../src/cartesia-stt-provider.js';
 import { openUrlTool } from '../src/browser-tools.js';
 import { RelayAgent, createVoiceTaskStore } from '../src/relay-agent.js';
 import { createGeminiWorkCheck } from '../src/work-request-check.js';
-import { phoneErrorForLog } from '../skills/phone-conversation/scripts/log-error.js';
 
 const src = (name: string) => fileURLToPath(new URL(`../src/${name}`, import.meta.url));
 
@@ -62,25 +61,6 @@ const KNOWN_SAFE: Record<string, readonly string[]> = {
 	],
 	'work-request-check.ts': ['opts.what', 'why', 'verdict.action', 'verdict.of'],
 	'work-request-rules.ts': ['v.action', 'v.of', 'v.lane'],
-	'task-bridge.ts': [
-		'e', 'err', 'taskId', 'file', 'id', 'row.delivery', 'source', 'minutes', 'origin.target', 'verified.target', 'lane', 'NOTE_VIEWING_FILE',
-		'event.slug', 'waited', 'RESULT_DIR', 'answeredIn',
-	],
-	'../skills/phone-conversation/scripts/conversation-server.ts': [
-		'new Date().toISOString().slice(11, 23)', 'PHONE_VOICE_CONFIG_PATH', 'taskId', 'callSession.pendingTasks', 'callSession.callSid',
-		'e.toolName', 'e.execution', 'toolName', 'e.status', 'e.durationMs', 'e.component', 'e.severity', 'bodhiPort', 'params.callSid', 'name',
-		'callSid', 'summaryTaskId', 'session.parentCallSid', 'pid', 'port', 'code', 'signal', 'ngrokScheduler.attempts', 'url', 'WEBHOOK_BASE_URL',
-		'activeCalls.size', 'req.method', 'path', 'remote', 'sid', 'childSid', 'body.parentCallSid', 'body.callSid', 'body.path', 'session.callSid',
-		'existingMeeting?.callSid', 'platform', 'isZoom', 'stirVerstat', "form.get('CallSid')", 'status', 'isMeeting', 'callerVerified', 'isOwner',
-		'VERIFIED_CALLERS.size', 'mediaEventCount', 'seekSec', 'PORT', 'String(PORT).padEnd(27)', 'WEBHOOK_BASE_URL.slice(0, 40).padEnd(40)',
-		// which parameters came, not what they say; whether a number is set
-		"Object.keys(cp).join(', ')", 'phoneStatus.padEnd(40)',
-		// the meeting service's dial-in line
-		'dialIn',
-		// errors of this program, and the finished line of another module or of ngrok
-		'(e as Error).message', 'e', 'err', 'e.error.message', 'err.message', 'String(err)', 'msg', 'line',
-	],
-	'../skills/phone-conversation/scripts/upstream-recovery-wiring.ts': ['e.reason', 'e.code', 'e.detail'],
 };
 
 const LOG_CALL = /^console\.(log|error|warn|info|debug)$|(^|\.)log$/;
@@ -100,7 +80,7 @@ export function openValues(text: string): string[] {
 			value(e.left); value(e.right); return;
 		}
 		if (ts.isPropertyAccessExpression(e) && e.name.text === 'length') return;
-		if (ts.isCallExpression(e) && /^(ts|textSize|errorForLog|phoneErrorForLog|Math\.round|Date\.now)$|\.toFixed$/.test(e.expression.getText())) return;
+		if (ts.isCallExpression(e) && /^(ts|textSize|errorForLog|Math\.round|Date\.now)$|\.toFixed$/.test(e.expression.getText())) return;
 		open.push(e.getText().replace(/\s+/g, ' '));
 	};
 	const walk = (n: ts.Node): void => {
@@ -178,19 +158,6 @@ describe('the voice log holds no message text', () => {
 		assert.match(lines[0], /work check failed \(SyntaxError\)/);
 		assert.match(lines[1], /Transcription error: SyntaxError/);
 		assert.doesNotMatch(lines.join('\n'), /zebra/);
-	});
-
-	it('an error of the phone server: no number, no request text, still where it happened', () => {
-		const refused = phoneErrorForLog(new Error('Twilio error 400: {"code":21211,"message":"The number +15550001234 is not valid"}'));
-		assert.match(refused, /Twilio error 400.*21211.*The number \(number\) is not valid/);
-		assert.match(refused, /\n\s+at /);
-		let broken: unknown;
-		try { JSON.parse('zebra lemon'); } catch (e) { broken = e; }
-		assert.match(phoneErrorForLog(broken), /^SyntaxError \(at /);
-		assert.doesNotMatch(phoneErrorForLog(broken), /zebra|lemon/);
-		assert.equal(phoneErrorForLog('plain'), 'plain');
-		const phone = readFileSync(src('../skills/phone-conversation/scripts/conversation-server.ts'), 'utf8');
-		for (const label of ['[Error]', '[WS] message error:']) assert.ok(phone.includes(`${label}\`, phoneErrorForLog(err))`), `${label}: the two places that read a request`);
 	});
 
 	it('a web address: cut at ? and #, without user and password', async () => {

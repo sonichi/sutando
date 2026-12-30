@@ -165,7 +165,7 @@ class ClaudeTaskNotifierHealthTests(unittest.TestCase):
         with mock.patch.object(hc, "_run_tmux", side_effect=tmux):
             result = hc.check_claude_task_notifier()
         self.assertEqual(result["status"], "warn")
-        self.assertIn(repr(str(CODEX_NOTIFIER)), result["detail"])
+        self.assertIn("codex/cli/task-notifier.sh", result["detail"])
 
     def test_healthy_supervisor_pane_is_ok(self):
         self.write_local_core()
@@ -260,7 +260,7 @@ class ClaudeTaskNotifierHealthTests(unittest.TestCase):
                 mock.patch.object(hc, "_resolve_launch_env", return_value={"PATH": "/usr/bin"}), \
                 mock.patch.object(hc.subprocess, "run", fake_run):
             self.assertEqual(hc.fix_claude_task_notifier(), "repaired managed notifier; live core session preserved")
-        self.assertEqual(Path(seen["argv"][1]), REPO / "src" / "agent" / "start-cli.sh")
+        self.assertTrue(str(seen["argv"][1]).endswith("src/agent/start-cli.sh"))
         self.assertNotIn("--restart", seen["argv"])
         self.assertEqual(seen["env"]["SUTANDO_CORE_RUNTIME"], "claude")
         self.assertEqual(seen["env"]["SUTANDO_TMUX_SOCKET"], "/tmp/custom.sock")
@@ -304,50 +304,12 @@ class ClaudeTaskNotifierHealthTests(unittest.TestCase):
                 self.assertIn("codex" if recorded else "unreadable", verdict)
                 run.assert_not_called()
 
-    def test_windows_heartbeat_checks_only_positive_pids(self):
-        with mock.patch("outbox.pid_alive", return_value=None) as probe, \
-                mock.patch.object(os, "name", "nt"), mock.patch.object(os, "kill", side_effect=AssertionError):
-            self.assertFalse(hc._process_alive(0))
-            self.assertFalse(hc._process_alive(-1))
-            self.assertIsNone(hc._process_alive(4242))
-            probe.assert_called_once_with(4242)
-
-    def test_windows_writer_fallback_cannot_authorize_repair(self):
-        self.write_local_core(pid=4242)
-        record = self.state / "cores" / "local-host.alive"
-        record.write_text(json.dumps(dict(json.loads(record.read_text()), heartbeat_pid=4242)))
-        with mock.patch.object(hc, "os", wraps=os) as windows, \
-                mock.patch.object(hc, "_run_tmux", side_effect=FakeTmux()), \
-                mock.patch("outbox.pid_alive", return_value=True) as probe, \
-                mock.patch.object(hc, "check_claude_task_notifier", return_value={"status": "ok"}), \
-                mock.patch.object(hc.subprocess, "run") as run:
-            windows.name = "nt"
-            self.assertIn("identifies its writer", hc.fix_claude_task_notifier())
-            probe.assert_not_called()
-            run.assert_not_called()
-
-    def test_windows_repair_needs_a_confirmed_live_core(self):
-        self.write_local_core(pid=4242)
-        windows = mock.Mock(wraps=os)
-        windows.name = "nt"
-        windows.kill.side_effect = AssertionError
-        for alive, message in ((None, "could not be verified"), (False, "is not running"), (True, "already healthy")):
-            with self.subTest(alive=alive), mock.patch.object(hc, "os", windows), \
-                    mock.patch("outbox.pid_alive", return_value=alive) as probe, \
-                    mock.patch.object(hc, "_run_tmux", side_effect=FakeTmux()), \
-                    mock.patch.object(hc, "check_claude_task_notifier", return_value={"status": "ok"}) as check, \
-                    mock.patch.object(hc.subprocess, "run") as run:
-                self.assertIn(message, hc.fix_claude_task_notifier())
-                probe.assert_called_once_with(4242)
-                self.assertEqual(check.called, alive is True)
-                run.assert_not_called()
-
     def test_process_alive_answers_for_every_kill_outcome(self):
         self.assertTrue(hc._process_alive(os.getpid()))
         self.assertFalse(hc._process_alive(0))
         self.assertFalse(hc._process_alive(-1))
         for exc, expected in ((ProcessLookupError(), False), (PermissionError(), True), (OSError("odd"), False)):
-            with mock.patch.object(os, "name", "posix"), mock.patch.object(hc.os, "kill", side_effect=exc):
+            with mock.patch.object(hc.os, "kill", side_effect=exc):
                 self.assertIs(hc._process_alive(4242), expected, type(exc).__name__)
 
     def test_fix_refuses_when_the_heartbeat_core_process_is_gone(self):

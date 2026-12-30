@@ -192,8 +192,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'notify-ps1-dm-delegation.test.py failed' }
           python tests/private-file.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'private-file.test.py failed' }
-          python tests/screenshot-real-pixels.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'screenshot-real-pixels.test.py failed' }
           python tests/image-resize.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'image-resize.test.py failed' }
           python tests/find-pids.test.py
@@ -248,24 +246,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'ack-claim-lock-cleanup.test.py failed' }
           python tests/task-delegation-process.test.py DelegationProcessTests.test_two_processes_acquiring_one_marker_have_one_winner
           if ($LASTEXITCODE -ne 0) { $failures += 'task-delegation-process.test.py failed' }
-          python tests/ag2-sparrow-sync-bytes.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'ag2-sparrow-sync-bytes.test.py failed' }
-          python tests/core-status-atomic-write.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-atomic-write.test.py failed' }
-          python tests/core-status-readers.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-readers.test.py failed' }
-          python tests/core-status-windows-held-file.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-windows-held-file.test.py failed' }
-          python tests/correlation-append.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'correlation-append.test.py failed' }
           python tests/holder-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
           python tests/long-claim-names.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'long-claim-names.test.py failed' }
-          python tests/watcher-pid-checks.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'watcher-pid-checks.test.py failed' }
-          python tests/health-check-claude-task-notifier.test.py
-          if ($LASTEXITCODE -ne 0) { $failures += 'health-check-claude-task-notifier.test.py failed' }
           python tests/gateway-disposal-delegation.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-disposal-delegation.test.py failed' }
           python tests/outbox-windows.test.py

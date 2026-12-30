@@ -104,15 +104,7 @@ def read_core_status(state_dir: Path) -> Optional[dict]:
     state_dir = Path(state_dir)
     for p in (state_dir / "core-status.json", state_dir.parent / "core-status.json"):
         try:
-            if os.name == "nt":
-                from workspace_default import read_status_text
-                raw = read_status_text(p, attempts=4).strip()  # it runs on an event loop
-            else:
-                raw = p.read_text().strip()
-        except PermissionError:
-            if os.name == "nt":
-                return None  # A busy current snapshot must not expose a stale legacy step.
-            continue
+            raw = p.read_text().strip()
         except Exception:
             continue
         if not raw:

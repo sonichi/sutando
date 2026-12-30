@@ -10,7 +10,6 @@ Output: results/proactive-<ts>.txt (voice speaks it) + Discord DM.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -846,14 +845,6 @@ def completion_line(result_file, narrative: str) -> str:
             f"channel bridge draining results/:\n{narrative}")
 
 
-def parse_args(argv):
-    parser = argparse.ArgumentParser(
-        allow_abbrev=False,
-        description="Gather this morning's briefing and queue it for the owner's DM. Running this sends it.")
-    parser.add_argument("--force", action="store_true", help="send again although today's was already sent")
-    return parser.parse_args(argv)
-
-
 def main():
     # Check sentinel — don't repeat if already run today
     today = datetime.now().strftime("%Y-%m-%d")
@@ -920,5 +911,4 @@ def main():
 
 
 if __name__ == "__main__":
-    parse_args(sys.argv[1:])
     main()

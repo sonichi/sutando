@@ -19,8 +19,7 @@ from typing import NamedTuple, Optional
 from . import holder_lock, local_task_protocol
 from .agent_triggers import read_only_message
 
-UNPUBLISHED_GRACE_S = 1.0   # a locked root whose record is missing or names nobody alive is waited for this long
-DONE_KEEP = 2000  # ids kept in state/done; older ones are gone from tasks/ long before
+DONE_KEEP = 2000   # ids kept in state/done; older ones are gone from tasks/ long before
 
 # Canonical non-owner policy; shell hooks read it via `python -m ag2_sparrow.task_io --non-owner-note`.
 NON_OWNER_NOTE = (
@@ -319,18 +318,14 @@ def acquire_lock(work, adapter, retry_s=0.0):
     published at once. Returns the owner, or raises LockRefused with the exit code and line. A
     Contended with no record or no live holder is retried for `retry_s` first: a probe's momentary
     flock is not another session."""
-    started = time.monotonic()
-    deadline = started + retry_s
+    deadline = time.monotonic() + retry_s
     try:
         while True:
             got = holder_lock.acquire(work, install_id=holder_lock.install_id(), timeout=0)
-            now = time.monotonic()
-            if isinstance(got, holder_lock.Contended):
-                # No record, or one naming nobody alive, is a holder between its lock and its publish.
-                seen = holder_lock._occupant(got.holder)[0]
-                if (now < deadline and seen != "held") or (now < started + UNPUBLISHED_GRACE_S and seen == "free"):
-                    time.sleep(0.05)
-                    continue
+            if isinstance(got, holder_lock.Contended) and time.monotonic() < deadline \
+                    and holder_lock._occupant(got.holder)[0] != "held":
+                time.sleep(0.05)
+                continue
             break
         if isinstance(got, holder_lock.Acquired):
             try:
