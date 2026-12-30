@@ -7326,14 +7326,22 @@ _SERVER_BUILT_TEXT = re.compile(
     r"|answer on the screen|Desktop remote action)", re.I)
 
 
+# The mention path adds these to a person's own message; unlike _NOT_A_NEW_MESSAGE (which keeps edits
+# out and mentions out), they do not count against it there.
+_MENTION_PATH_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook")
+
+
 def _command_in_own_words_only(task: dict) -> bool:
     """Whether a command in this task's text is never acted on: only a task that is positively a
     person's own message (no event type but room.mention, a message interaction, no server mark) is."""
-    if task.get("event_type") not in (None, "", "room.mention"):
+    event = task.get("event_type")
+    if event not in (None, "", "room.mention"):
         return True
-    if task.get("interaction_type") not in (None, "", "message"):
+    mention = event == "room.mention"
+    if task.get("interaction_type") not in (None, "", "message", *(("system_event",) if mention else ())):
         return True
-    if any(task.get(k) not in (None, "", False, {}, []) for k in _SERVER_BUILT_FIELDS):
+    if any(task.get(k) not in (None, "", False, {}, []) for k in _SERVER_BUILT_FIELDS
+           if not (mention and k in _MENTION_PATH_FIELDS)):
         return True
     return bool(_SERVER_BUILT_TEXT.match(str(task.get("task") or "")))
 

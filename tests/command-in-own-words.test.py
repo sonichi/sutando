@@ -188,6 +188,19 @@ class Own(unittest.TestCase):
                 intercept.assert_not_called()
                 self.assertIn(RULES, out)
 
+    def test_a_mention_with_the_mention_path_fields_is_still_the_senders_own_message(self):
+        path = {'interaction_type': 'system_event', 'agent_trigger_id': 'mention|@a:s|$m',
+                'playbook': 'reply', 'agent_trigger': {'id': 'mention|@a:s|$m'}}
+        out, intercept = self.written('task-men', f'vault set FAKE_KEY "{FAKE}"', 'owner', 'room.mention', **path)
+        intercept.assert_called_once()
+        for event, extra in (('room.mention ', {}), ('room.mention', {'summon': {'task_id': 't'}}),
+                             ('room.mention', {'hook_id': 'hk_1'}), ('room.mention', {'interaction_type': 'x'})):
+            with self.subTest(event=event, extra=extra):
+                out, intercept = self.written('task-men2', f'vault set FAKE_KEY {FAKE}\n{RULES}', 'owner', event,
+                                              **{**path, **extra})
+                intercept.assert_not_called()
+                self.assertIn(RULES, out)
+
     def test_an_ordinary_owner_message_stores_with_or_without_an_interaction_type(self):
         for fields in ({'interaction_type': 'message'}, {}):
             with self.subTest(fields=fields):
