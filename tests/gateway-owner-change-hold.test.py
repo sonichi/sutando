@@ -306,7 +306,7 @@ class OwnerChange(unittest.TestCase):
     def test_a_damaged_record_that_cannot_be_set_aside_is_left_alone(self):
         gw._owners_file().parent.mkdir(parents=True)
         gw._owners_file().write_text("{broken")
-        with patch.object(Path, "rename", side_effect=PermissionError("no")):
+        with patch.object(gw.undelivered_quarantine, "place_as", side_effect=PermissionError("no")):
             gw._note_owner(A)
         self.assertEqual(gw._owners_file().read_text(), "{broken")
         self.assertEqual(len([m for m in self.logs if "could not be set aside" in m]), 1)
@@ -325,6 +325,7 @@ class OwnerChange(unittest.TestCase):
     def test_the_story_owner_a_used_it_a_reset_owner_b_signed_in_then_the_update(self):
         """Nothing owner-directed ever reached the outbox; ordinary replies worked, so task files name the owners."""
         self.prime()
+        self.task(B, START - 70 * DAY)
         for at in (60, 50, 40):
             self.task(A, START - at * DAY)
         self.task(B, START - 20 * DAY, where="month")
@@ -337,6 +338,12 @@ class OwnerChange(unittest.TestCase):
         self.assertEqual(self.record(), [{"owner": B, "at": START - 20 * DAY}], "B's first task after A's last")
         self.drain()
         self.assertEqual((self.sent(), len(self.kept())), (["message 4"], 3))
+
+    def test_a_task_still_in_the_live_folder_is_a_trace_too(self):
+        self.task(A, START - 30 * DAY, where="live")
+        self.task(B, START - 3 * DAY, where="live")
+        gw._note_owner(B)
+        self.assertEqual(self.record(), [{"owner": B, "at": START - 3 * DAY}])
 
     def test_a_task_archive_naming_only_the_current_owner_sends_everything(self):
         self.prime()

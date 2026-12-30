@@ -3509,9 +3509,9 @@ def _owner_events() -> "list[tuple[float, str]]":
 
 def _keep_damaged_owners() -> bool:
     """Sets the damaged owners record aside under another name; False when that cannot be done."""
-    aside = _owners_file().with_name(f"{_owners_file().name}.damaged-{time.time_ns()}")
+    names = (f"{_owners_file().name}.damaged-{time.time_ns() + i}" for i in range(64))
     try:
-        _owners_file().rename(aside)
+        aside = undelivered_quarantine.place_as(_owners_file(), _owners_file().parent, names)
     except OSError as e:
         _log(f"owners record is damaged and could not be set aside ({diagnostics.describe(e)}); left as it is")
         return False
