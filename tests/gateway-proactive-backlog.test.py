@@ -202,6 +202,14 @@ def counts() -> None:
             (len(got) == n and all(any(f"Weekend {i}" in g for g in got) for i in range(n)) and not summaries(lane))
         check(ok, f"d) {n} files {age} hours old: {'one summary' if folds else 'all whole'}, got {len(got)} message(s)")
     lane = pl.Lane(gb, ISO)
+    for i in range(5):
+        put(lane, nid(i), f"Weekend {i}\n", 30)
+    put(lane, nid(7), "Has a file\n[attach: /nonexistent/report.pdf]\n", 30)
+    put(lane, nid(8), "[no-send]\nnothing\n", 30)
+    drain(lane), drain(lane)
+    check(not summaries(lane) and sum("Weekend" in b for b in bodies(lane)) == 5,
+          "d) five old notices beside an old attachment file and a skip-marker file are not counted as six")
+    lane = pl.Lane(gb, ISO)
     for i in range(6):
         put(lane, nid(i), f"Weekend {i}\n", 30)
     saved = gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR

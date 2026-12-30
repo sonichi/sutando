@@ -11704,11 +11704,21 @@ def _backlog_records() -> dict:
             for p in RESULTS_DIR.glob(f"{proactive_backlog.SUMMARY_STEM}*.members")}
 
 
+def _plain_text(f: "Path | str", text: "str | None" = None) -> bool:
+    """Whether a file is only text for the owner DM: no skip marker, room, attachment, or empty body."""
+    try:
+        text = Path(f).read_text(encoding="utf-8") if text is None else text
+    except (OSError, ValueError):
+        return False
+    return _proactive_route(text)[:2] == ("send", None) and bool(text.strip()) and not _proactive_attachments(text)
+
+
 def _backlog_plan() -> "tuple[set, set]":
     """(names to fold, names an interrupted fold already summarised); both empty on any failure."""
     try:
         held = [(f.name, f.stat().st_mtime) for f in RESULTS_DIR.glob("proactive-*.txt")]
         done = {n for names in _backlog_records().values() for n in names}
+        held = [(n, m) for n, m in held if time.time() - m < proactive_backlog.STALE_AFTER_S or _plain_text(RESULTS_DIR / n)]
         return proactive_backlog.plan(held, time.time(), BACKLOG_QUESTION_OPEN) | {n for n, _ in held if n in done}, done
     except Exception as e:  # noqa: BLE001 - a failing plan must never hold messages back
         _log_backoff(("backlog-plan", type(e).__name__), f"backlog plan failed ({diagnostics.describe(e)}); sending as is")
@@ -11729,7 +11739,7 @@ def _fold_backlog(files: "list[Path]", done: set) -> None:
         if claim is None:
             continue  # another drain has it
         text = read_ready_result(claim)
-        if text is None or _proactive_route(text)[:2] != ("send", None):
+        if text is None or not _plain_text(f, text):
             _hand_back(claim, f)
             continue
         claimed.append((claim, f, mtime, neutralize_markers(text)))
@@ -11833,8 +11843,7 @@ def _post_proactive() -> None:
                 if _room_bound_result(f.name, peek_room):
                     _gate_failed(f.name, exc)
                     continue
-        if (f.name in fold and route == "send" and peek_room is None and peek_text.strip()
-                and not _proactive_attachments(peek_text) and _owner_private_binding(f.name, proactive_room())):
+        if f.name in fold and _plain_text(f, peek_text) and _owner_private_binding(f.name, proactive_room()):
             folded.append(f)            # last gate: plain text this connection could send; all else takes the normal path
             continue
         claim = _claim_proactive(f)
