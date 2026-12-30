@@ -7317,11 +7317,18 @@ _last_task_beat_at = 0.0
 _QUESTION_IDENTITY = ("question_id", "expected_revision")
 
 
-def _vault_handled(text: str, sender_tier: str) -> str:
+def _command_in_own_words_only(task: dict) -> bool:
+    """Whether a command in this task's text is never acted on: a trigger carries its event's text,
+    not the sender's own new words. `room.mention` is an ordinary message."""
+    return agent_triggers.event_type_value(task.get("event_type")) not in (None, "room.mention")
+
+
+def _vault_handled(text: str, sender_tier: str, in_place: bool = False) -> str:
     """`text` with each `vault set KEY VALUE` handled once: intercepted and stored for the owner,
-    redacted for anyone else or when interception fails; never neither. Quoted text is redacted."""
+    redacted for anyone else or when interception fails; never neither. Quoted text is redacted.
+    `in_place`: nothing is stored, and only the command's own line or string is removed."""
     quoted, own = _quoted_block_cleaned(text)
-    return quoted + _own_words_vault_handled(own, sender_tier)
+    return quoted + _own_words_vault_handled(own, sender_tier, in_place)
 
 
 def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
@@ -7336,7 +7343,9 @@ def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
     return redact(text[:begin]) + block + text[end:start], text[start:]
 
 
-def _own_words_vault_handled(text: str, sender_tier: str) -> str:
+def _own_words_vault_handled(text: str, sender_tier: str, in_place: bool = False) -> str:
+    if in_place:
+        return vault_set_grammar.redact_commands_in_place(text)
     intercept_fn, redact_fn = _vault_intercept_fns()
     fallback = redact_fn or _local_redact_vault_set
     if sender_tier != "owner" or intercept_fn is None:
@@ -8718,7 +8727,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 # would report a key as not stored.
                 _secret_types = tuple(sorted(set(_secret_types) | {str(t) for t in _cleaned}))
             else:
-                _fetched = _vault_handled(_fetched, sender_tier)
+                _fetched = _vault_handled(_fetched, sender_tier, _command_in_own_words_only(task))
             # Redact pasted secrets BEFORE the body is persisted (#2267 parity
             # with the discord/slack/telegram bridges): a token pasted into a
             _filtered = filter_chat_secrets(_fetched)
@@ -9235,8 +9244,10 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
         quoted, own = _quoted_block_cleaned(out["task"])
+        in_place = _command_in_own_words_only(out)
         handled = quoted + (redact_vault_commands(own, placeholder=_RESENT_VAULT)
-                            if _sender_tier(out) == "owner" else _own_words_vault_handled(own, "other"))
+                            if _sender_tier(out) == "owner" and not in_place
+                            else _own_words_vault_handled(own, "other", in_place))
         if handled != out["task"]:
             found.add("vault command")
         r = filter_chat_secrets(handled)

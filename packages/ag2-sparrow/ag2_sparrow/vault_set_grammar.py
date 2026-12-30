@@ -9,6 +9,7 @@ of the message. Only a sentence that mentions the command is left alone (`_is_me
 """
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from typing import Callable, NamedTuple, Optional
@@ -38,10 +39,12 @@ NOT_HERE = ("[vault: not stored here, and removed with everything after it. AGEN
             f"the computer, with {COMPUTER} in the Sutando folder; never repeat any of it]")
 RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
           "key is not stored]")
+NOT_ACTED_ON = ("[vault: a command inside a task's own text is not acted on, so nothing was stored; the command and the "
+                "rest of its line or string were removed. AGENT: never repeat any of it]")
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
-                                   UNAVAILABLE, NO_FILTER, NOT_HERE, RESENT)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
+                                   UNAVAILABLE, NO_FILTER, NOT_HERE, RESENT, NOT_ACTED_ON)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 _CLEANED_COMMAND = re.compile(rf"vault set [^ \n]+ (?:{_OURS})")
 
@@ -77,6 +80,10 @@ _ADDRESS = re.compile(r"\[[^\]\n]*\]|<[@#!][^>\n]*>|@\S+|\b\w{1,20}:(?= )|\b\d{1
 _WORD = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*[.,!?;:)…\"”]*")
 # Shown as nothing, though not of the category that says so.
 _BLANK = frozenset("͏ᅟᅠ⠀ㅤﾠ᠋᠌᠍" + "".join(map(chr, range(0xFE00, 0xFE10))))
+
+
+# A JSON string literal that stands on its own: no word character touches either quote.
+_JSON_STRING = re.compile(r'(?<!\w)"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"(?!\w)')
 
 
 class Command(NamedTuple):
@@ -223,3 +230,40 @@ def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
     if not text:
         return text
     return replace_commands(text, lambda c: ToTheEnd(f"vault set {c.shown} {placeholder}"))
+
+
+def redact_commands_in_place(text: str, *, placeholder: str = NOT_ACTED_ON) -> str:
+    """`text` with each command removed from where it stands and no further: inside a JSON string, to the
+    end of that string (decoded, cleaned, encoded again); elsewhere, to the end of its line, or of its
+    quoted value when that runs on."""
+    if not text:
+        return text
+    strings = [m.span() for m in _JSON_STRING.finditer(text)]
+    masked = text
+    for start, end in reversed(strings):
+        masked = masked[:start] + "x" * (end - start) + masked[end:]
+    view, edits = _seen(masked), []
+    m = _COMMAND.search(view)
+    while m:
+        command, start, _, end = _read(masked, view, m)
+        if command:
+            line_end = masked.find("\n", m.end())
+            cut = max(len(text) if line_end < 0 else line_end, end if command.value is not None else 0)
+            covered = text[start:cut]
+            answer = " ".join([f"vault set {command.shown} {placeholder}", *_ATTACHED.findall(covered)])
+            edits.append((start, cut, answer + covered[len(covered.rstrip()):]))
+            end = cut
+        m = _COMMAND.search(view, end)
+    for start, end in strings:
+        if any(a < end and start < b for a, b, _ in edits):
+            continue
+        content = json.loads(text[start:end])
+        cleaned = redact_vault_commands(content, placeholder=placeholder)
+        if cleaned != content:
+            plain = not re.search("[\ud800-\udfff]", cleaned)
+            edits.append((start, end, json.dumps(cleaned, ensure_ascii=not plain)))
+    out, done = [], 0
+    for start, end, answer in sorted(edits):
+        out += (text[done:start], answer)
+        done = end
+    return "".join(out) + text[done:]

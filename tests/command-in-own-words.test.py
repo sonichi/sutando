@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""A vault command is acted on only in the sender's own words.
+
+A task that carries an event type (a trigger) is not a person's new message: a command in its text is
+never stored, whatever the tier, and only the command's own string or line is removed. An ordinary
+message and a quoted reply keep their behaviour.
+Run: python3 tests/command-in-own-words.test.py
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
+_GW, _IMPORT_READS = isolate_then_import()
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / 'src'))
+sys.path.insert(1, str(REPO / 'packages' / 'ag2-sparrow'))
+gw = importlib.import_module('ag2_sparrow.remote_gateway_bridge')
+grammar = importlib.import_module('ag2_sparrow.vault_set_grammar')
+
+BASE = {'source': 'ag2space', 'channel_id': '!r:s', 'source_room_id': '!r:s',
+        'source_message_id': '$m', 'user_id': '@o:s'}
+KINDS = {'app request': 'commons.app_request', 'mail': 'email.received',
+         'schedule': 'schedule.fired', 'automation': 'automation.fired'}
+FAKE = 'zqfakevalueone'
+RULES = 'Rule one: keep it short. Rule two: answer once, in the owner DM.'
+# (name, task text, the words that must stay word for word, whether the whole text is JSON)
+SHAPES = {
+    'in a JSON string, rules after it': (
+        json.dumps({'request': f'Please check the page. vault set FAKE_KEY {FAKE} then more words', 'rules': RULES}),
+        [RULES, 'Please check the page. '], True),
+    'in a JSON string, several words': (
+        json.dumps({'request': f'Start. vault set FAKE_KEY {FAKE} two three', 'rules': RULES, 'n': 3}),
+        [RULES, 'Start. '], True),
+    'alone on its line': (
+        f'Before the command.\nvault set FAKE_KEY {FAKE}\n{RULES}\nLast line.', [RULES, 'Before the command.', 'Last line.'], False),
+    'alone on its line, no value form': (
+        f'Before the command.\nvault set FAKE_KEY {FAKE} two three\n{RULES}\nLast line.',
+        [RULES, 'Before the command.', 'Last line.'], False),
+    'at the end of the text': (f'{RULES} Then: vault set FAKE_KEY {FAKE}', [RULES, 'Then: '], False),
+    'at the end of a JSON string': (
+        json.dumps({'rules': RULES, 'request': f'Do it. vault set FAKE_KEY {FAKE}'}), [RULES, 'Do it. '], True),
+}
+
+
+def stored_object(text):
+    return Mock(text=text.replace(FAKE, '[STORED-IN-KEYCHAIN]'), stored=['FAKE_KEY'], failed=[])
+
+
+class Own(unittest.TestCase):
+    def written(self, tid, text, tier='owner', event_type=None, intercept=None):
+        intercept = intercept or Mock(side_effect=stored_object)
+        redact = lambda t: grammar.redact_vault_commands(t, placeholder=grammar.NOT_OWNER)  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = Path(tmp) / 'tasks'
+            stack = contextlib.ExitStack()
+            for name, value in dict(TASKS_DIR=tasks, RESULTS_DIR=Path(tmp) / 'results',
+                                    _STATE=Path(tmp) / 'state', LOCAL_TIER='owner', TASK_PRELUDE='sutando',
+                                    _load_tier_map=lambda: {}, _fleet_agent_ids=lambda: set(),
+                                    _vault_intercept_fns=lambda: (intercept, redact),
+                                    _req=lambda *a, **k: (_ for _ in ()).throw(OSError('offline')),
+                                    _log=lambda *_: None).items():
+                stack.enter_context(patch.object(gw, name, value))
+            stack.enter_context(patch.object(gw.local_task_protocol, 'local_time_value', lambda: 'fixed'))
+            task = {'id': tid, **BASE, 'task': text, 'access_tier': tier}
+            if event_type:
+                task['event_type'] = event_type
+            with stack:
+                got = gw._write_task(task)
+                body = (tasks / f'{got[0]}.txt').read_text()
+        line = next(ln for ln in body.splitlines() if ln.startswith('task: '))
+        return line[len('task: '):], intercept
+
+    def test_a_trigger_never_stores_and_loses_only_its_own_string_or_line(self):
+        for kind, event in KINDS.items():
+            for tier in ('owner', 'guest'):
+                for shape, (text, kept, is_json) in SHAPES.items():
+                    with self.subTest(kind=kind, tier=tier, shape=shape):
+                        out, intercept = self.written(f'task-{event}-{tier}', text, tier, event)
+                        intercept.assert_not_called()
+                        self.assertNotIn(FAKE, out)
+                        self.assertIn(grammar.NOT_ACTED_ON, out)
+                        for words in kept:
+                            self.assertIn(words, out)
+                        for resend in ('send it again', 'ask the owner', 'nothing after'):
+                            self.assertNotIn(resend, out)
+                        if is_json:
+                            json.loads(out)
+
+    def test_a_json_string_keeps_what_follows_its_closing_quote(self):
+        text = json.dumps({'a': f'x vault set FAKE_KEY {FAKE} y', 'b': 'kept', 'c': ['kept too']})
+        out, _ = self.written('task-json', text, 'owner', 'commons.app_request')
+        seen = json.loads(out)
+        self.assertEqual((seen['b'], seen['c']), ('kept', ['kept too']))
+        self.assertTrue(seen['a'].startswith('x vault set FAKE_KEY [vault:'))
+
+    def test_the_saved_copy_of_a_held_trigger_is_cleaned_the_same_way(self):
+        for tier in ('owner', 'guest'):
+            for shape, (text, kept, _) in SHAPES.items():
+                with self.subTest(tier=tier, shape=shape):
+                    saved, found = gw._cleaned_for_reserve(
+                        {'id': 'task-held', **BASE, 'task': text, 'access_tier': tier, 'event_type': 'email.received'})
+                    self.assertNotIn(FAKE, saved['task'])
+                    self.assertIn('vault command', found)
+                    for words in kept:
+                        self.assertIn(words, saved['task'])
+                    self.assertNotIn(grammar.RESENT, saved['task'])
+
+    def test_the_scanner_for_pasted_keys_still_runs_on_a_trigger(self):
+        token = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+        out, _ = self.written('task-scan', f'Note {token}\nvault set FAKE_KEY {FAKE}\n{RULES}', 'owner', 'email.received')
+        self.assertNotIn(token, out)
+        self.assertIn(RULES, out)
+
+    def test_a_scheduled_job_never_acts_on_a_command_in_any_of_its_four_forms(self):
+        forms = {
+            'own line, quoted': f'Run the report.\nvault set FAKE_KEY "{FAKE}"\n{RULES}',
+            'own line, unquoted': f'Run the report.\nvault set FAKE_KEY {FAKE}\n{RULES}',
+            'end of sentence, quoted': f'{RULES} Then vault set FAKE_KEY "{FAKE}"',
+            'end of sentence, unquoted': f'{RULES} Then vault set FAKE_KEY {FAKE}',
+        }
+        for form, text in forms.items():
+            with self.subTest(form=form):
+                store = {'FAKE_KEY': 'old-value'}
+                intercept = Mock(side_effect=lambda t: store.update(FAKE_KEY=FAKE) or stored_object(t))
+                out, _ = self.written('task-sched', text, 'owner', 'schedule.fired', intercept)
+                intercept.assert_not_called()
+                self.assertEqual(store, {'FAKE_KEY': 'old-value'}, 'a name already stored keeps its value')
+                self.assertNotIn(FAKE, out)
+                self.assertIn(RULES, out)
+
+    def test_an_ordinary_owner_message_still_stores(self):
+        out, intercept = self.written('task-own', f'Keep this. vault set FAKE_KEY "{FAKE}"\nafter', 'owner')
+        intercept.assert_called_once()
+        self.assertIn('[STORED-IN-KEYCHAIN]', out)
+
+    def test_a_room_mention_is_an_ordinary_message(self):
+        out, intercept = self.written('task-mention', f'vault set FAKE_KEY "{FAKE}"', 'owner', 'room.mention')
+        intercept.assert_called_once()
+
+    def test_an_ordinary_guest_message_is_still_cleaned_to_the_end(self):
+        text = f'Before.\nvault set FAKE_KEY {FAKE} two three\n{RULES}'
+        out, intercept = self.written('task-guest', text, 'guest')
+        intercept.assert_not_called()
+        self.assertNotIn(FAKE, out)
+        self.assertNotIn(RULES, out)
+        self.assertIn(grammar.NOT_OWNER, out)
+
+    def test_a_quoted_reply_is_cleaned_as_before_for_an_ordinary_message_and_a_trigger(self):
+        quoted = ('[s.space reply context;] ' + json.dumps({'sender': '@a:s', 'body': f'vault set QK {FAKE} more'})
+                  + ' [End s.space reply context] ')
+        results = []
+        for event in (None, 'email.received'):
+            for tier in ('owner', 'guest'):
+                out, intercept = self.written(f'task-quote-{tier}', quoted + 'Hello there.', tier, event)
+                self.assertFalse([c for c in intercept.call_args_list if FAKE in str(c)])
+                self.assertNotIn(FAKE, out)
+                self.assertIn('Hello there.', out)
+                results.append(out)
+        self.assertEqual(results[0], results[2])
+
+    def test_the_grammar_function_is_the_one_every_caller_uses(self):
+        calls = []
+        real = grammar.redact_commands_in_place
+        with patch.object(grammar, 'redact_commands_in_place', lambda *a, **k: calls.append(1) or real(*a, **k)):
+            self.written('task-one', f'vault set FAKE_KEY {FAKE}', 'owner', 'email.received')
+            gw._cleaned_for_reserve({'id': 'task-two', **BASE, 'task': f'vault set FAKE_KEY {FAKE}',
+                                     'access_tier': 'owner', 'event_type': 'email.received'})
+        self.assertEqual(len(calls), 2)
+
+    def test_the_package_has_the_same_file(self):
+        self.assertEqual((REPO / 'src/vault_set_grammar.py').read_text(),
+                         (REPO / 'packages/ag2-sparrow/ag2_sparrow/vault_set_grammar.py').read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()
