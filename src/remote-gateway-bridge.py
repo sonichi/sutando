@@ -672,10 +672,11 @@ def _owns_unaddressed() -> bool:
 def _connection_owners() -> "tuple[set, set]":
     """The owners of this install's other core connections: (those whose bridge is connected, the rest)."""
     from connections import read_rows, status_for
+    ws, mine = WS, GATEWAY_INSTANCE  # noqa: F821
     live, gone = set(), set()
-    for row in read_rows(WS):  # noqa: F821
-        if row.get("owner_mxid") and not row.get("worker") and row["instance"] != GATEWAY_INSTANCE:  # noqa: F821
-            (live if status_for(row, WS)["state"] == "connected" else gone).add(row["owner_mxid"])  # noqa: F821
+    for row in read_rows(ws):
+        if row.get("owner_mxid") and not row.get("worker") and row["instance"] != mine:
+            (live if status_for(row, ws)["state"] == "connected" else gone).add(row["owner_mxid"])
     return live, gone
 
 
