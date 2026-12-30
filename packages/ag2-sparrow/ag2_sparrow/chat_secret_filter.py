@@ -30,6 +30,14 @@ from typing import Iterable, Tuple
 SLACK_TOKEN_PATTERN = re.compile(
     r"(?:xoxe\.)?xox[abcdeoprs]-\d[A-Za-z0-9-]*|xapp-\d[A-Za-z0-9-]*"
 )
+PRIVATE_KEY_TYPE = "Private Key"
+
+
+def redaction_marker(secret_type: str) -> str:
+    """What replaces a found secret of this type."""
+    return f"[REDACTED-{secret_type}]"
+
+
 PRIVATE_KEY_PATTERN = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
 )
@@ -90,7 +98,7 @@ _FALLBACK_PATTERNS: "Tuple[Tuple[str, re.Pattern | _RunPattern], ...]" = (
         r"[MNO][A-Za-z\d_-]{23,}", r"\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{27,}"
     )),
     ("Telegram Bot Token", re.compile(r"\d{8,10}:[A-Za-z0-9_-]{35}")),
-    ("Private Key", PRIVATE_KEY_PATTERN),
+    (PRIVATE_KEY_TYPE, PRIVATE_KEY_PATTERN),
 )
 _ENTROPY_TYPES = {"Base64 High Entropy String", "Hex High Entropy String"}
 _TOKENISH_RUN = re.compile(r"[A-Za-z0-9_+/=-]{20,}")
@@ -110,7 +118,7 @@ def _replace_patterns(text: str) -> tuple[str, set[str]]:
     redacted = text
     found: set[str] = set()
     for secret_type, pattern in _FALLBACK_PATTERNS:
-        redacted, count = pattern.subn(f"[REDACTED-{secret_type}]", redacted)
+        redacted, count = pattern.subn(redaction_marker(secret_type), redacted)
         if count:
             found.add(secret_type)
     return redacted, found
@@ -126,7 +134,7 @@ def _redact_unhandled_hit_lines(text: str, redacted: str, hits: Iterable[object]
         if 0 <= idx < len(source_lines) and idx < len(output_lines):
             if output_lines[idx] == source_lines[idx]:
                 secret_type = str(getattr(hit, "secret_type", "Secret"))
-                output_lines[idx] = f"[REDACTED-{secret_type}]"
+                output_lines[idx] = redaction_marker(secret_type)
     return "\n".join(output_lines)
 
 

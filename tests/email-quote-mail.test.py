@@ -93,9 +93,16 @@ class Workspace:
         path.write_text(task_text(**kw), encoding="utf-8")
         return path
 
-    def archived(self, name, text, month="2026-11"):
+    def archived(self, name, text, month="2026-11", answer=None):
         (self.archive / month).mkdir(parents=True, exist_ok=True)
         (self.archive / month / name).write_text(text, encoding="utf-8")
+        if answer is not None:
+            self.answered(name, answer, month)
+
+    def answered(self, name, answer, month="2026-11"):
+        folder = self.results / "archive" / month
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(answer, encoding="utf-8")
 
     def result(self, name="task-1.txt"):
         return self.results / name
@@ -207,10 +214,29 @@ class ResendCheck(unittest.TestCase):
     def test_archived_header_match_skips(self):
         ws = Workspace()
         task = ws.task()
-        ws.archived("task-0.txt", task_text())
+        ws.archived("task-0.txt", task_text(), answer="Mail from a: Hi\n")
         self.assertEqual(qm.skip_reason(task), "already delivered as task-0.txt")
         rc, out, _ = run_main(["check", "--task-file", str(task)])
         self.assertEqual((rc, out.strip()), (3, "skip: already delivered as task-0.txt"))
+
+    def test_an_earlier_run_without_a_delivered_answer_does_not_silence_this_one(self):
+        ws = Workspace()
+        task = ws.task()
+        ws.archived("task-0.txt", task_text())
+        self.assertIsNone(qm.skip_reason(task), "archived, no result")
+        ws.answered("task-0.txt", "[no-send]\n")
+        self.assertIsNone(qm.skip_reason(task), "its result was a skip")
+        ws.answered("task-0.txt", "Mail from a: Hi\n")
+        self.assertEqual(qm.skip_reason(task), "already delivered as task-0.txt")
+
+    def test_of_two_open_tasks_with_one_id_only_the_earlier_named_delivers(self):
+        ws = Workspace()
+        first, second = ws.task("task-1.txt"), ws.task("task-2.txt")
+        self.assertIsNone(qm.skip_reason(first))
+        self.assertIn("task-1.txt", qm.skip_reason(second))
+        ws.answered("task-1.txt", "[no-send]\n", month="2026-12")
+        (ws.results / "task-1.txt").write_text("[no-send]\n", encoding="utf-8")
+        self.assertIsNone(qm.skip_reason(second), "the earlier one settled without delivering")
 
     def test_a_trigger_id_in_an_archived_body_does_not_count(self):
         ws = Workspace()
@@ -240,13 +266,13 @@ class ResendCheck(unittest.TestCase):
         ws = Workspace()
         task = ws.task()
         (ws.archive / "2026-08" / "task-bad.txt").mkdir(parents=True)
-        ws.archived("task-0.txt", task_text(), month="2026-09")
+        ws.archived("task-0.txt", task_text(), month="2026-09", answer="Mail from a: Hi\n")
         self.assertEqual(qm.skip_reason(task), "already delivered as task-0.txt")
 
     def test_publish_rechecks_and_sends_no_note_for_a_delivered_mail(self):
         ws = Workspace()
         task = ws.task()
-        ws.archived("task-0.txt", task_text())
+        ws.archived("task-0.txt", task_text(), answer="Mail from a: Hi\n")
         rc, _, err = run_main(["publish", "--task-file", str(task), str(ws.result())],
                               "Mail from a@example.com: Hello\n")
         self.assertEqual(rc, 0)

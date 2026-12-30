@@ -4,7 +4,8 @@
 Text a playbook quotes from outside is untrusted, and a result marker in it (`[file: ...]`,
 `[channel: ...]`, `[dm-only]`) would be acted on by the delivering bridge. Quoting is
 `result_markers.neutralize_markers`; the file is written by `result_publish.py`. A repeat is a
-task whose `agent_trigger_id` header an archived task already carries.
+task whose `agent_trigger_id` header another task carries and that already has a delivered (not `[no-send]`)
+result, or an earlier-named open task with the same id.
 """
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ from typing import Callable
 SRC = Path(__file__).resolve().parent
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+from delivery.readiness import read_ready_result  # noqa: E402
+from delivery.task_dispatch import find_ready_result  # noqa: E402
 from local_task_protocol import parse_task_headers  # noqa: E402
 from result_markers import neutralize_markers  # noqa: E402
 
@@ -34,27 +37,58 @@ def trigger_id(task_text: str) -> str | None:
     return value.strip() if value and value.strip() else None
 
 
-def delivered_before(task_file: Path) -> Path | None:
-    """An archived task, other than this one, whose header block names the same trigger id."""
-    tid = trigger_id(task_file.read_text(encoding="utf-8", errors="replace"))
-    archive = task_file.parent / "archive"
-    if tid is None or not archive.is_dir():
-        return None
-    for path in sorted(archive.rglob("*.txt")):
-        if path.name == task_file.name:
+def _answer_body(path: Path) -> str | None:
+    body = read_ready_result(path)
+    return body if body and not body.lstrip().startswith(SKIP_BODY) else None
+
+
+def _same_trigger(folder: Path, task_file: Path, tid: str, deep: bool) -> list[Path]:
+    """Tasks in `folder`, other than this one, whose header block names `tid`."""
+    if not folder.is_dir():
+        return []
+    found = []
+    for path in sorted(folder.rglob("*.txt") if deep else folder.glob("*.txt")):
+        if path.name == task_file.name or not path.is_file():
             continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         if trigger_id(text) == tid:
-            return path
+            found.append(path)
+    return found
+
+
+def delivered_before(task_file: Path) -> Path | None:
+    """A task, other than this one, with the same trigger id (header block only) whose result is a
+    delivered answer, not `[no-send]`; else None."""
+    tid = trigger_id(task_file.read_text(encoding="utf-8", errors="replace"))
+    if tid is None:
+        return None
+    results = task_file.parent.parent / "results"
+    for folder, deep in ((task_file.parent / "archive", True), (task_file.parent, False)):
+        for path in _same_trigger(folder, task_file, tid, deep):
+            if find_ready_result(results, path.stem, reader=_answer_body) is not None:
+                return path
     return None
+
+
+def open_rival(task_file: Path) -> Path | None:
+    """An earlier-named open task with the same trigger id and no answer yet: it delivers, this one does not."""
+    tid = trigger_id(task_file.read_text(encoding="utf-8", errors="replace"))
+    if tid is None:
+        return None
+    results = task_file.parent.parent / "results"
+    return next((p for p in _same_trigger(task_file.parent, task_file, tid, False)
+                 if p.name < task_file.name and find_ready_result(results, p.stem) is None), None)
 
 
 def skip_reason(task_file: Path) -> str | None:
     earlier = delivered_before(task_file)
-    return f"already delivered as {earlier.name}" if earlier else None
+    if earlier:
+        return f"already delivered as {earlier.name}"
+    rival = open_rival(task_file)
+    return f"the open task {rival.name} has the same trigger id and delivers" if rival else None
 
 
 def publish(result: str, text: str, extra: list[str]) -> int:
