@@ -2080,13 +2080,14 @@ for (const [tpl, list, help] of [['task-board', 'who', 'who-help'], ['research-d
     const read = words();
     check(`${tpl}/agents-unread-${how}`, () => {
       assert.match(failed, /Your agents could not be listed.*may not be available here yet; open the list to try again/);
-      assert.doesNotMatch(failed, /You have no agent/);
+      assert.doesNotMatch(failed, /You have no agent|can't be listed here/);
       assert.doesNotMatch(none, /could not be listed/);
-      assert.doesNotMatch(read, /could not be listed|You have no agent/);
+      assert.doesNotMatch(read, /could not be listed|can't be listed here|You have no agent/);
       assert.equal(r.byId.get(list).options.length, tpl === 'task-board' ? 3 : 2);
       if (tpl === 'research-desk') {
         assert.deepEqual(picked, ['Your agents could not be listed']);
-        assert.match(none, /You have no agent of your own/);
+        assert.match(none, /Your agents can't be listed here/);
+        assert.doesNotMatch(none, /You have no agent/);
       }
     });
   }
@@ -2358,10 +2359,11 @@ for (const tpl of ['task-board', 'research-desk']) {
   const r = await run('research-desk', { bridge: b });
   check('research-desk/allowed-with-no-agents-says-so-not-not-allowed', () => {
     const opts = r.byId.get('agent').options.map((o) => o.textContent).join('|');
-    assert.match(opts, /You have no agent of your own here/);
+    assert.match(opts, /Your agents can't be listed here/);
     assert.ok(!/Not allowed|Waiting/.test(opts), opts);
     const help = r.byId.get('ask-help').textContent;
-    assert.match(help, /You have no agent of your own in this room yet/);
+    assert.equal(help, "Your agents can't be listed here.");
+    assert.doesNotMatch(opts + help, /You have no agent/);
     assert.ok(!/Reload the page|not allowed/i.test(help), help);
   });
 }

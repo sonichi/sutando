@@ -392,11 +392,11 @@
     else {
       const none = document.createElement('option');
       none.value = ''; none.disabled = true;
-      none.textContent = !allowed ? (stopped ? 'Not allowed yet' : 'Waiting for you to allow this page…') : unread ? 'Your agents could not be listed' : 'You have no agent of your own here';
+      none.textContent = !allowed ? (stopped ? 'Not allowed yet' : 'Waiting for you to allow this page…') : unread ? 'Your agents could not be listed' : 'Your agents can\'t be listed here';
       sel.appendChild(none);
       none.selected = true;
       $('ask-help').textContent = allowed
-        ? (unread ? 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again.' : 'You have no agent of your own in this room yet. ' + ASK_HELP)
+        ? (unread ? 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again.' : 'Your agents can\'t be listed here.')
         : !stopped ? 'Waiting for you to allow this page… Your own agents are listed once you do.'
         : 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".';
     }
