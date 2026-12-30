@@ -7350,12 +7350,13 @@ def _command_in_own_words_only(task: dict) -> bool:
     return bool(_SERVER_BUILT_TEXT.match(str(task.get("task") or "")))
 
 
-def _vault_handled(text: str, sender_tier: str, in_place: bool = False) -> str:
+def _vault_handled(text: str, sender_tier: str, in_place: bool = False, store: bool = True) -> str:
     """`text` with each `vault set KEY VALUE` handled once: intercepted and stored for the owner,
     redacted for anyone else or when interception fails; never neither. Quoted text is redacted.
-    `in_place`: nothing is stored, and only the command's own line or string is removed."""
+    `in_place`: nothing is stored, and only the command's own line or string is removed.
+    `store=False`: the owner's text is cleaned as at its first serve, and nothing is stored."""
     quoted, own = _quoted_block_cleaned(text)
-    return quoted + _own_words_vault_handled(own, sender_tier, in_place)
+    return quoted + _own_words_vault_handled(own, sender_tier, in_place, store)
 
 
 def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
@@ -7370,7 +7371,7 @@ def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
     return redact(text[:begin]) + block + text[end:start], text[start:]
 
 
-def _own_words_vault_handled(text: str, sender_tier: str, in_place: bool = False) -> str:
+def _own_words_vault_handled(text: str, sender_tier: str, in_place: bool = False, store: bool = True) -> str:
     if in_place:
         return vault_set_grammar.redact_commands_in_place(text)
     intercept_fn, redact_fn = _vault_intercept_fns()
@@ -7378,7 +7379,7 @@ def _own_words_vault_handled(text: str, sender_tier: str, in_place: bool = False
     if sender_tier != "owner" or intercept_fn is None:
         return fallback(text)
     try:
-        result = intercept_fn(text)
+        result = intercept_fn(text) if store else intercept_fn(text, store=False)
     except Exception as e:  # noqa: BLE001 — a broken interceptor still redacts
         _log(f"[vault] intercept errored ({diagnostics.describe(e)}) — redacted, NOT stored")
         return fallback(text)
@@ -8657,11 +8658,12 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
     intake_owner = (_intake_owner(sender_tier, None if hold else proof)
                     if run is None else (intake_owner or ""))
+    wake_answer = None                          # added after the request's own text is cleaned
     if run is not None:
         tid = run                               # a run its generation's ack owed a publication
         task = {**task, "id": tid}
         if woken and isinstance(task.get("wake"), dict):
-            task = {**task, "task": task_attempts.render_wake(str(task.get("task") or ""), task["wake"])}
+            wake_answer = task["wake"]
         else:
             woken = None
     elif _ATTEMPTS is not None:
@@ -8675,7 +8677,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             return tid, True                    # recorded durably; its ack decides the generation
         task = {**task, "id": tid}
         if woken:
-            task = {**task, "task": task_attempts.render_wake(str(task.get("task") or ""), task["wake"])}
+            wake_answer = task["wake"]
             _log(f"wake for {tid}: episode {woken} queued as a new turn")
     dest = TASKS_DIR / f"{tid}.txt"
     # Idempotent: don't re-write a task already queued, claimed, or archived —
@@ -8755,8 +8757,11 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 _secret_types = tuple(sorted(set(_secret_types) | {str(t) for t in _cleaned}))
             else:
                 # A message served again with a wake is cleaned as at its first serve, and stores nothing.
-                _fetched = _vault_handled(_fetched, "other" if task.get("wake") is not None else sender_tier,
-                                          _command_in_own_words_only(task))
+                _fetched = _vault_handled(_fetched, sender_tier, _command_in_own_words_only(task),
+                                          store=task.get("wake") is None)
+            if wake_answer is not None:
+                # After the clean-up, so that it can never reach the answer; the filter below still does.
+                _fetched = task_attempts.render_wake(_fetched, wake_answer)
             # Redact pasted secrets BEFORE the body is persisted (#2267 parity
             # with the discord/slack/telegram bridges): a token pasted into a
             _filtered = filter_chat_secrets(_fetched)
