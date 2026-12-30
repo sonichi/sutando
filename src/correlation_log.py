@@ -40,6 +40,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from atomic_replace import replace_snapshot, retry_denied  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from local_task_protocol import valid_archive_lookup_id  # noqa: E402
 
@@ -150,11 +151,18 @@ def validate(kind: str, fields: dict) -> dict:
 
 def _append(path: Path, line: bytes) -> None:
     """The whole line or nothing: a short write is retried, a failed one is truncated back."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = retry_denied(lambda: os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600))
     try:
         start = os.fstat(fd).st_size
-        if start and os.pread(fd, 1, start - 1) != b"\n":
-            line = b"\n" + line  # a crash left a partial line: never merge the next record into it
+        if start:
+            if os.name == "nt":
+                # This descriptor belongs to this append alone. Windows has no pread.
+                os.lseek(fd, start - 1, os.SEEK_SET)
+                last = os.read(fd, 1)
+            else:
+                last = os.pread(fd, 1, start - 1)
+            if last != b"\n":
+                line = b"\n" + line  # a crash left a partial line: never merge the next record into it
         done = 0
         try:
             while done < len(line):
@@ -179,7 +187,7 @@ def record(kind: str, fields: dict, *, workspace=None, path: "Path | None" = Non
         line = (json.dumps(rec, separators=(",", ":")) + "\n").encode()
         with locked_file(path.with_name(LOG_NAME + ".lock")):
             if path.exists() and path.stat().st_size + len(line) > MAX_BYTES:
-                os.replace(path, path.with_name(LOG_NAME + ".1"))
+                replace_snapshot(path, path.with_name(LOG_NAME + ".1"))
             _append(path, line)
         return rec
     except Exception as e:  # noqa: BLE001 - the never-raise boundary, whatever the input or store
