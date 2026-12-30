@@ -407,8 +407,9 @@ def delete_vault_key(key: str) -> None:
     _delete_from_keychain(key)
 
 
-def intercept_vault_commands(text: str) -> InterceptResult:
+def intercept_vault_commands(text: str, *, store: bool = True) -> InterceptResult:
     """Detect vault-set commands in `text`, store secrets, return sanitized text.
+    With `store=False` the same text is cleaned as it was the first time, and nothing is written.
 
     Fail-closed: the plaintext secret is ALWAYS redacted from the returned text,
     even when the Keychain write fails. Failed keys are reported in result.failed
@@ -486,6 +487,8 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             if not scan_secrets(value):
                 # A classifier miss is no proof of prose (#2074), so this fails closed.
                 return _refused(grammar.UNRECOGNISED)
+        if not store:
+            return f"vault set {key} {grammar.HANDLED_BEFORE}"
         try:
             _store_in_keychain(key, value)
             stored.append(key)
