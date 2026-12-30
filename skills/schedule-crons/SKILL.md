@@ -303,7 +303,7 @@ bash src/install-cron-runner-launchd.sh --status # check
 bash src/install-cron-runner-launchd.sh --uninstall
 ```
 
-This installs `com.sutando.cron-runner` (launchd, every 60s → `src/cron-runner.py`), which reads the same `crons.json`, decides which `"launchd": true` entries are DUE since their last recorded fire, and emits a task file into `tasks/` for each. The streaming watcher hands it to the session — same OS-level → emit-task → process pipeline as `com.sutando.health-check-fallback`. Missed fires (machine asleep/off) catch up exactly once on the next tick, never a backlog storm.
+On Windows, `src/startup.ps1` installs the runner as a scheduled task and moves eligible schedules to it; see `docs/runtime-dependencies.md`. On macOS, the script above installs `com.sutando.cron-runner` (launchd, every 60s → `src/cron-runner.py`), which reads the same `crons.json`, decides which `"launchd": true` entries are DUE since their last recorded fire, and emits a task file into `tasks/` for each. The streaming watcher hands it to the session — same OS-level → emit-task → process pipeline as `com.sutando.health-check-fallback`. Missed fires (machine asleep/off) catch up exactly once on the next tick, never a backlog storm.
 
 ### Mechanical shell jobs
 

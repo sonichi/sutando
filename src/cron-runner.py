@@ -44,7 +44,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Iterator, Optional
 
 # --- workspace + host resolution (mirror the rest of the codebase) ----------
@@ -61,6 +61,7 @@ sys.path.insert(0, str(SRC_DIR))
 from task_body_guard import confine_user_content  # noqa: E402
 from file_lock import lock_fd, unlock_fd  # noqa: E402
 import cron_task_id  # noqa: E402
+from atomic_replace import replace_snapshot  # noqa: E402
 from cron_loop_policy import entry_is_paused  # noqa: E402
 
 try:
@@ -373,8 +374,8 @@ def _same_windows_path(left: str, right: str) -> bool:
     if os.path.normcase(left) == os.path.normcase(right):
         return True
     try:
-        # A relative path would resolve against this checkout, not the one that the process runs from.
-        return os.path.isabs(left) and os.path.samefile(left, right)
+        # Without a drive and a root, a path would resolve against this checkout, not that of the process.
+        return PureWindowsPath(left).is_absolute() and os.path.samefile(left, right)
     except OSError:
         return False
 
@@ -487,7 +488,7 @@ def _atomic_write_text(path: Path, body: str) -> None:
             handle.write(body)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        replace_snapshot(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -606,6 +607,7 @@ def _run_shell_command(name: str, command: str, timeout_s: int = SHELL_COMMAND_T
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",  # A native Windows command can write another code page.
             start_new_session=True,
         )
         try:
@@ -619,9 +621,8 @@ def _run_shell_command(name: str, command: str, timeout_s: int = SHELL_COMMAND_T
                 stdout, stderr = "", ""
                 problem = problem or "part of its process tree still holds its output open"
             returncode = 124
-            stderr = (stderr or "") + (
-                f"cron-runner: {name} exceeded {timeout_s}s; {problem or 'process tree killed'}\n"
-            )
+            # First, because the log keeps only the start of a long output.
+            stderr = f"cron-runner: {name} exceeded {timeout_s}s; {problem or 'process tree killed'}\n" + (stderr or "")
     except OSError as exc:
         returncode = 127
         stdout = ""
@@ -764,7 +765,7 @@ def _emit_new_task(name: str, entry: dict) -> Path:
     # A launchd cron either carries a direct `prompt` or a `prompt_skill`
     # (invoked as a slash command), matching the schedule-crons contract.
     if entry.get("prompt_skill"):
-        body_task = f"/{entry['prompt_skill']}"
+        body_task = "/" + str(entry["prompt_skill"]).strip().lstrip("/")
     else:
         body_task = entry.get("prompt", "")
     task_id = cron_task_id.task_id(name, now_ms)
@@ -820,7 +821,8 @@ def run(now_epoch: Optional[int] = None) -> list:
     now_epoch = int(now_epoch if now_epoch is not None else time.time())
     crons = _load_json(CRONS_FILE, [])
     emitted = []
-    core_alive = local_core_alive(now_epoch)
+    # On Windows this lists every process, which can take seconds, so an idle tick skips it.
+    core_alive = functools.lru_cache(maxsize=None)(lambda: local_core_alive(now_epoch))
 
     # Hold the shared state lock across the whole read-modify-write so a
     # concurrent reconciler (Codex boot) can neither observe a half-written
@@ -878,7 +880,7 @@ def run(now_epoch: Optional[int] = None) -> list:
                             name, f"shell_command job={name!r} launch failed: {exc}\n")
                         print(f"cron-runner: shell_command {name} launch failed: {exc}",
                               file=sys.stderr)
-                elif not core_alive:
+                elif not core_alive():
                     # Preserve the previous boundary so a short outage can
                     # recover this slot after the heartbeat returns.
                     state[name] = last
@@ -903,7 +905,7 @@ def run(now_epoch: Optional[int] = None) -> list:
 
         if crons:  # only persist once we've actually read a config
             _atomic_write_text(STATE_FILE, json.dumps(state))
-        if held or core_alive:
+        if held or ((STATE_FILE.parent / HOLD_FILE.name).exists() and core_alive()):
             _record_hold(held, now_epoch)
     return emitted
 

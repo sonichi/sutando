@@ -103,12 +103,22 @@ class WindowsConsumer(WindowsView):
 
             with patch.multiple(cron, WORKSPACE=workspace, CRONS_FILE=config,
                                 STATE_FILE=workspace / 'state/cron.json', TASKS_DIR=workspace / 'tasks'), \
-                    patch.object(cron, 'local_core_alive', return_value=True), \
+                    patch.object(cron, 'local_core_alive', return_value=True) as consumer, \
                     patch.object(cron, '_emit_cron_telemetry'):
                 self.assertEqual(tick(1700000040, disabled=True), [])
                 self.assertEqual(tick(1700000160, disabled=True), [])
                 self.assertEqual(tick(1700000190), [], 'a slot from the pause was replayed')
+                consumer.assert_not_called()  # An idle tick must not list every process.
                 self.assertEqual(tick(1700000220), ['proof'])
+                consumer.assert_called_once()
+
+    def test_a_skill_written_with_its_slash_is_not_doubled(self):
+        with tempfile.TemporaryDirectory(prefix='cron skill ') as folder, \
+                patch.object(cron, 'TASKS_DIR', Path(folder, 'tasks')), patch.object(cron, '_emit_cron_telemetry'):
+            for skill in ('briefing', '/briefing'):
+                with self.subTest(skill=skill):
+                    task = cron.emit_task(f'job {len(skill)}', {'prompt_skill': skill})
+                    self.assertIn('task: /briefing', task.read_text())
 
     @unittest.skipUnless(os.name == 'nt', 'needs a real junction')
     def test_dispatcher_started_through_a_junction_is_accepted(self):
@@ -127,13 +137,16 @@ class WindowsConsumer(WindowsView):
                     row = f'123 1 pwsh.exe -File "{alias / "src" / name}"\n'
                     with self.subTest(name=name), patch('sutando_platform.process_snapshot', return_value=row):
                         self.assertEqual(cron.local_core_alive(), expected)
-                # The runner works in its own checkout, so a relative path says nothing about the process.
+                # The runner works in its own checkout, so an incomplete path says nothing about the process.
                 previous = os.getcwd()
                 os.chdir(checkout)
                 try:
-                    row = '123 1 pwsh.exe -File src\\task-dispatcher.ps1\n'
-                    with patch('sutando_platform.process_snapshot', return_value=row):
-                        self.assertFalse(cron.local_core_alive())
+                    rooted = os.path.splitdrive(checkout / 'src' / 'task-dispatcher.ps1')[1]
+                    for script in ('src\\task-dispatcher.ps1', rooted):
+                        row = f'123 1 pwsh.exe -File "{script}"\n'
+                        with self.subTest(script=script), \
+                                patch('sutando_platform.process_snapshot', return_value=row):
+                            self.assertFalse(cron.local_core_alive())
                 finally:
                     os.chdir(previous)
             os.rmdir(alias)
@@ -151,7 +164,7 @@ class WindowsShellJobs(WindowsView):
         for outcome, expected in cases:
             with self.subTest(expected=expected), tempfile.TemporaryDirectory(prefix='cron timeout ') as folder:
                 process = Mock(pid=4242)
-                process.communicate.side_effect = [subprocess.TimeoutExpired('job', 2), ('partial', '')]
+                process.communicate.side_effect = [subprocess.TimeoutExpired('job', 2), ('partial', 'x' * 70_000)]
                 with patch.object(cron, 'STATE_FILE', Path(folder, 'state/cron.json')), \
                         patch.object(cron.subprocess, 'Popen', return_value=process), \
                         patch.object(cron.subprocess, 'run', side_effect=[outcome]) as run:
@@ -174,6 +187,15 @@ class WindowsShellJobs(WindowsView):
                 self.assertEqual(cron._run_shell_job('slow', 'job', 2), 124)
                 log = cron._shell_log_path('slow').read_text()
             self.assertIn('slow exceeded 2s; part of its process tree still holds its output open', log)
+
+    def test_output_in_another_code_page_stays_in_the_log(self):
+        with tempfile.TemporaryDirectory(prefix='cron code page ') as folder:
+            Path(folder, 'emit.py').write_text(
+                'import sys; sys.stdout.buffer.write("\\u4e2d\\u6587 done".encode("gbk"))')
+            with patch.object(cron, 'STATE_FILE', Path(folder, 'state/cron.json')), \
+                    patch.object(cron, 'REPO_ROOT', Path(folder)):
+                self.assertEqual(cron._run_shell_job('gbk', f'"{sys.executable}" emit.py', 60), 0)
+                self.assertIn(' done', cron._shell_log_path('gbk').read_text(encoding='utf-8').split('stdout:')[1])
 
     @unittest.skipUnless(os.name == 'nt', 'needs real Windows processes')
     def test_timeout_stops_every_descendant_before_the_lock_is_released(self):

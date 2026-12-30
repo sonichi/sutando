@@ -83,18 +83,20 @@ The optional `schedule-crons` skill migrates ordinary fixed schedules in the
 per-host `crons.json` to the shared runner's legacy `launchd: true` ownership
 flag. Dynamic loops, worker-owned schedules, `codex-task` entries, and the
 main proactive loop retain their existing owners. Migration seeds the runner's
-state before changing ownership, preventing replay of old actions. Close old
-session-scheduled copies when migrating a running installation to avoid duplicate
-fires. On later startups the skill skips OS-owned entries automatically.
+state before changing ownership, preventing replay of old actions. On later
+startups the skill skips OS-owned entries automatically.
 
-A paused entry (`disabled: true`) does not migrate, and the runner skips it. With
-`-SkipDispatcher`, nothing migrates, because prompts from the task need the
-dispatcher.
+Nothing migrates while a core session is already running, because that session has
+registered its schedules and each would run twice. They migrate at the next start
+without one. Nothing migrates with `-SkipDispatcher` either, because prompts from
+the task need the dispatcher. A paused entry (`disabled: true`) stays with the
+session, and the runner skips it.
 
 Prompt-backed schedules wait for this installation's Windows task consumer;
-registration alone does not mean a message has been delivered. Shell-backed
-schedules use the existing independent shell runner. Tick output is recorded in
-`<workspace>/logs/cron-runner.log`.
+registration alone does not mean a message has been delivered. The consumer runs
+one task at a time, so a chat message waits while a scheduled prompt runs.
+Shell-backed schedules use the existing independent shell runner. Each tick reads
+`.env`. Its output is recorded in `<workspace>/logs/cron-runner.log`.
 
 ```powershell
 pwsh -NoProfile -File src/install-cron-runner-task.ps1 -Status

@@ -220,21 +220,29 @@ Write-Host "Installing Sutando skills..."
 
 # --- Durable schedules ------------------------------------------------------
 
-function Install-WindowsSchedules($repo, [bool]$skipDispatcher) {
+# Same pattern as Get-CorePids in scripts/start-cli.ps1.
+function Test-CoreRunning {
+    [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -match 'claude' -and $_.CommandLine -match 'sutando-core'
+    })
+}
+
+function Install-WindowsSchedules($repo, [bool]$keepSessionSchedules) {
     $reconciler = Join-Path $repo 'skills\schedule-crons\scripts\reconcile_launchd.py'
     if (-not (Test-Path -LiteralPath $reconciler)) {
         Write-Warning 'schedule-crons is not installed; durable schedules are unavailable.'
         return
     }
-    # Only the dispatcher runs prompts from the task, so without it the session keeps its schedules.
-    $arguments = if ($skipDispatcher) { @{} } else { @{ ReconcileScript = $reconciler } }
+    $arguments = if ($keepSessionSchedules) { @{} } else { @{ ReconcileScript = $reconciler } }
     try {
         & (Join-Path $repo 'src\install-cron-runner-task.ps1') @arguments
     } catch {
         Write-Warning "Durable schedules are unavailable: $_"
     }
 }
-Install-WindowsSchedules $REPO $SkipDispatcher
+# Without the dispatcher, no one would run a moved prompt. A running core has already registered its
+# schedules, so moving them now would run each one twice; they move at the next start without a core.
+Install-WindowsSchedules $REPO ($SkipDispatcher -or (Test-CoreRunning))
 
 # --- Core services -----------------------------------------------------------
 

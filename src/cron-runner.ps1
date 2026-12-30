@@ -5,6 +5,10 @@ param([Parameter(Mandatory)][string]$Python)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $repo
+# Startup hands .env to the services that it starts, but Task Scheduler does not: read opt-outs and settings here.
+. (Join-Path $PSScriptRoot 'workspace_default.ps1')
+$envFile = Join-Path $repo '.env'
+if (Test-Path -LiteralPath $envFile) { Import-SutandoDotEnv $envFile }
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
 # A hidden console can use another code page, which would garble a non-English workspace path.
