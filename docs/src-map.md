@@ -216,6 +216,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`port_pressure.py`** — Ephemeral-port pressure probe (macOS).
 - **`presenter-mode.ts`** — Provider-neutral presenter-mode sentinel policy — TS twin of src/presenter_mode.py (#2501).
 - **`presenter_mode.py`** — Provider-neutral presenter-mode sentinel policy.
+- **`proactive_backlog.py`** — Which held owner-directed proactive files are folded into one summary instead of sent singly.
 - **`proactive_claim_fence.py`** — Proactive claim lifecycle on the outbox ClaimBackend seam.
 - **`proactive_dispatch_gate.py`** — Whether a proactive message about a task may still be sent, asked right before the send.
 - **`proactive_recovery.py`** — Restart recovery for proactively delivered result files.

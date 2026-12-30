@@ -78,6 +78,8 @@ MAP = {
     "src/undelivered_quarantine.py": "undelivered_quarantine.py",
     # the destined-proactive filename grammar every bridge and the voice drain read
     "src/proactive_routing.py": "proactive_routing.py",
+    # which held owner-directed files fold into one summary; the gateway drain asks it
+    "src/proactive_backlog.py": "proactive_backlog.py",
     # task ordering (urgent > normal > low, FIFO within a tier) for every inbox consumer
     "src/task_priority.py": "task_priority.py",
     "src/agent_turn.py": "agent_turn.py",

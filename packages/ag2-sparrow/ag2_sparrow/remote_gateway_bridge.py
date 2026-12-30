@@ -361,7 +361,8 @@ from .result_ready import (identity_of, read_ready_result, read_ready_result_wit
                            ready_body_of, ResultIdentity)
 from . import result_disposal as disposal
 from .result_publish import (is_staged_for as _is_staged_for, publish_staged as _publish_staged_whole,
-                             stage_text as _stage_text)
+                             publish_text as _publish_text_whole, stage_text as _stage_text)
+from . import proactive_backlog
 from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery
 from . import pool_record
 from . import task_attempts
@@ -2582,6 +2583,8 @@ PROACTIVE_ROOM_GATE: Callable[[Path, str], bool] | None = None
 # Host-injected (old_room, replacement_room) -> None, owed once per upgrade of the owner
 # DM to a room this agent is not in; raising is a failure and is retried, bounded.
 OWNER_DM_UPGRADED_NOTIFY: Callable[[str, str], None] | None = None
+# Host-injected ask id -> True (open), False (closed) or None (unknown); only False lets an old question fold.
+BACKLOG_QUESTION_OPEN: Callable[[str], "bool | None"] | None = None
 # Host-injected task_id -> veto reason or None, asked right before a message about that task
 # is sent; None (standalone default) checks only the task's own result.
 PROACTIVE_DISPATCH_GATE: Callable[[str], "str | None"] | None = None
@@ -9722,6 +9725,51 @@ def _notify_owner_dm_upgrade(d: dict, noticed: "set | None" = None) -> None:
         _log(f"could not record owner-DM upgrade notice state ({diagnostics.describe(e)})")
 
 
+def _backlog_plan() -> set:
+    """What proactive_backlog folds among the files waiting in results/ itself; none (all sent) on any failure."""
+    try:
+        held = [(f.name, f.stat().st_mtime) for f in RESULTS_DIR.glob("proactive-*.txt")]
+        return proactive_backlog.plan(held, time.time(), BACKLOG_QUESTION_OPEN)
+    except Exception as e:  # noqa: BLE001 - a failing plan must never hold messages back
+        _log_backoff(("backlog-plan", type(e).__name__), f"backlog plan failed ({diagnostics.describe(e)}); sending as is")
+        return set()
+
+
+def _fold_backlog(files: "list[Path]") -> None:
+    """Claim each folded file, publish ONE summary of the stale ones, then archive the claims under a
+    name saying why. A crash leaves claims that orphan recovery hands back, and a rerun publishes the
+    same summary item; a claim that cannot be archived is handed back."""
+    claimed = []
+    for f in files:
+        claim = f.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")
+        try:
+            mtime = f.stat().st_mtime
+            f.rename(claim)
+        except OSError:
+            continue  # another drain has it
+        text = read_ready_result(claim)
+        if text is None or _proactive_route(text)[:2] != ("send", None):
+            _hand_back(claim, f)
+            continue
+        claimed.append((claim, f, mtime, neutralize_markers(text)))
+    if claimed:
+        name, body = proactive_backlog.summary([(f.name, m, t) for _, f, m, t in claimed])
+        try:
+            _publish_text_whole(RESULTS_DIR / name, body, 0o600)
+        except OSError as e:
+            _log(f"backlog summary not written ({diagnostics.describe(e)}); sending the files as they are")
+            for claim, f, _, _ in claimed:
+                _hand_back(claim, f)
+            return
+    ARCHIVE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    for claim, f, _, _ in claimed:
+        try:
+            claim.rename(ARCHIVE_RESULTS_DIR / f"{f.stem}-summarised-{time.time_ns()}.txt")
+        except OSError as e:
+            _log(f"backlog file {f.name} not archived ({diagnostics.describe(e)}); handed back")
+            _hand_back(claim, f)
+
+
 def _post_proactive() -> None:
     """Deliver `results/proactive-*.txt` to PROACTIVE_ROOM as room messages.
 
@@ -9739,6 +9787,7 @@ def _post_proactive() -> None:
     noticed: "set[tuple[str, str]]" = set()
     _lane_identity()  # published each pass, before any file needs it
     _reap_hidden_delivered()
+    fold, folded = _backlog_plan(), []
     for f in sorted(RESULTS_DIR.glob("proactive-*.txt")):
         if _outbound_spent():
             break                       # a one-pass bridge's budget is spent: the rest waits, unclaimed
@@ -9780,6 +9829,9 @@ def _post_proactive() -> None:
                 if _room_bound_result(f.name, peek_room):
                     _gate_failed(f.name, exc)
                     continue
+        if peek_room is None and f.name in fold:
+            folded.append(f)            # every gate above passed: a summary replaces it
+            continue
         # pid-scoped claim: recovery can tell a live worker's in-flight claim
         # from a dead one's (review blocker: bare .sending was stealable).
         claim = f.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")  # unique: a retained claim is never replaced
@@ -9877,6 +9929,8 @@ def _post_proactive() -> None:
             _hand_back(claim, f)            # the budget ran out while it was prepared: queued, unsent
             break
         _send_proactive(claim, f, envelope, room_override is None, noticed, tier)
+    if folded:
+        _fold_backlog(folded)
 
 
 def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tuple[str, bool]":
