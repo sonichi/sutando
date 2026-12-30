@@ -99,6 +99,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- Voice: meeting mode takes notes with the app's built-in voice key. That key is a temporary token, which the note-taking connection sent as a permanent one, so Google refused it. And meeting mode no longer ends without a word: if note-taking can't start, stops by itself, or a restart cuts the meeting short, the agent says so in one sentence. ([#7978])
 - cron-gate: a task that already has its answer no longer defers gated cron jobs while its file is still in `tasks/`. A task whose state cannot be read still defers them.
 - health-check: `cron-blocked` names every scheduler-owned prompt job blocked by an answered task, with the task file; the daily check says the same instead of "the schedule itself did not fire".
 - worker-pool: the card and the message after an approval name a worker once when its agent has the same name ("Pylon now has its own agent." instead of "pylon is Pylon's own agent now."). ([#7928])
