@@ -437,6 +437,7 @@ _BELOW_ROWS = (
     re.compile(r"⧉\s+\S.*"),
     re.compile(r"(?:[✔✗✘⚠] ?)?(?:Update (?:installed|available)|Auto-update failed|Checking for updates|Updating"
                r"|\d+ MCP servers? \w+|\d+% until auto-compact|Context left until auto-compact)\b.*"),
+    re.compile(r"⚠ task-watch: \d+ (?:tasks? )?waiting — type (?:anything|once more) to resume"),  # the task-watch Mod's own row
     re.compile(r"tmux focus-events off · add 'set -g focus-events on' to ~/\.tmux\.conf and reattach for focus tracking"),
 )
 # What a known row may not carry, to its right either: a choice or a question. One hint of its own ends in a question mark.
