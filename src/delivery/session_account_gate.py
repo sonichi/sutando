@@ -184,8 +184,8 @@ def account_rows(shown: str, started: str = "") -> Tuple[Tuple[str, ...], ...]:
 
 def parse(text: Optional[str]) -> Optional[Dialog]:
     """The live dialog of KIND on `text`, else None: its last title, an email, its rows up to the key
-    hint under them (exactly the screen's known rows), at most one selected. Anything else (a wrapped
-    row, an unknown or extra row, another question or an input box further down) is None, so a reworded, cut
+    hint under them (exactly the screen's known rows), at most one selected, nothing drawn below the hint.
+    Anything else (a wrapped row, an unknown or extra row, any text further down) is None, so a reworded, cut
     or old screen is never answered."""
     lines = [_SGR.sub("", ln).rstrip() for ln in (text or "").splitlines()]
     titles = [i for i, ln in enumerate(lines)
@@ -194,8 +194,8 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
         return None
     top = titles[-1]
     hint = next((j for j in range(top + 1, len(lines)) if _HINT.search(lines[j])), None)
-    if hint is None or any(_HINT.search(ln) or _clean(ln).startswith(_MARKS) for ln in lines[hint + 1:]):
-        return None  # a key hint or a selected row further down is the live screen's: this one is an old copy
+    if hint is None or any(_clean(ln) for ln in lines[hint + 1:]):
+        return None  # the live question is the last thing drawn: under its key hint only blanks and its frame's edge
     copy = _COPY_TITLE.search(lines[top]) or _CONTINUE_TITLE.search(lines[top])
     account = started = started_line = ""
     if copy:
