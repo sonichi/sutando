@@ -3601,9 +3601,9 @@ def _note_owner(owner: str, prior: str = "") -> "tuple[str, float | None]":
 
 
 def _named_time(name: str) -> "float | None":
-    """The time in the id part of a proactive file's name (`proactive-<id>.`, seconds or milliseconds), when it is
+    """The time in the id part of a proactive file's name (`proactive-<id>.`, `proactive-<word>-<id>.`), when it is
     a plausible one: from 2025 to a day from now."""
-    m = re.match(r"proactive-(\d{10,13})\.", name)
+    m = re.match(r"proactive-(?:[a-z]+-)*(\d{10,13})\.", name)
     n = int(m[1]) if m else about_task_ts(name) or 0
     t = n / 1000 if n >= 10 ** 12 else n
     return t if 1735689600 <= t <= time.time() + 86400 else None
@@ -12046,6 +12046,7 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         status, since = _note_owner(bound["owner"], _ROUTING.get("persisted_owner", ""))
         if status == "wait" and written < since:
             _hand_back(claim, f)
+            _hold_checked(f.name, True)  # not claimed again before its next check is due
             _log_backoff(("owner-wait", f.name), f"proactive {f.name} waits: the record of owners cannot yet say "
                          "since when this connection's owner has been the owner")
             return

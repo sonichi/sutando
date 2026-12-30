@@ -30,6 +30,7 @@ import connections  # noqa: E402
 gw, DAY, START = base.gw, 86400.0, base.START
 A, B, Z = base.OWNER, base.NEXT_OWNER, "@third:example.org"
 REAL_REFRESH, REAL_WRITE, REAL_READ, REAL_MKDIR = gw.refresh_routing, gw._durable_write, Path.read_text, Path.mkdir
+REAL_NOT_DUE = gw._hold_not_due
 
 
 class OwnerChange(unittest.TestCase):
@@ -545,6 +546,26 @@ class OwnerChange(unittest.TestCase):
                                  "the new one once, the older kept")
                 self.assertEqual(self.record()[-1]["owner"], B)
 
+    def test_a_waiting_message_is_not_picked_up_again_at_once(self):
+        self.after_a_change()
+        REAL_MKDIR(gw._owners_file().parent, parents=True, exist_ok=True)
+        REAL_WRITE(gw._owners_file(), json.dumps([{"owner": A, "at": None}]))
+        self.breaking("read")
+        self.write(1, 0)
+        back, clock = [], [100.0]
+        with patch.object(gw, "_hand_back", lambda *a, _real=gw._hand_back: (back.append(1), _real(*a))), \
+                patch.object(gw, "_hold_clock", lambda: clock[0]), patch.object(gw, "_hold_not_due", REAL_NOT_DUE):
+            for _ in range(50):
+                gw._post_proactive()
+            self.assertEqual((len(back), self.live()), (1, ["proactive-1.txt"]))
+            clock[0] += gw.HOLD_RECHECK_FIRST_S
+            gw._post_proactive()
+            self.assertEqual(len(back), 2)
+            self.broken = ""
+            clock[0] += gw.HOLD_RECHECK_MAX_S
+            self.drain()
+        self.assertEqual(self.sent(), ["message 1"])
+
     def test_an_owner_who_returns_after_one_who_could_not_be_recorded_does_not_get_what_waited_for_them(self):
         for n, how in ((1, "write"), (3, "read")):
             with self.subTest(how=how):
@@ -712,7 +733,7 @@ class OwnerChange(unittest.TestCase):
                            ("proactive-1415555012.txt", None), ("proactive-1735689599.txt", None),
                            ("proactive-1735689600.txt", 1735689600), (f"proactive-{int(START + 2 * DAY)}.txt", None),
                            (f"proactive-{int(START + DAY / 2)}.txt", int(START + DAY / 2)),
-                           (f"proactive-x-{ok}.txt", None), (f"proactive-{ok}0.txt", None), (f"proactive-{ok // 10}.txt", None),
+                           (f"proactive-refusal-{ok}.txt", ok), (f"proactive-x9-{ok}.txt", None), (f"proactive-{ok}0.txt", None), (f"proactive-{ok // 10}.txt", None),
                            (f"proactive-{ok * 10000}.txt", None), (f"proactive-result-task-1-{ok}.txt", None),
                            (f"proactive-{ok}", None), ("proactive-1.txt", None), ("task-1.txt", None)):
             with self.subTest(name=name):
