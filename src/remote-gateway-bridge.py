@@ -749,17 +749,6 @@ def _sutando_owner_dm_command_answered(message_id: str) -> bool:
 OWNER_DM_COMMAND = (_sutando_owner_dm_command
                     if not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
 OWNER_DM_COMMAND_ANSWERED = _sutando_owner_dm_command_answered if OWNER_DM_COMMAND else None
-def _question_open(ask_id: str):
-    """True while the pending-questions store lists the question, False when it does not, None when unreadable."""
-    import pending_questions_reader as reader
-    import skill_roots
-    g = reader.gather_recent(WS, skill_roots.declared(reader.DECLARATION, WS))  # noqa: F821
-    if g["unavailable"]:
-        return None
-    return any(i.get("ask_id") == ask_id for i in g["waiting"])
-
-
-BACKLOG_QUESTION_OPEN = _question_open
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
 

@@ -1281,14 +1281,14 @@ again, and no read the bridge may use returns a mark it could put into the event
   rest by the host's `PROACTIVE_DISPATCH_GATE` (Sutando: `src/proactive_dispatch_gate.py`).
 
 - **A backlog of old owner messages.** When more than five plain notices (`proactive-<digits>`, or
-  a question the store says is closed) of one writer (the same `.by-` and `.to-` tags) that name
+  a bridge supervisor's `proactive-<slack|telegram|discord|gateway>-bridge-restarted-<digits>`) of one writer (the same `.by-` and `.to-` tags) that name
   no room have waited in `results/` itself for over 24 hours (`proactive_backlog`), the drain sends
   ONE summary per writer (count, dates in the computer's own zone, the newest five, the tags kept)
   and archives the originals as `<month folder of results/archive>/<name>-summarised-<ns>.txt`: that
   is where an agent finds them when the owner asks to read one. The summary's record
   (`proactive-backlog-<hash>.members`) lists its originals, so an interrupted archiving finishes
   without a second summary. Answers (`proactive-result-*`), messages about a task, owner notices,
-  open questions, skip-marker files, files with an attachment, empty ones and every fresh file take
+  questions (open or closed), skip-marker files, files with an attachment, empty ones and every fresh file take
   the normal path, after every gate of the drain. Nothing in `results/undelivered/` or
   `results/archive/` is read. The log line `backlog: N old owner messages summarised as ...` names
   the archive folder.

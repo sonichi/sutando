@@ -3318,8 +3318,6 @@ PROACTIVE_ROOM_GATE: Callable[[Path, str], bool] | None = None
 # Host-injected (old_room, replacement_room) -> None, owed once per upgrade of the owner
 # DM to a room this agent is not in; raising is a failure and is retried, bounded.
 OWNER_DM_UPGRADED_NOTIFY: Callable[[str, str], None] | None = None
-# Host-injected ask id -> True (open), False (closed) or None (unknown); only False lets an old question fold.
-BACKLOG_QUESTION_OPEN: Callable[[str], "bool | None"] | None = None
 # Host-injected task_id -> veto reason or None, asked right before a message about that task
 # is sent; None (standalone default) checks only the task's own result.
 PROACTIVE_DISPATCH_GATE: Callable[[str], "str | None"] | None = None
@@ -11719,7 +11717,7 @@ def _backlog_plan() -> "tuple[set, set]":
         held = [(f.name, f.stat().st_mtime) for f in RESULTS_DIR.glob("proactive-*.txt")]
         done = {n for names in _backlog_records().values() for n in names}
         held = [(n, m) for n, m in held if time.time() - m < proactive_backlog.STALE_AFTER_S or _plain_text(RESULTS_DIR / n)]
-        return proactive_backlog.plan(held, time.time(), BACKLOG_QUESTION_OPEN) | {n for n, _ in held if n in done}, done
+        return proactive_backlog.plan(held, time.time()) | {n for n, _ in held if n in done}, done
     except Exception as e:  # noqa: BLE001 - a failing plan must never hold messages back
         _log_backoff(("backlog-plan", type(e).__name__), f"backlog plan failed ({diagnostics.describe(e)}); sending as is")
         return set(), set()

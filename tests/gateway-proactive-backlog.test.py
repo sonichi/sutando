@@ -47,15 +47,14 @@ def put(lane, name: str, text: str, age_h: float) -> Path:
     return p
 
 
-def drain(lane, qopen=None, plan_off: bool = False) -> None:
-    saved = gb.BACKLOG_QUESTION_OPEN, gb._backlog_plan
-    gb.BACKLOG_QUESTION_OPEN = qopen
+def drain(lane, plan_off: bool = False) -> None:
+    saved = gb._backlog_plan
     if plan_off:
         gb._backlog_plan = lambda: (set(), set())
     try:
         lane.drain()
     finally:
-        gb.BACKLOG_QUESTION_OPEN, gb._backlog_plan = saved
+        gb._backlog_plan = saved
 
 
 def bodies(lane) -> list:
@@ -85,16 +84,36 @@ def policy() -> None:
           "a) answers, task messages, owner notices, expiring and unknown names never fold")
     core = [(nid(i), NOW - 30 * H) for i in range(6)] + [(nid(10 + i, ".by-w1"), NOW - 30 * H) for i in range(5)]
     check(pb.plan(core, NOW) == {n for n, _ in core[:6]}, "a) the count of more than five is per writer")
-    q = [(f"proactive-ask-{i}-1-a.to-ag2space.txt", NOW - 30 * H) for i in range(3)] + [(nid(i), NOW - 30 * H) for i in range(3)]
-    check(pb.plan(q, NOW, lambda i: False) == set(), "a) closed questions of one writer and notices of another do not add up")
-    qs = [(f"proactive-ask-{i}-1-a.txt", NOW - 30 * H) for i in range(4)] + [(nid(i), NOW - 30 * H) for i in range(3)]
-    got = pb.plan(qs, NOW, lambda i: i == "ask-0-1-a")  # only the first is still open
-    check(len(got) == 6 and "proactive-ask-0-1-a.txt" not in got, "a) a closed question folds, an open one never")
-    for hook in (None, lambda i: None, lambda i: 1 / 0):
-        check(not any("ask" in n for n in pb.plan(qs + [(nid(5), NOW - 30 * H)] * 0 + [(nid(7 + k), NOW - 30 * H) for k in range(3)], NOW, hook)),
-              "a) an unknown or failing store keeps every question")
-    check(pb.question_id("proactive-ask-1-2-abc.by-w1.to-ag2space.txt") == "ask-1-2-abc"
-          and pb.question_id("proactive-ask-1-2-abc-pointer.txt") == "ask-1-2-abc", "a) the ask id survives tags and a pointer")
+    qs = [(f"proactive-ask-{i}-1-a{t}.txt", NOW - 30 * H) for i in range(9) for t in ("", "-pointer")] + [(nid(i), NOW - 30 * H) for i in range(3)]
+    check(pb.plan(qs, NOW) == set(), "a) questions never fold, open, closed or a card's pointer, and never fill up a group")
+
+
+def stems() -> None:
+    for service in ("slack", "telegram", "discord", "gateway"):
+        names = [f"proactive-{service}-bridge-restarted-{1700000000 + i}.txt" for i in range(6)]
+        check(pb.plan([(n, NOW - 30 * H) for n in names], NOW) == set(names) and
+              pb.plan([(n, NOW - 30 * H) for n in names[:5]], NOW) == set(),
+              f"h) six old {service} restart notices fold, five do not")
+        lane = pl.Lane(gb, ISO)
+        for i, n in enumerate(names):
+            put(lane, n, f"The {service} bridge exited and was automatically restarted. {i}\n", 30 + i)
+        drain(lane), drain(lane)
+        got = bodies(lane)
+        check(len(got) == 1 and got[0].startswith("6 older messages from me") and len(archived(lane, "-summarised-")) == 6,
+              f"h) the six {service} restart notices are one summary, got {len(got)} message(s)")
+    for stem in ("refusal", "watcher"):
+        lane = pl.Lane(gb, ISO)
+        names = [f"proactive-{stem}-{1700000000 + i}.txt" for i in range(10)]
+        check(pb.plan([(n, NOW - 30 * H) for n in names], NOW) == set(), f"h) {stem} notices never fold")
+        for i, n in enumerate(names):
+            put(lane, n, f"Notice {stem} {i}\n", 30 + i)
+        drain(lane), drain(lane)
+        check(len(bodies(lane)) == 10 and not summaries(lane) and not archived(lane, "-summarised-")
+              and all(any(f"Notice {stem} {i}" in b for b in bodies(lane)) for i in range(10)),
+              f"h) a flood of ten old {stem} notices arrives whole, one by one")
+    other = [f"proactive-slack-bridge-{k}-{1700000000 + i}.txt" for i in range(3)
+             for k in ("restarting-repeatedly", "restarting-disconnected", "auth-failed-r17000")]
+    check(pb.plan([(n, NOW - 30 * H) for n in other], NOW) == set(), "h) the other bridge notices never fold")
 
 
 def flood() -> None:
@@ -120,39 +139,37 @@ def flood() -> None:
         put(lane, nid(60), "Has a file\n[attach: /nonexistent/report.pdf]\n", 30)
         put(lane, nid(61), "[no-send]\nnothing\n", 30)
         put(lane, "undelivered/proactive-set-aside.txt", "SETASIDE\n", 90) if (lane.results / "undelivered").mkdir(exist_ok=True) is None else None
-        return [mine, theirs, "proactive-ask-1700000000001-11-aaaaaa.txt", nid(60), nid(61),
+        return [mine, theirs, "proactive-ask-1700000000001-11-aaaaaa.txt", "proactive-ask-1700000000002-11-cccccc.txt", nid(60), nid(61),
                 "proactive-about-task-abc--1700000000000.txt"] + [f"proactive-result-task-aaa{i}-1.txt" for i in range(3)]
 
-    qopen = lambda i: i != "ask-1700000000002-11-cccccc"  # noqa: E731
     lane, base = pl.Lane(gb, ISO), pl.Lane(gb, ISO)
     special, _ = build(lane), build(base)
-    drain(lane, qopen)
+    drain(lane)
     names = summaries(lane)
     check(len(names) == 2 and sum(n.endswith(".by-w1.to-ag2space.txt") for n in names) == 1,
           f"b) each summary keeps its writer's tags, got {names}")
-    drain(lane, qopen)
-    drain(base, qopen, plan_off=True), drain(base, qopen, plan_off=True)
+    drain(lane)
+    drain(base, plan_off=True), drain(base, plan_off=True)
     stems = [Path(n).stem for n in special]
     check([lane.where(s) for s in stems] == [base.where(s) for s in stems],
           f"b) answers, task message, notices, open question, attachment and skip marker end as without the rule: "
           f"{[lane.where(s) for s in stems]}")
     sent = [b for b in bodies(lane) if "older message" in b]
     check(len(sent) == 2, f"b) one summary per writer, got {len(sent)}")
-    check(any(b.startswith("9 older messages from me didn't reach you") for b in sent)
+    check(any(b.startswith("8 older messages from me didn't reach you") for b in sent)
           and any(b.startswith("7 older messages from me didn't reach you") for b in sent),
-          f"b) the counts are 9 (plain notices and the closed question) and 7 (the worker's), got {[b.split(chr(10))[0][:30] for b in sent]}")
+          f"b) the counts are 8 (plain notices) and 7 (the worker's), got {[b.split(chr(10))[0][:30] for b in sent]}")
     check(sorted(summaries(lane)) == [] and True, "b) the summaries were delivered")
     check(not any("SECRETNOTICE" in b for b in sent) and not any("Answer" in b or "About a task" in b for b in sent),
           "b) no owner notice, answer or task message is in a summary")
     check(sorted(b for b in bodies(lane) if "SECRETNOTICE" in b) == sorted(b for b in bodies(base) if "SECRETNOTICE" in b),
           "b) the owner notices are posted exactly as without the rule")
     text = "\n".join(bodies(lane))
-    check(all(w in text for w in ("Fresh one", "Destined 0", "Destined 1", "Question open?", "Answer 0", "Answer 2")),
-          "b) fresh, five-or-fewer old, open question and answers arrive whole")
+    check(all(w in text for w in ("Fresh one", "Destined 0", "Destined 1", "Question open?", "Question closed?", "Answer 0", "Answer 2")),
+          "b) fresh, five-or-fewer old, both questions and answers arrive whole")
     singles = [b for b in bodies(lane) if "older message" not in b]
-    check(not any("Question closed?" in b or "Reminder 3" in b or "Worker note 3" in b for b in singles),
-          "b) a closed question and the folded notices are not sent singly")
-    check(len(archived(lane, "-summarised-")) == 16, f"b) 16 originals archived as summarised, got {len(archived(lane, '-summarised-'))}")
+    check(not any("Reminder 3" in b or "Worker note 3" in b for b in singles), "b) the folded notices are not sent singly")
+    check(len(archived(lane, "-summarised-")) == 15, f"b) 15 originals archived as summarised, got {len(archived(lane, '-summarised-'))}")
     check((lane.results / "undelivered" / "proactive-set-aside.txt").exists() and "SETASIDE" not in "".join(bodies(lane)),
           "b) a file set aside in undelivered/ is never read, summarised or sent")
     check(not list(lane.results.glob("proactive-backlog-*.members")), "b) the summary records are archived once done")
@@ -275,6 +292,7 @@ def ordinary() -> None:
 
 def main() -> int:
     policy()
+    stems()
     flood()
     crash()
     counts()
