@@ -113,6 +113,29 @@ def read_available(p, out):
         pass
 
 
+def wait_subscribed(p, inbox, out, tag, handled):
+    # The fswatch process can exist before its stream is subscribed, and a task
+    # written in that gap raises no event: write fresh warm-up tasks until one is seen.
+    n = [0]
+
+    def seen():
+        read_available(p, out)
+        return handled(f"task-warm-{tag}-")
+
+    def step():
+        if seen():
+            return True
+        if n[0] == 0 or time.time() - step.last > 2:
+            write_task(inbox, f"task-warm-{tag}-{n[0]}.txt")
+            n[0] += 1
+            step.last = time.time()
+        return False
+
+    step.last = 0
+    if not wait_for(step, timeout=60):
+        raise SystemExit("watcher never saw a warm-up task")
+
+
 def snapshot_stderr(errf_path):
     return errf_path.read_text(errors="replace") if errf_path.exists() else ""
 
@@ -161,8 +184,9 @@ p = start_watcher(ws / "tasks", errf, instance="d2571c90f75e4907af9f145b01b71c1f
 out: list[str] = []
 try:
     wait_for_fswatch(p)
+    wait_subscribed(p, ws / "tasks", out, "1", lambda t: log.exists() and f"handle {t}" in log.read_text())
     write_task(ws / "tasks", "task-one.txt")
-    ok = wait_for(lambda: (read_available(p, out), log.exists() and "handle task-one.txt" in log.read_text())[1])
+    ok = wait_for(lambda: (read_available(p, out), log.exists() and "handle task-one.txt" in log.read_text())[1], timeout=30)
     LAST_STDERR[0] = snapshot_stderr(errf_path)
     check("(1) a foreign inherited SUTANDO_INSTANCE_ID on the core's own inbox is "
           "corrected: the already-present handler still runs",
@@ -191,8 +215,9 @@ p3 = start_watcher(
 out3: list[str] = []
 try:
     wait_for_fswatch(p3)
+    wait_subscribed(p3, ws / "tasks", out3, "3", lambda t: log.exists() and f"handle {t}" in log.read_text())
     write_task(ws / "tasks", "task-full-env.txt")
-    ok3 = wait_for(lambda: (read_available(p3, out3), log.exists() and "handle task-full-env.txt" in log.read_text())[1])
+    ok3 = wait_for(lambda: (read_available(p3, out3), log.exists() and "handle task-full-env.txt" in log.read_text())[1], timeout=30)
     LAST_STDERR[0] = snapshot_stderr(errf3_path)
     check("(3) a FULL inherited worker env (instance id + inbox kind/resolver/delivery "
           "script) on the core's own inbox is cleared, not just the instance id: "
@@ -225,8 +250,9 @@ p4 = start_watcher(worker_inbox_named_tasks, errf4,
 out4: list[str] = []
 try:
     wait_for_fswatch(p4)
+    wait_subscribed(p4, worker_inbox_named_tasks, out4, "4", lambda t: any(t in s for s in out4))
     write_task(worker_inbox_named_tasks, "task-worker.txt")
-    ok4 = wait_for(lambda: (read_available(p4, out4), any("TASK_FILE" in s for s in out4))[1])
+    ok4 = wait_for(lambda: (read_available(p4, out4), any("task-worker.txt" in s for s in out4))[1], timeout=30)
     LAST_STDERR[0] = snapshot_stderr(errf4_path)
     check("(4) control: a worker inbox whose basename is 'tasks' (not <ws>/tasks by "
           "realpath) keeps its identity -- the present handler config is NOT read "
