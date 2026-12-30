@@ -130,7 +130,13 @@ class TestProactiveQuarantine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             q = self._quarantine(td)
             (q / "proactive-1.before-owner.2.txt").write_text("held")
-            with mock.patch.object(pathlib.Path, "stat", side_effect=OSError("denied")):
+            real = pathlib.Path.stat
+
+            def stat(path, **kw):  # only the kept file: the folder itself stays readable
+                if path.name.startswith("proactive-1."):
+                    raise OSError("denied")
+                return real(path, **kw)
+            with mock.patch.object(pathlib.Path, "stat", stat):
                 r = self._run(td)
             self.assertEqual(r["status"], "warn", r)
             self.assertIn("unreadable", r["detail"])
