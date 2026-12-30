@@ -503,6 +503,10 @@ export interface RelayAgentDeps<O = unknown> {
 	submit(args: Record<string, unknown>, origin?: O): ReturnType<SubmitWork<O>>;
 	/** Takes where a request was asked from (room, words around it) the moment it is made, before any wait. */
 	captureOrigin?: () => O;
+	/** The origin of two calls joined into one request; without it the earlier call's is kept. */
+	joinOrigin?(earlier: O, later: O): O;
+	/** A `work` call began, before any wait. */
+	onCall?: () => void;
 	store: VoiceTaskStore;
 	/** Says a line to the model now (the queue position at submission). */
 	notice?: (text: string) => void;
@@ -683,6 +687,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	private async run(_task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
 		this.lastTakenAt = Date.now();
 		const boundary = this.boundaries;
+		this.deps.onCall?.();
 		// Taken before the waits below: a room switch during them must not re-address the request.
 		let origin = this.deps.captureOrigin?.();
 		if (this.deps.speech) {
@@ -692,7 +697,8 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 			const earlier = this.holding;
 			if (earlier) {
 				earlier.joined = true;
-				origin = earlier.origin; // the request began with the earlier call
+				// the request began with the earlier call
+				origin = earlier.origin !== undefined && origin !== undefined && this.deps.joinOrigin ? this.deps.joinOrigin(earlier.origin, origin) : earlier.origin;
 				args = {
 					...earlier.args,
 					...args,
@@ -747,7 +753,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 			this.deps.log?.(`[RelayAgent] ${taskId}: the connection was replaced before this call could wait; its result goes another way`);
 			return framedSystem(ENDED.continuing);
 		}
-		const unusual = (typeof submitted.queuedAhead === 'number' && submitted.queuedAhead > 0) || submitted.watcherOnline === false;
+		const unusual = (typeof submitted.queuedAhead === 'number' && submitted.queuedAhead > 0) || submitted.watcherOnline === false || submitted.afterGoodbye === true;
 		this.deps.notice?.(framedSystem(unusual && typeof submitted.message === 'string' ? submitted.message : WORK_ACKNOWLEDGE));
 		return new Promise<string>((resolve, reject) => {
 			const waiter: Waiter = { resolve, reject };
