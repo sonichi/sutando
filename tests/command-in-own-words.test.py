@@ -52,12 +52,23 @@ SHAPES = {
 }
 
 
-def stored_object(text):
-    return Mock(text=text.replace(FAKE, '[STORED-IN-KEYCHAIN]'), stored=['FAKE_KEY'], failed=[])
+def stored_object(text, store=True):
+    return Mock(text=text.replace(FAKE, '[STORED-IN-KEYCHAIN]' if store else grammar.HANDLED_BEFORE),
+                stored=['FAKE_KEY'] if store else [], failed=[])
+
+
+ANSWER = 'Use the second option. Also, "vault set" is how a key is stored.'
+WAKE = {'blocker_episode_id': 'ep1', 'resolved_blockers': [
+    {'question_id': 'q1', 'outcome': 'answered', 'answered_by': '@o:s', 'answer': {'kind': 'text', 'text': ANSWER}}]}
+SERVE_AGAIN = {'run': 'task-again', 'woken': 'ep1'}
+READABLE = {'one line': f'Intro.\nvault set FAKE_KEY "{FAKE}"\nTail line.',
+            'several lines': f'Intro.\nvault set FAKE_KEY "{FAKE}\nsecond line"\nTail line.'}
+UNREADABLE = {'one line': f'Intro.\nvault set FAKE_KEY {FAKE} two three\nTail line.',
+              'several lines': f'Intro.\nvault set FAKE_KEY "{FAKE}\nsecond line and more\nTail line.'}
 
 
 class Own(unittest.TestCase):
-    def written(self, tid, text, tier='owner', event_type=None, intercept=None, **fields):
+    def written(self, tid, text, tier='owner', event_type=None, intercept=None, call=None, **fields):
         intercept = intercept or Mock(side_effect=stored_object)
         redact = lambda t: grammar.redact_vault_commands(t, placeholder=grammar.NOT_OWNER)  # noqa: E731
         with tempfile.TemporaryDirectory() as tmp:
@@ -76,7 +87,7 @@ class Own(unittest.TestCase):
                 task['event_type'] = event_type
             task.update(fields)
             with stack:
-                got = gw._write_task(task)
+                got = gw._write_task(task, **(call or {}))
                 body = (tasks / f'{got[0]}.txt').read_text()
         line = next(ln for ln in body.splitlines() if ln.startswith('task: '))
         return line[len('task: '):], intercept
@@ -252,25 +263,72 @@ class Own(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_a_resumed_own_message_is_cleaned_as_at_its_first_serve_and_stores_nothing(self):
-        wake = {'blocker_episode_id': 'ep1', 'resolved_blockers': []}
-        texts = {
-            'one line, middle': f'Intro. vault set FAKE_KEY {FAKE} two words\nTail line.',
-            'one line, end': f'Intro. vault set FAKE_KEY {FAKE}',
-            'several lines, middle': f'Intro.\nvault set FAKE_KEY "{FAKE}\nsecond line"\nTail line.',
-            'several lines, end': f'Intro.\nvault set FAKE_KEY "{FAKE}\nsecond {FAKE}b"',
-        }
+        texts = {'one line, end': f'Intro. vault set FAKE_KEY {FAKE}',
+                 'several lines, end': f'Intro.\nvault set FAKE_KEY "{FAKE}\nsecond {FAKE}b"',
+                 **{f'readable, {k}': v for k, v in READABLE.items()},
+                 **{f'not readable, {k}': v for k, v in UNREADABLE.items()}}
         for name, text in texts.items():
             with self.subTest(shape=name):
                 first, _ = self.written('task-first', text, 'owner')
-                again, intercept = self.written('task-again', text, 'owner', wake=wake)
-                same_as_guest, _ = self.written('task-guest-once', text, 'guest')
+                again, intercept = self.written('task-again', text, 'owner', wake=WAKE, call=SERVE_AGAIN)
+                guest_again, _ = self.written('task-guest-once', text, 'guest', wake=WAKE, call=SERVE_AGAIN)
                 saved, _ = gw._cleaned_for_reserve({'id': 'task-held', **BASE, 'task': text,
-                                                    'access_tier': 'owner', 'wake': wake})
-                intercept.assert_not_called()
-                self.assertEqual(again, same_as_guest)
-                for seen in (first, again, saved['task']):
+                                                    'access_tier': 'owner', 'wake': WAKE})
+                self.assertEqual(intercept.call_args.kwargs, {'store': False})
+                for seen in (first, again, guest_again, saved['task']):
                     self.assertNotIn(FAKE, seen)
                     self.assertIn('Intro.', seen)
+                self.assertNotIn('[STORED-IN-KEYCHAIN]', again)
+                self.assertEqual(again.split(' [Resumed')[0], first.replace('[STORED-IN-KEYCHAIN]', grammar.HANDLED_BEFORE))
+
+    def test_the_answer_and_the_words_after_a_readable_command_are_in_the_second_serve(self):
+        real = importlib.import_module('vault_intercept')
+        written = {}
+        for kind, shapes in (('readable', READABLE), ('not readable', UNREADABLE)):
+            for name, text in shapes.items():
+                with self.subTest(kind=kind, shape=name), \
+                        patch.object(real, '_store_in_keychain', lambda k, v: written.setdefault(k, v)):
+                    first, _ = self.written('task-first', text, 'owner', intercept=real.intercept_vault_commands)
+                    stored_by_first = dict(written)
+                    written.clear()
+                    again, _ = self.written('task-again', text, 'owner', wake=WAKE, call=SERVE_AGAIN,
+                                            intercept=real.intercept_vault_commands)
+                    self.assertEqual(written, {}, 'nothing is stored on the second serve')
+                    self.assertEqual(bool(stored_by_first), kind == 'readable')
+                    self.assertIn('Intro.', again)
+                    self.assertNotIn(FAKE, again)
+                    self.assertIn('Use the second option.', again)
+                    self.assertIn('vault set', again.split('[Resumed')[1], 'the answer is kept as it was said')
+                    self.assertEqual('Tail line.' in again, kind == 'readable')
+                    self.assertEqual('Tail line.' in first, kind == 'readable', 'the first serve kept the same words')
+                    self.assertNotIn('non-owner', again)
+                    written.clear()
+
+    def test_the_answer_is_added_after_the_clean_up_whatever_order_the_serves_come_in(self):
+        text = READABLE['one line']
+        seen = []
+        real_fetch = gw._maybe_fetch_media
+        with patch.object(gw, '_maybe_fetch_media', lambda t, refs: seen.append(t) or real_fetch(t, refs)):
+            self.written('task-order', text, 'owner', wake=WAKE, call=SERVE_AGAIN)
+        self.assertEqual(seen, [text], 'attachments are read from the request, never from the answer')
+        saved, found = gw._cleaned_for_reserve({'id': 'task-held', **BASE, 'task': text, 'access_tier': 'owner',
+                                                'wake': WAKE})
+        out, intercept = self.written('task-again', saved['task'], 'owner', wake=WAKE, call=SERVE_AGAIN,
+                                      **{gw.RESERVE_CLEANED: found})
+        intercept.assert_not_called()
+        self.assertNotIn(FAKE, out)
+        self.assertIn('Use the second option.', out)
+        built, intercept = self.written('task-again', text, 'owner', 'schedule.fired', wake=WAKE, call=SERVE_AGAIN)
+        intercept.assert_not_called()
+        self.assertIn('Tail line.', built)
+        self.assertIn('Use the second option.', built)
+        self.assertNotIn(FAKE, built)
+
+    def test_a_string_after_a_word_or_a_backslash_is_still_cleaned(self):
+        for module in (grammar, importlib.import_module('vault_set_grammar')):
+            for text in (f'x"vault set K {FAKE}" tail', f'\\"vault set K {FAKE}\\" tail', f'a\\"b vault set K {FAKE}'):
+                with self.subTest(module=module.__file__, text=text):
+                    self.assertNotIn(FAKE, module.redact_commands_in_place(text))
 
     def test_each_mark_of_a_task_the_server_built_counts_on_its_own(self):
         marks = {'card_click': {'card_id': 'card_0', 'action': 'go'}, 'hitl_click': True,
@@ -309,6 +367,8 @@ class Own(unittest.TestCase):
             'no command, many strings': lambda n: '{"a": "b"} ' * n,
             'no command, quotes beside words': lambda n: 'x"y"z ' * n,
             'one command after many strings': lambda n: '{"a": "b"} ' * n + f'\nvault set K {FAKE}',
+            'escaped quotes, the word present': lambda n: '\\"x ' * n + f'vault set K {FAKE}',
+            'escaped quotes in a string, the word present': lambda n: '{"a": "' + '\\"x ' * n + f'vault set K {FAKE}"}}',
             'a command in every string': lambda n: ''.join(f'{{"a": "x vault set K {FAKE} y"}} ' for _ in range(n)),
         }
         for module in (grammar, canonical):
