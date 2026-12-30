@@ -405,6 +405,8 @@ class CardPointer(unittest.TestCase):
 
     def test_the_pointer_is_as_old_as_its_card(self):
         ws, m, req, q = self._live()
+        req.created_at -= 7200
+        m.store.save(req)
         [(_, name)] = ask.send_card_pointers([q], ws, now=req.created_at + ask.CARD_POINTER_GRACE_SEC, manager=m, host="h")
         self.assertAlmostEqual((ws / "results" / name).stat().st_mtime, req.created_at, places=2)
         self.assertEqual([p.name for p in (ws / "results").iterdir() if p.name.startswith(".")], [], "nothing staged is left")
