@@ -44,6 +44,25 @@ function fakeSession(mode: { value: 'agent' | 'transcription' }) {
 	};
 }
 
+describe('what a fresh connection gets of the conversation', () => {
+	it('has no lines from a meeting on either way to it, and the conversation keeps them', async () => {
+		const { VoiceSession } = await import('bodhi-realtime-agent');
+		const { replayWithoutMeetings } = await import('../src/meeting-input-hold.js');
+		const agent = { name: 'main', instructions: 'x', tools: [] };
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const s = new VoiceSession({ sessionId: 's', userId: 'u', apiKey: 'x', agents: [agent], initialAgent: 'main', port: 0, model: 'x', log: () => {} } as never) as any;
+		const sent: string[] = [];
+		s.transport.sendContent = (turns: Array<{ text: string }>) => { sent.push(turns[0].text); };
+		for (const line of ['Line before.', 'Line during.', 'Line after.']) s.conversationContext.addUserMessage(line);
+		replayWithoutMeetings(s, { during: (i) => (i as unknown as { content: string }).content === 'Line during.' });
+		s.injectRecentContext('client-reconnect-context');
+		for (const text of [JSON.stringify(s.conversationContext.toReplayContent()), sent.join()]) {
+			assert.ok(text.includes('Line before.') && text.includes('Line after.') && !text.includes('during'), text);
+		}
+		assert.equal(s.conversationContext.items.length, 3);
+	});
+});
+
 describe('meeting mode holds direct model input', () => {
 	it('injectText and injectSilentContext send nothing in transcription mode', () => {
 		const mode = { value: 'transcription' as 'agent' | 'transcription' };

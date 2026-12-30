@@ -31,7 +31,7 @@ interface Conn { ws: ServerSocket; toolReplies: ToolReply[] }
 
 /** Stands in for Google; the test itself plays the model's side. */
 async function fakeGoogle() {
-	const state = { voice: [] as Conn[], notes: [] as Conn[], holdNotes: false, quiet: false, received: '' };
+	const state = { voice: [] as Conn[], notes: [] as Conn[], holdNotes: false, quiet: false, resumable: true, received: '' };
 	const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
 	cleanups.push(() => { for (const c of wss.clients) c.terminate(); wss.close(); });
 	wss.on('connection', (ws) => {
@@ -46,7 +46,7 @@ async function fakeGoogle() {
 				kind.push(conn);
 				if (kind === state.notes && state.holdNotes) return;
 				send({ setupComplete: {} });
-				if (kind === state.voice) send({ sessionResumptionUpdate: { newHandle: 'handle-1', resumable: true } });
+				if (kind === state.voice && state.resumable) send({ sessionResumptionUpdate: { newHandle: 'handle-1', resumable: true } });
 				return;
 			}
 			if (msg.toolResponse) { conn.toolReplies.push(...msg.toolResponse.functionResponses); return; }
@@ -70,9 +70,9 @@ async function freePort(): Promise<number> {
 const TONE = Buffer.alloc(3200);
 for (let i = 0; i < 1600; i++) TONE.writeInt16LE(Math.round(12_000 * Math.sin(i / 6)), i * 2);
 
-async function startAgent(config: Record<string, unknown> = {}, home = mkdtempSync(join(tmpdir(), 'meeting-tools-')), quiet = false) {
+async function startAgent(config: Record<string, unknown> = {}, home = mkdtempSync(join(tmpdir(), 'meeting-tools-')), behaviour: { quiet?: boolean; resumable?: boolean } = {}) {
 	const google = await fakeGoogle();
-	google.state.quiet = quiet;
+	Object.assign(google.state, behaviour);
 	const ws = join(home, 'workspace');
 	mkdirSync(join(ws, 'state'), { recursive: true });
 	for (const d of [join(home, 'config'), join(home, 'tmp'), join(ws, 'config')]) mkdirSync(d, { recursive: true });
@@ -293,13 +293,29 @@ describe('while a meeting is being transcribed', () => {
 		await turn('Line during.');
 		await until('the line in the log', () => t.conversation().includes('Line during.'));
 		await t.kill();
-		const next = await startAgent({}, t.home, true);
+		const next = await startAgent({}, t.home, { quiet: true });
 		await until('the history given to the model', () => next.google.received.includes('Line before.'));
 		next.call('early', 'work', { task: 'Early task.' });
 		await until('the early task', () => next.sent('Early task.'), 15_000);
 		assert.ok(next.tasks().find((x) => x.includes('Early task.'))!.includes('Line before.'), 'the task has no lines from the log');
 		assert.deepEqual({ replayed: next.google.received.includes('Line during.'), inTask: next.tasks().some((x) => x.includes('Line during.')) }, { replayed: false, inTask: false });
 		assert.ok(next.conversation().includes('Line during.'), 'the log lost a line');
+	});
+
+	it('lines from the meeting are not replayed into a fresh connection', { timeout: 240_000 }, async () => {
+		const t = await startAgent({}, undefined, { resumable: false });
+		const turn = async (text: string) => { t.hear(text); await delay(200); t.endTurn(); await delay(300); };
+		await turn('Line before.');
+		await t.meeting();
+		await turn('Line during.');
+		t.request('active');
+		await t.back();
+		await delay(500);
+		t.google.received = '';
+		t.voice.ws.close(1011, 'gone');
+		await until('the fresh connection', () => t.google.voice.length === 2 && t.google.received.includes('Line before.'));
+		await delay(500);
+		assert.ok(!t.google.received.includes('Line during.'), 'a line from the meeting was replayed');
 	});
 
 	it('a call does not end by itself', { timeout: 240_000 }, async () => {

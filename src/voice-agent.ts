@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
-import { createSwitchBackHold, meetingHoldsModel, watchMeetings, type MeetingWatch } from './meeting-input-hold.js';
+import { createSwitchBackHold, meetingHoldsModel, replayWithoutMeetings, watchMeetings, type MeetingWatch } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
 function assertMacOS() {
 	if (process.platform === 'win32') {
@@ -1308,6 +1308,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	sessionRef = session;
 	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingWatch = watchMeetings(session as never);
+	replayWithoutMeetings(session as never, meetingWatch);
 	session.eventBus.subscribe('turn.end', () => switchBack.turnEnded());
 	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { if (fromClient(e)) switchBack.heard(); });
 	userSpokeHandlers.push(() => switchBack.heard());

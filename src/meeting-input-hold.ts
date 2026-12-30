@@ -62,6 +62,21 @@ export function watchMeetings(session: WatchedSession, now: () => number = Date.
 	};
 }
 
+interface ReplayingSession {
+	conversationContext: { items: readonly { timestamp: number }[]; toReplayContent(...a: unknown[]): unknown };
+	injectRecentContext?(...a: unknown[]): unknown;
+}
+
+/** What the session gives a fresh connection of its conversation leaves out the lines from a meeting; the conversation keeps them. */
+export function replayWithoutMeetings(session: ReplayingSession, watch: Pick<MeetingWatch, 'during'>): void {
+	const ctx = session.conversationContext;
+	const view = () => Object.create(ctx, { _items: { value: ctx.items.filter((i) => !watch.during(i)) } });
+	const replay = ctx.toReplayContent;
+	ctx.toReplayContent = (...a) => replay.apply(view(), a);
+	const recent = session.injectRecentContext;
+	if (recent) session.injectRecentContext = (...a) => recent.apply(Object.create(session, { conversationContext: { value: view() } }), a);
+}
+
 export interface SwitchBackHold {
 	/** The model itself switched back to active mode: its next calls are held. */
 	modelSwitched(): void;
