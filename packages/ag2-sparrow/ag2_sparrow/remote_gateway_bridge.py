@@ -2654,6 +2654,8 @@ def _hold_backoff_reset() -> None:
 # the gateway a registry read and a members read, and a hand-back wakes the drain at once.
 HOLD_RECHECK_FIRST_S = 30.0
 HOLD_RECHECK_MAX_S = 300.0
+# A card whose check got no answer: its reader is waiting, and the next read usually works.
+CARD_UNREAD_RECHECK_FIRST_S = 2.0
 _HOLD_BACKOFF: "dict[str, tuple]" = {}
 _hold_clock = time.monotonic
 
@@ -2670,15 +2672,21 @@ def _hold_not_due(what: str) -> bool:
     return entry is not None and entry[2] == _routing_mark() and _hold_clock() < entry[1]
 
 
-def _hold_checked(what: str, held: bool) -> None:
-    """Record the outcome of one check of `what`: held lengthens its wait, anything else ends it."""
+class UnreadHold(str):
+    """A hold because the check got no answer, not because of what it found; `why` says what failed."""
+    why = ""
+
+
+def _hold_checked(what: str, held: bool, first: float = HOLD_RECHECK_FIRST_S) -> None:
+    """Record the outcome of one check of `what`: held lengthens its wait, from `first` on; anything
+    else ends it."""
     if not held:
         _HOLD_BACKOFF.pop(what, None)
         return
     now = _hold_clock()
     for name in [n for n, e in _HOLD_BACKOFF.items() if now - e[1] > 4 * HOLD_RECHECK_MAX_S]:
         del _HOLD_BACKOFF[name]  # a file that left some other way is forgotten
-    delay = min(max(_HOLD_BACKOFF.get(what, (0.0,))[0] * 2, HOLD_RECHECK_FIRST_S), HOLD_RECHECK_MAX_S)
+    delay = min(max(_HOLD_BACKOFF.get(what, (0.0,))[0] * 2, first), HOLD_RECHECK_MAX_S)
     _HOLD_BACKOFF[what] = (delay, now + delay, _routing_mark())
 
 
@@ -2803,21 +2811,30 @@ def _hitl_send_hold(payload: dict) -> "str | None":
     return _owner_private_send_hold(room)
 
 
-def _hitl_sender():
+def _hitl_sender(posted: "list | None" = None):
     """The projection sender. Each card, edit or notice asks _hitl_send_hold right before it is
     posted; a held one gets no answer, so the projector records nothing, charges nothing and
-    retries it on a later pass."""
+    retries it on a later pass. What is posted is added to `posted`: a pass that posted nothing
+    was held here, not refused by the relay."""
     def send(payload: dict):
         what = "hitl:" + ",".join(_hitl_payload_ids(payload) or ["unknown"])
         if _hold_not_due(what):
             return {}
+        began = time.monotonic()
         hold = _hitl_send_hold(payload)
-        _hold_checked(what, hold is not None)
+        unread = isinstance(hold, UnreadHold)
+        _hold_checked(what, hold is not None, CARD_UNREAD_RECHECK_FIRST_S if unread else HOLD_RECHECK_FIRST_S)
         if hold is not None:
             _note_private_hold(what, hold)
-            _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
+            if unread:
+                _log(f"hitl: {hold} (the check took {time.monotonic() - began:.1f}s: "
+                     f"{hold.why or 'no reason given'}); checked again in {_HOLD_BACKOFF[what][0]:g}s")
+            else:
+                _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
             return {}
         _clear_private_hold(what)
+        if posted is not None:
+            posted.append(what)
         return _post_room_op(payload)
     return send
 
@@ -2884,7 +2901,7 @@ def _project_hitl(log=print) -> int:
     scope = "" if primary else (re.sub(r"[^a-z0-9-]", "-", (GATEWAY_INSTANCE or "").lower())[:64].strip("-")
                                 or "lane")
     manager = HitlManager(_ClaimedStore(store, CARD_CLAIM, log, scope, primary) if CARD_CLAIM is not None else store)
-    done, refused, gave_up, failed, raised = [], [], [], False, None
+    done, refused, gave_up, posted, failed, raised = [], [], [], [], False, None
     # Each store gets its pass: a stuck card in one never holds back the other's.
     for drive in ("default", "claude-local"):
         try:
@@ -2893,7 +2910,7 @@ def _project_hitl(log=print) -> int:
             if drive == "claude-local":
                 got = _project_claude_local(mods, room, log)
             elif pending_ids(manager):
-                got = project_pass(manager, _hitl_sender(), room, describe=_http_error_body)
+                got = project_pass(manager, _hitl_sender(posted), room, describe=_http_error_body)
             else:
                 continue
         except Exception as e:  # noqa: BLE001 — re-raised below, after both passes
@@ -2905,7 +2922,7 @@ def _project_hitl(log=print) -> int:
         refused += got.refused
         gave_up += got.failed
         # A pass whose every send was rejected; one card's own refusal is not the relay's.
-        failed = failed or (drive == "default" and not (got.done or got.refused or got.failed))
+        failed = failed or (drive == "default" and bool(posted) and not (got.done or got.refused or got.failed))
     for req_id, event_id in done:
         log(f"hitl: projected {req_id} -> {event_id or 'no event id'}")
     for req_id, attempt, error, delay in refused:
@@ -11448,7 +11465,11 @@ def _owner_dm_send_hold(room, bound=None) -> "str | None":
         # the next pass then holds the message unclaimed until a private owner DM is read again.
         _ROUTING["next"] = 0.0
         return f"owner DM {room} has members besides the agent and its owner; held, not posted"
-    return f"owner DM {room}: its members could not be read as exactly the agent and its owner; held, not posted"
+    hold = f"owner DM {room}: its members could not be read as exactly the agent and its owner; held, not posted"
+    if facts.members == NOT_READ and facts.owner in (OWNER_SAME, NOT_READ):
+        hold = UnreadHold(hold)
+        hold.why = facts.detail
+    return hold
 
 
 def _owner_private_send_hold(room, bound=None) -> "str | None":

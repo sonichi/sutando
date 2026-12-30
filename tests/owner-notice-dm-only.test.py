@@ -516,6 +516,71 @@ def main() -> int:
     check(mod._ROUTING["owner_dm"] == DM_A2 and reasons == ["destination-changed"] and len(gw.posts) == 1,
           f"i) a changed owner DM reading makes a held message due at once: it is looked at and set aside, not re-routed ({reasons})")
 
+    print("k) a card whose DM check got no answer is checked again soon, and the log says it was held")
+    from hitl.cards import create_choice, manager_for
+
+    def carded(fault=None):
+        gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+        clock, lines = [1000.0], []
+        mod._hold_clock = lambda: clock[0]
+        mod._log = lambda line, *_a, **_k: lines.append(line)
+        card = create_choice("May I tidy up?", [("no", "No", "reject_once"), ("yes", "Yes", "allow_once")], "tidy-1",
+                             {"session": "s", "source": "t"}, runtime="claude", title="Tidy", kind="permission",
+                             turn_on_action=False, workspace=ws)
+        if fault:
+            fault(gw)
+        gw.reads.clear()
+
+        def drive(seconds):
+            """The seconds, from now, at which the members were read, over one pass a second."""
+            at = []
+            for i in range(seconds):
+                n = gw.reads.count("members")
+                try:
+                    mod._project_hitl(lines.append)
+                except OSError:
+                    lines.append("raised")
+                at += [i] * (gw.reads.count("members") - n)
+                clock[0] += 1.0
+            return at
+        return gw, mod, lines, drive, lambda: manager_for(ws).store.projection(card.id)
+
+    def unread(gw):
+        gw.raw[DM_A] = OSError("members read timed out")
+    gw, mod, lines, drive, shown = carded(unread)
+    at = drive(130)
+    check(at == [0, 2, 6, 14, 30, 62, 126] and gw.posts == [],
+          f"k) unread members: read again after 2, 4, 8, 16, 32 and 64 s, and nothing is posted: {at}")
+    held = [x for x in lines if "held, not posted" in x]
+    check(len(held) == len(at) and all("the check took" in x and "OSError" in x for x in held),
+          f"k) each check logs how long it took and why it got no answer: {held[:1]}")
+    check(not [x for x in lines if "refused" in x or x == "raised"], "k) and none of it is called a refusal")
+    gw.raw.pop(DM_A)
+    drive(130)
+    check(gw.rooms() == [DM_A] and shown().get("revision") == 1, f"k) once the members can be read it is posted once: {gw.rooms()}")
+
+    gw, mod, lines, drive, shown = carded(unread)
+    drive(1); gw.raw.pop(DM_A); drive(2)
+    check(gw.rooms() == [DM_A], f"k) one failed check costs the card about two seconds: {gw.rooms()}")
+
+    def guest(gw):
+        gw.members[DM_A].append(GUEST)
+    gw, mod, lines, drive, shown = carded(guest)
+    at = drive(100)
+    check(len(at) <= 2 and gw.posts == [] and not [x for x in lines if "the check took" in x],
+          f"k) somebody else in the DM is an answer, not a failed check: no quick checks, nothing posted: {at}")
+
+    gw, mod, lines, drive, shown = carded(lambda gw: gw.members.update({DM_A: [AGENT_A]}))
+    at = drive(100)
+    check(at == [0, 30, 90] and gw.posts == [], f"k) so is a list without the owner: 30 s, then slower, nothing posted: {at}")
+
+    gw, mod, lines, drive, shown = carded(lambda gw: gw.upgraded.update({DM_A: ""}))
+    real = mod._post_room_op
+    mod._post_room_op = lambda payload: (_ for _ in ()).throw(OSError("connection reset"))
+    drive(1)
+    check([x for x in lines if "projection refused" in x] and "raised" in lines and mod._HITL_BACKOFF["delay"] == 1.0,
+          "k) control: a send that did fail is still called refused and backs off")
+
     if owner_notice is None:
         print("g) skipped: this tree has no owner-private notice path")
         check(False, "g) an owner-private notice path exists (owner_notice)")
