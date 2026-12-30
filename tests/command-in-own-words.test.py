@@ -57,7 +57,7 @@ def stored_object(text, store=True):
                 stored=['FAKE_KEY'] if store else [], failed=[])
 
 
-ANSWER = 'Use the second option. Also, "vault set" is how a key is stored.'
+ANSWER = 'Use the second option. Also, keep the vault as it is.'
 WAKE = {'blocker_episode_id': 'ep1', 'resolved_blockers': [
     {'question_id': 'q1', 'outcome': 'answered', 'answered_by': '@o:s', 'answer': {'kind': 'text', 'text': ANSWER}}]}
 SERVE_AGAIN = {'run': 'task-again', 'woken': 'ep1'}
@@ -298,7 +298,7 @@ class Own(unittest.TestCase):
                     self.assertIn('Intro.', again)
                     self.assertNotIn(FAKE, again)
                     self.assertIn('Use the second option.', again)
-                    self.assertIn('vault set', again.split('[Resumed')[1], 'the answer is kept as it was said')
+                    self.assertIn(ANSWER, again.split('[Resumed')[1], 'the answer is kept as it was said')
                     self.assertEqual('Tail line.' in again, kind == 'readable')
                     self.assertEqual('Tail line.' in first, kind == 'readable', 'the first serve kept the same words')
                     self.assertNotIn('non-owner', again)
@@ -323,6 +323,46 @@ class Own(unittest.TestCase):
         self.assertIn('Tail line.', built)
         self.assertIn('Use the second option.', built)
         self.assertNotIn(FAKE, built)
+
+    def test_a_command_in_an_answer_is_removed_from_that_answer_alone_on_every_route(self):
+        said = f'Yes. vault set FAKE_KEY {FAKE}'
+        wake = {'blocker_episode_id': 'ep1', 'resolved_blockers': [
+            {'question_id': 'q1', 'outcome': 'answered', 'answered_by': '@o:s', 'answer': {'kind': 'text', 'text': said}},
+            {'question_id': 'q2', 'outcome': 'answered', 'answered_by': '@o:s',
+             'answer': {'kind': 'choice', 'option_id': 'a', 'label': 'Blue', 'note': said}},
+            {'question_id': 'q3', 'outcome': 'answered', 'answered_by': '@o:s', 'answer': {'kind': 'text', 'text': ANSWER}}]}
+        def ledger():
+            return patch.multiple(gw, _ATTEMPTS=Mock(), _mark_published=lambda *a: None,
+                                  _serve_attempt=lambda *a: ('task-again', 'ep1', False))
+        for text in ('Intro.', READABLE['one line']):
+            for tier in ('owner', 'guest'):
+                saved, found = gw._cleaned_for_reserve({'id': 'task-held', **BASE, 'task': text, 'access_tier': tier,
+                                                        'wake': wake})
+                self.assertIn('vault command', found)
+                self.assertNotIn(FAKE, json.dumps(saved))
+                routes = {'published later': (text, dict(wake=wake, call=SERVE_AGAIN), contextlib.nullcontext()),
+                          'from the ledger': (text, dict(wake=wake), ledger()),
+                          'from the saved copy': (saved['task'], dict(wake=saved['wake'], call=SERVE_AGAIN,
+                                                                      **{gw.RESERVE_CLEANED: found}), contextlib.nullcontext())}
+                answers = set()
+                for name, (body, how, route) in routes.items():
+                    with self.subTest(text=text, tier=tier, route=name), route:
+                        out, _ = self.written('task-again', body, tier, **how)
+                        self.assertNotIn(FAKE, out)
+                        request, answer = out.split(' [Resumed')
+                        self.assertIn('Intro.', request)
+                        self.assertEqual(answer.count(grammar.IN_ANSWER), 2)
+                        self.assertNotIn('non-owner', answer)
+                        for kept in ('Yes. ', 'question_id "q2"', 'chose "Blue"', 'question_id "q3"', ANSWER):
+                            self.assertIn(kept, answer)
+                        answers.add(answer)
+                self.assertEqual(len(answers), 1, 'every route writes the same answers')
+
+    def test_an_answer_is_written_when_the_message_had_no_text(self):
+        for text in ('', None):
+            with self.subTest(text=text):
+                out, _ = self.written('task-again', text, 'owner', wake=WAKE, call=SERVE_AGAIN)
+                self.assertIn(ANSWER, out)
 
     def test_a_string_after_a_word_or_a_backslash_is_still_cleaned(self):
         for module in (grammar, importlib.import_module('vault_set_grammar')):

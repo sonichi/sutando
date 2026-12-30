@@ -7416,21 +7416,27 @@ def _sender_tier(task: dict) -> str:
     return _sender_tier_and_collaborator(task)[0]
 
 
-def _redact_quoted(value, found: set):
+def _redact_quoted(value, found: set, redact=None):
     """`value` with every string in it, dict keys included, redacted: the vault grammar, which only
     redacts here and never intercepts or stores, then the signature scanner. Adds what it found."""
     if isinstance(value, str):
-        unvaulted = (_vault_intercept_fns()[1] or _local_redact_vault_set)(value)
+        unvaulted = (redact or _vault_intercept_fns()[1] or _local_redact_vault_set)(value)
         if unvaulted != value:
             found.add("vault command")
         r = filter_chat_secrets(unvaulted)
         found.update(r.secret_types)
         return r.text
     if isinstance(value, dict):
-        return {_redact_quoted(k, found): _redact_quoted(v, found) for k, v in value.items()}
+        return {_redact_quoted(k, found, redact): _redact_quoted(v, found, redact) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_redact_quoted(v, found) for v in value]
+        return [_redact_quoted(v, found, redact) for v in value]
     return value
+
+
+def _redacted_wake(wake: dict, found: set) -> dict:
+    """`wake` with each of its texts redacted by itself, so that one answer never costs another or the request."""
+    return _redact_quoted(wake, found, lambda text: vault_set_grammar.redact_vault_commands(
+        text, placeholder=vault_set_grammar.IN_ANSWER))
 
 
 def _redacted_question(question) -> "tuple[dict | None, tuple]":
@@ -8741,7 +8747,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             val = _TRIGGER_SANITIZERS[f](task.get(f))
             if val:
                 lines.append(f"{f}: {val}")
-        elif f == "task" and task.get("task") not in (None, ""):
+        elif f == "task" and (task.get("task") not in (None, "") or wake_answer is not None):
             # Keep the established id/timestamp prefix stable, but place this
             # trusted execution-policy header before all untrusted body text.
             if woken:
@@ -8759,7 +8765,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 lines.append("collaborator: true")
                 if task.get("sensitive_data_filter") is False:
                     lines.append("sensitive_data_filter: false")
-            _raw_task = str(task["task"])
+            _raw_task = str(task.get("task") or "")
             # Resolve an inbound media marker to a local file the core can read.
             _media_refs: list = []
             _fetched = _maybe_fetch_media(_raw_task, _media_refs, tid, _event_task(task))
@@ -8775,8 +8781,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 _fetched = _vault_handled(_fetched, sender_tier, _command_in_own_words_only(task),
                                           store=task.get("wake") is None)
             if wake_answer is not None:
-                # After the clean-up, so that it can never reach the answer; the filter below still does.
-                _fetched = task_attempts.render_wake(_fetched, wake_answer)
+                # After the clean-up of the request, which could take the answer with it.
+                _found: set = set()
+                _fetched = task_attempts.render_wake(_fetched, _redacted_wake(wake_answer, _found))
+                _secret_types = tuple(sorted(set(_secret_types) | _found))
             # Redact pasted secrets BEFORE the body is persisted (#2267 parity
             # with the discord/slack/telegram bridges): a token pasted into a
             _filtered = filter_chat_secrets(_fetched)
@@ -9303,7 +9311,7 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
         found.update(r.secret_types)
         out["task"] = r.text
     if "wake" in out:
-        out["wake"] = _redact_quoted(out["wake"], found)
+        out["wake"] = _redacted_wake(out["wake"], found)
     out, served_found = _cleaned_served_fields(_with_cleaned_owner_rules(out))
     return out, sorted(found | set(served_found))
 
