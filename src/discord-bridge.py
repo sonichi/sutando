@@ -174,6 +174,7 @@ def _is_discord_channel_id(value: str) -> bool:
     mistaken for one. Shape only — resolution stays with fetch_channel."""
     return value.isdigit() and 17 <= len(value) <= 20
 from result_markers import parse_markers, for_asker, has_skip_action  # noqa: E402
+from text_size import text_size  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
@@ -3301,11 +3302,11 @@ async def _handle_discord_message(message, force=False):
     _mention_gate_admitted = False
 
     safe_log_text = redact_chat_body(text)   # the shared chain; see src/chat_redaction.py
-    print(f"  [msg] #{channel_name} @{username}: {safe_log_text[:80]} (mentions: {[str(m) for m in message.mentions]}, is_dm: {is_dm}, embeds: {len(message.embeds)}, type: {message.type}, ref: {message.reference is not None})", flush=True)
+    print(f"  [msg] #{channel_name} @{username}: {text_size(safe_log_text)} (mentions: {[str(m) for m in message.mentions]}, is_dm: {is_dm}, embeds: {len(message.embeds)}, type: {message.type}, ref: {message.reference is not None})", flush=True)
     # Debug: log message snapshots for forwarded messages
     if hasattr(message, 'message_snapshots') and message.message_snapshots:
         safe_snapshots = redact_chat_body(str(message.message_snapshots))  # pragma: no cover
-        print(f"  [debug] message_snapshots: {safe_snapshots}", flush=True)  # pragma: no cover
+        print(f"  [debug] message_snapshots: {text_size(safe_snapshots)}", flush=True)  # pragma: no cover
 
     # DMs: bot messages always require explicit @-mention (no channel config path).
     if is_dm and message.author.bot and client.user not in message.mentions:
@@ -3708,7 +3709,7 @@ async def _handle_discord_message(message, force=False):
             if parts:
                 fwd_text = "\n".join(parts)
                 text = (text + "\n" + fwd_text).strip() if text else fwd_text.strip()
-                print(f"  [forward] extracted: {redact_chat_body(text)[:100]}", flush=True)  # pragma: no cover
+                print(f"  [forward] extracted: {text_size(redact_chat_body(text))}", flush=True)  # pragma: no cover
 
     # Handle embeds (link previews, rich content, pasted images)
     embed_text = ""
@@ -3906,7 +3907,7 @@ async def _handle_discord_message(message, force=False):
     safe_detail_log = filter_chat_secrets(
         f"{redact_vault_commands(text)}{attachment_note}"
     ).text
-    print(f"  @{username}: {safe_detail_log}")
+    print(f"  @{username}: {text_size(safe_detail_log)}")
 
     # Determine access tier
     access_tier = "guest"
@@ -5373,7 +5374,7 @@ async def poll_results():
                     # would re-send on restart producing a duplicate.
                     _drd.confirm(RESULTS_DIR, _send_tok,
                                  str(getattr(channel, "id", "")))
-                    print(f"  Replied: {reply_text[:80]}...", flush=True)
+                    print(f"  Replied: {text_size(reply_text)}", flush=True)
                     # Observability: one delivered-reply event.
                     _emit_channel(
                         "discord", "out",
@@ -5902,7 +5903,7 @@ async def poll_proactive():
                                 await discord_one_try.post(dm, file_left_out_line(fpath, NOT_ALLOWED, True))
                                 _sent_any = True  # pragma: no cover
                                 print(f"  [proactive] REJECTED file: {fpath}", flush=True)
-                        print(f"  [proactive] sent to {owner_id}: {clean_text[:80]}")
+                        print(f"  [proactive] sent to {owner_id}: {text_size(clean_text)}")
                         _proactive_fence().confirm(f)
                         send.done()
                     except Exception as e:  # pragma: no cover — live send path
@@ -6405,9 +6406,8 @@ def _send_via_rest(channel_id: str, message: str, reply_to: str = ""):
             # 2xx without a readable id: COMMITTED, so this must not report a
             # failure — that invites the retry that duplicates the message.
             print(f"message_id unavailable (chunk {i}/{len(chunks)}) — sent, not addressable")
-    suffix = "..." if len(message) > 80 else ""
     chunk_note = f" ({len(chunks)} chunks)" if len(chunks) > 1 else ""
-    print(f"Sent to {channel_id}: {message[:80]}{suffix}{chunk_note}")
+    print(f"Sent to {channel_id}: {text_size(message)}{chunk_note}")
 
 
 def _edit_via_rest(channel_id: str, message_id: str, message: str):
@@ -6431,8 +6431,7 @@ def _edit_via_rest(channel_id: str, message_id: str, message: str):
     if receipt.outcome is not DeliveryOutcome.CONFIRMED and not committed:
         print(f"Edit failed: {receipt.detail}")
         sys.exit(1)
-    suffix = "..." if len(message) > 80 else ""
-    print(f"Edited {channel_id}/{message_id}: {message[:80]}{suffix}")
+    print(f"Edited {channel_id}/{message_id}: {text_size(message)}")
 
 
 from body_file import MAX_BODY_BYTES, read_body_file as _read_body_file  # noqa: E402  — shared owner of the --body-file bounds
