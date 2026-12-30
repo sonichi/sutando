@@ -26,8 +26,9 @@ snapshot does. That probe runs at most once per SHELL_PATH_TTL (2s timeout, fail
 cached too) and is cached at ``<workspace>/state/guards/shell_path_cache.json``
 (``SHELL_TRAP_GUARD_SHELL_PATH_CACHE`` overrides); with no cache location it is skipped.
 
-A command named by path (`<dir>/timeout`) is checked against that path, not
-PATH: it is blocked only when it resolves to the BSD tool in /usr/bin.
+A command named by path (`<dir>/sed`) is checked against that path, not PATH: it is
+blocked only when it resolves to the BSD tool in /usr/bin. `<dir>/timeout` is never
+blocked: macOS has no BSD timeout, and a path that exists runs.
 
 Tokenizes with the shared ``_shell_scan`` scanner, so quoted text, comments and
 heredoc bodies are data rather than commands.
@@ -349,7 +350,8 @@ def probes_for(pipes, tool):
 
 
 def check_timeout(words):
-    if _is_bsd(words, "timeout") and len(words) > 1:
+    # A path names its own binary, which runs if it exists; only the bare name depends on PATH.
+    if _base(words) == "timeout" and "/" not in words[0] and len(words) > 1:
         return MSG["timeout"]
     return None
 
