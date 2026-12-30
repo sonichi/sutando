@@ -75,6 +75,15 @@ export function readPhoneCurrent(): string {
 	try { return readlinkSync(phoneCurrentLink()); } catch { return ''; }
 }
 
+/** The transcript a recording takes its subtitles from: the voice agent's or the phone call's, whichever was written last; '' when none. */
+export function currentTranscriptPath(): string {
+	const writtenAt = (p: string) => { try { return p ? statSync(p).mtimeMs : -1; } catch { return -1; } };
+	const voice = voiceTranscriptPath(), phone = readPhoneCurrent();
+	const voiceAt = writtenAt(voice), phoneAt = writtenAt(phone);
+	if (voiceAt < 0 && phoneAt < 0) return '';
+	return phoneAt > voiceAt ? phone : voice;
+}
+
 // A recording may run in another process than the call it reads (either server has the recording
 // tools). Each recording writes its own marker `recording-<pid>-<n>` {pid, start, paths}; sweep()
 // removes ended calls' files that no marker with a living owner names, and dead owners' markers.
