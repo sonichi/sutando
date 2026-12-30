@@ -24,8 +24,7 @@ sys.modules[spec.name] = hc
 spec.loader.exec_module(hc)
 
 
-@unittest.skipUnless(os.name == "nt", "requires Windows directory junctions")
-class SkillJunctions(unittest.TestCase):
+class SkillFolders(unittest.TestCase):
     def setUp(self):
         fixture = tempfile.TemporaryDirectory(prefix="skill junctions ")
         self.root = Path(fixture.name).resolve()
@@ -52,6 +51,30 @@ class SkillJunctions(unittest.TestCase):
         (path / "SKILL.md").write_text("# fixture\n", encoding="utf-8")
         return path
 
+    def test_one_entry_that_cannot_be_read_does_not_hide_the_others(self):
+        def busy(real):
+            def read(path, **kwargs):
+                if path.name in ("a-locked", "of-another-repo") and path.parent == self.dst:
+                    raise PermissionError("busy")
+                return real(path, **kwargs)
+            return read
+
+        self.skill("a-locked")
+        self.skill("b-unlinked")
+        (self.dst / "of-another-repo").mkdir()
+        (self.dst / "a-locked").mkdir()
+        # A plain folder of another repo is no link, so only the first case has to read it.
+        for owner, name, said in ((hc, "is_link", "2 can't be read: a-locked, of-another-repo"),
+                                  (Path, "exists", "1 can't be read: a-locked")):
+            with self.subTest(held=name), mock.patch.object(owner, name, busy(getattr(owner, name))):
+                report = hc.check_skill_symlinks()
+            self.assertEqual(report["status"], "warn", report)
+            self.assertIn(said, report["detail"])
+            self.assertIn("1 unlinked: b-unlinked", report["detail"])
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows directory junctions")
+class SkillJunctions(SkillFolders):
     def junction(self, name, target):
         link = self.dst / name
         self.assertTrue(link.parent.resolve().is_relative_to(self.root))

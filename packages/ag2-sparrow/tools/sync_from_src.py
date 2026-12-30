@@ -157,22 +157,24 @@ def main() -> int:
         if not src.exists():
             print(f"MISSING canonical source: {src}", file=sys.stderr)
             return 1
-        want = src.read_text(encoding="utf-8")
-        have = pkg.read_text(encoding="utf-8") if pkg.exists() else None
+        # Bytes: on Windows text mode hides CRLF drift on read and adds it on write.
+        want = src.read_bytes()
+        want.decode("utf-8")
+        have = pkg.read_bytes() if pkg.exists() else None
         if check:
             if have != want:
                 drift.append(pkg_name)
         else:
             pkg.parent.mkdir(parents=True, exist_ok=True)
-            pkg.write_text(want, encoding="utf-8")
+            pkg.write_bytes(want)
     if check:
         if drift:
             print("DRIFT — package out of sync with src/: " + ", ".join(drift), file=sys.stderr)
             print("Run: python tools/sync_from_src.py", file=sys.stderr)
             return 1
-        print("in sync with src/ ✓")
+        print("in sync with src/")
     else:
-        print(f"synced {len(MAP)} modules from {REPO_ROOT}")
+        print(f"synced {len(MAP)} modules")
     return 0
 
 

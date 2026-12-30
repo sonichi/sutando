@@ -108,7 +108,7 @@ TURN_SHORT = re.compile(r"[01]s")
 # A turn the CLI refuses outright is a FINISHED turn: the reason is its `⎿` result and the
 # pane returns to the idle footer, so no gate is on screen. Explicit list, extended by hand.
 LIMIT_REFUSAL = re.compile(
-    rf"out of usage credits|/usage-credits|{HIT_LIMIT}"
+    rf"out of usage credits|/usage-credits|{HIT_LIMIT}|hit your monthly spend limit"
     # The CLI's own line: "You've used your weekly limit · resets …" opening its row and ending its clause.
     r"|(?:\A|(?<=\n)|(?<=⎿))[ \t⎿⚠]*You(?:'ve| have) (?:reached|used|exceeded) (?:all of )?your"
     rf" {_LIMIT_NOUN}(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
@@ -510,8 +510,20 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     v = verdict or classify_pane(capture, adapter, workspace, socket, session)
     if v.state != "pending" or v.pending not in adapter.automation_leftovers:
         return None
-    if not composer_frame_visible(capture, adapter):
-        return None  # the box runs off the screen bottom: more text may sit below
+    if dialog_below(capture, adapter):
+        return None
+    if composer_boxed(capture, adapter):
+        # A wrapped footer looks like any short question, so only the known hint row may follow it.
+        below = [row for row in after_prompt(capture, adapter).splitlines() if row and not BORDER_LINE.match(row)]
+        if len(below) > 1 and not pane_composer.box_hint_row(below[1]):
+            return None
+    else:
+        rows = capture.split("\n")
+        at = pane_composer.prompt_index(rows, adapter)
+        if at and BORDER_LINE.match(_SGR.sub("", rows[at - 1])):
+            return None  # a box whose lower rule is not on the screen
+        if not composer_frame_visible(capture, adapter):
+            return None  # the box runs off the screen bottom: more text may sit below
     return v.pending if composer_text(capture, adapter) == v.pending else None
 
 
@@ -540,23 +552,32 @@ def accepts_input(verdict: Verdict) -> bool:
     return verdict.state == "busy" and verdict.reason == "working"
 
 
-_TOOL_CALL = re.compile(r"^\s*[●⏺]\s*[\w.:-]+(?: - [\w.:-]+)*(?: \(MCP\))?\(")
+_TOOL_CALL = re.compile(r"^\s*[●⏺]\s*(?:[\w.:-]+(?: - [\w.:-]+)*(?: \(MCP\))?|[A-Z]\w*(?: [A-Z]\w*){1,3})\(")
 _YOU = re.compile(r"^You(?:'ve| have|'re) (?=hit |out of )", re.I)
 _SAID = re.compile(r"^\s*(?:[●⏺■]|⎿)[\s\xa0]*")
 
 
 def _refusal_rows(rows: List[str]) -> List[bool]:
     """Which plain rows are the CLI refusing the turn. A row that quotes a refusal is none: one in a
-    prompt, in the middle of a reply, or in a tool's output (the first `⎿` under its call, and what follows)."""
-    out, call = [], False
+    prompt, in the middle of a reply, or in a tool's output (the first `⎿` under its call, what follows, and
+    any row further in: the CLI's own stand no deeper than that first one)."""
+    out, call, edge = [], False, None
     for ln in rows:
         said = _SAID.match(ln)
         text = ln[said.end():] if said else ""
         result = bool(said) and "⎿" in said.group(0)
-        refused = refusal_line(("⎿ " if result else "") + text) and not (result and call)
+        at = len(ln) - len(ln.lstrip())
+        inside = edge is not None and at > edge
+        logged = (result and call) or inside
+        refused = refusal_line(("⎿ " if result else "") + text) and not logged
         opens = bool(REFUSAL.match(_YOU.sub("", text)) or REFUSAL.match(text) or needs_login_line(text))
         out.append(refused and (result or opens))
-        if ln.strip():
+        if inside or not ln.strip():
+            continue
+        if result:
+            edge, call = (at if call else edge), False
+        else:
+            edge = None if said or ln.lstrip().startswith("❯") else edge
             call = bool(_TOOL_CALL.match(ln)) or (call and not said and not ln.lstrip().startswith("❯"))
     return out
 
