@@ -39,8 +39,8 @@ Write `[no-send]` as the result and stop when either of these holds:
    - the page: `room.commons.pages.read` with `kind` set to the page id;
    - the row, when one is named: find the room's database read Action with
      `room.actions.search`, `room.actions.describe` it, then read that row. The database is
-     the one the briefing names; if it names none, take it from `room.commons.apps.list` (the
-     app whose `page` is this page).
+     the one the briefing gives for the row, which may differ from the app's own; if it names
+     none, take it from `room.commons.apps.list` (the app whose `page` is this page).
    If you cannot read either, say so in your answer and do what the request allows without it.
 2. **Do what the confirmed request asks**, as your owner would want it. When it asks for a
    result written into the page or row it names, that write is part of the confirmed ask and
@@ -52,10 +52,13 @@ Write `[no-send]` as the result and stop when either of these holds:
    as a top-level field of `room.action.execute`, next to `action` and `arguments`, never
    inside `arguments`. Ask first, in the DM, before anything irreversible or anything
    beyond the ask (another page or row, a room message, an email, an invite).
-3. **Answer once, as the task result.** It lands top level in your owner's DM. The briefing's
-   `room.message.send` is for an agent whose result is not delivered there: do not also send
-   it. Keep it short
-   and end with a link back to the page: the briefing's `page_link` when it has one, else the
+3. **Answer once, as the task result.** This reached you as a task whose result is posted
+   for you, top level in your owner's DM, so send no message: the briefing's
+   `room.message.send` is for an agent answering the event itself. If you cannot do it (no
+   read right, the row is gone or the request is unclear), say so and why in that same
+   answer. When the briefing has steps for reporting the task, do them before you write the
+   result: a closed task takes no later result link. Keep the answer short and end with a
+   link back to the page: the briefing's `page_link` when it has one, else the
    `link` an Action returned for it, else `surface_link(<room id>, <surface>, <page id>)` from
    `src/ag2space_links.py`, which takes the web host from the room's homeserver
    (`https://chat.s.space` for a room on `s.space`), else the page and room ids.
