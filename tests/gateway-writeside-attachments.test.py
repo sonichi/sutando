@@ -71,7 +71,7 @@ def _write_and_parse(task):
 
 # ── 1. _maybe_fetch_media appends a ref + rewrites the marker ──
 refs = []
-body = f"[AG2Space @qingyun] look [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image]"
+body = f"[AG2Space @qingyun] [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image] look"
 out = rgb._maybe_fetch_media(body, refs)
 check("marker rewritten to [Photo attached:]", "[Photo attached: " in out and f"[{TAG}:" not in out, out)
 check("one ref appended", len(refs) == 1, str(refs))
@@ -85,7 +85,7 @@ check("_refs_out optional (back-compat)", "[Photo attached: " in rgb._maybe_fetc
 # ── 2. _write_task with a media marker + caption → structured headers ──
 text, h = _write_and_parse({
     "id": "task-gw-1",
-    "task": f"[AG2Space @qingyun] look at this [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image]",
+    "task": f"[AG2Space @qingyun] [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image] look at this",
 })
 check("dual-write: legacy [Photo attached:] in the task body", "[Photo attached: " in text)
 atts = ltp.parse_attachments(h.headers)
@@ -138,10 +138,10 @@ def _reply_task(quoted_body, own):
 fetched = []
 rgb._download_bytes = lambda url, headers, cap: (fetched.append(url), b"y" * 50)[1]
 refs = []
-quoted = (f"[{TAG}: https://example.com/v1/media/s.space/shot mime=image/png name=shot.png kind=m.image] and "
+quoted = (f"[{TAG}: https://example.com/v1/media/s.space/shot mime=image/png name=shot.png kind=m.image] "
           f"[{TAG}: https://example.com/v1/media/s.space/spec mime=application/pdf name=spec.pdf kind=m.file]")
-out = rgb._maybe_fetch_media(_reply_task(quoted, f"what is this? [{TAG}: https://example.com/v1/media/s.space/mine "
-                                         "mime=image/png name=mine.png kind=m.image]"), refs)
+out = rgb._maybe_fetch_media(_reply_task(quoted, f"[{TAG}: https://example.com/v1/media/s.space/mine "
+                                         "mime=image/png name=mine.png kind=m.image] what is this?"), refs)
 reply, rest = ltp.split_reply_context(out)
 check("reply block stays well-formed quoted data", reply is not None and reply["sender"] == "@owner:s.space", out)
 check("replied-to image → labelled [Photo attached (from replied-to message):]",

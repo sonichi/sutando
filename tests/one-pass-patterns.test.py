@@ -84,8 +84,9 @@ class OnePass(unittest.TestCase):
                     with mock.patch.object(bridge, "_media_route", return_value="gateway"):
                         self.assertIsNone(bridge._fetch_media_marker(f"https://gw.example/relay/v1/media/x {attrs}"))
                     self.assertEqual(bridge._MEDIA_NOTES[0][0] or None, want)
-        for text, has in (("x [ag2space-media: u] y", True), ("[ag2space-media: u", False), ("] [ag2space-media: u", False), ("plain ]", False)):
-            self.assertEqual(bridge._has_media_marker(text), has, text)
+        for text, has in (("[ag2space-media: u] y", True), ("x [ag2space-media: u] y", False), ("[ag2space-media: u", False),
+                          ("] [ag2space-media: u", False), ("plain ]", False)):
+            self.assertEqual(bool(bridge._media_markers(text)[2]), has, text)
 
     def test_a_long_gap_between_words_hides_nothing_from_the_scanner(self):
         if not secret_scanner.DETECT_SECRETS_ACTIVE:

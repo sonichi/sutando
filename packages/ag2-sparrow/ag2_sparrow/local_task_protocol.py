@@ -470,6 +470,21 @@ def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, st
     return pos, reply
 
 
+def leading_markers(text: str, marker_re: "re.Pattern", after_prefix: bool = False) -> "list[re.Match]":
+    """The row of `marker_re` matches that starts `text` (white space between them allowed),
+    after the gateway's sender prefix when `after_prefix`."""
+    found, pos = [], 0
+    if after_prefix and (p := SENDER_PREFIX_RE.match(text.lstrip())):
+        pos = len(text) - len(text.lstrip()) + p.end()
+    while True:
+        pos = len(text) - len(text[pos:].lstrip())
+        m = marker_re.match(text, pos)
+        if m is None:
+            return found
+        found.append(m)
+        pos = m.end()
+
+
 def split_reply_context(text: str) -> "tuple[dict | None, str]":
     """({"sender", "body", "label"} of the message an ag2space task replies to, the
     message after the broker's quoted blocks), or (None, text) when there is no

@@ -8146,35 +8146,48 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     return ("Photo attached" if str(kind) == "m.image" else "File attached"), path, ref
 
 
-def _has_media_marker(text: str) -> bool:
-    """Read up to the last "]" only: past it an opening is looked at for nothing."""
-    return bool(MEDIA_MARKER_RE.search(text, 0, text.rfind("]") + 1))
+def _media_markers(body: str, is_event: bool = False):
+    """Where media markers are followed: (tail_at, reply, own row, replied row, markers left as text).
+    Only the row of markers that starts the message's own text, or the quoted record's `body`, counts;
+    an event task follows none. tail_at is None when a quoted block is malformed."""
+    if not body:
+        return 0, None, [], [], 0
+    tail_at, reply = local_task_protocol.quoted_block_spans(body)
+    if tail_at is None:
+        return None, None, [], [], 0
+    texts = [body[tail_at:]] + ([reply[2]["body"]] if reply is not None else [])
+    rows = [[] if is_event else local_task_protocol.leading_markers(t, MEDIA_MARKER_RE, after_prefix=not i)
+            for i, t in enumerate(texts)]
+    # Counted only up to the last "]": past it an opening is looked at for nothing.
+    total = sum(len(MEDIA_MARKER_RE.findall(t, 0, t.rfind("]") + 1)) for t in texts)
+    return tail_at, reply, rows[0], rows[1] if reply is not None else [], total - sum(map(len, rows))
 
 
-def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
-    """Download every media marker in `body` (up to MAX_MEDIA_PER_TASK) to a local
-    file and rewrite each to `[File attached: <path>]` (`[Photo attached: …]` for an
-    image). A marker inside the broker's quoted reply-context record is the replied-to
-    message's: it is fetched the same way, rewritten in place to
+def _maybe_fetch_media(body: str, _refs_out: "list | None" = None, task_id: str = "", is_event: bool = False) -> str:
+    """Download the row of media markers that starts `body`'s own text (up to MAX_MEDIA_PER_TASK)
+    to a local file and rewrite each to `[File attached: <path>]` (`[Photo attached: …]` for an
+    image). The broker's quoted reply-context record is the replied-to message's: when its `body`
+    starts with markers they are fetched the same way, rewritten in place to
     `[… attached (from replied-to message): <path>]` (the record re-encoded, so it stays
     well-formed quoted data) and listed after the message's own. A marker that cannot
-    be fetched is left as it was (drop-in safe).
+    be fetched, or sits anywhere else, is left as it was (drop-in safe).
 
     When `_refs_out` is provided, each fetched file's `AttachmentRef`
     (interaction-model 4D, step 1.5) is appended to it — so _write_task can stamp
     structured `attachments:` headers alongside the legacy body lines."""
-    if not body or not _has_media_marker(body):
-        return body
-    # Only the message itself and the quoted record's `body` are scanned; every other
-    # quoted field stays inert. Each attempt, failed or not, spends one budget slot.
-    tail_at, reply = local_task_protocol.quoted_block_spans(body)
+    tail_at, reply, own_row, replied_row, left = _media_markers(body, is_event)
     if tail_at is None:
         # A malformed quoted block: no part of it can be told from the sender's own text, so nothing is fetched.
         _log("malformed reply-context block — no media fetched")
         return body
+    if left:
+        _log(f"media marker(s) not followed: {task_id}, {left} marker(s), {'event task' if is_event else 'not at the start'}")
+    if not own_row and not replied_row:
+        return body
+    # Every other quoted field stays inert. Each attempt, failed or not, spends one budget slot.
     budget = [MAX_MEDIA_PER_TASK]
 
-    def resolve(segment: str, quoted: bool, refs: list) -> str:
+    def resolve(segment: str, row: list, quoted: bool, refs: list) -> str:
         def one(m: "re.Match") -> str:
             if budget[0] <= 0:
                 return m.group(0)
@@ -8188,19 +8201,20 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             label, path, ref = got
             refs.append(ref)
             return f"[{label} (from replied-to message): {path}]" if quoted else f"[{label}: {path}]"
-        # Replacement as a FUNCTION so backslashes/`\g<>` in the path can never be
-        # interpreted as re.sub group references.
-        closed = segment.rfind("]") + 1
-        return MEDIA_MARKER_RE.sub(one, segment[:closed]) + segment[closed:]
+        out, at = [], 0
+        for m in row:
+            out.append(segment[at:m.start()] + one(m))
+            at = m.end()
+        return "".join(out) + segment[at:]
 
     own_refs: list = []
     replied_refs: list = []
     del _MEDIA_NOTES[:]
-    tail = resolve(body[tail_at:], False, own_refs)    # the message's own first
+    tail = resolve(body[tail_at:], own_row, False, own_refs)    # the message's own first
     head = body[:tail_at]
     if reply is not None:
         start, end, record, _label = reply
-        quoted = resolve(record["body"], True, replied_refs)
+        quoted = resolve(record["body"], replied_row, True, replied_refs)
         if quoted != record["body"]:
             record = {**record, "body": quoted}
             head = body[:start] + json.dumps(record, ensure_ascii=False) + body[end:tail_at]
@@ -8709,7 +8723,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             _raw_task = str(task["task"])
             # Resolve an inbound media marker to a local file the core can read.
             _media_refs: list = []
-            _fetched = _maybe_fetch_media(_raw_task, _media_refs)
+            _fetched = _maybe_fetch_media(_raw_task, _media_refs, tid, bool(task.get("event_type")))
             # Intercept `vault set KEY VALUE` before ordinary redaction, owner-tier only.
             # Every path below intercepts-and-stores or falls through to a redactor — never neither.
             _cleaned = task.get(RESERVE_CLEANED)
@@ -10457,7 +10471,8 @@ def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
 
 
 def _needs_media(task: dict) -> bool:
-    return _has_media_marker(str(task.get("task") or ""))
+    _at, _reply, own, replied, _left = _media_markers(str(task.get("task") or ""), bool(task.get("event_type")))
+    return bool(own or replied)
 
 
 REJECT_AFTER_TRIES = 4
