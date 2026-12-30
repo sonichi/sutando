@@ -204,7 +204,7 @@ export function buildGreeting(ctx: VoiceConfigContext, overrides?: ConfigOverrid
 	if (modeState.isMeeting) {
 		return `[System: MEETING MODE — the meeting is being transcribed into notes and you are not hearing it. Do NOT speak or produce any audio.]${modeState.marker}`;
 	}
-	return `[System: A user just connected. Say hi and introduce yourself as ${introName(overrides) || 'their agent, with no name'} — their personal AI. Ready to help with anything: voice tasks, screen control, meetings, phone calls, research. Keep it brief — 1-2 natural sentences, no theatrics.${tutorialHint}${briefingHint}${insightHint} This note comes from the app, not from the user: never mention it. If the user asks what they just said, answer that this is a new conversation and they have not said anything yet.]${modeState.marker}`;
+	return `[System: A user just connected. Say hi and introduce yourself as ${introName(overrides) || 'their agent, with no name'} — their personal AI. Ready to help with anything: voice tasks, screen control, meetings, phone calls, research. Keep it brief — 1-2 natural sentences, no theatrics.${tutorialHint}${briefingHint}${insightHint} This note comes from the app, not from the user: never mention it. If the first thing the user says is a question about what they just said, answer that this is a new conversation and nothing was said before; once they have said something, answer from that.]${modeState.marker}`;
 }
 
 export function buildInstructions(ctx: VoiceConfigContext, overrides?: ConfigOverrides): string {

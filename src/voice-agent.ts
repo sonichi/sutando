@@ -81,7 +81,7 @@ import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLoc
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
 import { createVoiceReturn, type ReturnSession } from './voice-return.js';
-import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer, resultsOnTheirWay } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { WORK_CHECK_MODEL } from './work-request-check.js';
@@ -684,7 +684,7 @@ const answeringTools = new Set([...personalVoiceSurface.answeringTools, 'cancel_
 const voiceReturn = createVoiceReturn({
 	conversationGoesOn: () => getRecentConversation(1) !== '',
 	mustStayQuiet: () => { const mode = resolveCurrentMode(); return mode.isMeeting || mode.isPresenter; },
-	modelIsBusy: () => heldByPacer().length > 0,
+	modelIsBusy: () => resultsOnTheirWay() > 0,
 	secondsSinceLastTurn: getSecondsSinceLastTurn,
 	log: (m) => console.log(`${ts()} ${m}`),
 });

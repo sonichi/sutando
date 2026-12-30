@@ -55,6 +55,9 @@ export interface DurableChannelOptions {
 /** Results the hand-off pacer still holds for the model: a status answer must not read them out a second time. */
 let pacerHeld: () => string[] = () => [];
 export const heldByPacer = (): string[] => pacerHeld();
+let pacerPending: () => number = () => 0;
+/** How many results wait for the model or are being said, phone results without a task id included. */
+export const resultsOnTheirWay = (): number => pacerPending();
 export const RETURN_NUDGE_MS = 15_000;
 export const RETURN_RELEASE_MS = 60_000;
 
@@ -259,6 +262,7 @@ export function wireDurableChannels(session: VoiceSession, opts: DurableChannelO
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
 	pacerHeld = () => pacer.held();
+	pacerPending = () => pacer.pending;
 	const interruptedTurns = new Set<string>();
 	// Results returned through open calls: a spoken turn counts as the result only when its words carry the result's
 	// content; unsaid after returnNudgeMs it is nudged, after returnReleaseMs (or a reconnect) handed over again.

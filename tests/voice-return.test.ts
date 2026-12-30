@@ -202,6 +202,7 @@ for (const parked of [false, true]) {
 		r.attach(); if (parked) await r.dialed();
 		await r.listened(); const said = r.said();
 		assert.equal(said.length, 1); assert.match(said[0], /introduce yourself as Test Agent/); assert.match(said[0], /comes from the app, not from the user: never mention it/);
+		assert.match(said[0], /first thing the user says is a question about what they just said[^.]*; once they have said something, answer from that/);
 	});
 }
 
@@ -256,6 +257,6 @@ test('an answer lost with the upstream does not keep the assistant silent', asyn
 
 test('voice-agent.ts is wired to it', () => {
 	const src = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf-8');
-	for (const line of ['voiceReturn.clientConnecting(session as unknown as ReturnSession, origConnect);', 'suppressClientAutoActions: () => voiceReturn.holdsAutoGreeting(),', 'voiceReturn.clientDisconnected();', 'getSecondsAway: () => voiceReturn.secondsAway(),', 'modelIsBusy: () => heldByPacer().length > 0,'])
+	for (const line of ['voiceReturn.clientConnecting(session as unknown as ReturnSession, origConnect);', 'suppressClientAutoActions: () => voiceReturn.holdsAutoGreeting(),', 'voiceReturn.clientDisconnected();', 'getSecondsAway: () => voiceReturn.secondsAway(),', 'modelIsBusy: () => resultsOnTheirWay() > 0,'])
 		assert.equal(src.split(line).length, 2, line);
 });
