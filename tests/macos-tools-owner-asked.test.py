@@ -49,6 +49,20 @@ def _no_consent_env():
     return patch.dict(os.environ, env, clear=True)
 
 
+class _MacSys:
+    platform = "darwin"
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def _as_on_a_mac(module):
+    # Only this module: with a global patch, urllib imports macOS-only code.
+    mac = patch.object(module, "sys", _MacSys())
+    mac.start()
+    return mac.stop
+
+
 class _Base:  # mixin: the per-script classes below are the TestCases
     script = ""
     app = ""
@@ -58,6 +72,7 @@ class _Base:  # mixin: the per-script classes below are the TestCases
 
     def setUp(self):
         self.mod = _load(self.script)
+        self.addCleanup(_as_on_a_mac(self.mod.consent))
         self.calls = []
         self.err = io.StringIO()
         self.out = io.StringIO()
@@ -329,6 +344,7 @@ class TestContacts(_Base, unittest.TestCase):
 class TestConsentHelper(unittest.TestCase):
     def setUp(self):
         self.c = _load("native_pim_consent")
+        self.addCleanup(_as_on_a_mac(self.c))
         self._tmp = tempfile.TemporaryDirectory()
         self.state = Path(self._tmp.name) / "state"
         self.state.mkdir()

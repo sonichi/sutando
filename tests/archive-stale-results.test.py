@@ -180,7 +180,7 @@ def _windows_move_calls(arch, results: Path, refusal) -> None:
         win.CreateFile.return_value, rename.return_value = 17, 1
         check("a file as listed is moved and its handle closed", move() is None and close.call_args.args == (99,))
         check("the handle may rename and shares nothing", win.CreateFile.call_args.args[1:] ==
-              (0x80010000, 0, 0, win.OPEN_EXISTING, 0, 0))
+              (0x80010000, 0, 0, win.OPEN_EXISTING, 0x00200000, 0))
         rename.reset_mock()
         for key in listed:
             check(f"another {key} keeps the file", move(Mock(**{**listed, key: 9})) == "changed since the listing"
@@ -267,6 +267,18 @@ def _windows_races(arch, old: float) -> None:
           and swapped.read_text() == "COMPLETE" and not archived("swapped.txt")
           and changed.read_text() == "complete, and more" and busy.exists() and archived("zfree.txt") == ["complete"]
           and not archived("changed.txt") and not archived("gone.txt"))
+
+    outside = Path(tempfile.mkdtemp(prefix="archiver-outside-")) / "document.txt"
+    outside.write_text("somebody's document")
+    os.utime(outside, (old, old))
+    try:
+        os.symlink(outside, queue / "link.txt")
+    except OSError as exc:
+        print(f"  skip a link's target stays where it is: no right to make a link ({exc})")
+    else:
+        with contextlib.redirect_stderr(io.StringIO()):
+            arch.sweep(queue)
+        check("a link's target stays where it is", outside.exists() and not archived("link.txt"))
 
     again = stale("zfree.txt", "a second answer")
     with contextlib.redirect_stderr(io.StringIO()):

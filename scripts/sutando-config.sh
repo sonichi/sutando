@@ -34,6 +34,11 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Git Bash says /c/..., which a native Windows Python can't open.
+PY_ROOT="$(cygpath -m "$REPO_ROOT" 2>/dev/null)" || PY_ROOT="$REPO_ROOT"
+# It goes into single-quoted Python strings below: a backslash is doubled, an apostrophe becomes '"'"'.
+shopt -u patsub_replacement 2>/dev/null || true  # bash 5.2 would read a backslash in the replacement as an escape
+_b='\'; _q="'"; _qq="'\"'\"'"; PY_ROOT="${PY_ROOT//"$_b"/$_b$_b}"; PY_ROOT="${PY_ROOT//$_q/$_qq}"
 
 # Resolve the Python interpreter. On a fresh Mac there is NO system python3 — the
 # bare `python3` name resolves to Apple's Xcode-CLT stub, which prints an "install
@@ -78,7 +83,7 @@ case "$cmd" in
     # path that confuses the loader's exe-anchored repo discovery.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_workspace
 print(resolve_workspace(), end='')
 "
@@ -103,7 +108,7 @@ print(resolve_workspace(), end='')
   vault-enabled)
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_vault
 print('true' if resolve_vault().get('enabled') else 'false', end='')
 "
@@ -112,7 +117,7 @@ print('true' if resolve_vault().get('enabled') else 'false', end='')
   macos-notifications)
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_macos_notifications
 print('true' if resolve_macos_notifications() else 'false', end='')
 "
@@ -120,21 +125,18 @@ print('true' if resolve_macos_notifications() else 'false', end='')
 
   launch-route)
     # powershell | posix: the launchers this host starts with (launch.windows_route).
-    # The checkout path goes in as an argument, spelled the way a native Windows Python opens it.
-    launch_root="$REPO_ROOT"
-    if command -v cygpath >/dev/null 2>&1; then launch_root="$(cygpath -m "$REPO_ROOT")"; fi
     py -c "
 import sys
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_launch_route
 print(resolve_launch_route(), end='')
-" "$launch_root"
+"
     ;;
 
   vault-url)
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_vault
 print(resolve_vault().get('remote_url', ''), end='')
 "
@@ -146,7 +148,7 @@ print(resolve_vault().get('remote_url', ''), end='')
     # whitelist. Schema in sutando_config.py::resolve_vault.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_vault
 for p in resolve_vault().get('sync', {}).get('include', []):
     print(p)
@@ -159,7 +161,7 @@ for p in resolve_vault().get('sync', {}).get('include', []):
     # carve out subpaths from an otherwise-included directory.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_vault
 for p in resolve_vault().get('sync', {}).get('exclude', []):
     print(p)
@@ -172,7 +174,7 @@ for p in resolve_vault().get('sync', {}).get('exclude', []):
     # per-clone), NOT .env: this is config, not a secret. Default empty.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import load_config
 for h in load_config().get('migrate', {}).get('stale_hosts', []):
     print(h)
@@ -185,7 +187,7 @@ for h in load_config().get('migrate', {}).get('stale_hosts', []):
     # gitignored per-clone config home as migrate-stale-hosts. Default empty.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import load_config
 for s in load_config().get('migrate', {}).get('skip_skills', []):
     print(s)
@@ -200,7 +202,7 @@ for s in load_config().get('migrate', {}).get('skip_skills', []):
     # validated to be under the workspace at load time.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_claude_sutando_config_dir
 print(resolve_claude_sutando_config_dir(), end='')
 "
@@ -256,7 +258,7 @@ print(resolve_claude_sutando_config_dir(), end='')
     _selector="${2:-claude}"
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import find_core_config_dir
 entry = find_core_config_dir(type_='$_selector') or find_core_config_dir(id_='$_selector')
 if entry is None:
@@ -268,7 +270,7 @@ print(entry['env_name'], end='')
   core-runtime)
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_core_runtime
 print(resolve_core_runtime(), end='')
 "
@@ -279,7 +281,7 @@ print(resolve_core_runtime(), end='')
     # SUTANDO_CODEX_APP_SERVER (non-empty), the desktop's runtime.json, core.codex_app_server.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_codex_app_server
 print('1' if resolve_codex_app_server() else '0', end='')
 "
@@ -295,7 +297,7 @@ print('1' if resolve_codex_app_server() else '0', end='')
     esac
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import persist_codex_app_server
 try:
     outcome, path = persist_codex_app_server($_cas)
@@ -319,7 +321,7 @@ print(f'{outcome} {path}', end='')
     esac
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import persist_desktop_runtime_selection
 try:
     print(persist_desktop_runtime_selection('$2', check=$_check), end='')
@@ -335,7 +337,7 @@ except (OSError, ValueError) as exc:
     _selector="${2:-claude}"
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import find_core_config_dir
 entry = find_core_config_dir(type_='$_selector') or find_core_config_dir(id_='$_selector')
 if entry is None:
@@ -349,7 +351,7 @@ print(entry['value'], end='')
     # Codex's own default. Extra args join as sub-path components, as in claude-home-path.
     _cxh_base="$(py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import find_core_config_dir
 entry = find_core_config_dir(type_='codex')
 print(entry['value'] if entry else '', end='')
@@ -369,7 +371,7 @@ print(entry['value'] if entry else '', end='')
     # parsing the full merged config.
     py -c "
 import json, sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_core_config_dirs
 for entry in resolve_core_config_dirs():
     print(json.dumps(entry))
@@ -390,7 +392,7 @@ for entry in resolve_core_config_dirs():
     # someone else's machine.
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import load_config
 print(str(load_config().get('stand', '') or '').strip(), end='')
 "
@@ -409,7 +411,7 @@ print(str(load_config().get('stand', '') or '').strip(), end='')
     #   3. short `hostname`
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.util_paths import _host_label
 print(_host_label(), end='')
 "
@@ -533,7 +535,11 @@ print(_host_label(), end='')
     ;;
 
   dump)
-    py -m src.sutando_config
+    py -c "
+import runpy, sys
+sys.path.insert(0, '$PY_ROOT')
+runpy.run_module('src.sutando_config', run_name='__main__')
+"
     ;;
 
   subdirs)
@@ -624,9 +630,20 @@ print(_host_label(), end='')
     # for brain (honors core_config_dirs[type=claude] customization).
     py -c "
 import sys, os, json, time, subprocess
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, '$PY_ROOT')
 from src.sutando_config import resolve_workspace, resolve_claude_sutando_config_dir
-repo = '$REPO_ROOT'
+def runs(pid):
+    if os.name == 'nt':  # os.kill(pid, 0) can end the process there
+        from src.outbox import pid_alive
+        return pid_alive(pid) is not False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:  # exists but not ours
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+repo = '$PY_ROOT'
 ws = str(resolve_workspace())
 brain = str(resolve_claude_sutando_config_dir())
 # The socket this core runs on, from its own heartbeat: runtime-authored, so it
@@ -666,17 +683,7 @@ try:
     with open(os.path.join(ws, 'state', 'voice-agent.json')) as f:
         vrec = json.load(f)
     vpid = int(vrec.get('pid', 0) or 0)
-    alive = False
-    if vpid > 0:
-        try:
-            os.kill(vpid, 0)
-            alive = True
-        except ProcessLookupError:
-            alive = False
-        except PermissionError:
-            alive = True  # exists but not ours — still a live process
-        except Exception:
-            alive = False
+    alive = vpid > 0 and runs(vpid)
     if alive and vrec.get('voice_ws'):
         probe_voice_ws = vrec['voice_ws']
 except Exception:
@@ -693,17 +700,7 @@ try:
     with open(os.path.join(ws, 'state', 'vision-control.json')) as f:
         crec = json.load(f)
     cpid = int(crec.get('pid', 0) or 0)
-    calive = False
-    if cpid > 0:
-        try:
-            os.kill(cpid, 0)
-            calive = True
-        except ProcessLookupError:
-            calive = False
-        except PermissionError:
-            calive = True  # exists but not ours — still a live process
-        except Exception:
-            calive = False
+    calive = cpid > 0 and runs(cpid)
     # Only trust a loopback endpoint — the control server binds 127.0.0.1, so a
     # non-loopback scheme/host in the state file is stale or crafted; fall back to
     # the default rather than hand the desktop client a URL it should never call.

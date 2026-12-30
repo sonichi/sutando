@@ -80,7 +80,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import hashlib
 import importlib.util
 import io
@@ -99,6 +102,8 @@ from typing import Callable, Dict, Iterable, List, Mapping, Optional
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 import agent_display_name  # noqa: E402
 from agent_display_name import MXID, agent_mxid  # noqa: E402,F401
 
