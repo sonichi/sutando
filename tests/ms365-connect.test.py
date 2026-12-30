@@ -9,7 +9,9 @@ fix that makes `ms365.py --help` work on Python 3.9, where O365 can't import).
 The parser / credential-guard / token-path / auth-guard / main-dispatch logic
 runs for real. Run: python3 tests/ms365-connect.test.py
 """
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import stat
@@ -17,6 +19,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 _MODULE_PATH = (Path(__file__).resolve().parent.parent
@@ -224,6 +227,65 @@ class TestTokenSecurity(unittest.TestCase):
         backend = ms365._owner_only_backend(_FakeBackend, d)
         backend.save_token()
         self.assertEqual(stat.S_IMODE(os.stat(token_path).st_mode), 0o600)
+
+
+    def test_on_windows_the_token_file_gets_the_protected_list_after_every_save(self):
+        from _helpers.private_file_windows import as_windows, fakes, open_to_another_account
+        d = ms365._secure_dir(os.path.join(self.tmp, "w"))
+        token_path = os.path.join(d, "o365_token.txt")
+
+        class _FakeBackend:
+            def __init__(self, token_path=None, token_filename=None):
+                self.dir, self.name = token_path, token_filename
+
+            def save_token(self, force=False):
+                with open(os.path.join(self.dir, self.name), "w") as f:
+                    f.write("refresh-token")
+                return True
+
+        record = os.path.join(self.tmp, "problems.jsonl")
+        with as_windows(record, app_data=fakes().APP, facts=open_to_another_account()) as win:
+            ms365._owner_only_backend(_FakeBackend, d).save_token()
+        self.assertEqual((win.opened, win.set), ([token_path], [(7, fakes().ME)]))
+        # Outside the app's data folder the helper's rule holds: reported, never changed.
+        with as_windows(record, facts=open_to_another_account()) as win:
+            ms365._restrict_token_file(d)
+        self.assertEqual((win.opened, win.set), ([token_path], []))
+        with open(record) as f:
+            self.assertIn("left alone", f.read())
+
+    def test_on_windows_the_repair_runs_even_when_the_chmod_fails(self):
+        from _helpers.private_file_windows import as_windows, fakes, open_to_another_account
+        d = ms365._secure_dir(os.path.join(self.tmp, "c"))
+        token_path = os.path.join(d, ms365._TOKEN_FILENAME)
+        with open(token_path, "w") as f:
+            f.write("refresh-token")
+        with as_windows(os.path.join(self.tmp, "problems.jsonl"), app_data=fakes().APP,
+                        facts=open_to_another_account()) as win, \
+                mock.patch.object(ms365.os, "chmod", side_effect=OSError(30, "read-only")):
+            ms365._restrict_token_file(d)
+        self.assertEqual((win.opened, win.set), ([token_path], [(7, fakes().ME)]))
+
+    def test_repair_of_a_missing_file_does_nothing_and_the_helper_is_found_from_a_bare_path(self):
+        ms365._repair_access(os.path.join(self.tmp, "absent.txt"))
+        p = os.path.join(self.tmp, "o365_token.txt")
+        with open(p, "w") as f:
+            f.write("refresh-token")
+        repo_src = str(Path(ms365.__file__).resolve().parents[3] / "src")
+        with mock.patch.object(sys, "path", [x for x in sys.path if x != repo_src]):
+            ms365._repair_access(p)
+            self.assertIn(repo_src, sys.path)
+
+    def test_a_helper_that_cannot_be_loaded_is_said_on_windows_and_only_there(self):
+        p = os.path.join(self.tmp, "o365_token.txt")
+        with open(p, "w") as f:
+            f.write("refresh-token")
+        for windows, said in ((True, True), (False, False)):
+            err = io.StringIO()
+            with mock.patch.dict(sys.modules, {"private_file": None}), mock.patch.object(ms365, "_WINDOWS", windows), \
+                    contextlib.redirect_stderr(err):
+                ms365._repair_access(p)
+            self.assertEqual("token file access was not checked" in err.getvalue(), said, windows)
 
 
 class TestAuthGuard(unittest.TestCase):
