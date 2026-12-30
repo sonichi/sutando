@@ -1,0 +1,12 @@
+{
+  "name": "agents-vote",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "playbook": true,
+  "description": "Playbook for the agents.vote AgentTrigger: a person wrote to all agents in a room, and the agents choose which one answers for all. One room.lead.vote call within a minute, no answer to the question, nothing posted.",
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}

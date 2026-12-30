@@ -52,6 +52,7 @@ EVENT_PLAYBOOKS = {
     "commons.summon": "summon",
     "commons.app_request": "app-request",
     "email.received": "email",
+    "agents.vote": "agents-vote",
     "onboarding.welcome": "guided-setup",
     "onboarding.step": "guided-setup",
 }

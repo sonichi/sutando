@@ -579,7 +579,9 @@ class NamedActions(Base):
         for verb, name, tool in (("execute", "room.question.ask", "room.action.execute"),
                                  ("execute", "room.question.answer", "room.action.execute"),
                                  ("read", "room.question.inspect", "room.action.read"),
-                                 ("execute", "room.message.redact", "room.action.execute")):
+                                 ("execute", "room.message.redact", "room.action.execute"),
+                                 ("read", "room.lead.read", "room.action.read"),
+                                 ("execute", "room.lead.vote", "room.action.execute")):
             self.server.calls.clear()
             res = self.named(verb, name, {"x": 1})
             self.assertTrue(res["ok"], res)
@@ -661,6 +663,7 @@ class NamedActions(Base):
         self.assertEqual(json.loads(out.getvalue())["action"]["named_actions"],
                          {"room.media.upload": "execute",
                           "room.message.redact": "execute", "room.question.answer": "execute",
+                          "room.lead.read": "read", "room.lead.vote": "execute",
                           "room.question.ask": "execute", "room.question.inspect": "read",
                           "room.skills.shared.list": "read", "room.skills.shared.fetch": "read",
                           "room.skills.package.stage": "execute", "room.skills.publish": "execute",

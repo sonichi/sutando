@@ -45,6 +45,8 @@ NAMED = {
     "room.question.ask": "execute",
     "room.question.answer": "execute",
     "room.question.inspect": "read",
+    "room.lead.read": "read",
+    "room.lead.vote": "execute",
     "room.message.redact": "execute",
     "room.media.upload": "execute",
     "room.skills.shared.list": "read",
