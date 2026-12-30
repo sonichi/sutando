@@ -281,6 +281,119 @@ def stress() -> None:
     print(f"      40 old answers: {len(bodies(lane))} messages in one pass, {took:.1f} s")
 
 
+def six_old(lane, n: int = 6) -> list:
+    return [put(lane, nid(i), f"Reminder {i}\n", 30 + i) for i in range(n)]
+
+
+def with_dirs(lane):
+    class _Ctx:
+        def __enter__(self):
+            self.saved = gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR
+            gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = (lambda line: None), lane.results, lane.results / "archive"
+
+        def __exit__(self, *exc):
+            gb._log, gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = self.saved
+
+    return _Ctx()
+
+
+def edges() -> None:
+    lane = pl.Lane(gb, ISO)
+    with with_dirs(lane):
+        check(gb._claim_proactive(lane.results / "proactive-9.txt") is None, "i) a claim on a file another drain took is lost, not raised")
+        check(gb._plain_text(lane.results / "proactive-9.txt") is False, "i) a file that cannot be read is not plain text")
+        check("- (no text)" in gb.proactive_backlog.summary([(nid(1), NOW, "[dm-only]\n")])[1],
+              "i) a file with only markers is listed as having no text")
+    # the plan fails: everything is sent as it is
+    lane = pl.Lane(gb, ISO)
+    six_old(lane)
+    real_plan = gb.proactive_backlog.plan
+    gb.proactive_backlog.plan = lambda *a, **k: 1 / 0
+    try:
+        with with_dirs(lane):
+            check(gb._backlog_plan() == (set(), set()), "i) a failing plan folds nothing")
+        drain(lane)
+    finally:
+        gb.proactive_backlog.plan = real_plan
+    check(len(bodies(lane)) == 6 and not summaries(lane), f"i) with the plan failing all six go out singly, got {len(bodies(lane))}")
+    # a file gone between the plan and the fold, and a claim another drain wins
+    lane = pl.Lane(gb, ISO)
+    files = six_old(lane)
+    real_claim = gb._claim_proactive
+    gb._claim_proactive = lambda f: None if f.name == files[1].name else real_claim(f)
+    files[0].rename(files[0].with_suffix(".gone"))
+    try:
+        with with_dirs(lane):
+            gb._fold_backlog(files, set())
+    finally:
+        gb._claim_proactive = real_claim
+    body = (lane.results / summaries(lane)[0]).read_text()
+    check(body.startswith("4 older messages") and files[1].exists() and len(archived(lane, "-summarised-")) == 4,
+          f"i) a file gone and a claim lost: the summary counts the 4 claimed and the lost one stays, got {body.splitlines()[0]}")
+    # unreadable after the claim, or changed into something that is not plain: handed back, then sent normally
+    lane = pl.Lane(gb, ISO)
+    files = six_old(lane)
+    put(lane, files[2].name, "Now with a file\n[attach: /nonexistent/x.pdf]\n", 31)
+    real_read = gb.read_ready_result
+    gb.read_ready_result = lambda p: None if ".sending." in p.name and files[3].stem in p.name else real_read(p)
+    try:
+        with with_dirs(lane):
+            gb._fold_backlog(files, set())
+    finally:
+        gb.read_ready_result = real_read
+    check(files[2].exists() and files[3].exists() and not [p for p in lane.results.glob("*.sending*")],
+          "i) a file unreadable or changed after its claim is handed back under its own name")
+    check(sum("older message" in b for b in bodies(lane)) == 0 and len(archived(lane, "-summarised-")) == 4, "i) and the other four are summarised")
+    drain(lane)
+    sent = bodies(lane)
+    check(any("Now with a file" in b for b in sent) and any("Reminder 3" in b for b in sent),
+          "i) the handed-back files are then sent normally")
+
+
+def write_failures() -> None:
+    real = gb._publish_text_whole
+    # the summary cannot be written: the files are handed back and go out singly, nothing is lost
+    lane = pl.Lane(gb, ISO)
+    six_old(lane)
+
+    def no_summary(path, text, mode=0o666):
+        if "proactive-backlog-" in Path(path).name:
+            raise OSError("disk full")
+        return real(path, text, mode)
+
+    gb._publish_text_whole = no_summary
+    try:
+        drain(lane)
+        drain(lane)
+    finally:
+        gb._publish_text_whole = real
+        gb._FOLD_FAILED.clear()
+    check(len(bodies(lane)) == 6 and not summaries(lane) and not archived(lane, "-summarised-"),
+          f"j) the summary cannot be written: all six go out singly on the next pass, got {len(bodies(lane))}")
+    # the record cannot be written after the summary was: handed back, retried, the summary is one message
+    lane = pl.Lane(gb, ISO)
+    six_old(lane)
+
+    def no_record(path, text, mode=0o666):
+        if str(path).endswith(".members"):
+            raise OSError("disk full")
+        return real(path, text, mode)
+
+    gb._publish_text_whole = no_record
+    try:
+        drain(lane)
+        held = sorted(p.name for p in lane.results.glob("proactive-1*.txt"))
+        check(len(held) == 6 and len(summaries(lane)) == 1 and not bodies(lane),
+              f"j) the record cannot be written: the summary is out, the six originals are handed back unsent, got {len(held)}")
+    finally:
+        gb._publish_text_whole = real
+    drain(lane), drain(lane)
+    sent = [b for b in bodies(lane)]
+    check(len(sent) == 1 and sent[0].startswith("6 older messages") and len(archived(lane, "-summarised-")) == 6
+          and not list(lane.results.glob("*.members")),
+          f"j) retried with the record writable: one summary message, six archived, nothing sent twice, got {len(sent)}")
+
+
 def ordinary() -> None:
     lane = pl.Lane(gb, ISO)
     for i in range(3):
@@ -298,6 +411,8 @@ def main() -> int:
     counts()
     gate_order()
     stress()
+    edges()
+    write_failures()
     ordinary()
     return check.exit_code()
 

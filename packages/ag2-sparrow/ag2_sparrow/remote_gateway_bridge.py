@@ -11711,13 +11711,16 @@ def _plain_text(f: "Path | str", text: "str | None" = None) -> bool:
     return _proactive_route(text)[:2] == ("send", None) and bool(text.strip()) and not _proactive_attachments(text)
 
 
+_FOLD_FAILED: "set[str]" = set()
+
+
 def _backlog_plan() -> "tuple[set, set]":
     """(names to fold, names an interrupted fold already summarised); both empty on any failure."""
     try:
         held = [(f.name, f.stat().st_mtime) for f in RESULTS_DIR.glob("proactive-*.txt")]
         done = {n for names in _backlog_records().values() for n in names}
         held = [(n, m) for n, m in held if time.time() - m < proactive_backlog.STALE_AFTER_S or _plain_text(RESULTS_DIR / n)]
-        return proactive_backlog.plan(held, time.time()) | {n for n, _ in held if n in done}, done
+        return (proactive_backlog.plan(held, time.time()) | {n for n, _ in held if n in done}) - _FOLD_FAILED, done
     except Exception as e:  # noqa: BLE001 - a failing plan must never hold messages back
         _log_backoff(("backlog-plan", type(e).__name__), f"backlog plan failed ({diagnostics.describe(e)}); sending as is")
         return set(), set()
@@ -11745,13 +11748,17 @@ def _fold_backlog(files: "list[Path]", done: set) -> None:
             groups.setdefault(proactive_backlog.writer(f.name), []).append(claimed[-1])
     for group in groups.values():
         name, body = proactive_backlog.summary([(f.name, m, t) for _, f, m, t in group])
+        stage = "summary"
         try:
             _publish_text_whole(RESULTS_DIR / name, body, 0o600)
+            stage = "record"
             _publish_text_whole(RESULTS_DIR / f"{name[:-len('.txt')]}.members", "\n".join(f.name for _, f, _, _ in group), 0o600)
         except OSError as e:
-            _log(f"backlog summary not written ({diagnostics.describe(e)}); sending the files as they are")
+            _log(f"backlog {stage} not written ({diagnostics.describe(e)}); the files are handed back")
             for c in group:
                 _hand_back(c[0], c[1])
+                if stage == "summary":
+                    _FOLD_FAILED.add(c[1].name)  # sent singly from now on; after a lost record the fold is retried, the summary being the same item
             claimed = [c for c in claimed if c not in group]
             continue
         _log(f"backlog: {len(group)} old owner messages summarised as {name}; the originals are in "
