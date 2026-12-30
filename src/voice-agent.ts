@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
-import { meetingHoldsModel } from './meeting-input-hold.js';
+import { meetingHoldsModel, watchMeetings, type MeetingWatch } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
 function assertMacOS() {
 	if (process.platform === 'win32') {
@@ -69,7 +69,7 @@ import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
 import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
-import { refuseOutwardWhileClosing } from './closing-tools.js';
+import { MEETING_REFUSAL, refuseDuringMeeting, refuseOutwardWhileClosing } from './closing-tools.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
@@ -672,7 +672,12 @@ function resolveCurrentMode(): ModeState {
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
 setConversationClosingProbe(() => goodbyeWindow.ending());
-const sessionTools = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
+// Voice tools are off while a meeting is being transcribed; set once the session exists.
+let meetingWatch: MeetingWatch | null = null;
+const inMeeting = () => meetingWatch?.transcribing() ?? false;
+const noteToolOff = (name: string) => console.log(`${ts()} [Meeting] ${name} not run: a meeting is being transcribed`);
+const closingGuarded = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
+const sessionTools = refuseDuringMeeting(closingGuarded, inMeeting, noteToolOff);
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
  *  a request the voice model routed to get_task_status still reaches the turn check. */
@@ -1058,6 +1063,11 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
 		joinOrigin: joinWorkOrigins,
+		refuse: () => {
+			if (!inMeeting()) return undefined;
+			noteToolOff('work');
+			return JSON.stringify(MEETING_REFUSAL);
+		},
 		onCall: () => { if (goodbyeWindow.ending()) goodbyeWindow.handingOver(Date.now()); },
 		store: voiceTaskStore,
 		speech: speechGate,
@@ -1091,6 +1101,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		items: () => sessionRef?.conversationContext.items ?? [],
 		origin: snapshotVoiceSessionOrigin,
 		afterGoodbye: (i) => closingItems.has(i),
+		duringMeeting: (i) => meetingWatch?.during(i) ?? false,
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
@@ -1242,7 +1253,9 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				// recordToolCall(). Pushing here would duplicate in
 				// session_events.
 				console.log(`${ts()} [Tool] ${e.toolName} (${e.execution})`);
-				if (answeringTools.has(e.toolName)) relayAgent.noteAnsweringTool(e.toolName);
+				if (!inMeeting()) {
+					if (answeringTools.has(e.toolName)) relayAgent.noteAnsweringTool(e.toolName);
+				}
 				// Flag the web-client that a tool is in flight so the avatar
 				// can show the blue `.working` pulse and the menu bar can
 				// switch to the slow-deep-swing signature. `source=tool` pins
@@ -1272,6 +1285,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 
 	sessionRef = session;
 	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
+	meetingWatch = watchMeetings(session as never);
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
@@ -1602,7 +1616,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				if (item.role === 'user' && item.content && !item.content.startsWith('[System:')) {
 					userTurnCount++;
 					// The relay agent looks at every request, not only the ones the voice model sent with work.
-					relayAgent.onUserTurn(said);
+					if (!meetingWatch?.during(item)) relayAgent.onUserTurn(said);
 				}
 			}
 		}

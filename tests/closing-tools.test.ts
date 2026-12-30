@@ -14,9 +14,10 @@ process.env.SUTANDO_TEST_MODE = '1';
 process.env.SUTANDO_WORKSPACE = workspace;
 after(() => rmSync(workspace, { recursive: true, force: true }));
 
-const { CLOSING_REFUSAL, refuseOutwardWhileClosing } = await import('../src/closing-tools.js');
+const { CLOSING_REFUSAL, MEETING_REFUSAL, refuseDuringMeeting, refuseOutwardWhileClosing } = await import('../src/closing-tools.js');
 const { inlineTools, forHostPlatform, slideControlTool, fullscreenTool } = await import('../src/inline-tools.js');
 const { workTool } = await import('../src/task-bridge.js');
+const { RelayAgent } = await import('../src/relay-agent.js');
 
 type Shown = { name: string; outward?: boolean; execute: (...a: never[]) => unknown };
 // The room tools exist only where the core has an s.space MCP entry and a gateway token.
@@ -145,5 +146,59 @@ describe('closing window: outward tools', () => {
 		const answer = tool.execute() as unknown as Promise<unknown>;
 		assert.equal(typeof answer?.then, 'function');
 		assert.deepEqual(await answer, CLOSING_REFUSAL);
+	});
+});
+
+describe('voice tools are off while a meeting is being transcribed', () => {
+	/** Every tool shown, doing nothing but noting that it ran. */
+	const counted = () => {
+		const ran: string[] = [];
+		return { ran, tools: [...shown, { name: 'switch_mode' } as Shown, { name: 'added_later' } as Shown].map((t) => ({ ...t, execute: async () => { ran.push(t.name); return 'ran'; } })) };
+	};
+	const names = (tools: Array<{ name: string }>) => tools.map((t) => t.name);
+
+	it('every tool shown is refused, once each in the log by name, and runs again afterwards', async () => {
+		const { ran, tools } = counted();
+		let transcribing = true;
+		const off: string[] = [];
+		const guarded = refuseDuringMeeting(refuseOutwardWhileClosing(tools, () => false), () => transcribing, (name) => { off.push(name); });
+		assert.ok(guarded.length > 40);
+		for (const t of guarded) assert.deepEqual(await t.execute({ mode: 'meeting' } as never), MEETING_REFUSAL, t.name);
+		assert.deepEqual(ran, []);
+		assert.deepEqual(off, names(tools));
+		transcribing = false;
+		for (const t of guarded) assert.equal(await t.execute({} as never), 'ran', t.name);
+		assert.deepEqual(ran, names(tools));
+		assert.equal(off.length, tools.length);
+	});
+
+	it('only the switch back to active mode runs', async () => {
+		const { ran, tools } = counted();
+		for (const t of refuseDuringMeeting(tools, () => true)) await t.execute({ mode: 'active' } as never);
+		assert.deepEqual(ran, ['switch_mode']);
+	});
+
+	it('the one tool that runs as a subagent is refused there: a new call only, closed without a spoken answer', async () => {
+		assert.deepEqual(names((shown as Array<Shown & { execution?: string }>).filter((t) => t.execution === 'background')), ['work']);
+		let transcribing = false;
+		const submitted: unknown[] = [];
+		let turnOver = () => {};
+		const speech = { waitTurnOver: () => new Promise<void>((r) => { turnOver = r; }) };
+		const relay = new RelayAgent({
+			submit: async (args) => { submitted.push(args.task); return { status: 'rejected' }; },
+			store: undefined as never, speech: speech as never, refuse: () => (transcribing ? 'off' : undefined),
+		});
+		const before = relay.invokeWithScheduling('work', { task: 'before' });
+		transcribing = true;
+		assert.deepEqual(await relay.invokeWithScheduling('work', { task: 'during' }), { text: 'off', scheduling: 'silent' });
+		turnOver();
+		await before;
+		assert.deepEqual(submitted, ['before']);
+	});
+
+	it('is applied to the whole voice agent tool table', () => {
+		const source = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
+		for (const line of ['const sessionTools = refuseDuringMeeting(closingGuarded, inMeeting, noteToolOff);', 'tools: sessionTools,', 'updateTools?.(tools), sessionTools);'])
+			assert.ok(source.includes(line), line);
 	});
 });

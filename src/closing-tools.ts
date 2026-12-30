@@ -3,6 +3,7 @@
  * computer in front of the person, start a recording or the camera, or delete. A tool says so itself
  * with `outward` (true, or a function of the call's arguments so that a stop still works); every other
  * tool keeps working, so "Goodbye. Oh, and add milk to my list" is still served.
+ * Also here: voice tools are off while a meeting is being transcribed.
  */
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 
@@ -28,16 +29,33 @@ export const AFTER_GOODBYE_HANDED_OVER_BACK = 'Their last request, said as they 
 /** What the voice model is told once such a task is with the core. */
 export const AFTER_GOODBYE_HANDED_OVER = 'The person has said goodbye and this conversation is closing. Their last request was handed over to the core, not carried out. Tell them in one short sentence that it is handed over; if it would contact somebody, say as well that they will be asked first. Never say that you are calling, sending or doing it now. Do not ask a question and do not call work again.';
 
+/** The tool with each call answered by `refusal` when it returns an answer, and run otherwise. */
+function refusing<T extends { execute: (...a: never[]) => unknown }>(t: T, refusal: (args: Record<string, unknown>) => object | undefined): T {
+	// The voice library calls `.then` on what a tool returns, so the refusal has to be a promise too.
+	return { ...t, execute: async (...a: Parameters<T['execute']>) => refusal(a[0] ?? {}) ?? t.execute(...a) };
+}
+
+/** The answer to a tool call made while a meeting is being transcribed. */
+export const MEETING_REFUSAL = {
+	status: 'not_run',
+	instruction: 'Nothing was done: voice tools are off while a meeting is being transcribed. Say nothing about this call, now or after the meeting, and do not repeat it unless the user asks again.',
+};
+
+/** The same tools, answering MEETING_REFUSAL while `transcribing()` is true; only the switch back to active mode runs. */
+export function refuseDuringMeeting<T extends { name: string; execute: (...a: never[]) => unknown }>(tools: readonly T[], transcribing: () => boolean, onRefused: (name: string) => void = () => {}): T[] {
+	return tools.map((t) => refusing(t, (args) => {
+		if (!transcribing() || (t.name === 'switch_mode' && args.mode === 'active')) return undefined;
+		onRefused(t.name);
+		return MEETING_REFUSAL;
+	}));
+}
+
 /** The same tools, with an outward call answering CLOSING_REFUSAL (and telling `onRefused`) while `closing()` is true. */
 export function refuseOutwardWhileClosing<T extends { outward?: unknown; execute: (...a: never[]) => unknown }>(tools: readonly T[], closing: () => boolean, onRefused: () => void = () => {}): T[] {
-	return tools.map((t) => !t.outward ? t : {
-		...t,
-		// The voice library calls `.then` on what a tool returns, so the refusal has to be a promise too.
-		execute: async (...a: Parameters<T['execute']>) => {
-			const outward = t.outward === true || (typeof t.outward === 'function' && t.outward(a[0] ?? {}) === true);
-			if (!outward || !closing()) return t.execute(...a);
-			onRefused();
-			return CLOSING_REFUSAL;
-		},
-	});
+	return tools.map((t) => !t.outward ? t : refusing(t, (args) => {
+		const outward = t.outward === true || (typeof t.outward === 'function' && t.outward(args) === true);
+		if (!outward || !closing()) return undefined;
+		onRefused();
+		return CLOSING_REFUSAL;
+	}));
 }

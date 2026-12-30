@@ -8,3 +8,56 @@ export function meetingHoldsModel(session: unknown): boolean {
 	const s = session as { getTranscriptionMode?: () => string } | null | undefined;
 	return typeof s?.getTranscriptionMode === 'function' && s.getTranscriptionMode() === 'transcription';
 }
+
+interface WatchedSession {
+	setTranscriptionMode(mode: 'agent' | 'transcription'): Promise<void>;
+	eventBus: { subscribe(event: 'session.transcription_mode_changed', fn: (e: { mode: string }) => void): unknown };
+	conversationContext: { items: readonly object[] };
+	transcriptManager?: { flush(): void };
+}
+
+export interface MeetingWatch {
+	/** A meeting is being transcribed: from the request to switch into the mode until the session is fully back in agent mode. */
+	transcribing(): boolean;
+	/** The item was added to the conversation while a meeting was being transcribed. */
+	during(item: { timestamp: number }): boolean;
+}
+
+/** Follows the session's meetings. Words still waiting to become a line are committed at both ends, on the side they came. */
+export function watchMeetings(session: WatchedSession, now: () => number = Date.now): MeetingWatch {
+	const meetings: Array<{ from: number; to: number; before: WeakSet<object>; atEnd: WeakSet<object> }> = [];
+	const running = () => meetings.at(-1)?.to === Infinity;
+	/** The items present at an end settle a line added in that same millisecond. */
+	const present = () => {
+		try { session.transcriptManager?.flush(); } catch { /* the lines already committed still count */ }
+		return new WeakSet<object>(session.conversationContext.items);
+	};
+	const begin = () => {
+		const meeting = { before: present(), from: now(), to: Infinity, atEnd: new WeakSet<object>() };
+		meetings.push(meeting);
+		return meeting;
+	};
+	const change = session.setTranscriptionMode.bind(session);
+	// The mode is on from the request; its event comes only once transcription has started.
+	session.setTranscriptionMode = async (mode) => {
+		const started = mode === 'transcription' && !running() ? begin() : undefined;
+		try {
+			await change(mode);
+		} catch (err) {
+			// No meeting took place: the session is back in agent mode, and the lines since count as usual.
+			if (started) meetings.splice(meetings.indexOf(started), 1);
+			throw err;
+		}
+	};
+	session.eventBus.subscribe('session.transcription_mode_changed', ({ mode }) => {
+		if ((mode === 'transcription') === running()) return;
+		if (mode === 'transcription') begin();
+		else Object.assign(meetings[meetings.length - 1], { atEnd: present(), to: now() });
+	});
+	return {
+		// bodhi reports agent mode while it is still stopping; its event comes when that is done.
+		transcribing: () => running() || meetingHoldsModel(session),
+		during: (item) => meetings.some((m) => item.timestamp >= m.from && !m.before.has(item)
+			&& (item.timestamp < m.to || (item.timestamp === m.to && m.atEnd.has(item)))),
+	};
+}

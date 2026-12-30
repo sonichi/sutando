@@ -129,6 +129,8 @@ export function createCallEndReporter(opts: {
 	origin?: () => VoiceSessionOrigin | null;
 	/** Whether an item was said after a goodbye, while the conversation was closing; read when the call is reported. */
 	afterGoodbye?: (item: ConversationItem) => boolean;
+	/** Whether an item was added while a meeting was being transcribed; such lines stay out of the report. */
+	duringMeeting?: (item: ConversationItem) => boolean;
 	graceMs?: number;
 	now?: () => number;
 	log?: (m: string) => void;
@@ -150,7 +152,7 @@ export function createCallEndReporter(opts: {
 		if (callStart === null) return;
 		collect(all);
 		const start = callStart;
-		const items = kept.sort((a, b) => a.timestamp - b.timestamp);
+		const items = kept.filter((i) => !opts.duringMeeting?.(i)).sort((a, b) => a.timestamp - b.timestamp);
 		const where = origin;
 		callStart = null;
 		origin = null;

@@ -6,7 +6,7 @@
  * answers from it; a result whose call is gone is delivered another way and reconciled.
  */
 
-import type { PersistentSubagentInstance, SubagentConfig } from 'bodhi-realtime-agent';
+import type { PersistentSubagentInstance, PersistentSubagentResult, SubagentConfig } from 'bodhi-realtime-agent';
 import { frameTaskResult, framedSystem } from './inject-framing.js';
 import type { OpenTask, TurnClassifier, WorkCheck, WorkLane, WorkRequestCheck } from './work-request-check.js';
 import { textSize } from './text-size.js';
@@ -506,6 +506,8 @@ export interface RelayAgentDeps<O = unknown> {
 	captureOrigin?: () => O;
 	/** The origin of two calls joined into one request; without it the earlier call's is kept. */
 	joinOrigin?(earlier: O, later: O): O;
+	/** An answer that closes a new `work` call unspoken, without running it; undefined lets it run. */
+	refuse?: () => string | undefined;
 	/** A `work` call began, or the turn check began on turns, before any wait. */
 	onCall?: () => void;
 	/** The turn check ended without sending a request. */
@@ -698,6 +700,14 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	noteAnsweringTool(name: string): void {
 		this.lastTakenAt = Date.now();
 		this.deps.log?.(`[RelayAgent] ${name} answers this turn; the turn check sends nothing`);
+	}
+
+	/** What the session calls in place of `invoke`. A call accepted earlier is not asked about again. */
+	async invokeWithScheduling(task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string | PersistentSubagentResult> {
+		const refused = this.deps.refuse?.();
+		if (refused === undefined) return this.invoke(task, args, signal);
+		if (this.deps.whenActive) await this.deps.whenActive();
+		return { text: refused, scheduling: 'silent' };
 	}
 
 	async invoke(task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {

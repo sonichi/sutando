@@ -141,3 +141,60 @@ describe('results the session cannot take', () => {
 		assert.match(s.sent[0], /PR 4200 status/);
 	});
 });
+
+describe('which lines belong to a meeting', () => {
+	it('goes by when a line was added, also for lines added in the millisecond the meeting begins or ends', async () => {
+		const { watchMeetings } = await import('../src/meeting-input-hold.js');
+		let change: (e: { mode: string }) => void = () => {};
+		let clock = 100;
+		const items: Array<{ timestamp: number }> = [];
+		const add = () => { const i = { timestamp: clock }; items.push(i); return i; };
+		let waiting: (() => void) | undefined;
+		const session = {
+			setTranscriptionMode: async () => {},
+			eventBus: { subscribe: (_: string, fn: typeof change) => { change = fn; } },
+			conversationContext: { items },
+			transcriptManager: { flush: () => { waiting?.(); waiting = undefined; } },
+		};
+		const watch = watchMeetings(session, () => clock);
+		const before = add();
+		let waitingAtStart: { timestamp: number } | undefined;
+		waiting = () => { waitingAtStart = add(); };
+		change({ mode: 'transcription' });
+		assert.ok(watch.transcribing());
+		const first = add();
+		clock = 200;
+		let waitingAtEnd: { timestamp: number } | undefined;
+		waiting = () => { waitingAtEnd = add(); };
+		change({ mode: 'agent' });
+		assert.ok(!watch.transcribing());
+		const next = add();
+		clock = 300;
+		const later = add();
+		assert.deepEqual([before, waitingAtStart!, first, waitingAtEnd!, next, later].map((i) => watch.during(i)), [false, false, true, true, false, false]);
+	});
+
+	it('a meeting begins with the request, and one that could not start is none', async () => {
+		const { watchMeetings } = await import('../src/meeting-input-hold.js');
+		let clock = 100;
+		let settle: { resolve: () => void; reject: (e: Error) => void };
+		const session = {
+			setTranscriptionMode: (_: string) => new Promise<void>((resolve, reject) => { settle = { resolve, reject }; }),
+			eventBus: { subscribe: () => {} },
+			conversationContext: { items: [] },
+		};
+		const watch = watchMeetings(session as never, () => clock);
+		const line = () => ({ timestamp: ++clock });
+		const failing = session.setTranscriptionMode('transcription');
+		const early = line();
+		assert.ok(watch.transcribing() && watch.during(early));
+		settle!.reject(new Error('no connection'));
+		await assert.rejects(failing, /no connection/);
+		assert.deepEqual([watch.transcribing(), watch.during(early), watch.during(line())], [false, false, false]);
+		const starting = session.setTranscriptionMode('transcription');
+		const first = line();
+		settle!.resolve();
+		await starting;
+		assert.ok(watch.transcribing() && watch.during(first) && watch.during(line()));
+	});
+});
