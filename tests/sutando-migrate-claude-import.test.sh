@@ -19,12 +19,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 MIGRATE="$REPO/scripts/sutando-migrate.sh"
+# shellcheck source=tests/lib/own-home.sh
+. "$SCRIPT_DIR/lib/own-home.sh"
 
 fail=0
 
 # Test 1: --no-claude-import flag is recognized (doesn't bail as unknown)
 out="$(bash "$MIGRATE" --no-claude-import 2>&1 || true)"
-echo "$out" | grep -q "unknown option" && { echo "  FAIL: --no-claude-import reported as unknown option"; fail=1; }
+grep -q <<<"$out" "unknown option" && { echo "  FAIL: --no-claude-import reported as unknown option"; fail=1; }
 
 # Test 2: NO_CLAUDE_IMPORT default + flag parser entry exist
 grep -q "^NO_CLAUDE_IMPORT=0" "$MIGRATE" \
@@ -51,32 +53,23 @@ grep -q "FAILED.*re-run manually" "$MIGRATE" \
 # header and the next top-level `}` boundary. Defense against a refactor that
 # moves the import call out of commit_main.
 COMMIT_MAIN_BLOCK="$(awk '/^commit_main\(\) \{/,/^}$/' "$MIGRATE")"
-echo "$COMMIT_MAIN_BLOCK" | grep -q "sutando-shell-setup.sh" \
+grep -q <<<"$COMMIT_MAIN_BLOCK" "sutando-shell-setup.sh" \
     || { echo "  FAIL: sutando-shell-setup.sh invocation not inside commit_main() function block"; fail=1; }
-echo "$COMMIT_MAIN_BLOCK" | grep -qF '[ "$NO_CLAUDE_IMPORT" = "0" ]' \
+grep -qF <<<"$COMMIT_MAIN_BLOCK" '[ "$NO_CLAUDE_IMPORT" = "0" ]' \
     || { echo "  FAIL: NO_CLAUDE_IMPORT gate not inside commit_main()"; fail=1; }
 
 # ── Test 7: END-TO-END WIRING — auto-import announcement + clean migrate exit
 # Per owner directive 2026-06-06 + feedback_e2e_tests_for_contributions: real
 # E2E proves it works in the user's system, not just structural greps.
 #
-# **Honest scope note:** full destination isolation (asserting the FILES land
-# in a tmp `<dest>/.claude-sutando/projects/<slug>/memory/`) requires either
-# (a) refactoring `sutando-shell-setup.sh` to honor a pre-set CLAUDE_DIR env
-# var, or (b) creating a fake-repo with its own sutando.config.json. Both are
-# out of scope for this fix-PR. Empirically verified in a manual run during
-# development that the auto-import DOES copy `~/.claude/projects/<slug>/*`
-# files to the configured CLAUDE_DIR target (= the live workspace's
-# `.claude-sutando/...`).
+# The import goes to this test's own home and workspace (lib/own-home.sh), never the live one.
 #
 # This test verifies the END-TO-END WIRING in a tmp invocation:
 # 1. Migrate runs to completion (exit 0)
 # 2. The "invoking sutando-shell-setup.sh --import" announcement appears
 # 3. The "Claude memory import: ok" success line appears (proves --import ran)
 #
-# These three together prove the wiring fires end-to-end. Asserting the
-# specific destination path requires the isolation refactor above (filed as
-# follow-up).
+# These three together prove the wiring fires end-to-end.
 TMP_E2E="$(mktemp -d -t sutando-mig-e2e.XXXXXX)"
 mkdir -p "$TMP_E2E/src-c/notes"
 echo "src-c-content" > "$TMP_E2E/src-c/notes/foo.md"
@@ -101,7 +94,7 @@ e2e_out="$(
 )"
 
 # Assert: auto-import announcement line appears
-if ! echo "$e2e_out" | grep -q "invoking sutando-shell-setup.sh"; then
+if ! grep -q <<<"$e2e_out" "invoking sutando-shell-setup.sh"; then
     echo "  FAIL: E2E wiring — auto-import announcement line missing from output"
     echo "    Output tail:"
     echo "$e2e_out" | tail -10 | sed 's/^/      /'
@@ -109,13 +102,13 @@ if ! echo "$e2e_out" | grep -q "invoking sutando-shell-setup.sh"; then
 fi
 
 # Assert: import success ack appears (proves --import ran AND returned non-error)
-if ! echo "$e2e_out" | grep -q "Claude memory import: ok"; then
+if ! grep -q <<<"$e2e_out" "Claude memory import: ok"; then
     echo "  FAIL: E2E wiring — 'Claude memory import: ok' line missing — --import may have failed silently or not run"
     fail=1
 fi
 
 # Assert: migrate completed (the COMMIT complete banner appears)
-if ! echo "$e2e_out" | grep -q "sutando-migrate: COMMIT complete"; then
+if ! grep -q <<<"$e2e_out" "sutando-migrate: COMMIT complete"; then
     echo "  FAIL: E2E wiring — 'COMMIT complete' banner missing — migrate may have hung or errored"
     fail=1
 fi
@@ -170,7 +163,7 @@ bridge_out="$(
     ) | tail -400
 )"
 
-if ! echo "$bridge_out" | grep -q "Claude memory bridge: ${BASE_SLUG} → ${BASE_SLUG}-workspace"; then
+if ! grep -q <<<"$bridge_out" "Claude memory bridge: ${BASE_SLUG} → ${BASE_SLUG}-workspace"; then
     echo "  FAIL: slug-rename bridge announcement missing for ${BASE_SLUG} → ${BASE_SLUG}-workspace"
     echo "    Output tail:"
     echo "$bridge_out" | tail -20 | sed 's/^/      /'

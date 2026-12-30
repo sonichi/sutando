@@ -2,15 +2,19 @@
 """Owner pending questions, one CLI:
 
   pq.py ask "<question>" [--context ..] [--urgency live|durable] [--task-file ..]
-        [--default-action ..] [--reason ..] [--option 'Label=what it does'] [--priority ..]
+        [--default-action ..] [--reason ..] [--option 'Label=what it does'] [--acts-on-answer self]
+        [--priority ..]
   pq.py list [--json]              # what is waiting on the owner — read-only, no reconcile
   pq.py reconcile                  # the explicit pass: outbox replay, local closes, legacy ingest
   pq.py resolve <ask-id> [--answered]
   pq.py remind [--force]           # the reminder (--notify) through src/check-pending-questions.py
+  pq.py clicks [--json]            # the owner's decision-card clicks, each handed out once
+  pq.py ack <ask-id> --token <t>   # the core acted on that choice; its card is settled
 
 Every verb delegates: `ask` to scripts/ask-owner.py with this skill's adapter injected,
 `list`, `reconcile` and `resolve` to the sibling room-database adapter (the one reader
-and writer), `remind` to the reminder entry with that adapter injected.
+and writer), `remind` to the reminder entry and `clicks` / `ack` to core's reader entry, each
+with that adapter injected.
 """
 from __future__ import annotations
 
@@ -81,6 +85,10 @@ def cmd_list(args: list) -> int:
         print(f"- [{it['ask_id']}] {it['title']}" + ("" if it.get("in_room", True) else " (not yet in the room)"))
         if it["snippet"] and it["snippet"] != it["title"]:
             print(f"    {it['snippet']}")
+        if it.get("question_id"):
+            print(f"    room question {it['question_id']}")
+    if g.get("words_rule"):
+        print(g["words_rule"])
     return 0
 
 
@@ -101,12 +109,27 @@ def cmd_resolve(args: list) -> int:
     ap = argparse.ArgumentParser(prog="pq.py resolve")
     ap.add_argument("ask_id")
     ap.add_argument("--answered", action="store_true", help="mark it Answered, not Resolved")
+    ap.add_argument("--how", choices=("chat", "superseded", "expired"), default=None,
+                    help="how it was closed when no option button was pressed; the row's Answer says so")
+    ap.add_argument("--chose", default=None, help="the option (id or exact label) the owner's words chose; "
+                    "recorded and shown as 'Answered in chat: <label>', never carried out")
     ap.add_argument("--workspace", default=None, help=argparse.SUPPRESS)
     opts = ap.parse_args(args)
     import pending_questions_room_db as adapter  # noqa: PLC0415
-    ok, msg = adapter.resolve(_workspace(opts.workspace), opts.ask_id, "Answered" if opts.answered else "Resolved")
+    ok, msg = adapter.resolve(_workspace(opts.workspace), opts.ask_id, "Answered" if opts.answered else "Resolved",
+                              how=opts.how, **({"chose": opts.chose} if opts.chose else {}))
     print(msg)
     return 0 if ok else 1
+
+
+def cmd_clicks(args: list) -> int:
+    import pending_questions_reader as reader  # noqa: PLC0415 — the core contract prints the choices
+    return reader.main(["clicks", *_with_adapter(args)])
+
+
+def cmd_ack(args: list) -> int:
+    import pending_questions_reader as reader  # noqa: PLC0415
+    return reader.main(["ack", *_with_adapter(args)])
 
 
 def cmd_remind(args: list) -> int:
@@ -114,7 +137,8 @@ def cmd_remind(args: list) -> int:
     return subprocess.run([sys.executable, str(REMINDER), *_with_adapter(args)]).returncode
 
 
-VERBS = {"ask": cmd_ask, "list": cmd_list, "reconcile": cmd_reconcile, "resolve": cmd_resolve, "remind": cmd_remind}
+VERBS = {"ask": cmd_ask, "list": cmd_list, "reconcile": cmd_reconcile, "resolve": cmd_resolve,
+         "remind": cmd_remind, "clicks": cmd_clicks, "ack": cmd_ack}
 
 
 def main(argv=None) -> int:

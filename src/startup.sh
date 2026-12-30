@@ -5,6 +5,8 @@
 set -e
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# A run from inside the core inherits its setup-token client secret; it must reach no file or launch.
+. "$REPO/src/claude_setup_token.sh" && claude_drop_setup_token_client
 
 # --with-app is opt-in and parsed here so an unknown flag cannot silently do
 # nothing: every other argument is still ignored exactly as before.
@@ -54,6 +56,14 @@ if [ -z "$PY" ]; then
   exit 1
 fi
 
+# Windows starts through src/startup.ps1 unless the host opted in to these launchers.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
+  if [ "$(bash "$REPO/scripts/sutando-config.sh" launch-route)" != posix ]; then
+    echo "✗ this host uses the powershell launch route - run: pwsh -File src/startup.ps1 (or set launch.windows_route to posix)" >&2
+    exit 1
+  fi ;;
+esac
+
 # Must run after the PY-validity abort but before ANY workspace-derived write:
 # a write below on a broken link materializes an unhealable real dir.
 _wl_out="$("$PY" "$REPO/src/workspace_layout.py" --ensure)" || {
@@ -96,7 +106,9 @@ export SUTANDO_ROOT="$REPO"
 # re-exec). A raw `npx tsx` call site silently fails to start its service on
 # such hosts (web-client outage 2026-07-17).
 _APP_NODE_DIR="$(bash "$REPO/scripts/sutando-config.sh" app-node-dir)"
-[ -d "$_APP_NODE_DIR" ] && case ":$PATH:" in *":$_APP_NODE_DIR:"*) ;; *) PATH="$_APP_NODE_DIR:$PATH"; export PATH ;; esac
+# Recorded as a launch default, so the core launcher exec'd at the end still puts CODEX_NODE_BIN first.
+. "$REPO/src/agent/launch-path.sh"
+sutando_prepend_default_dir "$_APP_NODE_DIR"
 # `|| true`: tsx-bin prints nothing AND returns nonzero on a bare bundled
 # runtime (no tsx anywhere) — under set -e that exited startup at this line
 # before the bundled-mode gate could run (Codex blocking finding #2).
@@ -160,7 +172,7 @@ if [ "$BUNDLED_MODE" = "1" ]; then
 fi
 if [ -n "${SUTANDO_NODE:-}" ]; then
   _SUTANDO_NODE_DIR="$(dirname "$SUTANDO_NODE")"
-  case ":$PATH:" in *":$_SUTANDO_NODE_DIR:"*) ;; *) PATH="$_SUTANDO_NODE_DIR:$PATH"; export PATH ;; esac
+  sutando_prepend_default_dir "$_SUTANDO_NODE_DIR"
 fi
 run_node_service() {
   # $1 = dist basename (build-bundle artifact), $2 = ts entry (as run_tsx
@@ -584,19 +596,11 @@ else
 fi
 
 echo "Checking permissions..."
-# macOS 15+ silently writes a tiny PNG when Screen Recording is denied (exit 0).
-# Discriminator: real captures are hundreds-of-KB to MB; denied artifacts <2KB.
-# An all-black 5120x2880 PNG compresses to ~43KB (PNG handles flat colors well),
-# so 5KB is the safe floor — well above any denied output, well below any real
-# capture even on a locked / dark / blank desktop.
+# Preflight only: a real screencapture here makes macOS show its Screen Recording prompt.
+SCREEN_PERM=unknown
+[ -n "$PY" ] && SCREEN_PERM="$("$PY" "$REPO/src/sutando_platform.py" screen-recording-permission 2>/dev/null || echo unknown)"
 PERM_OK=1
-screencapture -x /tmp/sutando-permcheck.png 2>/dev/null || PERM_OK=0
-if [ "$PERM_OK" -eq 1 ]; then
-  # wc -c is portable across BSD (macOS) and GNU coreutils (Homebrew may override).
-  permcheck_size=$(wc -c < /tmp/sutando-permcheck.png 2>/dev/null | tr -d ' ' || echo 0)
-  if [ "${permcheck_size:-0}" -lt 5000 ]; then PERM_OK=0; fi
-fi
-rm -f /tmp/sutando-permcheck.png
+[ "$SCREEN_PERM" = "denied" ] && PERM_OK=0
 if [ "$PERM_OK" -eq 0 ]; then
   echo "  ⚠ Screen Recording not granted (or stale)"
   echo "    → System Settings → Privacy & Security → Screen & System Audio Recording"
@@ -606,8 +610,10 @@ if [ "$PERM_OK" -eq 0 ]; then
     echo "    → A screen-capture server is already running on :7845 with the old (denied) perm."
     echo "      Kill it before re-running: lsof -ti:7845 | xargs kill"
   fi
-else
+elif [ "$SCREEN_PERM" = "granted" ]; then
   echo "  ✓ Screen Recording"
+else
+  echo "  ~ Screen Recording could not be checked"
 fi
 
 # Check Accessibility (needed for context drop shortcut)
@@ -653,6 +659,9 @@ else
 fi
 mkdir -p "$WORKSPACE/logs" "$WORKSPACE/tasks" "$WORKSPACE/results" "$WORKSPACE/data" "$WORKSPACE/state"
 LOGS_DIR="$WORKSPACE/logs"
+
+# One-shot: empties the text an earlier version kept beside the owner's last activity. Before any bridge starts.
+${PY:-false} "$REPO/src/owner_activity.py" clear-summary || true
 
 # Self-heal: stand-identity.json was misclassified `rehome-state` by pre-#1540
 # `sutando-migrate.sh`, which put it at `<workspace>/state/stand-identity.json`.
@@ -739,11 +748,37 @@ fi
 # a child of this tmux tree beside it races the wrapper for the port and dies
 # with the tree. The legacy bare-& launch below runs only when no launchd job
 # exists (older checkout without the template, or an install that refused).
+# The proxy keeps running either way; with the status line recorder on, sessions go direct.
+_sessions_go_direct() {
+  [ -r "$REPO/src/skill-manifest-config.sh" ] && [ -r "$REPO/src/claude_routing.sh" ] || return 1
+  . "$REPO/src/skill-manifest-config.sh"
+  . "$REPO/src/claude_routing.sh"
+  claude_direct_routing
+}
+_route_sessions_to_proxy() {
+  if _sessions_go_direct; then
+    claude_unset_local_proxy
+    echo "  ✓ Claude sessions call Anthropic directly (proxy left running, unused by them)"
+    return 0
+  fi
+  export ANTHROPIC_BASE_URL=http://localhost:7846
+}
 start_credential_proxy() {
   local _PROXY_LABEL="com.sutando.credential-proxy"
   local _PROXY_INSTALLER="$REPO/src/install-credential-proxy-launchd.sh"
   local _PROXY_SERVICE _PROXY_SCRIPT _state _exit
   _PROXY_SERVICE="gui/$(id -u)/$_PROXY_LABEL"
+  # Direct sessions need no proxy; a loaded job is left for proxy_retire.py to judge.
+  if _sessions_go_direct; then
+    claude_unset_local_proxy
+    echo "  ✓ Claude sessions call Anthropic directly; credential proxy not started"
+    return 0
+  fi
+  if claude_proxy_owner_off 2>/dev/null; then
+    claude_unset_local_proxy
+    echo "  credential proxy kept off (CREDENTIAL_PROXY_ENABLED is off); Claude will connect directly"
+    return 0
+  fi
   if [ -f "$_PROXY_INSTALLER" ] && [ -f "$REPO/src/launchd/$_PROXY_LABEL.plist" ]; then
     # An already-loaded job may carry a plist generated before the current pins existed;
     # the installer owns that comparison because it owns what the plist renders.
@@ -760,7 +795,7 @@ start_credential_proxy() {
   fi
   if lsof -i :7846 > /dev/null 2>&1; then
     echo "  ✓ credential proxy (already running)"
-    export ANTHROPIC_BASE_URL=http://localhost:7846
+    _route_sessions_to_proxy
     return 0
   fi
   if launchctl print "$_PROXY_SERVICE" > /dev/null 2>&1; then
@@ -769,7 +804,7 @@ start_credential_proxy() {
     for _ in $(seq 1 20); do lsof -i :7846 > /dev/null 2>&1 && break; sleep 0.5; done
     if lsof -i :7846 > /dev/null 2>&1; then
       echo "  ✓ credential proxy (launchd-supervised)"
-      export ANTHROPIC_BASE_URL=http://localhost:7846
+      _route_sessions_to_proxy
       return 0
     fi
     _state="$(launchctl print "$_PROXY_SERVICE" 2>/dev/null | awk -F' = ' '$1 ~ /^[[:space:]]*state$/ {print $2; exit}')"
@@ -790,11 +825,13 @@ start_credential_proxy() {
     _PROXY_SCRIPT="$REPO/skills/quota-tracker/scripts/credential-proxy.ts"
     [ -f "$_PROXY_SCRIPT" ] || _PROXY_SCRIPT="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path skills/quota-tracker/scripts/credential-proxy.ts)"
   fi
+  # The child inherits the CLAUDE_CONFIG_DIR exported above (the core's own, from
+  # resolve_claude_config_dir), so it hashes to the same keychain item as the core.
   run_node_service credential-proxy "$_PROXY_SCRIPT" > /tmp/credential-proxy.log 2>&1 &
   sleep 1
   if lsof -i :7846 > /dev/null 2>&1; then
     echo "  ✓ credential proxy"
-    export ANTHROPIC_BASE_URL=http://localhost:7846
+    _route_sessions_to_proxy
   else
     echo "  ⚠ credential proxy failed — Claude will connect directly (check /tmp/credential-proxy.log)"
   fi
@@ -838,27 +875,8 @@ if obs_collector_enabled; then
 else
   echo "  ~ obs collector (disabled via SUTANDO_OBS_COLLECTOR=0)"
 fi
-# A port can LISTEN while the service never responds (single-threaded server
-# blocked on a silent connection, hung event loop). The lsof guards below only
-# check LISTEN, so a wedged service is "already running" forever — exactly how
-# the dashboard stayed unreachable for hours and voice-agent for 26h
-# (2026-06-10). Probe with a real HTTP request before each guard; on timeout,
-# kill the listener so the normal start path takes over. Any response byte
-# counts as alive (a 404 or a WS handshake rejection is fine — curl exits 28
-# only when nothing came back before the deadline). Probe path matches
-# health-check.py's check_port: a cheap unknown path, NOT "/" (dashboard's "/"
-# runs health-check.py as a subprocess — probing it from here would recurse).
-reap_wedged_listener() {
-  local port="$1" name="$2" rc=0
-  lsof -i :"$port" -sTCP:LISTEN > /dev/null 2>&1 || return 0
-  curl -s -o /dev/null -m 10 "http://127.0.0.1:$port/__liveness_probe__" || rc=$?
-  if [ "$rc" -eq 28 ]; then
-    echo "  ⚠ $name (port $port) listening but unresponsive — killing wedged listener"
-    lsof -ti :"$port" -sTCP:LISTEN | xargs kill 2>/dev/null || true
-    sleep 1
-  fi
-  return 0
-}
+# shellcheck source=local_services.sh
+source "$REPO/src/local_services.sh"
 
 # 1. Voice agent (Gemini Live on port 9900; optional)
 if [ "${SKIP_VOICE:-}" = "1" ]; then
@@ -972,18 +990,7 @@ else
 fi
 
 # 4. Agent API (port 7843)
-reap_wedged_listener 7843 agent-api
-if ! lsof -i :7843 > /dev/null 2>&1; then
-  echo "  Starting agent API (port 7843)..."
-  if [ -n "$PY" ]; then
-    "$PY" src/agent-api.py > "$LOGS_DIR/agent-api.log" 2>&1 &
-    echo "  ✓ agent API"
-  else
-    echo "  ~ agent API skipped (no runnable python3)"
-  fi
-else
-  echo "  ✓ agent API (already running)"
-fi
+ensure_agent_api "$REPO" "$PY" "$LOGS_DIR"
 
 # 5. Screen capture server (port 7845)
 # Skip when Screen Recording perm is missing — otherwise we'd start a server
@@ -1082,6 +1089,9 @@ channel_bridge_supervised() {
   return 1
 }
 
+# SUTANDO_BRIDGE_HANDOVER_S below: nothing starts a bare bridge again, so it waits a minute, in the background, for an
+# old one that is slow to stop. After that it ends, and the health check says why.
+
 # 6. Telegram bridge (optional — needs TELEGRAM_BOT_TOKEN, skip with SKIP_TELEGRAM=1)
 if [ "${SKIP_TELEGRAM:-}" = "1" ]; then
   echo "  ~ telegram bridge (skipped via SKIP_TELEGRAM)"
@@ -1106,7 +1116,7 @@ elif _TG_ENV="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path channels
       done
     fi
     if [ -n "$TGPY" ]; then
-      "$TGPY" src/telegram-bridge.py > "$LOGS_DIR/telegram-bridge.log" 2>&1 &
+      SUTANDO_BRIDGE_HANDOVER_S=60 "$TGPY" src/telegram-bridge.py > "$LOGS_DIR/telegram-bridge.log" 2>&1 &
       echo "  ✓ telegram bridge ($TGPY)"
       _vault_scanner_check "$TGPY" "telegram bridge"
     else
@@ -1172,7 +1182,7 @@ elif _DC_ENV="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path channels
     echo "  ✓ discord bridge (launchd-supervised)"
   elif ! pgrep -f "discord-bridge" > /dev/null 2>&1; then
     echo "  Starting Discord bridge with $PYTHON_WITH_DISCORD..."
-    PYTHONUNBUFFERED=1 "$PYTHON_WITH_DISCORD" src/discord-bridge.py > "$LOGS_DIR/discord-bridge.log" 2>&1 &
+    SUTANDO_BRIDGE_HANDOVER_S=60 PYTHONUNBUFFERED=1 "$PYTHON_WITH_DISCORD" src/discord-bridge.py > "$LOGS_DIR/discord-bridge.log" 2>&1 &
     echo "  ✓ discord bridge"
     _vault_scanner_check "$PYTHON_WITH_DISCORD" "discord bridge"
   else
@@ -1218,7 +1228,7 @@ elif _SL_ENV="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path channels
     # with if/then/fi, not `&&`: a failing `&&` chain is itself non-zero and
     # would abort identically. (@john-the-dev on #2638.)
     if [ -f "$_SL_ENV" ]; then set -a; . "$_SL_ENV"; set +a; fi
-    "$PYTHON_WITH_SLACK" src/slack-bridge.py > "$LOGS_DIR/slack-bridge.log" 2>&1 &
+    SUTANDO_BRIDGE_HANDOVER_S=60 "$PYTHON_WITH_SLACK" src/slack-bridge.py > "$LOGS_DIR/slack-bridge.log" 2>&1 &
     echo "  ✓ slack bridge"
     _vault_scanner_check "$PYTHON_WITH_SLACK" "slack bridge"
   else

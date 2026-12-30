@@ -17,6 +17,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 _SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / "skills" / "task-progress" / "scripts"
 sys.path.insert(0, str(_SCRIPTS))
 import notify  # noqa: E402
@@ -37,7 +42,9 @@ class NotifyWorkerStampTests(unittest.TestCase):
             return True
 
         env = {**_GW_ENV, **extra_env}
+        # Whose credential a worker sends with is the resolver's (worker-own-identity-acting); only the stamp is tested here.
         with mock.patch.object(notify, "_post", fake_post), \
+                mock.patch.object(notify, "_room_credential", lambda room_id, task_file=None: None), \
                 mock.patch.dict(os.environ, env, clear=False):
             for k in ("SUTANDO_WORKER_ID", "SUTANDO_CORE_ID"):
                 if k not in extra_env:

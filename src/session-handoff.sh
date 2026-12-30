@@ -47,6 +47,15 @@ else
         exit 1
     fi
 fi
+# Sutando's own GitHub repo is queried only from a git-attached (developer-mode) checkout;
+# the packaged engine ships without .git, and its owner never asked about the repo.
+DEV_CHECKOUT=0; [ -e "$REPO/.git" ] && DEV_CHECKOUT=1
+# Accept 1–300 seconds in canonical decimal, keeping room in PreCompact's 600s budget.
+HANDOFF_HEALTH_CHECK_TIMEOUT_S="${HANDOFF_HEALTH_CHECK_TIMEOUT_S:-90}"
+case "$HANDOFF_HEALTH_CHECK_TIMEOUT_S" in
+  [1-9]|[1-9][0-9]|[12][0-9][0-9]|300) ;;
+  *) HANDOFF_HEALTH_CHECK_TIMEOUT_S=90 ;;
+esac
 export PATH="/opt/homebrew/bin:$HOME/.nvm/versions/node/v24.14.1/bin:$PATH"
 TRANSCRIPT="$1"  # Optional explicit path (manual invocations)
 # Claude Code hooks pass transcript_path via stdin JSON ONLY — there is no
@@ -215,14 +224,67 @@ record_compaction_event "${TRANSCRIPT:-}" "${SUTANDO_HANDOFF_TRIGGER:-precompact
   # by position. Both together meant this section could report an all-✓ system
   # while a check was failing. Non-ok lines are now uncapped; ok lines are
   # summarised as a count, since the successor needs the failures, not the roll.
-  _hc=$(python3 "$REPO/src/health-check.py" 2>/dev/null)
-  if [ -z "$_hc" ]; then
+  # Only the supervisor owns the capture pipe. A probe holding stdout open
+  # must also count against the time budget, even after health-check.py exits.
+  _hc=$(python3 -I -S - "$HANDOFF_HEALTH_CHECK_TIMEOUT_S" "$REPO/src/health-check.py" 2>/dev/null <<'PY'
+import os
+import signal
+import subprocess
+import sys
+from contextlib import suppress
+
+
+def cancel(check):
+    # Freeze the check's private group before looking for extra probes.
+    # run_user_command starts a separate session for each of those.
+    try:
+        os.killpg(check.pid, signal.SIGSTOP)
+        table = subprocess.check_output(
+            ["/bin/ps", "-A", "-o", "pid=,ppid=,pgid="], timeout=1)
+        children = {}
+        for row in table.splitlines():
+            pid, parent, group = map(int, row.split())
+            children.setdefault(parent, []).append((pid, group))
+        pending = [check.pid]
+        leaders = []
+        while pending:
+            for pid, group in children.get(pending.pop(), ()):
+                pending.append(pid)
+                if pid == group:
+                    leaders.append(pid)
+        for group in reversed(leaders):
+            with suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass  # A missing or stalled ps must not prevent cancellation.
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(check.pid, signal.SIGKILL)
+        with suppress(subprocess.TimeoutExpired):
+            check.wait(timeout=1)
+
+
+check = subprocess.Popen([sys.executable, sys.argv[2]], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+try:
+    output, _ = check.communicate(timeout=int(sys.argv[1]))
+except subprocess.TimeoutExpired:
+    cancel(check)
+    sys.exit(124)
+sys.stdout.buffer.write(output)
+sys.exit(check.returncode)
+PY
+  )
+  _hc_rc=$?
+  if [ "$_hc_rc" -eq 124 ]; then
+    echo "(health-check timed out after ${HANDOFF_HEALTH_CHECK_TIMEOUT_S}s — status UNKNOWN, not healthy)"
+  elif [ -z "$_hc" ]; then
     echo "(health-check produced no output — status UNKNOWN, not healthy)"
   else
     printf '%s\n' "$_hc" | grep -E '^ *[⚠✗♻~] ' || true
     printf '%s\n' "$_hc" | grep -cE '^ *✓ ' | awk '{print "  (" $1 " checks ok)"}'
   fi
-  unset _hc
+  unset _hc _hc_rc
   echo ""
 
   # Recent git activity (what was built)
@@ -230,10 +292,12 @@ record_compaction_event "${TRANSCRIPT:-}" "${SUTANDO_HANDOFF_TRIGGER:-precompact
   git -C "$REPO" log --oneline -10 2>/dev/null
   echo ""
 
-  # Open PRs
-  echo "## Open PRs"
-  gh pr list --repo sonichi/sutando --state open --limit 5 2>/dev/null || echo "(couldn't fetch)"
-  echo ""
+  # Open PRs — developer-mode checkouts only (DEV_CHECKOUT).
+  if [ "$DEV_CHECKOUT" = 1 ]; then
+    echo "## Open PRs"
+    gh pr list --repo sonichi/sutando --state open --limit 5 2>/dev/null || echo "(couldn't fetch)"
+    echo ""
+  fi
 
   # Pending questions — through the one reader (the skill's adapter); never the file. The count
   # and where they live, never their text: a listed question is re-read as prose next session.
@@ -299,18 +363,18 @@ print(f'5h: {d[\"utilization_5h\"]:.0%} (resets in {m5}min at {r5.strftime(\"%I:
   fi
   echo ""
 
-  # Stars
-  echo "## Repo Stats"
-  # Same unreachable-fallback shape as the tasks section: `||` bound to `awk`,
-  # which exits 0 with no input records, so "(couldn't fetch)" never printed and
-  # a failed API call rendered as an empty line.
-  _stats=$(gh api repos/sonichi/sutando --jq '.stargazers_count, .forks_count' 2>/dev/null | tr '\n' ' ')
-  if [ -n "${_stats// /}" ]; then
-    printf '%s\n' "$_stats" | awk '{print $1 " stars, " $2 " forks"}'
-  else
-    echo "(couldn't fetch)"
+  # Stars — developer-mode checkouts only (DEV_CHECKOUT).
+  if [ "$DEV_CHECKOUT" = 1 ]; then
+    echo "## Repo Stats"
+    # `||` bound to `awk` exits 0 with no input, so test the captured value instead.
+    _stats=$(gh api repos/sonichi/sutando --jq '.stargazers_count, .forks_count' 2>/dev/null | tr '\n' ' ')
+    if [ -n "${_stats// /}" ]; then
+      printf '%s\n' "$_stats" | awk '{print $1 " stars, " $2 " forks"}'
+    else
+      echo "(couldn't fetch)"
+    fi
+    unset _stats
   fi
-  unset _stats
 
   # Relay notes — drain any unprocessed workspace/relay/*.md files written by
   # the proactive-loop (step 7) or /relay skill. These carry cross-session

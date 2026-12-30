@@ -107,6 +107,11 @@ def main() -> int:
         body, "team", REPO, secret_filter=_clean, suppress_journal=(blocked, "task-99"))
     check(got_d == guard.TEAM_SUPPRESS_RESULT,
           f"d) unwritable journal -> the notice STANDS, got {got_d[:40]!r}")
+    for asker, asks in (("@ann:x", True), ("@dot.agent:x", False)):
+        got = guard.guard_result_for_tier(body, "team", REPO, secret_filter=_clean, suppress_journal=(blocked, "task-99"),
+                                          task_text=f"id: task-99\nuser_id: {asker}\n")[0]
+        check(("please ask me again" in got) is asks and got.startswith("I've dealt with your message"),
+              f"d) an agent is not asked to ask again, got {got!r}")
     check(reason_d == "suppression record unwritable",
           f"d) and it says why, got {reason_d!r}")
 

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { injectSilentContext } from '../src/browser-tools.js';
+import { localTimeValue } from '../src/local_time.js';
 
 // The AG2 Space voice plugin against the real task bridge: the client announces its
 // room with a `session.context` frame, the plugin binds it as the session's origin on
@@ -29,11 +30,12 @@ const bridge = await import('../src/task-bridge.js');
 const { LEADING_REDIRECT_RE, _isDeliveredResult, _shouldFallthrough, _shouldRegisterTaskRow, keepVoiceResultToDm, DM_ONLY_RE, startResultWatcher, workTool, forwardOfflineVoiceResult } = bridge;
 const plugin = (f: string) => import(pathToFileURL(join(PLUGIN_DIR, f)).href);
 const {
-	SESSION_CONTEXT_TYPE, SESSION_CONTEXT_ACK_TYPE, buildSessionContextAckFrame, parseSessionContextFrame, MATRIX_ROOM_ID_RE, ROOM_NAME_MAX_CHARS,
+	SESSION_CONTEXT_TYPE, SESSION_CONTEXT_ACK_TYPE, buildSessionContextAckFrame, parseSessionContextFrame, unusableRoomId, MATRIX_ROOM_ID_RE, ROOM_NAME_MAX_CHARS,
 } = await plugin('session-context.ts');
 const {
 	createRoomBinding, roomOrigin, roomOriginFromTaskHeader, sessionRoomNotice, roomContextLines, voiceRoomTaskGuidance, DM_ONLY_DELIVERY_NOTE, ORIGIN_CHANNEL,
 	setVoiceRoomVerifier, requestVoiceRoomVerdict, readVoiceRoomVerdict, voiceRoomCheckKey, VOICE_ROOM_CHECK_DIR, VOICE_ROOM_VERDICT_TTL_S,
+	createCurrentRoomTool, CURRENT_ROOM_PROMPT_RULE, CURRENT_ROOM_TURN_CHECK_RULE,
 } = await plugin('room-binding.ts');
 const { handleSessionContextFrame } = await plugin('tools.ts');
 
@@ -285,6 +287,17 @@ describe('parseSessionContextFrame — the client frame that binds the room', ()
 		assert.match('!x:localhost:8008', MATRIX_ROOM_ID_RE, 'a server with a port is still one token');
 	});
 
+	it('accepts a room v12 id, `!` and 43 characters with no server, and nothing near it', () => {
+		const v12 = `!${'Ab3_-'.repeat(8)}xyz`;
+		assert.deepEqual(parseSessionContextFrame({ type: 'session.context', room_id: v12, room_name: 'New' }), { id: v12, name: 'New' });
+		for (const bad of [`${v12}x`, v12.slice(0, -1), v12.slice(1), `#${v12.slice(1)}`, `${v12.slice(0, -1)}.`]) {
+			assert.equal(parseSessionContextFrame({ type: 'session.context', room_id: bad }), null, bad);
+			assert.equal(unusableRoomId({ type: 'session.context', room_id: bad }), bad);
+		}
+		assert.equal(unusableRoomId({ type: 'session.context', room_id: v12 }), null);
+		for (const dm of [null, '', '  ', undefined, 42]) assert.equal(unusableRoomId({ type: 'session.context', room_id: dm }), null, 'a DM frame');
+	});
+
 	it('caps and flattens the room name, and drops an empty one', () => {
 		const long = 'n'.repeat(ROOM_NAME_MAX_CHARS + 50);
 		const r = parseSessionContextFrame({ type: 'session.context', room_id: '!a:s', room_name: long });
@@ -410,6 +423,23 @@ describe('room notices ask for an open turn', () => {
 		assert.deepEqual(sent, [{ turns: [{ role: 'user', text: '[System: hi]' }], turnComplete: false }]);
 		assert.equal(injectSilentContext({ transport: { session: { sendRealtimeInput: () => {} } } }, 'x'), false,
 			'without sendContent the notice is dropped, not sent as realtime input');
+	});
+
+	it('a room is docked, refused with the bridge\'s reason, or refused as no room id; only a DM frame is acked as the DM', async () => {
+		const v12 = `!${'A'.repeat(43)}`, other = `!${'B'.repeat(43)}`;
+		setVoiceRoomVerifier(async room => ({ room_id: room, verified: room === v12, reason: room === v12 ? 'agent and owner joined' : 'members unreadable', checked_at: 0 }));
+		const local = createRoomBinding({ set: () => {} });
+		const sent: Record<string, unknown>[] = [];
+		const ctx = { sendClientFrame: (f: Record<string, unknown>) => { sent.push(f); return true; }, injectContext: () => {} };
+		for (const room_id of [v12, other, '!nocolon', null]) {
+			await handleSessionContextFrame(ctx, local, { type: 'session.context', version: 1, room_id, surface: room_id ? 'room' : 'dm' });
+			assert.equal(local.current()?.id ?? null, room_id === v12 ? v12 : null);
+		}
+		assert.deepEqual(sent.map(f => [f.room_id, f.surface, f.bound, f.reason]), [
+			[v12, 'room', true, undefined], [other, 'refused', false, 'members unreadable'],
+			['!nocolon', 'refused', false, 'not a matrix room id'], [null, 'dm', false, undefined],
+		]);
+		setVoiceRoomVerifier(null);
 	});
 
 	it('the frame handler acks the client and injects one context notice per change', async () => {
@@ -703,6 +733,36 @@ describe('requestVoiceRoomVerdict — the file protocol with the gateway bridge'
 		assert.deepEqual([v.verified, v.reason], [false, 'owner not joined']);
 		assert.ok(!existsSync(requestPath), 'no request was written');
 	});
+
+	it('the primary connection changes mid-session: a room id with no server is asked again, of the one serving it now', async () => {
+		const room = `!${'A'.repeat(43)}`;
+		const bare = voiceRoomCheckKey(room), request = join(VOICE_ROOM_CHECK_DIR, `${bare}.request.json`);
+		let primary = 'alpha';
+		const answered: string[] = [];
+		// The two bridges: only the primary's answers, and only alpha can read the room.
+		const bridges = setInterval(() => {
+			if (!existsSync(request)) return;
+			answered.push(primary);
+			const verified = primary === 'alpha';
+			writeFileSync(join(VOICE_ROOM_CHECK_DIR, `${bare}.verdict.json`), JSON.stringify({ room_id: room, verified, reason: verified ? 'agent and owner joined' : 'members unreadable', checked_at: Date.now() / 1000 }));
+			rmSync(request, { force: true });
+		}, 10);
+		try {
+			setVoiceRoomVerifier(null);
+			const session = createRoomBinding({ set: () => {} });
+			const frame = { type: 'session.context', version: 1, room_id: room, surface: 'room' };
+			assert.equal((await session.bind(frame))?.change, 'entered');
+			assert.equal(await roomOrigin({ id: room }).verify!(), true);
+			primary = 'beta';
+			assert.equal(readVoiceRoomVerdict(room)?.verified, true, 'alpha\'s yes is still fresh on disk');
+			assert.equal(await roomOrigin({ id: room }).verify!(), false, 'a result is not sent to the room on alpha\'s word');
+			assert.deepEqual((await session.bind(frame))?.refused, { id: room, reason: 'members unreadable' });
+			assert.equal(session.current(), null);
+			assert.deepEqual(answered, ['alpha', 'alpha', 'beta', 'beta']);
+		} finally {
+			clearInterval(bridges);
+		}
+	});
 });
 
 describe('session.context.ack — what the client is told', () => {
@@ -724,7 +784,7 @@ describe('what the core is handed for a room: the origin, its header keys and th
 		assert.equal(o.contextLine, voiceRoomTaskGuidance(VERIFIED));
 		assert.equal(o.dmOnlyNote, DM_ONLY_DELIVERY_NOTE);
 		assert.equal(bridge.buildVoiceTaskHeader('task-2', '2026-09-18T10:00:00.000Z', 'owner-1', o), [
-			'id: task-2', 'timestamp: 2026-09-18T10:00:00.000Z', 'source: voice', 'interaction_type: realtime_audio', 'media_form: live_stream',
+			'id: task-2', 'timestamp: 2026-09-18T10:00:00.000Z', `local_time: ${localTimeValue(new Date('2026-09-18T10:00:00.000Z'))}`, 'source: voice', 'interaction_type: realtime_audio', 'media_form: live_stream',
 			`channel_id: ${VERIFIED}`, 'channel_kind: room', `source_room_id: ${VERIFIED}`, 'user_id: owner-1', 'access_tier: owner', 'priority: urgent', '',
 		].join('\n'));
 	});
@@ -757,6 +817,54 @@ describe('what the core is handed for a room: the origin, its header keys and th
 		assert.deepEqual(await pending, { change: 'none', room: null });
 		assert.equal(bridge.getVoiceSessionOrigin(), null);
 		setVoiceRoomVerifier(null);
+	});
+});
+
+// The model hears the room only in a notice injected at each change; a notice can be missed or
+// outweighed by older context, so "which room are you in" must be answered from the binding.
+describe('current_room — where the session is docked, read from the binding when asked', () => {
+	const OTHER = '!other:ag2.space';
+	const roomFrame = (id: string | null, name?: string) => ({ type: 'session.context', version: 1, room_id: id, room_name: name ?? null, surface: id ? 'room' : 'dm' });
+
+	it('names the bound room, follows each move, and is not docked in the DM or after the client leaves', async () => {
+		setVoiceRoomVerifier(async (room: string) => verdictFor(room, room === VERIFIED || room === OTHER));
+		const local = createRoomBinding({ set: () => {} });
+		const tool = createCurrentRoomTool(() => local.current());
+		const ask = () => tool.execute({}, {} as never);
+		assert.equal(tool.name, 'current_room');
+		assert.equal(tool.execution, 'inline');
+		assert.deepEqual(await ask(), { docked: false, room: null }, 'no frame yet: the DM');
+		await local.bind(roomFrame(VERIFIED, 'Ops'));
+		assert.deepEqual(await ask(), { docked: true, room: 'Ops' });
+		await local.bind(roomFrame(OTHER, 'Design'));
+		assert.deepEqual(await ask(), { docked: true, room: 'Design' }, 'the room opened last, never the one before it');
+		await local.bind(roomFrame(null));
+		assert.deepEqual(await ask(), { docked: false, room: null });
+		await local.bind(roomFrame(VERIFIED, 'Ops'));
+		local.release();
+		assert.deepEqual(await ask(), { docked: false, room: null }, 'a released binding names no room');
+		setVoiceRoomVerifier(null);
+	});
+
+	it('a refused room is not where the session is; an unnamed room is named by its id', async () => {
+		setVoiceRoomVerifier(vouchForVerifiedOnly);
+		const local = createRoomBinding({ set: () => {} });
+		const tool = createCurrentRoomTool(() => local.current());
+		await local.bind(roomFrame(FORGED, 'Somewhere'));
+		assert.deepEqual(await tool.execute({}, {} as never), { docked: false, room: null });
+		await local.bind(roomFrame(VERIFIED));
+		assert.deepEqual(await tool.execute({}, {} as never), { docked: true, room: VERIFIED });
+		setVoiceRoomVerifier(null);
+	});
+
+	it('the prompt rule sends every where-are-you question to the tool, and the turn check keeps it off the core', () => {
+		assert.match(CURRENT_ROOM_PROMPT_RULE, /^- WHERE YOU ARE: /);
+		assert.match(CURRENT_ROOM_PROMPT_RULE, /current_room, every time/);
+		assert.match(CURRENT_ROOM_PROMPT_RULE, /never from memory, an earlier notice/);
+		assert.match(CURRENT_ROOM_PROMPT_RULE, /not docked .*their DM/i);
+		assert.match(CURRENT_ROOM_TURN_CHECK_RULE, /^- none: /);
+		assert.match(CURRENT_ROOM_TURN_CHECK_RULE, /current_room/);
+		assert.match(CURRENT_ROOM_TURN_CHECK_RULE, /never work/);
 	});
 });
 }

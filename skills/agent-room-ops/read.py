@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from _gateway import (gate_allows, load_gate, gateway, http_request, degrade_reason,
+from _gateway import (gate_allows, load_gate, gateway, http_request, degrade_reason_from,
                     quote, urlencode, HTTPError, URLError)
 
 DEFAULT_LIMIT = 20
@@ -171,7 +171,7 @@ def read_room(room_id, agent_mxid=None, limit=DEFAULT_LIMIT, *, gate=None, befor
     gate = load_gate() if gate is None else gate
     if not gate_allows(agent_mxid, room_id, gate):
         return _result(False, reason=f"client gate denied for {agent_mxid}", room_id=room_id)
-    base, headers = gateway()
+    base, headers = gateway(room_id)
     if not base:
         return _result(False, reason="no gateway configured", room_id=room_id)
     # `limit` here means MESSAGES, but the gateway applies its limit to RAW TIMELINE
@@ -224,7 +224,7 @@ def read_room(room_id, agent_mxid=None, limit=DEFAULT_LIMIT, *, gate=None, befor
             if len(messages) >= limit:
                 break
     except HTTPError as e:
-        return _result(False, reason=degrade_reason(e.code), room_id=room_id)
+        return _result(False, reason=degrade_reason_from(e), room_id=room_id)
     except (URLError, TimeoutError) as e:
         return _result(False, reason=f"network error: {e}", room_id=room_id)
     except ValueError as e:

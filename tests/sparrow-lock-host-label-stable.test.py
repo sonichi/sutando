@@ -17,6 +17,11 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / "packages" / "ag2-sparrow"
 SRC = REPO / "src"
@@ -119,7 +124,8 @@ class HostLabelStableTest(unittest.TestCase):
                 print(json.dumps({"calls": calls, "code": code}))
             """, tmp)
             self.assertEqual(r["code"], 75)
-            self.assertEqual(r["calls"], ["resolve", "acquire"])
+            # With no hook pass holding the lock, a refused take is tried once more before standing down.
+            self.assertEqual(r["calls"], ["resolve", "acquire", "acquire"])
 
     def test_an_unreadable_host_does_not_stop_startup(self):
         with tempfile.TemporaryDirectory() as tmp:

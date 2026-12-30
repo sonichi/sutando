@@ -14,13 +14,16 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import { clickControlByName } from './ax-click.js';
 import { demoStateRef } from './recording-state.js';
 import { resolveWorkspace } from './workspace_default.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
 import { readCaptureToken } from './util_paths.js';
+import { textSize } from './text-size.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import { setupHint, scrollOutcome } from './osascript-setup-hint.js';
 import { withScheme } from './url-scheme.js';
+import { shortcutKeyTerm, shortcutModifierTerms } from './shortcut-key.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -154,7 +157,7 @@ export const scrollTool: ToolDefinition = {
 						const inf = d.info ? `${d.info.tag}.${d.info.cls} ${d.info.b4}->${d.info.aft}` : `window ${d.wy0}->${d.wy1}`;
 						console.log(`${ts()} [Scroll] moved=${d.moved} via=${d.via} cands=${d.cands} ${inf}`);
 						if (!d.moved) console.log(`${ts()} [Scroll] *** NO MOVEMENT — ${d.cands} scrollable(s), none moved + window at ${direction} limit`);
-					} catch { console.log(`${ts()} [Scroll] unparseable out: ${_out.slice(0, 80)}`); }
+					} catch { console.log(`${ts()} [Scroll] unparseable out: ${textSize(_out)}`); }
 				} else { console.log(`${ts()} [Scroll] osascript returned EMPTY (AppleEvent denied/dropped or no front Chrome window)`); }
 			} else if (isChrome && target) {
 				// Chrome with target selector. Same observability contract as the
@@ -177,8 +180,8 @@ export const scrollTool: ToolDefinition = {
 				try {
 					const d = JSON.parse(_out);
 					_scrollMoved = !!d.moved;
-					console.log(`${ts()} [Scroll] target="${target}" sel="${targetSelector}" found=${d.found} moved=${d.moved} ${d.found ? `${d.b4}->${d.aft}` : ''}`);
-				} catch { console.log(`${ts()} [Scroll] target="${target}" out unparseable/empty: ${_out.slice(0, 80)}`); }
+					console.log(`${ts()} [Scroll] target=${textSize(target)} sel=${targetSelector === target ? 'as asked' : targetSelector} found=${d.found} moved=${d.moved} ${d.found ? `${d.b4}->${d.aft}` : ''}`);
+				} catch { console.log(`${ts()} [Scroll] target=${textSize(target)} out unparseable/empty: ${textSize(_out)}`); }
 			}
 
 			// Keyboard scroll on the frontmost app (works in any app, no focus steal)
@@ -289,10 +292,10 @@ end tell`;
 			const result = execSync(`osascript ${tmpFile}`, { timeout: 5_000 }).toString().trim();
 			try { unlinkSync(tmpFile); } catch {}
 			if (result === 'not found') {
-				console.log(`${ts()} [SwitchTab] no tab matching "${keyword}"`);
+				console.log(`${ts()} [SwitchTab] no tab matching (${textSize(keyword)})`);
 				return { error: `No Chrome tab found matching "${keyword}"` };
 			}
-			console.log(`${ts()} [SwitchTab] switched to: ${result}`);
+			console.log(`${ts()} [SwitchTab] switched (title: ${textSize(result)})`);
 			return { status: 'switched', tab: result };
 		} catch (err) {
 			return { error: `Failed: ${err instanceof Error ? err.message : err}` };
@@ -328,10 +331,14 @@ export const closeTabTool: ToolDefinition = {
 // Susan's PR #919 review: regex strip is safer than `new URL()`-based
 // redaction since the failure path is often an unparseable URL.
 const redactQuery = (u: string): string => {
-	// split on the first '?' instead of /\?.*$/ — linear, no polynomial
+	// Cut at the first '?' or '#', then drop user:password@. Linear: no
 	// backtracking on inputs with many '?' (CodeQL js/polynomial-redos).
-	const i = u.indexOf('?');
-	return JSON.stringify(i === -1 ? u : u.slice(0, i + 1) + '…');
+	const i = u.search(/[?#]/);
+	const kept = i === -1 ? u : u.slice(0, i + 1) + '…';
+	const start = kept.indexOf('://') === -1 ? 0 : kept.indexOf('://') + 3;
+	const slash = kept.indexOf('/', start);
+	const at = kept.lastIndexOf('@', slash === -1 ? kept.length : slash);
+	return JSON.stringify(at < start ? kept : kept.slice(0, start) + '…@' + kept.slice(at + 1));
 };
 
 export const openUrlTool: ToolDefinition = {
@@ -399,7 +406,7 @@ export const openUrlTool: ToolDefinition = {
 			if (!reused) {
 				execSync(`osascript -e 'tell application "Google Chrome" to tell front window to make new tab with properties {URL:"${safeUrl}"}'`, { timeout: 5_000 });
 			}
-			console.log(`${ts()} [OpenURL] ${reused ? 'reused active tab' : 'opened new tab'}: ${target}`);
+			console.log(`${ts()} [OpenURL] ${reused ? 'reused active tab' : 'opened new tab'}: ${redactQuery(target)}`);
 			return { status: reused ? 'reused' : 'opened', url: target };
 		} catch (err) {
 			// Log the URL too — the prior version returned the URL only in the
@@ -407,7 +414,8 @@ export const openUrlTool: ToolDefinition = {
 			// reaches the log, leaving "Invalid URL entered. (5)" with no
 			// hint of what URL voice actually passed. 2026-05-19 incident:
 			// three back-to-back open_url failures with no observable arg.
-			console.log(`${ts()} [OpenURL] FAILED url=${redactQuery(target)} err=${err instanceof Error ? err.message : err}`);
+			const why = String(err instanceof Error ? err.message : err).split(safeUrl).join('…').split(target).join('…');
+			console.log(`${ts()} [OpenURL] FAILED url=${redactQuery(target)} err=${why}`);
 			return { error: `Failed to open ${target}: ${err instanceof Error ? err.message : err}` };
 		}
 	},
@@ -499,7 +507,7 @@ export const describeScreenTool: ToolDefinition = {
 			}
 			const fullDesc = descriptions.join(' | ');
 			if ((demoStateRef.value as string) === 'done') return { status: 'done', description: 'Demo complete. Stop narrating.' };
-			console.log(`${ts()} [DescribeScreen] ${fullDesc.slice(0, 120)}...`);
+			console.log(`${ts()} [DescribeScreen] ${textSize(fullDesc)}`);
 			return { status: 'ok', description: fullDesc, displays: paths.length, instruction: 'YOU MUST speak this description OUT LOUD to the caller NOW before calling any other tool.' };
 		} catch (err) {
 			return { error: `describe_screen failed: ${err instanceof Error ? err.message : err}` };
@@ -527,14 +535,11 @@ export const clickTool: ToolDefinition = {
 				// Parse shortcut like "cmd+shift+5"
 				const parts = shortcut.toLowerCase().split('+');
 				const key = parts.pop()!;
-				const modifiers = parts.map(m => {
-					if (m === 'cmd' || m === 'command') return 'command down';
-					if (m === 'shift') return 'shift down';
-					if (m === 'ctrl' || m === 'control') return 'control down';
-					if (m === 'alt' || m === 'option') return 'option down';
-					return '';
-				}).filter(Boolean).join(', ');
-				const keyCode = key.length === 1 ? `"${key}"` : `${key}`;
+				const modifierTerms = shortcutModifierTerms(parts);
+				if (modifierTerms === null) return { error: 'Unsupported shortcut modifier: use cmd, shift, ctrl or alt' };
+				const modifiers = modifierTerms.join(', ');
+				const keyCode = shortcutKeyTerm(key);
+				if (keyCode === null) return { error: `Unsupported shortcut key: use one character, or return, tab or space` };
 				const cmd = modifiers
 					? `tell application "System Events" to keystroke ${keyCode} using {${modifiers}}`
 					: `tell application "System Events" to keystroke ${keyCode}`;
@@ -551,6 +556,36 @@ export const clickTool: ToolDefinition = {
 		} catch (err) {
 			return { error: `click failed: ${err instanceof Error ? err.message : err}` };
 		}
+	},
+};
+
+// --- Click a control by name ---
+
+export const clickControlTool: ToolDefinition = {
+	name: 'click_control',
+	description:
+		'Go to a control in the frontmost app by the name the user said, with no screenshot. It does two things only: ' +
+		'puts the cursor in a text field ("click the search field", "go to the address bar"), and selects a row in a ' +
+		'sidebar or other outline ("select Downloads in the sidebar"). Instant: use it first for those. It never ' +
+		'presses anything. Results: user_must_press means the control is protected (it sends, deletes, pays, posts ' +
+		'or similar, or it is any control in a dialog). That is final: do NOT press it with click, press_key or any ' +
+		'other tool; tell the user to press it themselves. not_navigation means an ordinary button, link, checkbox, ' +
+		'tab or menu item that this tool does not act on: handle the request as you would without this tool. ' +
+		'ambiguous means more than one control has that name: ask which one they mean. not_found: fall back to ' +
+		'describe_screen.',
+	parameters: z.object({
+		name: z.string().describe('The control\'s visible name, e.g. "Search", "Downloads".'),
+	}),
+	execution: 'inline',
+	async execute(args) {
+		const { name } = args as { name: string };
+		if (!isMacOS()) return macOSOnlyError('click_control');
+		const result = await clickControlByName(name);
+		console.log(`${ts()} [ClickControl] name=${textSize(name)} → ${result.status}${result.label ? ` label=${textSize(result.label)}` : ''} app=${result.app ?? '?'} scanned=${result.scanned ?? '?'} ${result.ms ?? '?'}ms`);
+		if (result.status === 'not_trusted') {
+			return { ...result, error: 'Accessibility permission is off for this app. Ask the user to turn it on in System Settings → Privacy & Security → Accessibility.' };
+		}
+		return result;
 	},
 };
 
@@ -643,7 +678,7 @@ export const pointAtTool: ToolDefinition = {
 						// thinkingBudget:0 is required — gemini-3-flash-preview is a
 						// thinking model and burns the token budget reasoning instead
 						// of answering, truncating the point. Proven in the POC.
-						generationConfig: { temperature: 0, maxOutputTokens: 1200, thinkingConfig: { thinkingBudget: 0 } },
+						generationConfig: { maxOutputTokens: 1200, thinkingConfig: { thinkingBudget: 0 } },
 					}),
 					signal: AbortSignal.timeout(60_000),
 				},
@@ -686,7 +721,7 @@ export const pointAtTool: ToolDefinition = {
 				label, say, ts: Date.now() / 1000,
 			};
 			publishPointerCmd(cmd);
-			console.log(`${ts()} [PointAt] "${query}" -> nx=${cmd.nx} ny=${cmd.ny} label="${label}"`);
+			console.log(`${ts()} [PointAt] query=${textSize(String(query))} -> nx=${cmd.nx} ny=${cmd.ny} label=${textSize(String(label))}`);
 			return {
 				status: 'pointing',
 				label,

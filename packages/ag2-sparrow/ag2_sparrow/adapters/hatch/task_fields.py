@@ -1,67 +1,77 @@
 """Print the routing fields of every open task file in a task dir as one JSON array.
 
 The Hatch hook script calls this so its wake payload carries structured fields read
-with Sparrow's own header parser, never prose scraped by the shell."""
+with Sparrow's own header parser, never prose scraped by the shell. A hook that tells its
+worker what `held: true` means runs this with HELD_AWARE_ENV=1; for any other hook (one
+registered before the held branch, which a package upgrade does not rewrite) a held task is
+left out of the list, so that hook never wakes a worker for it."""
 from __future__ import annotations
 
 import argparse
-import ipaddress
+import contextlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
-from ... import gateway_instance, local_task_protocol
+from ... import agent_triggers, gateway_instance, local_task_protocol, task_hold
+from ...agent_identity import MXID_RE, valid_mxid  # noqa: F401 - read from here by this adapter
+from ...task_io import attested_headers, is_collaborator
 
 SNIPPET_MAX = 500
-# Matrix user id: @localpart:server_name (DNS name, IPv4 or [IPv6], optional :port).
-# fullmatch only: `$` would also match before a trailing newline.
-_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-MXID_RE = re.compile(r"@[A-Za-z0-9._=+/-]+:(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|"
-                     rf"{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[0-9]{{1,5}}))?")
+REPLY_CONTEXT_MAX = 2000
 EXIT_BAD_AGENT = 3
-_SENDER_PREFIX = re.compile(r"\[AG2Space\s+[^\]]+\]\s*")
+HELD_AWARE_ENV = "HATCH_HOOK_HELD_AWARE"
+CHANNEL_KINDS = ("dm", "room")
 # The gateway folds a message onto one line, so a reply fallback ("> <@sender> quoted"
 # lines, a blank line, the reply) arrives as "> <@sender> quoted  reply".
-_REPLY_FALLBACK = re.compile(r">\s?<[^>\s]+>.*?\s{2,}(?=\S)")
+_REPLY_FALLBACK = re.compile(r"\A>\s?<[^>\s]+>.*?(?<!\s)\s{2,}(?=\S)")
 
 
-def valid_mxid(value: str) -> bool:
-    m = MXID_RE.fullmatch(value or "")
-    if m is None:
-        return False
-    if m["ipv6"] is not None:
-        try:
-            ipaddress.IPv6Address(m["ipv6"])
-        except ValueError:
-            return False
-    return m["port"] is None or 0 < int(m["port"]) <= 65535
-
-
-def attested_headers(text: str) -> "local_task_protocol.TaskHeaders":
-    """Headers a tier or routing decision may read: the strict task-last parse, or the
-    trusted last-wins scan only when `task_layout: mid` sits above `task:`, where no
-    body text can claim it. The gateway writes access_tier last, below the body."""
-    strict = local_task_protocol.parse_task_headers(text)
-    if (strict.headers.get("task_layout") or "").strip() == "mid":
-        return local_task_protocol.parse_task_headers_trusted(text)
-    return strict
+def _split(text: str) -> "tuple[str, str]":
+    """(sender prefix, the message after it without a Matrix reply fallback, which is
+    the quoted message replied to, not the reply)."""
+    prefix = local_task_protocol.SENDER_PREFIX_RE.match(text)
+    head = prefix.group(0) if prefix else ""
+    rest = text[len(head):]
+    fallback = _REPLY_FALLBACK.match(rest)
+    return head, rest[fallback.end():] if fallback else rest
 
 
 def snippet(body: str) -> str:
-    """The message's first line without a Matrix reply fallback, which is the quoted
-    message replied to, not the reply."""
-    first = body.split("\n", 1)[0].strip()
-    prefix = _SENDER_PREFIX.match(first)
-    head = prefix.group(0) if prefix else ""
-    rest = first[len(head):]
-    fallback = _REPLY_FALLBACK.match(rest)
-    return (head + (rest[fallback.end():] if fallback else rest))[:SNIPPET_MAX]
+    """The message's first line, sender prefix kept, without a reply fallback."""
+    head, rest = _split(body.split("\n", 1)[0].strip())
+    return (head + rest)[:SNIPPET_MAX]
+
+
+def own_words(task_file: Path) -> str:
+    """The first line the sender wrote themself: no quoted message, no sender prefix. "" when unreadable. A prefix or a
+    quote that names no address may be words of theirs, so it stays."""
+    try:
+        parsed = attested_headers(task_file.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    start = local_task_protocol.quoted_block_spans(parsed.body)[0]
+    text = parsed.body[start or 0:].strip()
+    head, rest = _split(text)
+    cut = text[:len(text) - len(rest)][len(head):]
+    named = [head.strip()[len("[AG2Space"):-1].strip()] if head else []
+    named += [cut.split("<", 1)[1].split(">", 1)[0]] if cut else []
+    lines = (rest if all(map(valid_mxid, named)) else text).splitlines()
+    return next((s for line in lines if (s := line.strip()) and not s.startswith(">")), "")
 
 
 def _field(headers: dict, key: str) -> "str | None":
     value = (headers.get(key) or "").strip()
     return value or None
+
+
+def _reply_and_message(parsed: "local_task_protocol.TaskHeaders") -> "tuple[dict | None, str]":
+    # Only an attested reply gets a reply_context; a block a sender typed stays their text.
+    if _field(parsed.headers, "reply_to_event"):
+        return local_task_protocol.split_reply_context(parsed.body)
+    return None, parsed.body
 
 
 def item_id(tid: str, instance: str = "") -> "str | None":
@@ -73,9 +83,19 @@ def item_id(tid: str, instance: str = "") -> "str | None":
     return broker if local_task_protocol.valid_task_id(broker) else None
 
 
-def task_fields(task_file: Path, result_dir: Path, instance: str = "") -> "dict | None":
+def _recent_tasks(headers: dict) -> "list | None":
+    """The bridge's `recent_tasks` header as a list; None when absent or not one."""
+    try:
+        value = json.loads(headers.get("recent_tasks") or "null")
+    except ValueError:
+        return None
+    return value if isinstance(value, list) and value else None
+
+
+def task_fields(task_file: Path, result_dir: Path, instance: "str | None" = "") -> "dict | None":
+    """`instance` None reads every instance's task."""
     tid = task_file.stem
-    if item_id(tid, instance) is None:
+    if instance is not None and item_id(tid, instance) is None:
         return None
     try:
         text = task_file.read_text(encoding="utf-8", errors="replace")
@@ -83,26 +103,46 @@ def task_fields(task_file: Path, result_dir: Path, instance: str = "") -> "dict 
         return None
     parsed = attested_headers(text)
     h = parsed.headers
+    reply, message = _reply_and_message(parsed)
+    kind = _field(h, "channel_kind")
     tier = local_task_protocol.canonical_access_tier(h.get("access_tier"))
     if tier not in local_task_protocol.BROKER_WIRE_TIERS:
         tier = "guest"  # absent or unknown: the most restricted tier
-    return {
+    item = {
         "task_id": tid,
         "room_id": _field(h, "channel_id") or _field(h, "source_room_id"),
+        "room_name": (_field(h, "room_name") or "")[:SNIPPET_MAX] or None,
+        "channel_kind": kind if kind in CHANNEL_KINDS else None,
         "event_id": _field(h, "source_message_id"),
         "thread_root": _field(h, "thread_root"),
+        # Which AgentTrigger raised the task; None (no header) reads as a message.
+        "event_type": agent_triggers.event_type_value(_field(h, "event_type")),
+        # No skills tree here: only registry ids; the core still checks the manifest opt-in.
+        "playbook": agent_triggers.allowed_playbook_value(_field(h, "playbook")),
         "sender": _field(h, "user_id"),
         "sender_name": _field(h, "sender_name"),
         "access_tier": tier,
-        "collaborator": tier == "team" and (h.get("collaborator") or "").strip() == "true",
-        "snippet": snippet(parsed.body),
+        "collaborator": is_collaborator({"access_tier": tier, "collaborator": (h.get("collaborator") or "").strip()}),
+        "snippet": snippet(message),
         "task_file": str(task_file),
         "result_file": str(result_dir / f"{tid}.txt"),
     }
+    recent = _recent_tasks(h)
+    if recent is not None:
+        item["recent_tasks"] = recent
+    if reply is not None:
+        label = reply["label"]
+        item["reply_context"] = {"sender": reply["sender"][:SNIPPET_MAX],
+                                 "body": reply["body"][:REPLY_CONTEXT_MAX],
+                                 "label": label[:REPLY_CONTEXT_MAX] if label else None}
+    # A parked item is flagged on every wake, so a fresh worker session never answers it.
+    if task_hold.read(result_dir, tid) is not None:
+        item["held"] = True
+    return item
 
 
-def list_open_tasks(task_dir: Path, result_dir: Path, instance: str = "") -> list:
-    """Task files with no result yet, oldest first."""
+def list_open_tasks(task_dir: Path, result_dir: Path, instance: "str | None" = "") -> list:
+    """Task files with no result yet, oldest first; `instance` None lists every instance's."""
     def mtime(p: Path) -> float:
         try:
             return p.stat().st_mtime
@@ -132,7 +172,19 @@ def main(argv=None) -> int:
     if not args.task_dir.is_dir():
         print(f"task dir not found: {args.task_dir}", file=sys.stderr)
         return 2
-    json.dump(list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance), sys.stdout)
+    with contextlib.redirect_stdout(sys.stderr):  # stdout is the answer, one JSON list: nothing else may print there
+        if args.agent is not None:  # the hook's call: with HOOK_FETCH=1, one bounded relay pass first
+            from . import hook_fetch
+            hook_fetch.maybe_fetch()
+        with contextlib.suppress(OSError, ValueError):      # before a hold is read: one from a clock that was ahead is none
+            task_hold.settle_clock(args.result_dir)
+        items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
+        if items and task_hold.asks(args.result_dir):
+            from . import cli, owner_ask
+            items = owner_ask.apply(items, cli._installed_config(), args.task_dir, args.result_dir, args.gateway_instance)
+    if os.environ.get(HELD_AWARE_ENV) != "1":
+        items = [item for item in items if not item.get("held")]
+    json.dump(items, sys.stdout)
     sys.stdout.write("\n")
     return 0
 

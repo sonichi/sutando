@@ -24,6 +24,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.process_group import wait_exited  # noqa: E402
+
 # This suite drives the real `run()` tick, which emits cron telemetry via
 # `_emit_cron_telemetry` -> `task_processed(..., flush=True)`. The flush path is
 # a BLOCKING `urlopen` to the PostHog host, so without this every tick here
@@ -298,6 +301,97 @@ def test_emit_task_coalesces_pending_fires():
         check("task: fire 3" in p3.read_text(), "a retired fire permits a fresh emission")
 
 
+def test_emit_task_retires_an_answered_task_left_live_by_a_crash():
+    # The publisher archived the answer, then stopped before moving the task file.
+    import local_task_protocol
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = root / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            month = local_task_protocol.archive_month_dir(root / "results", datetime.now().isoformat())
+            month.mkdir(parents=True)
+            (month / stale.name).write_text("[no-send] done\n", encoding="utf-8")
+            time.sleep(0.002)  # distinct millisecond id for the next fire
+            fresh = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(fresh != stale, "an answered task is not coalesced into")
+            check("task: fire 2" in fresh.read_text(), "the next fire writes a new task")
+            check(not stale.exists(), "the answered task left tasks/")
+            check([p.name for p in cr.TASKS_DIR.glob("archive/*/*.txt")] == [stale.name],
+                  "the answered task is archived, never deleted")
+            check(sorted(p.name for p in cr.TASKS_DIR.glob("*.txt")) == [fresh.name],
+                  "only the new fire is live")
+            again = cr.emit_task("digest", {"prompt": "fire 3"})
+            check(again == fresh, "an unanswered fire is still coalesced into")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
+def test_emit_task_quarantines_an_answered_task_it_cannot_archive():
+    import local_task_protocol
+    from datetime import datetime
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = root / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            month = local_task_protocol.archive_month_dir(root / "results", datetime.now().isoformat())
+            month.mkdir(parents=True)
+            (month / stale.name).write_text("[no-send] done\n", encoding="utf-8")
+            (cr.TASKS_DIR / "archive").write_text("", encoding="utf-8")  # a file makes the move fail
+            time.sleep(0.002)
+            fresh = cr.emit_task("digest", {"prompt": "fire 2"})
+            marker = stale.with_name(stale.name + ".archive-failed")
+            check(fresh != stale and "task: fire 2" in fresh.read_text(), "the next fire still writes a new task")
+            check(marker.exists() and "task: fire 1" in marker.read_text(), "the answered task is quarantined intact")
+            check(not stale.exists(), "the quarantined task left the live glob")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
+def test_emit_task_coalesces_when_the_answered_task_cannot_be_retired():
+    # archive_file declining the move leaves the task outstanding, so the fire still coalesces.
+    import local_task_protocol
+    import task_archive
+    from datetime import datetime
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = root / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            month = local_task_protocol.archive_month_dir(root / "results", datetime.now().isoformat())
+            month.mkdir(parents=True)
+            (month / stale.name).write_text("[no-send] done\n", encoding="utf-8")
+            with mock.patch.object(task_archive, "archive_file", return_value=False):
+                check(cr._retired_if_answered(stale) is False, "a declined move is not reported as retired")
+                again = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(again == stale and stale.exists(), "the fire coalesces into the task that stayed live")
+            check(not list(cr.TASKS_DIR.glob("archive/*/*.txt")), "nothing was archived")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
+def test_emit_task_fails_open_when_the_answer_check_raises():
+    import task_disposition
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = Path(d) / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            with mock.patch.object(task_disposition, "task_disposition", side_effect=RuntimeError("boom")):
+                check(cr._retired_if_answered(stale) is False, "a failing check reports not retired")
+                again = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(again == stale and stale.exists(), "a failing check never costs the fire: it coalesces")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
 def test_emit_task_coalesce_respects_entry_boundary():
     # The coalesce sweep must not delete a DIFFERENT entry whose slug shares a
     # prefix — cleaning "sync" must leave "sync-workspace"'s pending task alone.
@@ -450,6 +544,56 @@ def test_run_no_state_catches_up():
         # No state file → first run; must catch up within MAX_CATCHUP_SECONDS.
         emitted = cr.run(now_epoch=now)
         check(emitted == ["daily"], "no-state first run catches up the missed daily cron")
+
+
+def test_run_entry_added_to_a_ticking_runner_baselines_instead_of_catching_up():
+    # A new entry fired a slot from before it existed; 07:30 keeps the
+    # 07:00 slot inside the lateness budget, which would otherwise drop it.
+    import json
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        cr.TASKS_DIR = root / "tasks"
+        cr.CRONS_FILE = root / "crons.json"
+        cr.STATE_FILE = root / "state" / "cron-runner-state.json"
+        added = _epoch(2026, 10, 10, 7, 30)
+        cr.CRONS_FILE.write_text(json.dumps([
+            {"name": "digest", "cron": "0 6 * * *", "prompt": "x", "launchd": True},
+            {"name": "readiness-morning", "cron": "0 7 * * *", "prompt": "y", "launchd": True},
+        ]))
+        cr.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        cr.STATE_FILE.write_text(json.dumps({"digest": added - 60}))
+        _mark_core_alive(root, added)
+        check(cr.run(now_epoch=added) == [], "a newly added entry does not fire a slot before it existed")
+        state = json.loads(cr.STATE_FILE.read_text())
+        check(state.get("readiness-morning") == added, "the new entry's baseline is the tick that first saw it")
+
+        # Its next real slot still fires.
+        tomorrow = _epoch(2026, 10, 11, 7, 0)
+        _mark_core_alive(root, tomorrow)
+        check("readiness-morning" in cr.run(now_epoch=tomorrow), "the first slot after the baseline fires")
+
+
+def test_run_shell_command_entry_added_to_a_ticking_runner_does_not_launch():
+    # shell_command entries skip the lateness budget, so any slot in the last day fired.
+    import contextlib
+    import io
+    import json
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        original_repo_root = cr.REPO_ROOT
+        _point_runner_at(root)
+        try:
+            now = _epoch(2026, 10, 10, 8, 15)
+            cr.CRONS_FILE.write_text(json.dumps([
+                {"name": "mechanical", "cron": "0 7 * * *", "shell_command": "true", "launchd": True},
+            ]))
+            cr.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            cr.STATE_FILE.write_text(json.dumps({}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                emitted = cr.run(now_epoch=now)
+            check(emitted == [], "a newly added shell job is not launched for a slot before it existed")
+        finally:
+            cr.REPO_ROOT = original_repo_root
 
 
 def test_run_does_not_queue_for_dead_core_and_recovers_recent_slot():
@@ -946,7 +1090,6 @@ def _run_all():
 def test_shell_command_timeout_kills_the_whole_process_tree():
     """An unbounded command would stall the tick that holds the state lock, and
     killing only the shell leaves grandchildren holding the pipes."""
-    import os
     import tempfile
     import time as _t
     marker = Path(tempfile.mkdtemp()) / "grandchild.pid"
@@ -956,14 +1099,8 @@ def test_shell_command_timeout_kills_the_whole_process_tree():
     elapsed = _t.monotonic() - started
     check(rc == 124, "timeout returns 124")
     check(elapsed < 20, "timeout is bounded")
-    _t.sleep(0.5)
     gpid = int(marker.read_text().strip())
-    try:
-        os.kill(gpid, 0)
-        alive = True
-    except OSError:
-        alive = False
-    check(not alive, "grandchild is killed, not just the shell")
+    check(wait_exited(gpid), "grandchild is killed, not just the shell")
 
 
 def test_shell_command_output_is_bounded():

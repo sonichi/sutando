@@ -264,7 +264,7 @@ else
 fi
 
 # And it must not have claimed ANY service started.
-if printf '%s' "$startup_out" | grep -q '✓'; then
+if grep -q '✓' <<<"$startup_out"; then
   bad "startup claims no service started" "printed: $(printf '%s' "$startup_out" | grep '✓' | tr '\n' ' ')"
 else
   ok "startup claims no service started"
@@ -329,21 +329,22 @@ fi
 # instead of reading it. The block is lifted out of start_gateway_lanes() in
 # src/startup-runtime.sh at test time (moved out of startup.sh's inline body
 # so it can also run standalone via scripts/restart-gateway-lanes.sh) rather
-# than copied here, so the test cannot drift from the source it pins.
-gw_block=$(awk '/for _gw_var in /{f=1} f{print} f&&/^[[:space:]]*done[[:space:]]*$/{exit}' "$REPO/src/startup-runtime.sh")
+# than copied here, so the test cannot drift from the source it pins. The block
+# runs from its marker comment to the `fi` closing its `[ -n "$PY" ]` guard.
+gw_block=$(awk '/# Named gateways \(multi-gateway\)/,/^    fi$/' "$REPO/src/startup-runtime.sh")
 if [ -z "$gw_block" ]; then
-  bad "named-gateway loop is extractable from startup-runtime.sh" "no 'for _gw_var in' block found"
+  bad "named-gateway block is extractable from startup-runtime.sh" "no '# Named gateways (multi-gateway)' block found"
 else
   gw_out=$(env -i PATH="/usr/bin:/bin" AG2_REMOTE_TOKEN_DEV=tok-dev \
     bash -c 'PY=""; REPO="'"$REPO"'"; LOGS_DIR="$(mktemp -d)"
 '"$gw_block"'' 2>&1)
   # It must NOT claim a start, and it MUST name the instance it skipped.
-  if printf '%s' "$gw_out" | grep -q '✓ gateway bridge (dev'; then
+  if grep -q '✓ gateway bridge (dev' <<<"$gw_out"; then
     bad "named gateway does not print ✓ when \$PY is empty" "printed: $gw_out"
   else
     ok "named gateway does not print ✓ when \$PY is empty"
   fi
-  if printf '%s' "$gw_out" | grep -q '⊘ gateway bridge (dev'; then
+  if grep -q '⊘ gateway bridge (dev' <<<"$gw_out"; then
     ok "named gateway names the instance it skipped"
   else
     bad "named gateway names the instance it skipped" "got: ${gw_out:-<no output>}"
@@ -449,7 +450,7 @@ case "$env_swallow" in
   *) bad "control: the env-swallow shape" "expected A=unset, got: $env_swallow" ;;
 esac
 if grep -qE '^\s+REMOTE_PROACTIVE_ROOM= \\$' "$REPO/src/startup.sh" \
-   && grep -A1 'REMOTE_PROACTIVE_ROOM= \\' "$REPO/src/startup.sh" | grep -qE '^\s+\[ -n'; then
+   && grep -qE '^\s+\[ -n' <<<"$(grep -A1 'REMOTE_PROACTIVE_ROOM= \\' "$REPO/src/startup.sh")"; then
   bad "named gateway keeps its per-instance credentials" "guard is inside the assignment list"
 else
   ok "named gateway keeps its per-instance credentials"
@@ -476,7 +477,7 @@ while IFS= read -r ln; do
   # The substitution must appear before the loop body does anything with $_p.
   # Window is generous (14 lines) because a rationale comment legitimately sits
   # between; the binding check below is what makes that safe.
-  if ! sed -n "$((n+1)),$((n+14))p" "$REPO/src/startup.sh" | grep -q '_p="\$PY"'; then
+  if ! grep -q '_p="\$PY"' <<<"$(sed -n "$((n+1)),$((n+14))p" "$REPO/src/startup.sh")"; then
     unguarded=$((unguarded+1))
     bad "probe loop neutralises its bare python3 candidate (line $n)" "no _p=\"\$PY\" substitution"
   fi

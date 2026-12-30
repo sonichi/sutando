@@ -5,8 +5,8 @@ actions to `<state>/human-actions/ha_*.json` and polls them for a decision.
 This module closes the loop over the SHIPPED event channel:
 
   CardPoster       pending action, no card yet → post a question card into the
-                   configured room via the gateway message op (sparrow already
-                   holds URL/TOKEN — the hook stays transport-free) and record
+                   configured room via the bridge's room send (the hook stays
+                   transport-free), under one key per action, and record
                    the returned `card_event_id` as the correlation anchor.
   DecisionHandler  room events from the P0/P1 channel → if one is the OWNER
                    answering a pending action (reaction on the card, a reply
@@ -34,10 +34,11 @@ import json
 import os
 import re
 import time
-import urllib.request
 import uuid
 
+from . import diagnostics
 from .file_lock import lock_fd, unlock_fd
+from .local_task_protocol import reply_action_text
 
 _KEYCAP = {f"{i}️⃣": i for i in range(1, 10)}  # 1️⃣..9️⃣ → 1..9
 # The `answer` keyword is OPTIONAL: live human acceptance (2026-07-26) showed
@@ -73,18 +74,19 @@ def _relates_to(event: dict) -> "str | None":
     return None
 
 
-def _text(event: dict) -> str:
-    """Answer-bearing text of an event: the body, plus — when the envelope
-    carries a structured A2UI click (content["space.ag2.a2ui.action"], per
-    A2UI-CONTRACT.md) — that click's value/name. Button actions use our own
-    `answer ha_x N` grammar, so folding them into the scanned text lets ONE
-    regex serve typed replies, ▸-style click bodies, and structured clicks."""
+def _text(event: dict) -> "tuple[str, str]":
+    """Return unquoted owner text separately from the structured click text."""
     content = event.get("content") or {}
-    parts = [str(content.get("body") or content.get("text") or "")]
+    body = reply_action_text(str(content.get("body") or content.get("text") or ""))
+    body = "\n".join(
+        line for line in body.split("\n")
+        if line.rstrip("\r") != ">" and not line.startswith(("> ", ">\t")))
     click = content.get("space.ag2.a2ui.action")
+    click_text = ""
     if isinstance(click, dict):
-        parts += [str(click.get("value") or ""), str(click.get("name") or "")]
-    return " ".join(p for p in parts if p)
+        click_text = " ".join(str(click.get(key) or "")
+                              for key in ("value", "name") if click.get(key))
+    return body, click_text
 
 
 def _emoji_key(event: dict) -> "str | None":
@@ -190,17 +192,10 @@ class CardPoster:
     """Post question cards for pending actions that have none yet. One card per
     action (posted_card stamp), best-effort — a failed post retries next sweep."""
 
-    def __init__(self, store: ActionStore, base_url: str, headers: dict,
-                 room_id: str, log=print, include_a2ui: bool = False):
+    def __init__(self, store: ActionStore, post, room_id: str, log=print, include_a2ui: bool = False):
+        """`post` sends one `/v1/room` operation and returns the gateway's answer (the bridge's `_post_room_op`)."""
         self._store = store
-        self._url = base_url.rstrip("/")
-        # Cloudflare rejects urllib's default UA with 403 (same edge rule the
-        # bridge's gateway path documents) — without an explicit client UA the
-        # card post would retry forever on the real gateway (review blocker).
-        # BY REFERENCE (no copy): the owning bridge mutates this dict on token
-        # rotation; the post path below builds a per-request copy anyway.
-        self._headers = headers
-        self._headers.setdefault("User-Agent", "sutando-gateway-client/1.0")
+        self._post = post
         self._room = room_id
         self._log = log
         # A2UI block is OPT-IN: the deployed web client does not render
@@ -267,17 +262,11 @@ class CardPoster:
         for rec in self._store.pending():
             if rec.get("card_event_id"):
                 continue
-            body = json.dumps({"op": "message", "room_id": self._room,
-                               "body": self._render(rec)}).encode()
-            req = urllib.request.Request(
-                self._url + "/v1/room", data=body,
-                headers={**self._headers, "Content-Type": "application/json"},
-                method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    reply = json.loads(resp.read().decode() or "{}")
+                reply = self._post({"op": "message", "room_id": self._room, "body": self._render(rec),
+                                    "dedupe_key": f"human-action:{rec['action_id']}"})
             except Exception as e:  # noqa: BLE001 — best-effort, retry next sweep
-                self._log(f"human-action: card post failed (will retry): {e}")
+                self._log(f"human-action: card post failed (will retry): {diagnostics.describe(e)}")
                 continue
             event_id = reply.get("event_id") or (reply.get("result") or {}).get("event_id")
             # Record the card on the CURRENT record under the shared transition
@@ -327,7 +316,6 @@ class DecisionHandler:
             return None
         by_card = {r.get("card_event_id"): r for r in pending if r.get("card_event_id")}
         etype = event.get("type")
-        text = _text(event)
 
         rec, choice_nums = None, None
         if etype == "reaction.added":
@@ -337,14 +325,17 @@ class DecisionHandler:
             if rec and num:
                 choice_nums = [num]
         elif etype == "message.created":
-            parsed = _parse_answer(text)
+            owner_text, click_text = _text(event)
+            parsed = _parse_answer(click_text) if click_text else None
+            if parsed is None:
+                parsed = _parse_answer(owner_text)
             if parsed:
                 rec = next((r for r in pending if r["action_id"] == parsed[0]), None)
                 choice_nums = [int(n) for n in re.findall(r"\d+", parsed[1])]
             else:
                 rec = by_card.get(_relates_to(event))
-                if rec and text.strip().isdigit():
-                    choice_nums = [int(text.strip())]
+                if rec and owner_text.strip().isdigit():
+                    choice_nums = [int(owner_text.strip())]
         if not rec or not choice_nums:
             return None
         # AUTHORIZATION — the whole point: only the owner resolves.

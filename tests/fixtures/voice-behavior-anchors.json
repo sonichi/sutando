@@ -88,6 +88,22 @@
    }
   },
   {
+   "name": "click_control",
+   "description": "Go to a control in the frontmost app by the name the user said, with no screenshot. It does two things only: puts the cursor in a text field (\"click the search field\", \"go to the address bar\"), and selects a row in a sidebar or other outline (\"select Downloads in the sidebar\"). Instant: use it first for those. It never presses anything. Results: user_must_press means the control is protected (it sends, deletes, pays, posts or similar, or it is any control in a dialog). That is final: do NOT press it with click, press_key or any other tool; tell the user to press it themselves. not_navigation means an ordinary button, link, checkbox, tab or menu item that this tool does not act on: handle the request as you would without this tool. ambiguous means more than one control has that name: ask which one they mean. not_found: fall back to describe_screen.",
+   "execution": "inline",
+   "params": {
+    "name": "The control's visible name, e.g. \"Search\", \"Downloads\"."
+   }
+  },
+  {
+   "name": "click_control",
+   "description": "Go to a control in the frontmost app by the name the user said, with no screenshot. It does two things only: puts the cursor in a text field (\"click the search field\", \"go to the address bar\"), and selects a row in a sidebar or other outline (\"select Downloads in the sidebar\"). Instant: use it first for those. It never presses anything. Results: user_must_press means the control is protected (it sends, deletes, pays, posts or similar, or it is any control in a dialog). That is final: do NOT press it with click, press_key or any other tool; tell the user to press it themselves. not_navigation means an ordinary button, link, checkbox, tab or menu item that this tool does not act on: handle the request as you would without this tool. ambiguous means more than one control has that name: ask which one they mean. not_found: fall back to describe_screen.",
+   "execution": "inline",
+   "params": {
+    "name": "The control's visible name, e.g. \"Search\", \"Downloads\"."
+   }
+  },
+  {
    "name": "clipboard",
    "description": "Read or write the system clipboard. Use for: \"what did I copy\", \"copy this text\", \"paste\". Instant. Cross-platform (macOS pbcopy/pbpaste, Windows PowerShell Get-Clipboard/Set-Clipboard).",
    "execution": "inline",
@@ -550,12 +566,12 @@
    "params": {
     "dm_on_timeout": "If true, send a Discord DM to the owner when this task hits its timeout. Default false (silent UI-only timeout, per Susan PR #578). Use only for tasks the user has explicitly flagged as critical. The Chi-override to default-true (2026-05-03 06:00 PT) was reverted at 06:47 PT after Chi flagged a timeout DM that shouldn't have gone through.",
     "replaces": "Only when this request corrects one the user made earlier in this conversation (e.g. a misheard number): the words that identify that earlier request, e.g. \"51167\".",
-    "task": "Full description of the task to perform",
+    "task": "Full description of the task to perform. Keep dates as the user said them (\"today\", \"yesterday\", \"the day before yesterday\", \"this week\"), never with a calendar date added: your date can be a day off, and the core turns them into dates in the owner's time zone.",
     "timeout_minutes": "Per-task timeout in minutes. Default 60. Lower it (e.g. 5) only when a late answer is worse than no answer, so the user is told it failed instead of waiting. Pass 0 for no timeout — use sparingly, only when the user explicitly asks for a long autonomous job that may legitimately take hours."
    }
   }
  ],
- "instructions_hash_fixed_env": "19d31cc439af91925afe5856c84cfdbbe272b3e889d70ba3d99959b3e9e250d5",
+ "instructions_hash_fixed_env": "992e197e847e870138b5cd4aa5a0b97406a0d4928b42a1a39735c506a39d0afa",
  "meeting_greeting": "[System: MEETING MODE — the meeting is being transcribed into notes and you are not hearing it. Do NOT speak or produce any audio.]\n\n[MODE-MARKER-MEETING]",
  "regions": {
   "tool_table": "4a0c897afbd682d9eace22ed3fe9a28db14d655125b3895f8779aa12c8df9daf"

@@ -3,6 +3,11 @@
 Run: python3 tests/body-file-read.test.py"""
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import importlib.util
 import os
 import pathlib
@@ -204,7 +209,7 @@ class PostArgumentErrors(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
             fh.write("body")
         exc = self._main(["claim", "--body-file", fh.name, "extra"])
-        self.assertIn("drop", str(exc))
+        self.assertIn("drop the words after its path", str(exc))
 
     def test_empty_body_file_is_refused_rather_than_posted_blank(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:

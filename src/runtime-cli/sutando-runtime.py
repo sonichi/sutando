@@ -19,7 +19,7 @@ touches the socket, JSON-RPC, or any remote API directly:
   sutando-runtime agent list
   sutando-runtime agent status <agentId>
   sutando-runtime sutando info|status|owner|allowlist
-  sutando-runtime task submit "do the thing" [--priority normal]
+  sutando-runtime task submit "do the thing" [--priority normal] [--idempotency-key KEY]
   sutando-runtime task results   # all results, newest first, with preview
   sutando-runtime task chat [--activity] [--raw]   # one-screen DM (+step feed / raw tmux)
   sutando-runtime task watch [--activity] [--raw]  # stream results (+step feed / raw tmux)
@@ -35,7 +35,6 @@ resolved by rundir.py — the same actor chain the daemon uses).
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -51,6 +50,14 @@ from pathlib import Path
 _RUNTIME_API_DIR = Path(__file__).resolve().parent.with_name("runtime-api")
 sys.path.insert(0, str(_RUNTIME_API_DIR))
 from rundir import socket_path as _socket_path  # noqa: E402
+
+sys.path.append(str(_RUNTIME_API_DIR.parent))
+from quiet_args import QuietParser, unsaid, unsaid_fields  # noqa: E402
+from terminal_session import TerminalSession, shell_line  # noqa: E402
+
+
+class ServerUnreachable(OSError):
+    """No daemon behind the local socket (missing, or refusing connections)."""
 
 
 def _wss_url() -> str | None:
@@ -100,7 +107,10 @@ def _rpc(method: str, params: dict, timeout: float) -> dict:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
-        s.connect(_socket_path())
+        try:
+            s.connect(_socket_path())
+        except (FileNotFoundError, ConnectionRefusedError) as e:
+            raise ServerUnreachable(e.errno, e.strerror) from e
         s.sendall(frame.encode("utf-8"))
         buf = b""
         while not buf.endswith(b"\n"):
@@ -116,6 +126,23 @@ def _rpc(method: str, params: dict, timeout: float) -> dict:
     return resp["result"]
 
 
+def _stand_card(details: bool) -> dict:
+    # Without a daemon the card is built in-process from the same records;
+    # --details would expose credentials and paths, so it stays daemon-only.
+    params = {"details": True} if details else {}
+    try:
+        return _rpc("sutando.stand", params, timeout=15)
+    except ServerUnreachable:
+        if details:
+            raise RuntimeError("--details needs the running server "
+                               "(sutando serve); it is not reachable") from None
+    from identity_source import build_identity_view, host_label  # noqa: PLC0415
+    from rundir import agent_id, runtime_state_dir  # noqa: PLC0415
+    state_dir = runtime_state_dir()
+    return build_identity_view(state_dir, agent_id(state_dir),
+                               host_label()).stand_card()
+
+
 def _jarg(v):
     return json.loads(v) if v else None
 
@@ -127,11 +154,15 @@ def _raw_tmux() -> int:  # pragma: no cover — live tmux firehose; needs an int
     import subprocess
     sock = os.environ.get("SUTANDO_TMUX_SOCKET") or "/tmp/sutando-tmux.sock"
     session = os.environ.get("SUTANDO_TMUX_SESSION") or "sutando-core"
+    try:
+        argv = TerminalSession(sock, session).attach_argv(read_only=True)
+    except ValueError as e:
+        print(f"SUTANDO_TMUX_SESSION: {e}", file=sys.stderr)
+        return 2
     print("⚠ RAW tmux view (read-only) — shows EVERYTHING the core prints, "
           "including secrets / tokens / private task content. Ctrl-b then d to "
           "detach.", flush=True)
-    return subprocess.call(["tmux", "-S", sock, "attach-session",
-                            "-t", session, "-r"])
+    return subprocess.call(argv)
 
 
 def _watch_wss(activity: bool = False) -> int:  # pragma: no cover — LAN-WSS transport; needs aiohttp + a remote Server (S1 slice)
@@ -653,7 +684,7 @@ def _print_resolve(result: dict) -> int:
               "(repair state/auth/entrance-links.json)", file=sys.stderr)
         return 4
     if not result.get("resolved"):
-        msg = f"not linked: {result.get('provider')} {result.get('subject')}"
+        msg = "not linked: that provider and subject"
         if result.get("verified_unlinked"):
             msg += " (provider-verified, awaiting owner authorization)"
         print(msg, file=sys.stderr)
@@ -749,7 +780,7 @@ def main(argv=None) -> int:
     # delegate must receive argv byte-for-byte or the two surfaces diverge.
     if raw and raw[0] == "outbox":
         return _delegate_outbox(raw[1:])
-    ap = argparse.ArgumentParser(prog="sutando-runtime")
+    ap = QuietParser(prog="sutando-runtime")
     sub = ap.add_subparsers(dest="group", required=True)
 
     apr = sub.add_parser("approval").add_subparsers(dest="cmd", required=True) \
@@ -855,7 +886,9 @@ def main(argv=None) -> int:
     iop.add_argument("--instance", default=None)
 
     tsk = sub.add_parser("task").add_subparsers(dest="cmd", required=True)
-    tsk.add_parser("list")
+    tlist = tsk.add_parser("list")
+    tlist.add_argument("--unfinished", action="store_true",
+                       help="exclude done tasks before the 200-task limit")
     tsk.add_parser("results")  # list all available results (newest first)
     tw = tsk.add_parser("watch")   # PUSH mode: stream results live as they land
     tw.add_argument("--activity", action="store_true",
@@ -875,12 +908,23 @@ def main(argv=None) -> int:
     tsub.add_argument("text")
     tsub.add_argument("--priority", default="normal",
                       choices=["urgent", "normal", "low"])
+    tsub.add_argument("--idempotency-key", metavar="KEY",
+                      help="reuse the same key, text and priority on an explicit "
+                           "retry to recover the original taskId without "
+                           "requeueing, even after completion or daemon restart; "
+                           "without a key each submission creates a new task "
+                           "(no automatic retries)")
     for name in ("status", "details", "cancel"):
         tsk.add_parser(name).add_argument("task_id")
     # get-result's id is OPTIONAL — no id means "the newest result".
     tsk.add_parser("get-result").add_argument("task_id", nargs="?")
 
     args = ap.parse_args(argv)
+    given = [w for k, v in vars(args).items() if k not in ("group", "cmd", "sub", "priority", "type")
+             for w in (v if isinstance(v, list) else [v]) if isinstance(w, str)]
+
+    def refused(out) -> dict:
+        return unsaid_fields(out, ("error", "hint", "command", "provider", "subject"), *given)
     if args.group == "instance":
         # Registry discovery/start are FILE-based by design — they must work
         # with no daemon running, so they never require the socket.
@@ -889,16 +933,16 @@ def main(argv=None) -> int:
             out = instance_registry.start_instance(args.agent_id,
                                                    wait_s=args.wait,
                                                    instance=args.instance)
-            print(json.dumps(out, ensure_ascii=False, indent=1))
+            print(json.dumps(out if out.get("ok") else refused(out), ensure_ascii=False, indent=1))
             return 0 if out.get("ok") else 1
         if args.cmd == "attach":
             out = instance_registry.attach(args.agent_id,
                                            instance=args.instance)
             if not out.get("ok"):
-                print(json.dumps(out, ensure_ascii=False), file=sys.stderr)
+                print(json.dumps(refused(out), ensure_ascii=False), file=sys.stderr)
                 return 1
             if args.print:
-                print(" ".join(out["argv"]))
+                print(shell_line(out["argv"]))
                 return 0
             import os as _os
             _os.execvp(out["argv"][0], out["argv"])  # hand the tty to tmux
@@ -907,7 +951,9 @@ def main(argv=None) -> int:
             import terminal_open
             out = terminal_open.open_instance(args.agent_id, window=args.window,
                                               instance=args.instance)
-            print(json.dumps(out, ensure_ascii=False, indent=1))
+            # For an agent that is there, the command to run by hand is what was asked for.
+            known = out.get("ok") or instance_registry.attach(args.agent_id, instance=args.instance).get("ok")
+            print(json.dumps(out if known else refused(out), ensure_ascii=False, indent=1))
             return 0 if out.get("ok") else 1
         print(json.dumps({"instances": instance_registry.list_instances()},
                          ensure_ascii=False, indent=1))
@@ -949,26 +995,24 @@ def main(argv=None) -> int:
                       else _rpc("agent.status", {"agentId": args.agent_id},
                                 timeout=15))
         elif args.group == "sutando":
-            params = {}
-            method = f"sutando.{args.cmd}"
-            if args.cmd == "stand":
-                if getattr(args, "details", False):
-                    params["details"] = True
-                if args.sub == "resolve":
-                    if len(getattr(args, "extra", []) or []) != 2:
-                        print("usage: sutando stand resolve <provider> <subject>",
-                              file=sys.stderr)
-                        return 2
-                    method = "sutando.resolve"
-                    params = {"provider": args.extra[0],
-                              "subject": args.extra[1]}
-            result = _rpc(method, params, timeout=15)
+            if args.cmd == "stand" and args.sub == "resolve":
+                if len(getattr(args, "extra", []) or []) != 2:
+                    print("usage: sutando stand resolve <provider> <subject>",
+                          file=sys.stderr)
+                    return 2
+                result = _rpc("sutando.resolve", {"provider": args.extra[0],
+                                                  "subject": args.extra[1]},
+                              timeout=15)
+            elif args.cmd == "stand":
+                result = _stand_card(bool(getattr(args, "details", False)))
+            else:
+                result = _rpc(f"sutando.{args.cmd}", {}, timeout=15)
             if args.cmd == "stand" and not args.as_json:
                 if args.sub == "resolve":
                     return _print_resolve(result)
                 return _print_stand_card(result, args.sub)
             if args.cmd == "stand" and args.sub == "resolve"                     and not result.get("resolved"):
-                print(json.dumps(result, ensure_ascii=False, indent=1))
+                print(json.dumps(refused(result), ensure_ascii=False, indent=1))
                 # same exit contract as human mode: conflict 3, corrupt 4
                 if result.get("store_corrupt"):
                     return 4
@@ -996,13 +1040,15 @@ def main(argv=None) -> int:
                 return _chat(activity=args.activity, verbose=args.verbose,
                              full=args.full)
             if args.cmd == "list":
-                result = _rpc("task.list", {}, timeout=15)
+                params = {"unfinishedOnly": True} if args.unfinished else {}
+                result = _rpc("task.list", params, timeout=15)
             elif args.cmd == "results":
                 result = _rpc("task.list_results", {}, timeout=15)
             elif args.cmd == "submit":
-                result = _rpc("task.submit", {"task": args.text,
-                                              "priority": args.priority},
-                              timeout=15)
+                params = {"task": args.text, "priority": args.priority}
+                if args.idempotency_key is not None:
+                    params["idempotencyKey"] = args.idempotency_key
+                result = _rpc("task.submit", params, timeout=15)
             else:
                 params = {}
                 if getattr(args, "task_id", None):
@@ -1020,7 +1066,7 @@ def main(argv=None) -> int:
                 timeout = args.timeout + 10
             result = _rpc(method, params, timeout=timeout)
     except (OSError, RuntimeError, ValueError) as e:
-        print(json.dumps({"error": str(e)}), file=sys.stderr)
+        print(json.dumps({"error": unsaid(e, *given)}), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=1))
     return 0

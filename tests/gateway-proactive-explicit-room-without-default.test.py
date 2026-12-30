@@ -30,6 +30,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 # Import-time config resolution must not read the developer's real channel dir.
@@ -38,6 +43,7 @@ os.environ["CLAUDE_CONFIG_DIR"] = _ISOLATED
 os.environ["REMOTE_PROACTIVE_ROOM"] = ""
 
 from ag2_sparrow import remote_gateway_bridge as gb  # noqa: E402
+from _helpers.proactive_lane import known_owner, registry_reply  # noqa: E402
 
 ROOM = "!TargetRoomAbCdEf:ag2.space"
 DEFAULT_ROOM = "!DefaultRoomXyZ:ag2.space"
@@ -68,10 +74,11 @@ def drain(body: str, default_room: str):
     src.write_text(body, encoding="utf-8")
     posts: list[dict] = []
 
-    def _fake_req(method, path, payload=None, timeout=None):
-        if method == "POST":  # the routing lookup is a GET, not a send
+    def _fake_req(method, path, payload=None, timeout=None, **_kw):
+        reply = registry_reply(gb, method, path, payload, default_room)
+        if reply is None and method == "POST":  # the routing lookup is a GET, not a send
             posts.append({"path": path, "payload": payload})
-        return {"ok": True, "event_id": "$evt"}
+        return reply or {"ok": True, "event_id": "$evt"}
 
     saved = (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.PROACTIVE_ROOM,
              gb._req, gb.PROACTIVE_CLAIM_GATE)
@@ -79,7 +86,8 @@ def drain(body: str, default_room: str):
     gb.PROACTIVE_ROOM, gb._req, gb.PROACTIVE_CLAIM_GATE = default_room, _fake_req, None
     gb._ROUTING.update(owner_dm=default_room, loaded=True, next=gb.time.time() + 3600)  # the owner DM reading
     try:
-        gb._post_proactive()
+        with known_owner(gb):
+            gb._post_proactive()
     finally:
         (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.PROACTIVE_ROOM,
          gb._req, gb.PROACTIVE_CLAIM_GATE) = saved
@@ -134,7 +142,7 @@ def main() -> int:
              gb._req, gb.PROACTIVE_CLAIM_GATE)
     gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = tmp, tmp / "archive"
     gb.PROACTIVE_ROOM = ""
-    gb._req = lambda m, path, payload=None, timeout=None: (
+    gb._req = lambda m, path, payload=None, timeout=None, **_kw: (
         posts.append(payload) or {"ok": True, "event_id": "$evt"})
     gb.PROACTIVE_CLAIM_GATE = None
     try:
@@ -184,7 +192,7 @@ def main() -> int:
              gb._req, gb.PROACTIVE_CLAIM_GATE, gb._proactive_route)
     gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = tmp3, tmp3 / "archive"
     gb.PROACTIVE_ROOM = ""
-    gb._req = lambda m, path, payload=None, timeout=None: (
+    gb._req = lambda m, path, payload=None, timeout=None, **_kw: (
         (posts3.append(payload) if m == "POST" else None) or {"ok": True, "event_id": "$evt"})
     gb.PROACTIVE_CLAIM_GATE = None
     gb._proactive_route = _vanishing_route

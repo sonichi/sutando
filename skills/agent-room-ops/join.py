@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 
-from _gateway import (gate_allows, load_gate, gateway, http_json, degrade_reason,
+from _gateway import (gate_allows, load_gate, gateway, http_json, degrade_reason_from,
                     quote, HTTPError, URLError)
 
 
@@ -31,14 +31,14 @@ def join_room(room_id, agent_mxid=None, *, gate=None):
     if not gate_allows(agent_mxid, room_id, gate):
         return _result(False, room_id=room_id,
                        reason=f"client gate denied for {agent_mxid}")
-    base, headers = gateway()
+    base, headers = gateway(room_id)
     if not base:
         return _result(False, room_id=room_id, reason="no gateway configured")
     url = f"{base}/v1/rooms/{quote(room_id)}/join"
     try:
         http_json("POST", url, headers, {})
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason(e.code))
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     return _result(True, room_id=room_id)

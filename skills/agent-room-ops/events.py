@@ -9,7 +9,7 @@ server implementation):
 
   - subscription management — `events_subscribe` / `events_unsubscribe` /
     `events_subscriptions` ops on the generic `POST {base}/v1/room` envelope
-    (one privileged endpoint, many ops — same shape as doc/mention).
+    (one privileged endpoint, many ops — same shape as mention).
   - typed emit — the `event` op on that same envelope: send one typed
     `space.ag2.*` TIMELINE event as this agent. The receive half above had no
     counterpart, so an agent could subscribe to typed events it had no way to
@@ -34,7 +34,7 @@ import time
 import urllib.request
 
 from _gateway import (HTTP_TIMEOUT, gate_allows, load_gate, gateway, http_json,
-                      degrade_reason_from, urlencode, HTTPError, URLError)
+                      degrade_reason_from, server_words, urlencode, HTTPError, URLError)
 import receipt as _receipt
 
 DEFAULT_WAIT = 30
@@ -67,7 +67,7 @@ def _result(ok, *, room_id=None, subscription_id=None, subscriptions=None, reaso
 # --------------------------------------------------------------------------- #
 def _op_call(op, room_id, agent_mxid, gate, extra=None, *, gated=True):
     """Gate check (room-scoped ops only) → op-envelope POST → response dict or
-    a degraded _result. Mirrors doc._call — same envelope, same degrade map."""
+    a degraded _result."""
     agent_mxid = agent_mxid or os.environ.get("AGENT_MXID")
     if gated:
         if not room_id:
@@ -76,20 +76,20 @@ def _op_call(op, room_id, agent_mxid, gate, extra=None, *, gated=True):
         if not gate_allows(agent_mxid, room_id, gate):
             return _result(False, room_id=room_id,
                            reason=f"client gate denied for {agent_mxid}")
-    base, headers = gateway()
+    base, headers = gateway(room_id)
     if not base:
         return _result(False, room_id=room_id, reason="no gateway configured")
     payload = {"op": op, **({"room_id": room_id} if room_id else {}), **(extra or {})}
     try:
         _status, res = http_json("POST", f"{base}/v1/room", headers, payload)
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason_from(e))
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=op != "events_subscriptions"))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     if not isinstance(res, dict):
         return _result(False, room_id=room_id, reason="malformed gateway response")
     if res.get("error"):
-        return _result(False, room_id=room_id, reason=str(res["error"]))
+        return _result(False, room_id=room_id, reason=server_words(res))
     return res
 
 

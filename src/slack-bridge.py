@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Slack bridge for Sutando — receives DMs + @mentions via Socket Mode, writes to
+Slack bridge for Sutando — receives DMs, @mentions and replies in threads the
+bot started or was @-mentioned in via Socket Mode, writes to
 tasks/, sends replies from results/. Works alongside the voice / discord /
 telegram bridges. Runs as a background daemon.
 
@@ -49,6 +50,10 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
+if __name__ == "__main__":  # pragma: no cover — run by tests/bridge-start-args.test.py; first, before a login is read
+    import bridge_args
+    bridge_args.check(sys.argv, __doc__)
+
 # startup.sh redirects stdout to a log file, which makes CPython block-buffer
 # it — diagnostic prints without flush=True sit invisible in the buffer, and
 # SIGTERM kills the process without flushing, losing them entirely. Unlike
@@ -62,8 +67,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from task_priority import default_priority_for_source  # noqa: E402
 from optional_script import run_optional_script as _run_optional_script_shared  # noqa: E402
 from presenter_mode import presenter_mode_active  # noqa: E402
+import proactive_recovery  # noqa: E402
 from proactive_recovery import (claim_for_delivery, recover_orphan_sending_files,  # noqa: E402
                                 release_claim)
+import unsent_message  # noqa: E402
 from proactive_routing import (body_claimable_by, claims_unless_routed_elsewhere,  # noqa: E402
                                other_bridges_configured)
 
@@ -93,11 +100,13 @@ try:
 except Exception:  # pragma: no cover — best-effort telemetry
     def _emit_channel(*_a, **_k):  # type: ignore
         return None
-from result_markers import parse_markers  # noqa: E402
+from result_markers import parse_markers, for_asker  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record, task_text  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
+from policy.egress.result import (NOT_ALLOWED, NOT_FOUND, file_left_out_line, guard_proactive_for_destination,  # noqa: E402
+                                  guard_result_for_tier, redirect_destination, request_words, resolve_route_tier)
 import local_task_protocol  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
@@ -111,12 +120,16 @@ if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 from ingress_identity import provider_task_id, already_admitted  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
+from channel_auth_exit import exit_auth_rejected  # noqa: E402
+from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy, take_supervised  # noqa: E402
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
+from chat_redaction import clean_chat_copy, redact_chat_body  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 from slack_owner import resolve_proactive_owner_id  # noqa: E402
 from slack_proactive_receipts import mark_delivered as mark_proactive_delivered  # noqa: E402
 from slack_proactive_receipts import was_delivered as proactive_was_delivered  # noqa: E402
 import slack_result_delivery as _srd  # noqa: E402  (reply leg binds the shared outbox; needs _PKG_ROOT above)
+from slack_bot_threads import BotThreadRecord, is_addressed_thread_reply  # noqa: E402
 
 try:
     from slack_bolt import App
@@ -501,17 +514,19 @@ def tofu_onboard(user_id: str, username: str | None) -> set:
 # restarted bridge still needs the original channel + thread timestamp to route
 # a late result. Discord already persists the equivalent map for this reason.
 PENDING_REPLIES_FILE = STATE_DIR / "slack-pending-replies.json"
+# Human-rooted channel threads where the bot was @-mentioned; a plain reply there is addressed to it.
+BOT_THREADS = BotThreadRecord(STATE_DIR / "slack-bot-threads.json")
 
 
-def _atomic_write_pending_replies(data: dict) -> None:
-    """Persist reply routing without exposing a truncated JSON file on crash."""
+def _atomic_write_pending_replies(data: dict) -> bool:
+    """Persist reply routing without exposing a truncated JSON file on crash. Whether it is on disk, flushed."""
     try:
         PENDING_REPLIES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = PENDING_REPLIES_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(PENDING_REPLIES_FILE)
+        proactive_recovery.write_flushed(PENDING_REPLIES_FILE, json.dumps(data), os.replace)
+        return True
     except Exception as e:
         print(f"  [recovery] could not persist Slack pending replies: {e}", flush=True)
+        return False
 
 
 def load_pending_replies_from_disk() -> dict:
@@ -552,18 +567,23 @@ pending_replies: dict[str, dict] = load_pending_replies_from_disk()
 pending_replies_lock = threading.Lock()
 
 
-def _set_pending_reply(task_id: str, info: dict) -> None:
+_OWN_TRIES = unsent_message.Tries()
+
+
+def _set_pending_reply(task_id: str, info: dict) -> bool:
     with pending_replies_lock:
         pending_replies[task_id] = info
-        _atomic_write_pending_replies(dict(pending_replies))
+        return _atomic_write_pending_replies(dict(pending_replies))
 
 
 def _dedup_recover(task_id: str, holder_id, target) -> str:
     """Route the shared dedup-recovery plan; Slack owns only the send.
 
     Returns the shared disposition: "archive" once the exchange is terminal,
-    "retain" when the asker was never told and a later pass must retry.
+    "retain" when the asker was never told and a later pass must retry, or
+    when the report was ended and put away here.
     """
+    send = _answer_send(task_id, target or {}, RESULTS_DIR / f"{task_id}.txt")
     action, delivered = "defer", None
     try:
         action, payload = plan_dedup_recovery(
@@ -572,16 +592,49 @@ def _dedup_recover(task_id: str, holder_id, target) -> str:
         if action == "requeue":
             _set_pending_reply(payload, dict(target or {}))
             print(f"  [dedup] re-queued {task_id} as {payload}", flush=True)
-        elif action == "report" and target:
+        elif action == "report" and target and send.tries.due(send.message) and send.start():
             # The boolean is the whole point: an unsent report tells the asker
             # nothing, so retiring on the attempt loses the question.
-            delivered = bool(_send_reply(
-                target["channel"], target.get("thread_ts"), payload,
-                task_id=task_id, access_tier=target.get("access_tier", "unknown")))
-            print(f"  [dedup] unresolved for {task_id}", flush=True)
+            _rcpt: list = []
+            delivered = _send_reply(
+                target["channel"], target.get("thread_ts"), payload, task_id=task_id,
+                access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
+            if not delivered:
+                send.failed(_srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(False)))
+            print(f"  [dedup] {report_record(task_id, holder_id, payload)}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
+        if send.begun:
+            send.failed(None)
     return report_disposition(action, delivered)
+
+
+def _guard_reply(task_id: str, target, reply_text: str) -> str:
+    """The body this reply leg may deliver: the shared guard's verdict for the asker's tier.
+    A route without a tier re-reads it from the task file; no task file guards as guest."""
+    tier = resolve_route_tier((target or {}).get("access_tier"), TASKS_DIR, task_id)
+    safe, withheld = guard_result_for_tier(reply_text, tier, REPO, suppress_journal=(STATE_DIR, task_id),
+                                           asked=request_words(TASKS_DIR, task_id),
+                                           shared=not str((target or {}).get("channel") or "").startswith("D"))
+    if withheld:
+        print(f"  [team-guard] withheld result for {task_id} (tier={tier}): {withheld}", flush=True)
+    return safe
+
+
+def _slack_destination_tier(channel: str) -> str:
+    """The audience tier of a proactive redirect target: a DM is its peer's tierMap tier,
+    anything else (or an unreadable DM) is "other", the bridge's fail-closed default."""
+    if not channel.startswith("D"):
+        return "other"
+    try:
+        info = app.client.conversations_info(channel=channel)["channel"]
+        peer = info.get("user") if info.get("is_im") else None
+    except Exception as e:
+        print(f"  [team-guard] could not read DM {channel} ({e}); guarding as other", flush=True)
+        return "other"
+    if not peer:
+        return "other"
+    return resolve_access_tier(peer, load_tier_map(), _ensure_tier_map_seeded())
 
 
 def _pop_pending_reply(task_id: str):
@@ -641,8 +694,49 @@ _username_cache_lock = threading.Lock()
 _event_count = 0
 _event_count_lock = threading.Lock()
 
+_SLACK_AUTH_ERRORS = frozenset({
+    "invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
+    "not_allowed_token_type", "missing_scope"})
+
+
+def _slack_auth_error(exc: BaseException) -> bool:
+    """True when Slack answered with a credential rejection, not a transport fault."""
+    resp = getattr(exc, "response", None)
+    try:
+        code = resp.get("error") if resp is not None else None
+    except Exception:  # noqa: BLE001 — an unreadable response is simply not an auth answer
+        code = None
+    if code is None:
+        # Bolt's auth.test failure carries the response only inside its message.
+        m = re.search(r"'error': '(\w+)'", str(exc))
+        code = m.group(1) if m else None
+    return code in _SLACK_AUTH_ERRORS
+
+
+def _build_app(app_cls=App):
+    """Construct the Bolt app; its eager auth.test rejecting the bot token exits 78."""
+    try:
+        built = app_cls(token=BOT_TOKEN)
+    except Exception as e:
+        if _slack_auth_error(e):
+            exit_auth_rejected("slack", "SLACK_BOT_TOKEN")
+        raise
+    _srd.note_repeats(STATE_DIR, _srd.ask_slack_once(getattr(built, "client", None)))
+    return built
+
+
+def _start_socket_mode(handler) -> None:
+    """Block on Socket Mode; apps.connections.open rejecting the app token exits 78."""
+    try:
+        handler.start()
+    except Exception as e:
+        if _slack_auth_error(e):
+            exit_auth_rejected("slack", "SLACK_APP_TOKEN")
+        raise
+
+
 # Bolt App. Socket Mode handler attaches via SocketModeHandler below.
-app = App(token=BOT_TOKEN)
+app = _build_app()
 
 # Handler reference so the heartbeat writer can read LIVE socket state; the
 # heartbeat thread starts first, so main() wires this just before handler.start().
@@ -673,6 +767,7 @@ def _socket_connected() -> bool:
 _CHURN_WINDOW_S = 300
 _CHURN_MAX_SESSIONS = 3
 _session_changes: deque = deque()  # timestamps of observed session-id changes
+_session_lock = threading.Lock()  # sampled by the health thread, read by result_watcher too
 _last_session_id = None
 _churn_logged = False
 
@@ -680,7 +775,7 @@ _churn_logged = False
 def _note_session_sample(now=None):
     """Sample the live socket's session id; record a change timestamp.
 
-    Called from the result_watcher loop (~1s cadence), so sampling is far
+    Called from the socket_health_watchdog loop (~1s cadence), so sampling is far
     faster than the ~9s session lifetime seen in the wedge repro. A None id
     (between sessions, or handler not wired yet) is skipped rather than
     counted — only id -> different-id transitions are churn. The first
@@ -698,7 +793,8 @@ def _note_session_sample(now=None):
     if now is None:
         now = time.time()
     if _last_session_id is not None and sid != _last_session_id:
-        _session_changes.append(now)
+        with _session_lock:
+            _session_changes.append(now)
     _last_session_id = sid
 
 
@@ -707,9 +803,10 @@ def _reconnect_churning(now=None) -> bool:
     global _churn_logged
     if now is None:
         now = time.time()
-    while _session_changes and now - _session_changes[0] > _CHURN_WINDOW_S:
-        _session_changes.popleft()
-    churning = len(_session_changes) >= _CHURN_MAX_SESSIONS
+    with _session_lock:
+        while _session_changes and now - _session_changes[0] > _CHURN_WINDOW_S:
+            _session_changes.popleft()
+        churning = len(_session_changes) >= _CHURN_MAX_SESSIONS
     if churning and not _churn_logged:
         print(
             f"[Slack] reconnect churn: {len(_session_changes)} new socket "
@@ -890,11 +987,11 @@ def _format_slack_context(messages: list[dict], label: str) -> tuple[str, set[st
     lines = []
     secret_types = set()
     for message in messages:
-        text = " ".join(str(message.get("text") or "").split())
+        # Cleaned before its lines are joined: a vault command covers its own line only.
+        filtered = clean_chat_copy(str(message.get("text") or ""))
+        text = " ".join(filtered.text.split())
         if not text:
             continue
-        filtered = filter_chat_secrets(text)
-        text = filtered.text
         secret_types.update(filtered.secret_types)
         text = _resolve_slack_mentions(text)[:_THREAD_CONTEXT_MESSAGE_MAX_CHARS]
         lines.append(f"  {_slack_actor_label(message)}: {text}")
@@ -984,7 +1081,8 @@ def _slack_context_note(event: dict) -> tuple[str, set[str]]:
         return _slack_context_unavailable_note(), set()
 
 
-def _write_task(event: dict, prefix: str, text: str, username: str | None) -> str | None:
+def _write_task(event: dict, prefix: str, text: str, username: str | None,
+                ack_not_allowed: bool = True) -> str | None:
     """Write a task file from a Slack event. Returns task_id or None if skipped."""
     user_id = event.get("user")
     if not user_id:
@@ -1035,12 +1133,12 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None) -> st
         # Keep _TOFU_ENROLLMENT_CODE valid for the process lifetime (do NOT clear
         # it) so the gate stays armed if access.json is deleted externally later
         # (#899), instead of falling through to an unguarded tofu_onboard().
-    # Every _write_task call is a DM (handle_message) or an @mention
-    # (handle_mention), so a non-allowlisted sender here DID address the bot —
-    # ack them (rate-limited) before the fail-closed drop so it isn't silent.
+    # A DM or @mention DID address the bot, so ack (rate-limited) before the
+    # drop; a plain thread reply may be meant for the other humans there.
     if user_id not in allowed:
         print(f"  Dropped message from non-allowed user {user_id}", flush=True)
-        _ack_not_allowlisted(event, user_id)
+        if ack_not_allowed:
+            _ack_not_allowlisted(event, user_id)
         return None
 
     # Download any attached files BEFORE writing the task, so the task body
@@ -1101,7 +1199,7 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None) -> st
     if access_tier == "owner":
         write_owner_activity(
             "slack",
-            initial_secret_filter.text or safe_attachment.text,
+            redact_chat_body(text) or safe_attachment.text,
             channel_id=event.get("channel"),
         )
 
@@ -1256,12 +1354,14 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None) -> st
     task_content = (
         f"id: {task_id}\n"
         f"timestamp: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+        f"local_time: {local_task_protocol.local_time_value()}\n"
         f"source: slack\n"
         f"interaction_type: message\n"
         f"{media_headers}"
         f"channel_id: {channel}\n"
         f"{reply_thread_header}"
         f"user_id: {user_id}\n"
+        f"{'sender_kind: agent' + chr(10) if event.get('bot_id') else ''}"
         f"access_tier: {access_tier}\n"
         f"priority: {priority}\n"
         f"task: {user_task_text}\n"
@@ -1408,19 +1508,71 @@ def handle_mention(event, say):
     text = re.sub(r"^<@[A-Z0-9]+>\s*", "", raw).strip()
     text, recovered = _resolve_mention_text(event, text)
     prefix = "Slack mention (recovered prior message)" if recovered else "Slack mention"
-    _write_task(event, prefix, text, username)
+    if _write_task(event, prefix, text, username):
+        _note_mention_thread(event)
+
+
+_bot_user_id_cache: list[str] = []
+_BOT_ID_RETRY_S = 30.0
+_bot_id_retry_at = [0.0]
+
+
+def _bot_user_id() -> str | None:
+    """This bot's Slack user id (auth.test), cached once known; None on failure.
+
+    A failure is remembered for _BOT_ID_RETRY_S so an outage costs one call, not one per reply.
+    """
+    if _bot_user_id_cache:
+        return _bot_user_id_cache[0]
+    if time.monotonic() < _bot_id_retry_at[0]:
+        return None
+    try:
+        uid = app.client.auth_test().get("user_id")
+    except Exception as e:
+        _bot_id_retry_at[0] = time.monotonic() + _BOT_ID_RETRY_S
+        print(f"  [thread-reply] auth.test failed: {e}", flush=True)
+        return None
+    if uid:
+        _bot_user_id_cache.append(uid)
+    return uid or None
+
+
+def _note_mention_thread(event: dict) -> None:
+    """Record the channel thread an accepted @mention sits in; never raises."""
+    try:
+        channel = event.get("channel") or ""
+        root = event.get("thread_ts") or event.get("ts")
+        if channel and not channel.startswith("D") and root:
+            BOT_THREADS.record(channel, str(root))
+    except Exception as e:
+        print(f"  [bot-threads] record failed: {e}", flush=True)
+
+
+def _handle_channel_thread_reply(event: dict) -> str | None:
+    """A plain reply in a bot-rooted or bot-@-mentioned thread → task, gated like a mention."""
+    thread_ts = event.get("thread_ts")
+    if not thread_ts or thread_ts == event.get("ts"):
+        return None
+    if not is_addressed_thread_reply(
+        event, _bot_user_id(),
+        BOT_THREADS.contains(event.get("channel", ""), str(thread_ts)),
+    ):
+        return None
+    user_id = event.get("user")
+    username = _resolve_username(user_id) if user_id else None
+    text = (event.get("text") or "").strip()
+    return _write_task(event, "Slack thread reply", text, username, ack_not_allowed=False)
 
 
 @app.event("message")
 def handle_message(event, say):
-    """DM → task file. Channel messages are handled via app_mention only."""
+    """DM → task file; a channel reply in a bot thread → task (mentions use app_mention)."""
     # Ignore bot messages, edited messages, and channel-history backfills.
     if event.get("subtype") in ("bot_message", "message_changed", "message_deleted"):
         return
-    # Only handle direct messages (channel_type=im). Channel @mentions arrive
-    # via the separate app_mention event above, so handling them here would
-    # double-fire.
+    # Channel @mentions arrive via app_mention; handling them here would double-fire.
     if event.get("channel_type") != "im":
+        _handle_channel_thread_reply(event)
         return
     user_id = event.get("user")
     if not user_id:
@@ -1430,11 +1582,12 @@ def handle_message(event, say):
     _write_task(event, "Slack DM", text, username)
 
 
-def _send_file(channel: str, thread_ts: str | None, fpath: str) -> bool:
+def _send_file(channel: str, thread_ts: str | None, fpath: str, errors: list | None = None) -> bool:
     """Upload a file to a Slack channel/DM via files_upload_v2.
 
     Returns True on success. Caller is responsible for allowlist-gating
-    the path before invocation — this function does not re-check.
+    the path before invocation — this function does not re-check. `errors`
+    gets the exception of a failed upload.
     """
     try:
         kwargs: dict = {
@@ -1450,6 +1603,8 @@ def _send_file(channel: str, thread_ts: str | None, fpath: str) -> bool:
         return True
     except Exception as e:
         print(f"[Slack] files_upload_v2 failed for {fpath}: {e}", flush=True)
+        if errors is not None:
+            errors.append(e)
         return False
 
 
@@ -1498,6 +1653,8 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             break
 
     file_paths = [a.value for a in parsed.actions if a.kind == "attach"]
+    # A Slack direct message has an id with D. One that a reply was sent on to can be somebody else's.
+    owner_alone = access_tier == "owner" and channel.startswith("D") and not redirected
 
     # Track real delivery: the Slack helpers swallow API errors, so the
     # outbound obs event must consult these rather than assume success.
@@ -1552,19 +1709,23 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
 
     # Then upload each file. Fail-closed via _is_path_sendable.
     for fpath in file_paths:
+        if not _srd.goes_on(_chunk_exc):
+            break
         if _is_path_sendable(fpath):
-            if _send_file(channel, thread_ts, fpath):
+            _file_errors: list = []
+            if _send_file(channel, thread_ts, fpath, errors=_file_errors):
                 sent_files += 1
                 _parts_visible += 1
                 print(f"  Sent file: {fpath}", flush=True)
             else:
                 delivered_ok = False
+                _chunk_exc = _srd.outranks(_chunk_exc, _file_errors[0] if _file_errors else None)
         elif os.path.isfile(fpath):
             # Path exists but isn't allowlisted — surface a visible deny.
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file access denied: {fpath})",
+                    text=file_left_out_line(fpath, NOT_ALLOWED, owner_alone),
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1
@@ -1574,12 +1735,13 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
                 # is swallowed the caller consumes the source and nobody is told.
                 print(f"[Slack] deny-notice chat_postMessage failed: {e}", flush=True)
                 delivered_ok = False
+                _chunk_exc = _srd.outranks(_chunk_exc, e)
             print(f"  BLOCKED file: {fpath}", flush=True)
         else:
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file not found: {fpath})",
+                    text=file_left_out_line(fpath, NOT_FOUND, owner_alone),
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1
@@ -1587,6 +1749,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
                 # Same reasoning as the deny branch above.
                 print(f"[Slack] not-found notice chat_postMessage failed: {e}", flush=True)
                 delivered_ok = False
+                _chunk_exc = _srd.outranks(_chunk_exc, e)
 
     # Observability: one delivered-reply event. outcome reflects whether the
     # text chunks + file uploads actually succeeded (the helpers swallow API
@@ -1627,6 +1790,49 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
     return delivered_ok
 
 
+def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "unsent_message.Send":
+    """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue."""
+    note = unsent_message.note_id(task_id)
+
+    def route() -> bool:
+        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True})
+
+    def tell(line: str) -> bool:
+        if line in unsent_message.SAID.values():
+            # Its route first: a line without one would never go out, and one that is out must not be written again.
+            return route() and unsent_message.note_as_answer(RESULTS_DIR, note, for_asker(line, task_text(TASKS_DIR, task_id)))
+        # The owner hears it in his own DM; somebody else, only where they asked. A route that names nobody is somebody's.
+        return (target.get("access_tier") == "owner" or send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "slack", task_id, (target["channel"], target.get("thread_ts")),
+                    RESULTS_DIR / f"{note}.txt", route=route))) \
+            and unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
+
+    def stop(what) -> None:
+        print(f"[Slack] reply {task_id}: {what.value}, not sent again", flush=True)
+        if token is not None:
+            _srd.close(RESULTS_DIR, token, what)
+        archive_file(result_file, "results", task_id)
+        archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+        if not os.path.lexists(result_file):
+            _pop_pending_reply(task_id)
+
+    def let_go() -> None:
+        if token is not None:
+            _srd.release(RESULTS_DIR, token)
+    send = unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
+                               about=task_id)
+    return send
+
+
+def _put_delivered_away(task_id: str, target: dict, result_file: Path) -> None:
+    """Its route goes last: while the answer cannot be archived it is left alone, and the next start finds it again."""
+    archive_file(result_file, "results", task_id)
+    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+    if not os.path.lexists(result_file):
+        _pop_pending_reply(task_id)
+    _answer_send(task_id, target, result_file).done()
+
+
 def _record_skip_audit(task_id: str, skip_value: str) -> None:
     """Record §7 audit disposition for a skip-marked result (no_send / deduped)."""
     try:
@@ -1655,6 +1861,8 @@ def _check_task_timeouts() -> None:
         for task_id, info in pending_replies.items():
             if info.get("timed_out"):
                 continue
+            if (RESULTS_DIR / f"{task_id}.txt").exists():
+                continue        # answered: it only waits to be sent
             if now - info.get("submitted_at", now) > TASK_TIMEOUT_SEC:
                 # Collect only — do NOT set timed_out here. Marking before the
                 # send means a single Slack API hiccup (which raises below and
@@ -1695,13 +1903,14 @@ def result_watcher():
         try:
             # Surface tasks the core never answered (timeout → visible reply).
             _check_task_timeouts()
+            unsent_message.tell_rest()
 
             # Replies to pending tasks
             with pending_replies_lock:
                 pending_ids = list(pending_replies.keys())
             for task_id in pending_ids:
                 result_file = RESULTS_DIR / f"{task_id}.txt"
-                if not result_file.exists():
+                if not result_file.exists() or proactive_recovery.is_held(result_file):
                     continue
                 reply_text = read_ready_result(result_file)
                 if reply_text is None:
@@ -1715,18 +1924,16 @@ def result_watcher():
                 # landed but the archive never ran — finish it, never re-send.
                 if _srd.is_delivered(RESULTS_DIR, task_id):
                     print(f"  Skipped (already delivered per outbox): {task_id}", flush=True)
-                    _pop_pending_reply(task_id)
-                    archive_file(result_file, "results", task_id)
-                    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+                    _put_delivered_away(task_id, target, result_file)
                     continue
                 if _srd.is_parked(RESULTS_DIR, task_id):
                     # terminal disposition already durable in the outbox:
-                    # archive the pair so it cannot loop forever
-                    print(f"  Parked (terminal) — archiving: {task_id}", flush=True)
-                    _pop_pending_reply(task_id)
-                    archive_file(result_file, "results", task_id)
-                    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+                    # put the pair away so it cannot loop forever
+                    _answer_send(task_id, target, result_file).end(_srd.fate_of_parked(RESULTS_DIR, task_id))
                     continue
+
+                # Non-owner results pass the shared egress guard before ANY marker below.
+                reply_text = _guard_reply(task_id, target, reply_text)
 
                 # Skip-marker check via unified parser (#873). Equivalent to
                 # the prior startswith trio but routed through one source of
@@ -1750,27 +1957,25 @@ def result_watcher():
                     if _send_tok is None:
                         # another incarnation holds the claim right now
                         continue
+                    send = _answer_send(task_id, target, result_file, _send_tok)
+                    due = _srd.due_at(RESULTS_DIR, task_id)
+                    if not send.start(due=due):
+                        continue
                     _rcpt: list = []
                     try:
                         delivered = _send_reply(target["channel"], target.get("thread_ts"), reply_text, task_id=task_id, access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
+                        what = _srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(delivered))
                     except Exception as e:
-                        # Escaped raises are local (provider errors are caught
-                        # inside _send_reply): re-ready for retry, park at cap.
-                        _srd.failed(RESULTS_DIR, _send_tok)
+                        # It broke in the bridge itself: some of it may have gone out.
                         print(f"[Slack] reply error: {e}", flush=True)
-                        continue  # pragma: no cover - watcher loop retry; helper state is unit-tested
-                    receipt = _rcpt[0] if _rcpt else _srd.receipt_for_send(delivered)
-                    disposition = _srd.settle(RESULTS_DIR, _send_tok, receipt, str(target["channel"]))
-                    if disposition != "delivered":
-                        # retry: re-readied; parked: the pre-check above
-                        # archives the pair on the next pass.
-                        print(f"[Slack] reply {disposition} ({receipt.detail}), keeping {task_id}", flush=True)
+                        what = unsent_message.Fate.UNCONFIRMED
+                    if what is not None:
+                        send.failed(what, due=due)
                         continue
+                    _srd.confirm(RESULTS_DIR, _send_tok, str(target["channel"]))
                     print(f"  Replied to {target['channel']}: {reply_text[:80]}...", flush=True)
 
-                _pop_pending_reply(task_id)
-                archive_file(result_file, "results", task_id)
-                archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+                _put_delivered_away(task_id, target, result_file)
 
             # Proactive messages (sent to owner DM)
             if not presenter_mode_active(REPO):
@@ -1786,6 +1991,8 @@ def result_watcher():
                         print(f"  [proactive] duplicate suppressed: {delivery_id}", flush=True)
                         _record_skip_audit(delivery_id, "deduped")
                         f.unlink(missing_ok=True)
+                        continue
+                    if not _OWN_TRIES.due(f):
                         continue
                     # Peek before claiming: a body addressed to another bridge
                     # is delivered by that bridge, not dumped here as literal text.
@@ -1815,28 +2022,43 @@ def result_watcher():
                         release_claim(claim)
                         continue
                     if owner_id is not None:
+                        send = unsent_message.Send(claim, RESULTS_DIR, "slack", _OWN_TRIES,
+                                                   again=lambda claim=claim: release_claim(claim))
                         # Open a DM channel to the owner (idempotent).
                         try:
                             resp = app.client.conversations_open(users=owner_id)
                             dm_channel = resp["channel"]["id"]
-                            if _send_reply(dm_channel, None, text, access_tier="owner"):
-                                mark_proactive_delivered(STATE_DIR, delivery_id)
-                                print(f"  [proactive] sent to {owner_id}: {text[:80]}", flush=True)
-                                claim.unlink(missing_ok=True)
+                            dest = redirect_destination(text) or dm_channel
+                            tier = "owner" if dest == dm_channel else _slack_destination_tier(dest)
+                            safe, withheld = guard_proactive_for_destination(text, dest, dm_channel, tier, REPO)
+                            _rcpt: list = []
+                            send.channel = None if dest == dm_channel else dest
+                            if not send.start():
+                                continue
+                            if withheld:
+                                print(f"  [team-guard] withheld proactive {delivery_id} for {dest} (tier={tier}): {withheld}", flush=True)
+                                sent = _send_reply(dest, None, safe, access_tier=tier, receipt_out=_rcpt)
                             else:
-                                # Slack refused WITHOUT raising, which is the ordinary
-                                # failure; the except below never sees it.
-                                print(f"  [proactive] send refused, releasing {claim.name}", flush=True)
-                                release_claim(claim)
+                                sent = _send_reply(dm_channel, None, text, access_tier=tier, receipt_out=_rcpt)
+                            if sent:
+                                mark_proactive_delivered(STATE_DIR, delivery_id)
+                                # Log where _send_reply posted: a [channel:] body never reaches the owner's DM.
+                                print(f"  [proactive] sent to {owner_id if dest == dm_channel else dest}: "
+                                      f"{parse_markers(safe).body[:80]}", flush=True)
+                                claim.unlink(missing_ok=True)
+                                send.done()
+                                continue
+                            what = _srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(False))
                         except Exception as e:
-                            # Release, never delete: pollers scan `.txt`, so a kept or
-                            # deleted claim is a message no bridge can ever retry.
-                            print(f"  [proactive] failed, releasing {claim.name}: {e}", flush=True)
-                            release_claim(claim)
+                            print(f"  [proactive] failed on {claim.name}: {e}", flush=True)
+                            what = _srd.fate(_srd.receipt_for_error(e)) if not send.begun else None
+                        # Slack mostly refuses WITHOUT raising. Released or put away, never deleted: pollers scan
+                        # `.txt`, so a deleted claim is a message no bridge can ever retry.
+                        if not send.failed(what) and send.begun and what not in (unsent_message.Fate.REFUSED, unsent_message.Fate.NO_CONNECTION):
+                            mark_proactive_delivered(STATE_DIR, delivery_id)
 
             # Written ONLY while the socket is up and not churning: this thread is independent
             # of the WSS loop, so an unconditional write would stay fresh through a wedge.
-            _note_session_sample()
             now = time.time()
             if now - last_heartbeat >= 60 and _socket_healthy():
                 try:
@@ -1849,6 +2071,29 @@ def result_watcher():
         except Exception as e:
             print(f"[Slack] result_watcher error: {e}", flush=True)
             time.sleep(5)
+
+
+def socket_health_watchdog(tick: float = 1.0, armed: bool = False):
+    """Own thread: samples the socket and exits once it stays unhealthy past the window.
+
+    Kept off result_watcher, whose Slack sends can block: a stalled send must not hold
+    the exit past its deadline. Alive but deaf never exits, and the wrapper restarts on exit.
+    Disarmed (sampling only) unless the wrapper supervises this process.
+    """
+    streak = UnhealthyStreak(exit_after_s("slack") if armed else 0)
+    if not armed:
+        print("[Slack] unhealthy-exit disarmed: not launched by channel-bridge-wrapper.sh, "
+              "so nothing would restart it", flush=True)
+    while True:
+        try:
+            _note_session_sample()
+            now = time.time()
+            if streak.observe(_socket_healthy(), now):
+                exit_unhealthy("slack", streak.unhealthy_for(now),
+                               "Socket Mode disconnected or churning")
+        except Exception as e:
+            print(f"[Slack] socket_health_watchdog error: {e}", flush=True)
+        time.sleep(tick)
 
 
 def _no_events_hint_thread():
@@ -1872,7 +2117,8 @@ def _no_events_hint_thread():
             "  Most common cause: Event Subscriptions is disabled in your app config.\n"
             "  Fix: https://api.slack.com/apps → your app → Event Subscriptions →\n"
             "    1. Toggle 'Enable Events' to ON\n"
-            "    2. Under 'Subscribe to bot events' add: message.im, app_mention\n"
+            "    2. Under 'Subscribe to bot events' add: message.im, app_mention,\n"
+            "       message.channels, message.groups (thread replies)\n"
             "    3. Save Changes (if greyed, see docs/slack-bridge.md install gotchas)\n"
             "    4. Reinstall app if Slack prompts a yellow banner\n"
             "  Then send a DM to your bot — TOFU will auto-onboard you as owner.",
@@ -1883,12 +2129,12 @@ def _no_events_hint_thread():
 
 def _recover_orphan_sending_files() -> int:
     """Recover this adapter's stranded proactive delivery claims."""
-    return recover_orphan_sending_files(RESULTS_DIR)
+    return recover_orphan_sending_files(RESULTS_DIR, "slack")
 
 
 def main():  # pragma: no cover
     global _TOFU_ENROLLMENT_CODE
-    _single_instance_acquire("slack-bridge")
+    _single_instance_acquire("slack-bridge", BOT_TOKEN)
     print("Slack bridge started. Socket Mode connecting...", flush=True)
     _recover_orphan_sending_files()
     # Prime the in-memory access cache so tofu_onboard() can detect external
@@ -1916,11 +2162,13 @@ def main():  # pragma: no cover
         print("", flush=True)
 
     threading.Thread(target=result_watcher, name="slack-result-watcher", daemon=True).start()
+    threading.Thread(target=socket_health_watchdog, name="slack-socket-health", daemon=True,
+                     kwargs={"armed": take_supervised()}).start()
     threading.Thread(target=_no_events_hint_thread, name="slack-no-events-hint", daemon=True).start()
     handler = SocketModeHandler(app, APP_TOKEN)
     global _socket_handler
     _socket_handler = handler  # let the heartbeat thread read live socket state
-    handler.start()  # blocks
+    _start_socket_mode(handler)  # blocks
 
 
 if __name__ == "__main__":

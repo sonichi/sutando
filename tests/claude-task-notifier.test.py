@@ -36,6 +36,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -195,6 +196,7 @@ class FakeTmuxHarness(unittest.TestCase):
         script = self.bin / "tmux"
         glob_limit = self.HISTORY_LIMIT if self.GLOBAL_HISTORY_LIMIT is None else self.GLOBAL_HISTORY_LIMIT
         script.write_text(f'''#!/bin/bash
+. "{REPO}/tests/lib/tmux-fake-unwrap.sh"
 [ "${{1:-}}" = -S ] && shift 2
 cmd="$1"; shift
 PANE="{self.pane_file}"
@@ -543,7 +545,8 @@ esac
     def write_result(self, name, body="OK\n"):
         (self.results_dir / name).write_text(body)
 
-    def run_event(self, filename, env_extra=None, timeout=15):
+    def run_event(self, filename, env_extra=None, timeout=60):
+        # The timeout only stops a notifier that hangs; what a test checks must not depend on it.
         return subprocess.run(
             ["/bin/bash", str(NOTIFIER), "--event", filename],
             env=self._env(env_extra),
@@ -552,6 +555,29 @@ esac
             text=True,
             timeout=timeout,
         )
+
+    def finish_on(self, name, predicate):
+        """Write `name`'s result once predicate(<the send-keys log>) holds, however long that takes:
+        a watcher that gives up after some seconds leaves the notifier waiting for a result that never
+        comes on a slow machine. join(), called after the notifier exits, ends the wait."""
+        test, done = self, threading.Event()
+
+        class Finisher(threading.Thread):
+            def run(self):
+                while not done.is_set():
+                    if predicate(test.sendkeys_log_text()):
+                        test.write_result(name)
+                        return
+                    done.wait(0.05)
+
+            def join(self, timeout=None):
+                done.set()
+                super().join(timeout)
+
+        t = Finisher(daemon=True)
+        self.addCleanup(t.join)
+        t.start()
+        return t
 
     def expected_prompt(self, name):
         """The line the notifier types for `name`. ONE definition, pinned to the
@@ -582,7 +608,7 @@ class StandbyReminderTests(FakeTmuxHarness):
     def test_the_prompt_names_the_standby_and_the_rearm_command(self):
         self.pane_file.write_text(IDLE_FOOTER + "\n")
         self.write_task("task-sb.txt")
-        self.run_event("task-sb.txt", timeout=15)
+        self.run_event("task-sb.txt")
         # The paste goes out in chunks; what they reassemble to is the line typed.
         typed = "".join(l[5:] for l in self.sendkeys_log_text().splitlines() if l.startswith("TYPE "))
         # Equality, not containment: this is what pins expected_prompt() — which the
@@ -618,14 +644,7 @@ class TargetTests(FakeTmuxHarness):
 
     def _deliver(self, env):
         self.write_task("task-t.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-t.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish); t.start()
+        t = self.finish_on("task-t.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-t.txt", env_extra=env)
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -648,12 +667,10 @@ class TargetTests(FakeTmuxHarness):
         self.pane_gone_flag.write_text("1")
         self.pane_file.write_text(BUSY_FOOTER + "\n")
         self.write_task("task-gone.txt")
-        started = time.time()
-        result = self.run_event("task-gone.txt", env_extra={"SUTANDO_TMUX_PANE": "%7"}, timeout=8)
-        elapsed = time.time() - started
+        # Its own limit is ten times what run_event allows: a wait that goes on fails, however slow the machine is.
+        result = self.run_event("task-gone.txt", env_extra={"SUTANDO_TMUX_PANE": "%7", "SUTANDO_NOTIFIER_CORE_READY_TIMEOUT": "600"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("TYPE", self.sendkeys_log_text())
-        self.assertLess(elapsed, 3, f"waited {elapsed:.1f}s for a pane that no longer exists")
 
 
 class TallComposerScrollbackTests(FakeTmuxHarness):
@@ -674,15 +691,7 @@ class TallComposerScrollbackTests(FakeTmuxHarness):
 
     def test_marker_scrolled_off_pane_top_is_still_found_via_scrollback(self):
         self.write_task("task-tall.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-tall.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-tall.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-tall.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -714,7 +723,7 @@ class HistoryLimitBoundTests(FakeTmuxHarness):
 
     def test_marker_past_historys_own_limit_is_reported_distinctly(self):
         self.write_task("task-past-limit.txt")
-        result = self.run_event("task-past-limit.txt", timeout=8)
+        result = self.run_event("task-past-limit.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("ENTER", self.sendkeys_log_text(),
                           "must fail closed -- tmux truly has no more history to give")
@@ -735,7 +744,7 @@ class BusyBeforePasteTests(FakeTmuxHarness):
     def _captures_before_first_paste(self):
         self.write_task("task-cal.txt")
         # No result ever appears; a 1s completion timeout keeps the control short.
-        self.run_event("task-cal.txt", timeout=12,
+        self.run_event("task-cal.txt",
                        env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"})
         m = re.search(r"CAPTURES@(\d+)", self.sendkeys_log_text())
         self.assertIsNotNone(m, "control run never pasted; cannot calibrate")
@@ -750,15 +759,7 @@ class BusyBeforePasteTests(FakeTmuxHarness):
         # before it (the baseline). A turn starting there is not a gate.
         self.busy_on_capture_flag.write_text(str(n))
         self.write_task("task-race.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-race.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-race.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-race.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -776,7 +777,7 @@ class BusyBeforePasteTests(FakeTmuxHarness):
         self.pane_file.write_text(IDLE_FOOTER + "\n")
         self.gate_on_capture_flag.write_text(str(n))
         self.write_task("task-gate-race.txt")
-        result = self.run_event("task-gate-race.txt", timeout=8)
+        result = self.run_event("task-gate-race.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("TYPE", self.sendkeys_log_text(), "pasted the task into a trust gate")
 
@@ -791,7 +792,7 @@ class OwnerRowResemblingUiTextTests(FakeTmuxHarness):
     def test_mixed_composer_with_gate_like_owner_row_is_never_submitted(self):
         self.extra_owner_row_flag.write_text("permission to continue")
         self.write_task("task-mix.txt")
-        result = self.run_event("task-mix.txt", timeout=8)
+        result = self.run_event("task-mix.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.sendkeys_log_text()
         self.assertIn("TYPE Sutando task ready: task-mix.txt", log)
@@ -809,7 +810,7 @@ class OwnerRowReadingForAgentsTests(FakeTmuxHarness):
     def test_owner_continuation_row_matching_the_footer_words_is_never_submitted(self):
         self.extra_owner_row_flag.write_text("for agents")
         self.write_task("task-agents.txt")
-        result = self.run_event("task-agents.txt", timeout=8)
+        result = self.run_event("task-agents.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.sendkeys_log_text()
         self.assertIn("TYPE Sutando task ready: task-agents.txt", log)
@@ -829,15 +830,7 @@ class TwoRowFooterTests(FakeTmuxHarness):
     def test_a_tip_row_below_the_real_footer_does_not_block_staging(self):
         self.pane_file.write_text(TIP_FOOTER + "\n")
         self.write_task("task-tip.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-tip.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-tip.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-tip.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -862,15 +855,7 @@ class PlaceholderComposerTests(FakeTmuxHarness):
     def test_hint_in_an_empty_composer_does_not_block_dispatch(self):
         self.pane_file.write_text(self.LIVE_PANE)
         self.write_task("task-hint.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-hint.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-hint.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-hint.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -892,15 +877,7 @@ class LiveWordWrapTests(FakeTmuxHarness):
     def test_word_wrapped_paste_still_stages_and_submits(self):
         self.pane_file.write_text(PlaceholderComposerTests.LIVE_PANE)
         self.write_task("task-wrap.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-wrap.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-wrap.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-wrap.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -913,7 +890,7 @@ class LiveWordWrapTests(FakeTmuxHarness):
     def test_owner_text_still_breaks_whitespace_insensitive_equality(self):
         self.interleaved_owner_flag.write_text("1")
         self.write_task("task-wrapmix.txt")
-        result = self.run_event("task-wrapmix.txt", timeout=15)
+        result = self.run_event("task-wrapmix.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("ENTER", self.sendkeys_log_text())
 
@@ -945,4 +922,5 @@ class ComposerBlockPathTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

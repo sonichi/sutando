@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Step 2 of /task-orphan-check, as a script: classify every live task in
-`<workspace>/tasks/` as done / worker-held / fresh / orphan / import-resume, read-only.
+`<workspace>/tasks/` as done / held / worker-held / fresh / orphan / import-resume, read-only.
 
 The skill was prose-only ("marker-or-not + age-vs-5min"); its own note said to
 promote the classification to a script once the rules grew past that. They
@@ -20,6 +20,11 @@ Verdicts (first match wins):
                   (`done`, `staged`, `discarded`, `forgot`) — the run this
                   task started reached its end; a staged digest waits on an
                   owner reply, which arrives as a new task.
+  held            the core-limit hold took it in: it arrived while the core
+                  was paused for a provider limit (`held_tasks` in
+                  state/core-limit-hold.json, read through core_limit_hold).
+                  The owner was told it waits: left in tasks/ for the
+                  watcher's sweep, never archived, never DM'd.
   worker-held     a worker seat holds a router sentinel for it
                   (deliveries/<recipient>/<id>{.txt,.accepted,.claimed},
                   skills/worker-pool/scripts/worker_delivery.py): the task is that worker's to
@@ -45,7 +50,8 @@ Verdicts (first match wins):
                   Fail toward recovery: a spurious DM line is cheap, a wrong
                   archive loses the owner's import.
   fresh           younger than the age line — 300 s for any task, 1800 s for
-                  an import task whose run has not started.
+                  an import task whose run has not started. Also the message
+                  bridge's own note on closed messages, at any age.
   orphan          no marker and past the age line: step 3 applies.
 
 Identity rule (review of #4177, qingyun-wu + john-the-dev): status.json is one
@@ -67,8 +73,22 @@ case-insensitive). A path or a bare skill-name mention ("… touches
 skills/import-claude-context/SKILL.md") is NOT one — review 4177: the bare
 substring parked unrelated owner tasks forever.
 
-Age comes from the immutable `timestamp:` header, then the epoch-ms in the
-id, and only then the file mtime (mtime resets on rsync / checkout / sync).
+Age is how long the task has waited in THIS inbox: the `local_time:` header the
+local writer stamps at intake, then the immutable `timestamp:` header, then the
+epoch-ms in the id, and only then the file mtime (mtime resets on rsync /
+checkout / sync). `timestamp:` is when the sender sent it, so a message that
+waited at a broker while the app was down is not old on arrival. `local_time:`
+counts only above `task:` (the strict parse): a writer that never stamps it must
+not let a body line supply it. task-bridge.ts stamps it from the timestamp it has
+just taken; a requeued task (`build_requeued_task`) keeps the original's, so a
+requeue does not make a task look fresh. status-ack's deadline
+(`status_ack_policy.intake_at`) stays on the sender's `timestamp:` on purpose: it
+measures how long the sender has waited, not this inbox.
+
+A row of a task that stays open and is not a worker's also has `half_done` when a
+turn on it was cut off in the middle (src/half_done.py): the sentence to follow
+before working on it, and its `preview` ends in "(may be partly done)" for the
+owner's recovery message. It changes no verdict.
 
 Usage:
   python3 skills/task-orphan-check/scripts/classify.py [--workspace DIR] [--now EPOCH]
@@ -92,14 +112,18 @@ REPO = SCRIPT_DIR.parents[2]  # skills/task-orphan-check/scripts -> repo root
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+import core_limit_hold  # noqa: E402
+import half_done  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
+from result_markers import neutralize_markers  # noqa: E402
+from seat_guard import session_seat  # noqa: E402
 
 # The worker-pool skill is optional: without it there is no router, so nobody can
 # hold a task. Any stat failure but ENOENT propagates — unreadable is not absent.
 _POOL_SCRIPTS = REPO / "skills" / "worker-pool" / "scripts"
 
 
-def _holder_of(workspace: Path, task_id: str) -> str | None:
+def _pool_holder(workspace: Path, task_id: str) -> str | None:
     try:
         os.stat(_POOL_SCRIPTS / "worker_delivery.py")
     except FileNotFoundError:
@@ -108,6 +132,13 @@ def _holder_of(workspace: Path, task_id: str) -> str | None:
         sys.path.insert(0, str(_POOL_SCRIPTS))
     import worker_delivery  # noqa: E402
     return worker_delivery.holder_of(workspace, task_id)
+
+
+def _holder_of(workspace: Path, task_id: str) -> str | None:
+    # A background-agent marker is not honored: that agent died with the session
+    # this pass recovers from.
+    import task_delegation
+    return task_delegation.holder(workspace, task_id, worker_holder=_pool_holder, include_background=False)
 
 FRESH_AGE_S = 300
 IMPORT_FRESH_AGE_S = 1800
@@ -153,8 +184,13 @@ def parse_iso(value: str) -> float | None:
     return dt.timestamp()
 
 
-def task_queued_at(headers: dict, task_id: str, path: Path) -> tuple[float, str]:
-    """(epoch, how) — header timestamp, else id epoch-ms, else mtime."""
+def task_queued_at(headers: dict, task_id: str, path: Path, local_time: str = "") -> tuple[float, str]:
+    """(epoch, how) — local_time, else header timestamp, else id epoch-ms, else mtime.
+    `local_time` comes from the strict pre-`task:` headers only, never from `headers`."""
+    # `local_time:` is "<ISO with offset> <IANA zone>"; the zone name is display only.
+    written = parse_iso((local_time.split() or [""])[0])
+    if written is not None:
+        return written, "local_time"
     ts = parse_iso(headers.get("timestamp", ""))
     if ts is not None:
         return ts, "timestamp"
@@ -223,14 +259,30 @@ def channel_label(headers: dict) -> str:
     return f"{name} ({cid})" if name else (cid or "DM")
 
 
-def classify_task(path: Path, workspace: Path, now: float) -> dict:
+def request_preview(text: str, limit: int = 100) -> str:
+    """The first line of what the person asked (the `task:` value, past any quoted reply and bridge
+    block), with file/skip/redirect markers made inert before the cut."""
+    words = ltp.split_reply_context(ltp.sender_words(ltp.parse_task_headers(text)))[1]
+    first = next((ln.strip() for ln in words.splitlines() if ln.strip()), "")
+    return neutralize_markers(first)[:limit]
+
+
+def is_bridge_note(headers, task_id: str) -> bool:
+    """The bridge's own note naming the messages the server closed (ag2-sparrow closed_unread.py). It is written for the
+    session that starts after a long outage, so its age says nothing about it."""
+    return (task_id.startswith("task-closed-") and (headers.get("source") or "").strip() == "relay-control"
+            and (headers.get("interaction_type") or "").strip() == "system_event")
+
+
+def classify_task(path: Path, workspace: Path, now: float, held: frozenset | None = None) -> dict:
     text = path.read_text(errors="replace")
     # Shape-union parser: this pass classifies files from every writer and
     # era (the desktop's import writer is task-mid, the bridges' are task-last).
     parsed = ltp.parse_task_headers_lenient(text)
     headers = parsed.headers
     task_id = (headers.get("id") or path.stem).strip()
-    queued_at, age_from = task_queued_at(headers, task_id, path)
+    queued_at, age_from = task_queued_at(headers, task_id, path,
+                                         ltp.parse_task_headers(text).headers.get("local_time", ""))
     age_s = max(0, int(now - queued_at))
     source = (headers.get("source") or "").strip()
     tier = ltp.canonical_access_tier(headers.get("access_tier") or "owner")
@@ -241,6 +293,7 @@ def classify_task(path: Path, workspace: Path, now: float) -> dict:
         "access_tier": tier,
         "channel_id": headers.get("channel_id") or headers.get("chat_id") or "",
         "label": channel_label(headers),
+        "preview": request_preview(text),
         "age_s": age_s,
         "age_from": age_from,
         "import": False,
@@ -248,6 +301,12 @@ def classify_task(path: Path, workspace: Path, now: float) -> dict:
     marker = completion_marker(workspace / "results", task_id)
     if marker:
         row.update(verdict="done", reason=f"completion marker found at {marker}")
+        return row
+    if held is not None and (task_id in held or path.stem in held):
+        row.update(verdict="held",
+                   reason="arrived while the core was paused for a provider limit (state/"
+                          "core-limit-hold.json); waits for the core — left in tasks/ for the "
+                          "watcher's sweep, never archived, never listed in the recovery DM")
         return row
 
     # holder_of raises on any stat failure but ENOENT; an unreadable deliveries/
@@ -265,6 +324,11 @@ def classify_task(path: Path, workspace: Path, now: float) -> dict:
                    reason=f"router sentinel held by worker {holder} (deliveries/{holder}/); the "
                           "task is that worker's to answer — left in tasks/, never archived, "
                           "never listed in the recovery DM")
+        return row
+
+    if is_bridge_note(headers, task_id):
+        row.update(verdict="fresh",
+                   reason="the message bridge's note on closed messages: it waits for the core to run again, whatever its age")
         return row
 
     intent = import_intent(headers, parsed.body)
@@ -333,6 +397,18 @@ def classify_task(path: Path, workspace: Path, now: float) -> dict:
     return row
 
 
+def half_done_line(path: Path, workspace: Path) -> str:
+    """The warning for a task that may be half done, or ''. Where the task-watch Mod runs, it has marked what the last process
+    had under way as cut off, and what is under way now is this very session's: asked as that. Without it, whoever ran a turn
+    on record is gone at a session's start, so that counts too. When it can't be told, the warning."""
+    try:
+        by = session_seat() if os.environ.get("SUTANDO_TASK_WATCH_MOD") == "1" else None
+        cut = bool(half_done.which(workspace, [path.name], by=by))
+    except Exception:  # noqa: BLE001 - rather a warning too many than work done twice
+        cut = True
+    return half_done.line([path.name]) if cut else ""
+
+
 def classify_workspace(workspace: Path, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     tasks_dir = workspace / "tasks"
@@ -345,12 +421,16 @@ def classify_workspace(workspace: Path, now: float | None = None) -> dict:
         return out
     # The watcher's glob is `*.txt` at the top level; whatever it would emit is
     # in scope here, and its `.deferred` suffix (skill step 3) falls outside.
+    held = core_limit_hold.held_task_ids(workspace)
     for path in sorted(p for p in tasks_dir.glob("*.txt") if p.is_file()):
         try:
-            row = classify_task(path, workspace, now)
+            row = classify_task(path, workspace, now, held)
         except OSError as exc:  # unreadable file: conservative, surface it
             row = {"file": path.name, "id": path.stem, "verdict": "orphan",
                    "reason": f"unreadable task file ({exc}); treated as orphan"}
+        if row["verdict"] not in ("done", "worker-held") and (warning := half_done_line(path, workspace)):
+            row["half_done"] = warning
+            row["preview"] = f"{row.get('preview', '')} (may be partly done)".strip()
         out["tasks"].append(row)
     counts: dict = {}
     for row in out["tasks"]:

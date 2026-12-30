@@ -64,8 +64,17 @@ class TierLines(unittest.TestCase):
     def test_guest_is_the_sandboxed_delegation_with_the_guest_scope(self):
         lines = guardrail.ag2space_tier_lines("guest", False, self.PATH)
         self.assertEqual(lines, guardrail.sandboxed_delegation_lines(
-            "AG2 Space", "GUEST tier", self.PATH, guardrail.AG2SPACE_GUEST_SCOPE))
+            "s.space", "GUEST tier", self.PATH, guardrail.AG2SPACE_GUEST_SCOPE))
         self.assertEqual(sum(FENCE in line for line in lines), 1)
+
+    def test_every_non_owner_block_says_what_is_the_owner_s_alone(self):
+        for tier, collaborator in (("team", False), ("team", True), ("guest", False)):
+            block = "\n".join(guardrail.ag2space_tier_lines(tier, collaborator, self.PATH))
+            self.assertEqual(block.count(guardrail.OWNER_ONLY_RULE), 1, (tier, collaborator))
+        # Discord writes its team and guest blocks itself; the collaborator one is the shared rulebook.
+        self.assertEqual((REPO / "src" / "discord-bridge.py").read_text().count("- {OWNER_ONLY_RULE}"), 2)
+        for said in ("account", "email", "plan and usage", "TEAM", "GUEST", "ask the owner"):
+            self.assertIn(said, guardrail.OWNER_ONLY_RULE)
 
 
 class GatewayDelegates(unittest.TestCase):

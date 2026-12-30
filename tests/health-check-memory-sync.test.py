@@ -18,6 +18,11 @@ Exit code: 0 on pass, 1 on fail.
 
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import importlib.util
 import tempfile
 import unittest.mock
@@ -28,6 +33,8 @@ REPO = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("health_check", REPO / "src" / "health-check.py")
 hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
+# Whether THIS host schedules the sync must not reach these cases.
+hc._vault_sync_job = lambda: "none"
 
 FAILURES = []
 

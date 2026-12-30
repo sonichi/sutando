@@ -78,6 +78,7 @@ JSON
         SUTANDO_WORKSPACE="$FIXTURE_WS"
         SUTANDO_TEST_MODE=1
         SUTANDO_HOST_OVERRIDE=local-host
+        SUTANDO_HOST_LABEL=local-host
         SUTANDO_WS_ID_OVERRIDE=guard1
         SUTANDO_SYNC_LOCK_DIR="$FIXTURE_ROOT/sync.lock"
         GIT_AUTHOR_NAME="Sync Guard Test"
@@ -181,6 +182,8 @@ rc=$?
 set -e
 check "push is refused when custom rules stage a foreign-host deletion" \
     test "$rc" -ne 0
+check "the refusal is counted as a failed push" \
+    test "$(cat "$FIXTURE_WS/.git/sutando-push-failures" 2>/dev/null)" = 1
 check "refusal names the foreign-host deletion guard" \
     grep -qF 'foreign host' <<<"$out"
 check "guard restores peer file to the local index" \

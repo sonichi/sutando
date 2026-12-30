@@ -50,9 +50,9 @@ const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
 // Re-export recording/screen/browser tools from browser-tools
-export { describeScreenTool, clickTool, scrollAndDescribeTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, switchTabTool, closeTabTool, scrollTool, openUrlTool } from './browser-tools.js';
+export { describeScreenTool, clickTool, clickControlTool, scrollAndDescribeTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, switchTabTool, closeTabTool, scrollTool, openUrlTool } from './browser-tools.js';
 import { keystrokeOutcome } from './osascript-setup-hint.js';
-import { describeScreenTool, clickTool, pointAtTool, scrollAndDescribeTool, screenRecordTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, switchTabTool, closeTabTool, scrollTool, openUrlTool } from './browser-tools.js';
+import { describeScreenTool, clickTool, clickControlTool, pointAtTool, scrollAndDescribeTool, screenRecordTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, switchTabTool, closeTabTool, scrollTool, openUrlTool } from './browser-tools.js';
 
 // Vision: one-shot frame + start/stop live screen-to-Gemini video.
 export { sendVisionFrameTool, startVisionTool, stopVisionTool } from './vision-tools.js';
@@ -818,18 +818,30 @@ export function readQueueDepth(workspaceDir: string, nowSec = Math.floor(Date.no
 	} catch { return null; }
 }
 
-/** The user's voice tasks in one sentence for the model, grouped by where each stands now. */
-const heardByUser = (r: VoiceTaskRow) => r.delivery === 'spoken' || r.delivery === 'injected';
+/** Heard means said: a result handed to the model (returned to its call or injected as a notice) is not heard
+ *  until a spoken turn carries it; counting it heard earlier made the status tool skip a result the user never got. */
+export const heardByUser = (r: VoiceTaskRow): boolean => r.delivery === 'spoken';
+
+/** Finished results the user has not heard, each with its text, so a status answer can say them before the count.
+ *  One the hand-off pacer still holds is left out: it is about to be said, and reading it here would say it twice. */
+export function resultsNotYetTold(rows: VoiceTaskRow[], readText: (id: string) => string | null, held: ReadonlySet<string> = new Set()): Array<{ task: string; result: string }> {
+	return rows
+		.filter((r) => r.state === 'done' && !r.retired && !heardByUser(r) && !held.has(r.id))
+		.map((r) => ({ task: r.text.slice(0, 60), result: (readText(r.id) ?? '').slice(0, 300) }))
+		.filter((r) => r.result);
+}
 
 /**
- * What "pending" means to the user: tasks whose answer they have not heard yet. The core may have
- * finished one whose result still waits to be read to them; to the user it is pending until then.
+ * "Pending" is what the core is still working on. A finished result the user has not heard yet is counted
+ * apart and read to them first: a picture already in their DM half a minute ago is not a pending task.
+ * A row the core left in an unknown state is neither, and is named as such.
  */
-export function voiceTaskCounts(rows: VoiceTaskRow[]): { pending: number; working: number; doneNotHeard: number } {
+export function voiceTaskCounts(rows: VoiceTaskRow[], readText?: (id: string) => string | null): { pending: number; working: number; doneNotHeard: number; unknown: number } {
 	const live = rows.filter((r) => r.state !== 'cancelled' && !r.retired);
 	const working = live.filter((r) => r.state === 'queued' || r.state === 'started').length;
-	const doneNotHeard = live.filter((r) => r.state !== 'queued' && r.state !== 'started' && !heardByUser(r)).length;
-	return { pending: working + doneNotHeard, working, doneNotHeard };
+	const doneNotHeard = live.filter((r) => r.state === 'done' && !heardByUser(r) && (!readText || !!readText(r.id))).length;
+	const unknown = live.filter((r) => r.state !== 'queued' && r.state !== 'started' && r.state !== 'done').length;
+	return { pending: working, working, doneNotHeard, unknown };
 }
 
 /**
@@ -845,11 +857,12 @@ export function voiceTaskStatusSnapshot(rows: VoiceTaskRow[], now = Date.now()):
 	const tasks = [...rows].sort((a, b) => b.submittedAt - a.submittedAt).map((r) => {
 		const heard = heardByUser(r);
 		const live = r.state !== 'cancelled' && !r.retired;
-		return { id: r.id, text: r.text, submittedAt: r.submittedAt, state: r.state, delivery: r.delivery ?? null, heard, retired: !!r.retired, pending: live && !heard };
+		return { id: r.id, text: r.text, submittedAt: r.submittedAt, state: r.state, delivery: r.delivery ?? null, heard, retired: !!r.retired, pending: live && (r.state === 'queued' || r.state === 'started') };
 	});
 	return { at: now, ...c, tasks };
 }
 
+/** The user's voice tasks in one sentence for the model, grouped by where each stands now. */
 export function describeVoiceTasks(rows: VoiceTaskRow[]): string {
 	if (rows.length === 0) return 'The user has asked for no tasks by voice in the last few hours.';
 	const group = (label: string, pick: (r: VoiceTaskRow) => boolean) => {
@@ -858,7 +871,7 @@ export function describeVoiceTasks(rows: VoiceTaskRow[]): string {
 	};
 	const heard = heardByUser;
 	const c = voiceTaskCounts(rows);
-	const headline = `Pending for the user: ${c.pending} (they have not heard an answer to these yet: ${c.working} the core is still working on, ${c.doneNotHeard} finished and waiting to be read to them). `;
+	const headline = `Pending: ${c.pending} the core is still working on${c.doneNotHeard ? `; ${c.doneNotHeard} finished and not yet told to the user (say those first, they are not pending)` : ''}${c.unknown ? `; ${c.unknown} in an unknown state` : ''}. `;
 	const parts = [
 		group('the core is working on', (r) => r.state === 'started' && !r.retired),
 		group('queued at the core', (r) => r.state === 'queued' && !r.retired),
@@ -894,7 +907,7 @@ export const getCoreStatusTool: ToolDefinition = {
 			// other channels' tasks, cancel instructions and health checks, so it is not quoted to the user.
 			const rows = voiceTaskRows();
 			const queueNote = ` ${describeVoiceTasks(rows)}`;
-			const yourTasks = rows.map((r) => ({ id: r.id, task: r.text.slice(0, 60), state: r.state, heard: r.delivery === 'spoken' || r.delivery === 'injected' }));
+			const yourTasks = rows.map((r) => ({ id: r.id, task: r.text.slice(0, 60), state: r.state, heard: heardByUser(r) }));
 			if (!existsSync(corePath)) {
 				return { status: 'idle', yourTasks, description: 'Core agent is not currently running.' + queueNote };
 			}
@@ -1519,7 +1532,7 @@ export const inlineTools = forHostPlatform(assertUniqueToolNames([
 	volumeTool, brightnessTool, clipboardTool,
 	cancelTaskTool, toggleTasksTool, getCurrentTimeTool, getCoreStatusTool,
 	joinGmeetTool, lookupMeetingIdTool, callContactTool,
-	describeScreenTool, clickTool, pointAtTool, scrollAndDescribeTool, screenRecordTool, openFileTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, ...(_presenterActive ? [slideControlTool, fullscreenTool] : []),
+	describeScreenTool, clickTool, clickControlTool, pointAtTool, scrollAndDescribeTool, screenRecordTool, openFileTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, ...(_presenterActive ? [slideControlTool, fullscreenTool] : []),
 	showViewTool, readNoteTool, saveNoteTool, deleteNoteTool,
 	recentContextTool,
 	sendVisionFrameTool, startVisionTool, stopVisionTool,
@@ -1543,7 +1556,7 @@ export const ownerOnlyTools = forHostPlatform([
 	joinGmeetTool, callContactTool, ...(_presenterActive ? [slideControlTool, fullscreenTool] : []),
 	showViewTool, readNoteTool, saveNoteTool, deleteNoteTool,
 	recentContextTool,
-	describeScreenTool, clickTool, pointAtTool, scrollAndDescribeTool, screenRecordTool, openFileTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool,
+	describeScreenTool, clickTool, clickControlTool, pointAtTool, scrollAndDescribeTool, screenRecordTool, openFileTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool,
 	sendVisionFrameTool, startVisionTool, stopVisionTool,
 	setActiveArtifactTool, queryActiveArtifactTool, clearActiveArtifactTool,
 	switchVoiceConfigTool,

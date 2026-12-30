@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { vaultSecret, envOrVault, VAULT_KEYCHAIN_ACCOUNT, type SecretExec } from '../src/vault-secret.js';
+import { vaultSecret, envOrVault, vaultLookup, VAULT_KEYCHAIN_ACCOUNT, type SecretExec, type AsyncSecretExec } from '../src/vault-secret.js';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -62,4 +62,19 @@ test('envOrVault: an absent, empty or whitespace value falls through to the vaul
 	assert.equal(envOrVault('TWILIO_ACCOUNT_SID', { TWILIO_ACCOUNT_SID: '   ' }, fakeExec('ACvault', calls)), 'ACvault');
 	assert.equal(calls.length, 2);
 	assert.equal(envOrVault('TWILIO_ACCOUNT_SID', {}, fakeExec(new Error('no keychain'), calls)), '');
+});
+
+test('vaultLookup reads asynchronously and tells an absent item (exit 44) from an unreadable one', async () => {
+	const calls: string[][] = [];
+	const fake = (out: string, code?: unknown) => ((file: string, args: string[], _o: unknown, cb: (e: unknown, s: string) => void) => {
+		calls.push([file, ...args]);
+		cb(code === undefined ? null : Object.assign(new Error('exit'), { code }), out);
+	}) as unknown as AsyncSecretExec;
+	assert.deepEqual(await vaultLookup('CLAUDE_CODE_OAUTH_TOKEN_aaaa', fake('fake-value\n')), { state: 'found', value: 'fake-value' });
+	assert.deepEqual(calls[0], ['security', 'find-generic-password', '-a', VAULT_KEYCHAIN_ACCOUNT, '-s', 'CLAUDE_CODE_OAUTH_TOKEN_aaaa', '-w']);
+	assert.deepEqual(await vaultLookup('K', fake('', 44)), { state: 'absent', value: '' });
+	assert.deepEqual(await vaultLookup('K', fake('', 36)), { state: 'error', value: '' });
+	assert.deepEqual(await vaultLookup('K', fake('', 'ETIMEDOUT')), { state: 'error', value: '' });
+	assert.deepEqual(await vaultLookup('bad key', fake('x')), { state: 'absent', value: '' });
+	assert.equal(calls.length, 4);
 });

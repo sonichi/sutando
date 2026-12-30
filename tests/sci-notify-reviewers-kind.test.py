@@ -29,6 +29,8 @@ def _load():
     spec = importlib.util.spec_from_file_location("_nr_kind", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # A repo with no CODEOWNERS; the gate's own suite is notify-reviewers-codeowners.
+    mod.codeowner_gate = lambda *a, **k: (True, [])
     return mod
 
 
@@ -130,6 +132,51 @@ class Kind(unittest.TestCase):
         self._seed_stale_asks("alice", "bob")
         rc = self._run(["--reviewers", "alice,bob", "--message", f"re-review {PR}", "--send"])
         self.assertEqual(rc, 6, "omitting --kind must behave exactly as before")
+
+
+class OutcomeJson(Kind):
+    """--outcome-json prints one machine-readable line per send, with room_ops' `posted`."""
+
+    def _outcomes(self, result, argv_extra=("--outcome-json",)):
+        import contextlib
+        import io
+        def fake_run(args, **kw):
+            if isinstance(result, Exception):
+                raise result
+            return result
+        out = io.StringIO()
+        with patch.object(self.mod, "ledger_path", lambda: self.ledger), \
+             patch.object(self.mod, "roster_path", lambda: self.roster_file), \
+             patch.object(self.mod.subprocess, "run", fake_run), \
+             patch.object(self.mod.sys, "argv", ["notify_reviewers.py", "--reviewers", "alice", "--kind",
+                                                 "notice", "--message", f"merged {PR}", "--send",
+                                                 *argv_extra]), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = self.mod.main()
+        lines = [json.loads(x[len("OUTCOME "):]) for x in out.getvalue().splitlines() if x.startswith("OUTCOME ")]
+        return rc, lines
+
+    def _sent(self, stdout):
+        return type("P", (), {"returncode": 0, "stdout": stdout, "stderr": ""})()
+
+    def test_outcomes(self):
+        import subprocess
+        rc, lines = self._outcomes(self._sent(json.dumps({"ok": True, "event_id": "$e", "posted": True})))
+        self.assertEqual((rc, lines), (0, [{"reviewer": "alice", "ok": True, "event_id": "$e", "posted": True}]))
+        rc, lines = self._outcomes(self._sent(json.dumps({"ok": False, "reason": "gate", "posted": False})))
+        self.assertEqual((rc, lines[0]["posted"]), (1, False))
+        rc, lines = self._outcomes(self._sent(json.dumps({"ok": False, "reason": "HTTP 502"})))
+        self.assertIsNone(lines[0]["posted"])
+        rc, lines = self._outcomes(self._sent("not json"))
+        self.assertEqual((lines[0]["ok"], lines[0]["posted"]), (False, None))
+        rc, lines = self._outcomes(subprocess.TimeoutExpired("x", 60))
+        self.assertEqual((rc, lines[0]["posted"]), (1, None))
+        rc, lines = self._outcomes(OSError("no"))
+        self.assertEqual((rc, lines[0]["posted"]), (1, False))
+
+    def test_no_flag_no_outcome_line(self):
+        rc, lines = self._outcomes(self._sent(json.dumps({"ok": True, "event_id": "$e"})), argv_extra=())
+        self.assertEqual((rc, lines), (0, []))
 
 
 if __name__ == "__main__":

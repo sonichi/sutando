@@ -2,6 +2,12 @@
 """health-check's cli-wedge probe: absent socket / unreadable pane are readings
 of nothing (ok), a static pane with work outstanding warns, a retry loop warns,
 and idle never does. The tmux and heartbeat seams are replaced with fakes."""
+
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import importlib.util
 import json
 import os
@@ -74,10 +80,11 @@ class CliWedgeProbe(unittest.TestCase):
             "    fmt = a[-1]\n"
             f"    print(os.environ.get('FAKE_PANE_ID', '%987654') + ':' + os.environ.get('FAKE_PANE_PID', '{pane_pid}')) if 'pane_id' in fmt else print('{pane_pid}:1788000000'); sys.exit(0)\n"
             f"ff = pathlib.Path({str(self.frames_file)!r}); idx = pathlib.Path({str(self.idx)!r})\n"
-            "frames = ff.read_text().split('\\n===\\n')\n"
+            "frames = ff.read_text(encoding='utf-8').split('\\n===\\n')\n"
             "i = int(idx.read_text()) if idx.exists() else 0\n"
             "idx.write_text(str(i + 1))\n"
-            "sys.stdout.write(frames[min(i, len(frames) - 1)])\n"
+            # UTF-8 bytes, as tmux writes: this child's own locale may be a Windows code page.
+            "sys.stdout.buffer.write(frames[min(i, len(frames) - 1)].encode('utf-8'))\n"
         )
         script.chmod(0o755)
         if os.name == "nt":
@@ -86,7 +93,7 @@ class CliWedgeProbe(unittest.TestCase):
         else:
             self.tmux = script
         hc._resolve_tmux_bin = lambda *a, **k: str(self.tmux)
-        hc._resolve_launch_env = lambda: dict(os.environ)
+        hc._resolve_launch_env = lambda: isolated_child_env()
 
     def write_alive(self, label, socket, session):
         import time as _time
@@ -96,7 +103,7 @@ class CliWedgeProbe(unittest.TestCase):
         return p
 
     def _serve(self):
-        self.frames_file.write_text("\n===\n".join(self.frames))
+        self.frames_file.write_text("\n===\n".join(self.frames), encoding="utf-8")
         if self.idx.exists():
             self.idx.unlink()
 

@@ -16,7 +16,7 @@ cannot tell you.
 """
 from __future__ import annotations
 
-from _gateway import gateway, http_json, degrade_reason, HTTPError, URLError
+from _gateway import gateway, http_json, degrade_reason_from, server_words, HTTPError, URLError
 
 # `.agent:` is the platform's registration suffix; the prefixes are the legacy conventions
 # and MIRROR cinny `src/app/utils/agentMxid.ts:14-22` — change both lists together.
@@ -52,20 +52,20 @@ def _result(ok, *, members=None, reason=None, unidentified=0):
 
 def room_members(room_id: str, agent_mxid=None):
     """→ {ok, members, reason, unidentified}; each member is {user_id, display_name, kind}."""
-    base, headers = gateway()
+    base, headers = gateway(room_id)
     if not base:
         return _result(False, reason="no gateway configured")
     try:
         _status, res = http_json("POST", f"{base}/v1/room", headers,
                                  {"op": "members", "room_id": room_id})
     except HTTPError as e:
-        return _result(False, reason=degrade_reason(e.code))
+        return _result(False, reason=degrade_reason_from(e))
     except (URLError, TimeoutError) as e:
         return _result(False, reason=f"network error: {e}")
     if not isinstance(res, dict):
         return _result(False, reason="malformed gateway response")
     if res.get("error"):
-        return _result(False, reason=str(res["error"]))
+        return _result(False, reason=server_words(res))
     if res.get("ok") is False:
         return _result(False, reason=str(res.get("reason") or "gateway declined"))
     out, unidentified = [], 0

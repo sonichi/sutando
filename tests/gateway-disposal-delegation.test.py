@@ -22,6 +22,11 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
@@ -37,8 +42,14 @@ from delivery import disposal
 from delivery.readiness import identity_of
 
 BRIDGE = REPO / "packages" / "ag2-sparrow" / "ag2_sparrow" / "remote_gateway_bridge.py"
+_CHILD_LOCK = f"import os,sys,time\nsys.path.insert(0, {str(REPO / 'src')!r})\nimport file_lock\n"
 PRIVATE = {"_claim_owner_holds", "_recover_disposing_claim", "_quarantine_generation",
            "_put_back", "_self_token", "_claim_stem", "_drop_link", "_is_generation"}
+
+
+def _lock_state(lock):
+    code = _CHILD_LOCK + "fd=os.open(sys.argv[1], os.O_RDWR)\nprint('free' if file_lock.try_lock_fd(fd) else 'held')"
+    return subprocess.check_output([sys.executable, "-c", code, str(lock)], text=True).strip()
 
 
 class CoreContract(unittest.TestCase):
@@ -56,7 +67,8 @@ class CoreContract(unittest.TestCase):
         return p
 
     def dead_pid(self):
-        p = subprocess.Popen(["true"]); p.wait()
+        p = subprocess.Popen([sys.executable, "-c", "pass"] if os.name == "nt" else ["true"])
+        p.wait()
         return p.pid
 
     def claim(self, stem="task-a", pid=None, start=1, acquired=None, nonce="deadbeef", restore=False,
@@ -83,7 +95,7 @@ class CoreContract(unittest.TestCase):
         name = f".{stem}.disposing-{pid if pid is not None else self.dead_pid()}-{start}-" \
                f"{int(acquired if acquired is not None else time.time())}-{ino}-{mtime}-{digest}-{nonce}" \
                + (".restore" if restore else "")
-        return self.results / name
+        return disposal._claim_at_any_length(self.results / name)
 
     def quarantined(self, stem="task-a"):
         return undelivered_quarantine.find_quarantined(self.results, stem)
@@ -370,9 +382,8 @@ class CoreContract(unittest.TestCase):
         self.assertIn("cannot put back", self.lines[1])
         self.assertNotIn("superseded", self.lines[1], "nothing retook the name; it was not superseded")
 
+    @unittest.skipIf(disposal._cannot_put_back(), "no rename here that refuses a taken name")
     def test_the_kernel_rename_refuses_a_taken_name_without_moving(self):
-        if disposal.undelivered_quarantine.RENAME_PRIMITIVE == "link":
-            self.skipTest("no kernel no-replace rename on this platform")
         a = self.result("A", stem="task-a")
         b = self.result("B", stem="task-b")
         with self.assertRaises(FileExistsError):
@@ -424,6 +435,7 @@ class CoreContract(unittest.TestCase):
         release.set(); ta.join(5); tb.join(5)
         self.assertEqual(order, ["A in", "A out", "B in"])
 
+    @unittest.skipIf(os.name == "nt", "an open lock file cannot be unlinked on Windows")
     def test_a_replaced_lock_file_is_not_trusted(self):
         # The lock is on the fd; if the file at the lock's name is not that fd,
         # a second locker could get in. locked() relocks the file now there.
@@ -440,12 +452,7 @@ class CoreContract(unittest.TestCase):
         with unittest.mock.patch.object(disposal, "_try_lock", swap_once):
             with disposal.locked(self.results):
                 st = os.stat(lock)
-                probe = subprocess.run([sys.executable, "-c", (
-                    "import fcntl,os\n"
-                    f"fd=os.open({str(lock)!r}, os.O_RDWR)\n"
-                    "try:\n fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print('free')\n"
-                    "except BlockingIOError: print('held')")], capture_output=True, text=True)
-                self.assertEqual(probe.stdout.strip(), "held", "the file now at the lock's name must be the one held")
+                self.assertEqual(_lock_state(lock), "held", "the file now at the lock's name must be the one held")
         self.assertEqual(len(swapped), 1)
 
     def test_the_lock_refuses_a_symlink_or_a_directory(self):
@@ -456,7 +463,12 @@ class CoreContract(unittest.TestCase):
                 pass
         lock.rmdir()
         target = self.results / "elsewhere"; target.write_text("")
-        lock.symlink_to(target)
+        try:
+            lock.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("Cannot create a test symlink on this host")
         with self.assertRaises(OSError):
             with disposal.locked(self.results):
                 pass
@@ -512,25 +524,16 @@ class CoreContract(unittest.TestCase):
         with disposal.locked(self.results):
             with disposal.locked(self.results):           # same thread: re-entered, not deadlocked
                 self.assertTrue(lock.exists())
-            probe = subprocess.run([sys.executable, "-c", (
-                "import fcntl,os,sys\n"
-                f"fd=os.open({str(lock)!r}, os.O_RDWR)\n"
-                "try:\n fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print('free')\n"
-                "except BlockingIOError: print('held')")], capture_output=True, text=True)
-            self.assertEqual(probe.stdout.strip(), "held", "another process must wait on the lock")
-        probe = subprocess.run([sys.executable, "-c", (
-            "import fcntl,os\n"
-            f"fd=os.open({str(lock)!r}, os.O_RDWR)\nfcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print('free')")],
-            capture_output=True, text=True)
-        self.assertEqual(probe.stdout.strip(), "free")
+            self.assertEqual(_lock_state(lock), "held", "another process must wait on the lock")
+        self.assertEqual(_lock_state(lock), "free")
 
     def test_a_pass_that_cannot_take_the_lock_skips_and_says_so_once(self):
         lock = self.results / disposal.LOCK_NAME
         self.result().rename(self.claim(nonce="ab000006"))
         holder = subprocess.Popen([sys.executable, "-c", (
-            "import fcntl,os,sys,time\n"
-            f"fd=os.open({str(lock)!r}, os.O_RDWR|os.O_CREAT)\nfcntl.flock(fd, fcntl.LOCK_EX)\n"
+            _CHILD_LOCK + f"fd=os.open({str(lock)!r}, os.O_RDWR|os.O_CREAT)\nfile_lock.lock_fd(fd)\n"
             "print('locked', flush=True)\ntime.sleep(30)")], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait, timeout=5)
         self.addCleanup(holder.kill)
         self.assertEqual(holder.stdout.readline().strip(), "locked")
         with unittest.mock.patch.object(disposal, "LOCK_WAIT_S", 0.2):
@@ -606,6 +609,7 @@ class CoreContract(unittest.TestCase):
         self.assertFalse((self.results / "task-b.txt").exists())
         self.assertEqual(self.lines, [])
 
+    @unittest.skipIf(os.name == "nt", "the libc probe is POSIX-only; Windows never reaches it")
     def test_the_probe_names_no_primitive_where_none_is_known(self):
         with unittest.mock.patch.object(sys, "platform", "freebsd14"):
             self.assertEqual(disposal.undelivered_quarantine._probe_rename(), ("none", None))
@@ -632,6 +636,7 @@ class CoreContract(unittest.TestCase):
         self.assertEqual([c.read_text() for c in disposal.find_claims(self.results)], ["ANSWER"])
         self.assertTrue(any("kept in its claim" in l for l in self.lines), "\n".join(self.lines))
 
+    @unittest.skipIf(os.name == "nt", "FIFOs are POSIX")
     def test_the_lock_refuses_a_fifo(self):
         # A FIFO opens read-write without blocking, so only the regular-file check stops it.
         lock = self.results / disposal.LOCK_NAME
@@ -653,6 +658,7 @@ class CoreContract(unittest.TestCase):
             with self.assertRaises(OSError):
                 disposal._try_lock(fd)
 
+    @unittest.skipIf(os.name == "nt", "an open lock file cannot be unlinked on Windows")
     def test_a_lock_file_removed_on_every_attempt_is_given_up_after_eight(self):
         # The re-check after flock sees no file at the lock's name each time;
         # locked() retries a bounded number of times, then reports ESTALE.
@@ -928,6 +934,111 @@ class CoreContract(unittest.TestCase):
         self.assertIn("never verified", self.lines[0])
 
 
+class DeliveryPin(unittest.TestCase):
+    """`pin` holds the reply one delivery works on; `unpin` ends it once that reply left its name."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.results = Path(self.tmp.name) / "results"
+        self.results.mkdir()
+        self.lines: list[str] = []
+
+    def publish(self, body, stem="task-a"):
+        tmp = self.results / f".{stem}.tmp"
+        tmp.write_text(body)
+        os.replace(tmp, self.results / f"{stem}.txt")
+
+    def test_a_reply_published_after_the_pin_never_changes_what_is_pinned(self):
+        self.publish("first")
+        pinned = disposal.pin(self.results, "task-a")
+        self.publish("second")
+        self.assertEqual(disposal.pin(self.results, "task-a"), pinned, "one pin per delivery")
+        self.assertEqual(pinned.read_text(), "first")
+        self.assertEqual(pinned, disposal.pin_path(self.results, "task-a"))
+        self.assertEqual(list(self.results.glob("*.txt")), [self.results / "task-a.txt"],
+                         "no result-shaped name for a drain to read")
+
+    def test_nothing_at_the_name_pins_nothing(self):
+        with self.assertRaises(FileNotFoundError):
+            disposal.pin(self.results, "task-a")
+        self.assertFalse(disposal.pin_path(self.results, "task-a").exists())
+
+    def test_the_pin_ends_only_once_its_reply_has_left_its_name(self):
+        self.publish("first")
+        pinned = disposal.pin(self.results, "task-a")
+        generation = identity_of(pinned)[1]
+        self.assertTrue(disposal.unpin(self.results, "task-a", generation, self.lines.append))
+        self.assertTrue(pinned.exists(), "still at its name: kept for its disposal")
+        (self.results / "task-a.txt").unlink()
+        self.assertTrue(disposal.unpin(self.results, "task-a", generation, self.lines.append))
+        self.assertFalse(pinned.exists())
+
+    def test_a_pin_on_another_reply_is_not_ended(self):
+        self.publish("first")
+        pinned = disposal.pin(self.results, "task-a")
+        self.publish("second")
+        for other in (identity_of(self.results / "task-a.txt")[1], identity_of(pinned)[1]._replace(digest="0" * 64)):
+            self.assertTrue(disposal.unpin(self.results, "task-a", other, self.lines.append))
+            self.assertEqual(pinned.read_text(), "first")
+
+    def test_a_replaced_reply_is_dropped_or_kept_in_the_quarantine(self):
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                self.publish("first")
+                pinned = disposal.pin(self.results, "task-a")
+                generation = identity_of(pinned)[1]
+                self.publish("second")
+                self.assertTrue(disposal.unpin(self.results, "task-a", generation, self.lines.append, keep=keep))
+                self.assertFalse(pinned.exists())
+                kept = [p.read_text() for p in undelivered_quarantine.find_quarantined(self.results, "task-a")]
+                self.assertEqual(kept, ["first"] if keep else [])
+                self.assertEqual((self.results / "task-a.txt").read_text(), "second", "the newer reply stays live")
+
+    def test_disposing_of_a_generation_ends_its_pin(self):
+        self.publish("first")
+        pinned = disposal.pin(self.results, "task-a")
+        generation = identity_of(pinned)[1]
+        archive = self.results / "archive"
+        archive.mkdir()
+        done = disposal.retire_generation(self.results, self.results / "task-a.txt", generation,
+                                          self.lines.append, archive, ["task-a-1.txt"])
+        self.assertTrue(done.retired)
+        self.assertFalse(pinned.exists())
+        self.assertFalse(disposal.pinned(self.results, "task-a", generation))
+
+    def test_a_quarantine_of_a_replaced_generation_keeps_the_pinned_reply(self):
+        self.publish("first")
+        pinned = disposal.pin(self.results, "task-a")
+        generation = identity_of(pinned)[1]
+        self.publish("second")
+        with self.assertRaises(disposal.GenerationReplaced):
+            disposal.quarantine_generation(self.results, self.results / "task-a.txt", generation, self.lines.append)
+        self.assertFalse(pinned.exists())
+        self.assertEqual([p.read_text() for p in undelivered_quarantine.find_quarantined(self.results, "task-a")],
+                         ["first"])
+        self.assertEqual((self.results / "task-a.txt").read_text(), "second")
+
+    def test_a_pin_that_cannot_be_read_counts_as_held(self):
+        self.publish("first")
+        pinned = disposal.pin(self.results, "task-a")
+        generation = identity_of(pinned)[1]
+        with unittest.mock.patch.object(disposal, "identity_of", side_effect=PermissionError("denied")):
+            self.assertTrue(disposal.pinned(self.results, "task-a", generation))
+        self.assertFalse(disposal.pinned(self.results, "task-b", generation))
+
+    def test_a_pin_that_cannot_be_checked_is_reported_as_kept(self):
+        self.publish("first")
+        pinned = disposal.pin(self.results, "task-a")
+        generation = identity_of(pinned)[1]
+        with unittest.mock.patch.object(disposal, "identity_of", side_effect=PermissionError("denied")):
+            self.assertFalse(disposal.unpin(self.results, "task-a", generation, self.lines.append))
+        self.assertTrue(pinned.exists())
+        (self.results / "task-a.txt").unlink()
+        with unittest.mock.patch.object(disposal.os, "unlink", side_effect=PermissionError("denied")):
+            self.assertFalse(disposal.unpin(self.results, "task-a", generation, self.lines.append))
+        self.assertTrue(pinned.exists())
+
+
 class RetirementOutcome(unittest.TestCase):
     """`retire_generation` names how it ended; only PLACED and SOURCE_GONE are
     the requested disposition."""
@@ -945,6 +1056,29 @@ class RetirementOutcome(unittest.TestCase):
         tmp = r.with_name(".producer.tmp")
         tmp.write_text(body)
         os.replace(tmp, r)
+
+    def test_the_sent_reply_is_archived_with_its_original_bytes(self):
+        import task_lifecycle
+        from delivery import readiness
+
+        stem = "task-sent"
+        live = self.results / f"{stem}.txt"
+        data = b"first\r\nsecond\r\n"
+        live.write_bytes(data)
+        pin = disposal.pin(self.results, stem)
+        with unittest.mock.patch.object(readiness, "os", wraps=os) as windows:
+            windows.name = "nt"
+            sent = readiness.read_ready_result_with_identity(pin)
+        self.assertIsNotNone(sent)
+        self.assertEqual(sent.body, "first\r\nsecond", "retries must keep the original attachment key")
+        archive = self.results / "archive" / "2026-01"
+        done = disposal.retire_generation(self.results, live, sent.identity, self.lines.append, archive, [live.name])
+        self.assertIs(done.outcome, disposal.Retirement.PLACED, done.cause)
+        self.assertEqual((archive / live.name).read_bytes(), data)
+        self.assertFalse(live.exists())
+        self.assertFalse(pin.exists())
+        self.assertEqual(disposal.find_claims(self.results), [])
+        self.assertEqual(task_lifecycle.classify(self.results, stem), task_lifecycle.ARCHIVED)
 
     def test_placed(self):
         r = self.result()
@@ -1117,7 +1251,7 @@ class BridgeDelegates(unittest.TestCase):
         self.assertIn("_retire_orphan", self.calls_in("_quarantine_orphan"))
         self.assertIn("_retire_orphan", self.calls_in("_reconcile_orphan_results"))
         self.assertIn("retire_generation", self.calls_in("_archive_result"))
-        for site in ("_post_ready_results", "_reconcile_orphan_results"):
+        for site in ("_deliver_ready", "_reconcile_orphan_results"):
             self.assertIn("_archive_result", self.calls_in(site))
 
     def test_an_unsent_reply_at_a_delivered_id_is_ruled_by_the_outbox_owner(self):
@@ -1164,17 +1298,23 @@ class BridgeDelegates(unittest.TestCase):
 
     # Every function of the bridge that still moves or removes a file, as of
     # this head; a new one is a private disposal path until proven otherwise.
-    # `_append_log_file` rotates the bridge's own log, never a result.
+    # `_append_log_file`, `_drop_staged`, `_withdraw_stale_cancel` and `_withdraw_closed` touch only
+    # its own log, staged tasks, control tasks and untaken task files, never a result.
     MOVERS = {"_atomic_private_json", "_backup_tier_map_to_disk", "_emit_gateway_status",
               "_publish_staged", "_save_dedup_aliases", "_save_task_rooms",
               "_write_owner_activity", "refresh_routing", "_durable_write", "_write_task",
               "_append_log_file", "_archive_task_file", "_archive_resolved_review",
-              "_retry_review_control_results", "_post_proactive", "_recover_orphan_proactive",
-              "_retire_proactive"}
+              "_post_control_result", "_post_proactive", "_recover_orphan_proactive",
+              "_retire_proactive", "_send_proactive", "_drop_staged", "_stop_run", "_unlink_reserve", "_read_ack_json",
+              "_withdraw_closed"}
 
-    def movers(self):
+    # Modules the bridge hands a move to, and every function in each that moves a file.
+    # result_labels moves only the Activity side file `<tid>.meta.json`, never a result.
+    DELEGATED_MOVERS = {"result_labels.py": {"write", "archive"}}
+
+    def movers(self, tree=None):
         out = {}
-        for f in (n for n in ast.walk(self.tree) if isinstance(n, ast.FunctionDef)):
+        for f in (n for n in ast.walk(tree or self.tree) if isinstance(n, ast.FunctionDef)):
             for c in (n for n in ast.walk(f) if isinstance(n, ast.Call)):
                 fn = c.func
                 if not isinstance(fn, ast.Attribute):
@@ -1200,6 +1340,16 @@ class BridgeDelegates(unittest.TestCase):
         self.assertEqual(links, [], "a hard link in the bridge is a private move into undelivered/")
         for literal in (".disposing-", "disposing-*", ".restore"):
             self.assertNotIn(literal, self.src, "the bridge must not know the claim namespace")
+
+    def test_a_delegated_mover_moves_only_what_it_is_listed_for(self):
+        for name, allowed in self.DELEGATED_MOVERS.items():
+            tree = ast.parse((BRIDGE.parent / name).read_text())
+            self.assertEqual(set(self.movers(tree)), allowed, name)
+        callers = {f.name for f in ast.walk(self.tree) if isinstance(f, ast.FunctionDef)
+                   and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                           and c.func.attr == "archive" and isinstance(c.func.value, ast.Name)
+                           and c.func.value.id == "result_labels" for c in ast.walk(f))}
+        self.assertEqual(callers, {"_archive_result_labels"})
 
     def test_the_vendored_copy_is_the_canonical_module(self):
         pkg = REPO / "packages" / "ag2-sparrow" / "ag2_sparrow" / "result_disposal.py"

@@ -30,6 +30,11 @@ INFLIGHT_DIR="$WORKSPACE_DIR/state/task-notifier-inflight"
 PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
 # shellcheck source=../../../../scripts/python-binary.sh
 . "$REPO/scripts/python-binary.sh"
+# shellcheck source=../../../line-lock.sh
+. "$REPO/src/line-lock.sh"
+. "$REPO/src/stop-child.sh"
+. "$REPO/src/bounded-wait.sh"
+. "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve task priority and pane state")" || exit 1
 DISPATCH_PY="$REPO/src/delivery/task_dispatch.py"
 PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
@@ -37,6 +42,8 @@ PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
 # leading marker into scrollback -- capture-pane -p alone never sees it.
 CAPTURE_SCROLLBACK_LINES="${SUTANDO_NOTIFIER_CAPTURE_SCROLLBACK_LINES:-2000}"
 POLL_INTERVAL="${SUTANDO_NOTIFIER_POLL_INTERVAL:-0.5}"
+# How long to wait for another sender's line, or a person taking the keyboard, before leaving the task queued.
+LINE_WAIT="${SUTANDO_NOTIFIER_LINE_WAIT:-10}"
 # One tmux write past ~1 KB reaches the CLI as only its tail (measured: 1022 bytes),
 # so a paste goes in chunks well below that, each read back before the next.
 PASTE_CHUNK=256
@@ -56,6 +63,8 @@ COMPOSER_BLOCK_ESCALATE_AFTER="${SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER:
 COMPOSER_BLOCK_FILE="$("$NOTIFIER_PY" "$REPO/src/util_paths.py" composer-block-path "$WORKSPACE_DIR/state" 2>/dev/null)" || COMPOSER_BLOCK_FILE=""
 # "incarnation filename" already alerted by this process when the record cannot be written.
 COMPOSER_BLOCK_ALERTED=""
+# What stands in the way: `text` in the input box, or a `window` that shows something else.
+BLOCKED_BY=text
 watcher_pid=""
 event_dir=""
 # FIFO of announced-but-unresolved filenames, as marker files (oldest mtime =
@@ -64,8 +73,8 @@ queue_dir=""
 
 stop_watcher() {
   [ -n "$watcher_pid" ] || return 0
-  kill -TERM "-$watcher_pid" 2>/dev/null || kill -TERM "$watcher_pid" 2>/dev/null || true
-  wait "$watcher_pid" 2>/dev/null || true
+  # 30 s outlasts the watcher's slowest step, a handler bounded at 10 s.
+  stop_child_group "$watcher_pid" 30 log_notifier || true
   watcher_pid=""
 }
 
@@ -94,6 +103,9 @@ standby_end_log() {
 trap 'exit 0' HUP INT TERM
 
 cleanup_notifier() {
+  trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
+  # Bash leaves the alarm of the `read -t` a signal interrupted armed, and crashes or spins when it fires in here; this ends it.
+  IFS= read -r -t 1 _ < /dev/null || true
   # The watcher goes FIRST: the ending is logged from here, and a probe that ran
   # before the watcher was stopped would delay its kill past a caller's patience.
   stop_watcher
@@ -103,7 +115,7 @@ cleanup_notifier() {
   [ -n "${STANDBY_LOGGED:-}" ] || { STANDBY_LOGGED=1
     standby_end_log "${STANDBY_END_WHY:-notifier exiting}" "${STANDBY_END_TRIES:-1}"; }
   if [ -n "$event_dir" ]; then
-    rm -f "$event_dir/events"
+    rm -f "$event_dir/events" "$event_dir/announced" "$event_dir/announced.read"
     rm -rf "$event_dir/queue" 2>/dev/null || true
     rmdir "$event_dir" 2>/dev/null || true
   fi
@@ -133,17 +145,44 @@ write_composer_block() {
 }
 
 clear_composer_block() {
+  local _n _incarnation filename _state
   [ -n "$COMPOSER_BLOCK_FILE" ] || return 0
+  if read -r _n _incarnation filename _state 2>/dev/null <"$COMPOSER_BLOCK_FILE" && [ -n "$filename" ]; then
+    settle_owner_block_notice "$filename"      # no longer true
+  fi
   rm -f "$COMPOSER_BLOCK_FILE" 2>/dev/null \
     || log_notifier "could not clear composer-block record $COMPOSER_BLOCK_FILE; continuing"
 }
 
+# One line in the owner's DM (src/owner_notice.py), once per task whichever core it waits for; 0 once it is known to have arrived.
+owner_block_notice() {
+  local episode="$1" whose="my" said; shift
+  [ -z "${SUTANDO_INSTANCE_ID:-}" ] || whose="worker ${SUTANDO_INSTANCE_ID:0:8}'s"
+  said="There's text in $whose input box that wasn't sent, so a task is waiting. Look at $whose window and send or clear it."
+  [ "$BLOCKED_BY" = text ] || said="$whose window shows a question or a menu, so a task is waiting. Have a look at it."
+  [ $# -gt 0 ] || set -- --message "$(printf '%s' "${said:0:1}" | tr '[:lower:]' '[:upper:]')${said:1}"
+  run_bounded 10 -- "$NOTIFIER_PY" "$REPO/src/owner_notice.py" --workspace "$WORKSPACE_DIR" --key "composer-block-${SUTANDO_INSTANCE_ID:-core}" \
+    --episode "$episode" "$@" >/dev/null 2>&1
+}
+
+# What has arrived is kept as said, so that the task is never told twice; what has not is taken back.
+settle_owner_block_notice() {
+  if owner_block_notice "$1" --message ""; then owner_block_notice "$1" --ack || true
+  else owner_block_notice "$1" --forget || true; fi
+}
+
 alert_composer_block() {
-  log_notifier "delivery blocked: text in the ${SUTANDO_INSTANCE_ID:-core} composer has held $1 for $2 consecutive attempts; clear the composer to resume (Enter would submit it as it is)"
+  local what="Text in the Sutando ${SUTANDO_INSTANCE_ID:-core} composer is blocking task delivery. Look at it, and clear it to resume."
+  if [ "$BLOCKED_BY" = text ]; then
+    log_notifier "delivery blocked: text in the ${SUTANDO_INSTANCE_ID:-core} composer has held $1 for $2 consecutive attempts; clear the composer to resume (Enter would submit it as it is)"
+  else
+    what="A question or a menu in the Sutando ${SUTANDO_INSTANCE_ID:-core} window is blocking task delivery. Have a look at it."
+    log_notifier "delivery blocked: a question or a menu in the ${SUTANDO_INSTANCE_ID:-core} window has held $1 for $2 consecutive attempts"
+  fi
   command -v osascript >/dev/null 2>&1 || return 0
   # Advisory only: backgrounded, then TERM->KILL so an osascript ignoring TERM cannot outlive it.
   (
-    osascript -e "display notification \"Text in the Sutando ${SUTANDO_INSTANCE_ID:-core} composer is blocking task delivery. Clear it to resume.\" with title \"Sutando\"" &
+    bash "$REPO/src/macos-notify.sh" "$what" &
     op=$!
     (
       trap 'kill "$s" 2>/dev/null || true; exit 0' TERM
@@ -160,7 +199,7 @@ alert_composer_block() {
   ) >/dev/null 2>&1 &
 }
 
-# Record "n incarnation filename [alerted]", keyed so the count spans --event runs and retries.
+# Record "n incarnation filename [alerted|told]", keyed so the count spans --event runs and retries.
 # Persist before alerting; at-least-once: a lost "alerted" write may repeat the alert.
 note_composer_block() {
   local filename="$1" incarnation="$2" n=0 alerted="" rec_n rec_inc rec_file rec_alerted
@@ -168,12 +207,18 @@ note_composer_block() {
      && read -r rec_n rec_inc rec_file rec_alerted 2>/dev/null <"$COMPOSER_BLOCK_FILE" \
      && [ "$rec_inc" = "$incarnation" ] && [ "$rec_file" = "$filename" ]; then
     case "$rec_n" in ''|*[!0-9]*) ;; *) n="$rec_n" ;; esac
-    [ "$rec_alerted" = alerted ] && alerted=alerted
+    case "$rec_alerted" in alerted|told) alerted="$rec_alerted" ;; esac
+  elif [ "${rec_file:-$filename}" != "$filename" ]; then
+    settle_owner_block_notice "$rec_file"
   fi
   n=$((n + 1))
+  if [ "$alerted" = alerted ] && owner_block_notice "$filename"; then
+    owner_block_notice "$filename" --ack && alerted=told
+  fi
   if write_composer_block "$n $incarnation $filename${alerted:+ $alerted}"; then
     [ -z "$alerted" ] && [ "$n" -ge "$COMPOSER_BLOCK_ESCALATE_AFTER" ] || return 0
     alert_composer_block "$filename" "$n"
+    owner_block_notice "$filename" || true
     write_composer_block "$n $incarnation $filename alerted" \
       || log_notifier "could not record the composer-block alert for $filename; it may repeat"
     return 0
@@ -182,6 +227,15 @@ note_composer_block() {
   [ "$COMPOSER_BLOCK_ALERTED" = "$incarnation $filename" ] && return 0
   COMPOSER_BLOCK_ALERTED="$incarnation $filename"
   alert_composer_block "$filename" "$n"
+  owner_block_notice "$filename" || true
+}
+
+# A lost line waits for a draft outside the queue; the owner hears of it as of a queued one. The queue counts its own.
+lost_line_meets_draft() {
+  local incarnation
+  [ -z "$(ls "$queue_dir" 2>/dev/null)" ] || return 0
+  incarnation="$(core_incarnation)"
+  [ -z "$incarnation" ] || note_composer_block "$1" "$incarnation"
 }
 
 # Completion detection is src/delivery/task_dispatch.py's contract, shared
@@ -246,6 +300,7 @@ wait_for_core_healthy() {
   local started
   started="$(date +%s)"
   while ! core_is_healthy; do
+    settle_left_text
     target_pane_is_live || return 1
     if [ $(( $(date +%s) - started )) -ge "$CORE_READY_TIMEOUT" ]; then
       log_notifier "core did not become healthy within ${CORE_READY_TIMEOUT}s"
@@ -286,6 +341,10 @@ capture_tail() {
 capture_view_esc() {
   tmux -S "$TMUX_SOCKET" capture-pane -p -e -J -t "$TARGET" 2>/dev/null
 }
+
+# What src/read-event.sh reads before it makes a lost line good.
+CORE_RUNTIME=claude
+core_screen() { capture_view_esc; }
 
 strip_sgr() {
   LC_ALL=C sed $'s#\x1b\\[[0-9;?]*[ -/]*[@-~]##g'
@@ -460,7 +519,7 @@ clear_own_leftover() {
   case "$n" in ''|*[!0-9]*) return 1 ;; esac
   [ "$n" -gt 0 ] || return 0
   log_notifier "erasing $n char(s) recorded as $filename's own leftover, about to clear: $text"
-  tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET" -N "$n" BSpace 2>/dev/null || return 1
+  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- -N "$n" BSpace 2>/dev/null || { log_notifier "clearing $filename failed (rc $?)"; return 1; }
   # A real CLI renders N backspaces over several redraws, not instantly (measured
   # live) -- polls instead of reading once; still fails closed past the budget.
   while [ -n "$(composer_text "$(capture_raw)")" ]; do
@@ -481,7 +540,7 @@ type_prompt() {
     chunk="${prompt:$i:$n}"; i=$((i + n)); typed="$typed$chunk"
     # tmux reads a trailing ';' as its command separator; '\;' is how one sends it.
     arg="$chunk"; case "$arg" in *';') arg="${arg%;}\;" ;; esac
-    tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET" -l -- "$arg"
+    bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- -l -- "$arg" || log_notifier "typing $filename failed (rc $?)"
     sleep "$POLL_INTERVAL"
     cap="$(capture_raw)" || cap=""
     if pane_frame_is_cut "$cap"; then
@@ -526,8 +585,27 @@ deliver_prompt() {
   local rc=0
   grow_window "$(rows_for "$2")" || log_notifier "could not grow the window for $1; a prompt taller than the box will not verify"
   deliver_prompt_grown "$@" || rc=$?
+  drop_line
   restore_window
   return $rc
+}
+
+# Held from the first byte typed until the prompt has left the composer, so a person's own Enter never sends it.
+own_line() {
+  local rc=0
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" "$LINE_WAIT" || rc=$?
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
+  [ "$rc" -ne 0 ] || return 0
+  if [ "$rc" -eq 75 ]; then log_notifier "a person left unsent text in the composer; not typing $1 yet"
+  else log_notifier "another sender has the composer, or a person is taking it; not typing $1"; fi
+  return 1
+}
+
+# Text left in shell mode reads as an unhealthy pane, so it is settled while waiting for a healthy one.
+settle_left_text() {
+  turn_unsettled "$TMUX_SOCKET" "$SESSION" || return 0
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" 0 && drop_line
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
 }
 
 deliver_prompt_grown() {
@@ -542,6 +620,7 @@ deliver_prompt_grown() {
     log_notifier "result for $filename appeared while waiting for the core; not delivering"
     return 0
   fi
+  own_line "$filename" || return 1
   while :; do
     # ONE snapshot is the last read before the paste and is judged whole:
     # healthy (an abnormal banner or a gate fails it) and composer empty
@@ -571,6 +650,7 @@ deliver_prompt_grown() {
         log_notifier "composer not empty for $filename; leaving it queued (failing closed, not typing over a draft)"
         composer_is_cut_prompt "$baseline_raw" "$prompt" \
           && log_notifier "composer holds only the tail of $filename's prompt (a paste cut short); core may need attention"
+        printf '%s\n' "$baseline_esc" | "$NOTIFIER_PY" "$PANE_GATE_PY" in-box --runtime claude && BLOCKED_BY=text || BLOCKED_BY=window
         note_composer_block "$filename" "$incarnation"
         return 1
       fi
@@ -632,7 +712,7 @@ press_enter_and_confirm() {
     log_notifier "could not record the in-flight marker for $filename; not pressing Enter (failing closed)"
     return 1
   fi
-  tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET" C-m
+  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- C-m || log_notifier "C-m failed (rc $?)"
   while :; do
     waited=0
     while [ "$waited" -lt "$SUBMIT_CONFIRM_TIMEOUT" ]; do
@@ -662,7 +742,7 @@ press_enter_and_confirm() {
       return 1
     fi
     log_notifier "prompt still staged after C-m for $filename; re-pressing (attempt $((attempt + 1))/$SUBMIT_RETRIES)"
-    tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET" C-m
+    bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- C-m || log_notifier "C-m failed (rc $?)"
   done
 }
 
@@ -701,6 +781,7 @@ nudge_deliver() {
   local rc=0
   grow_window "$(rows_for "$(nudge_prompt)")" || log_notifier "nudge: could not grow the window"
   nudge_deliver_grown || rc=$?
+  drop_line
   restore_window
   return $rc
 }
@@ -712,6 +793,7 @@ nudge_deliver_grown() {
     log_notifier "nudge: core did not become healthy; not nudging"
     return 1
   fi
+  own_line nudge || return 1
   baseline_esc="$(capture_view_esc)"
   baseline_raw="$(printf '%s\n' "$baseline_esc" | strip_sgr)"
   if ! pane_text_is_healthy "$baseline_raw"; then
@@ -741,7 +823,7 @@ nudge_deliver_grown() {
     log_notifier "nudge: composer changed since staged; not pressing Enter (failing closed)"
     return 1
   fi
-  tmux -S "$TMUX_SOCKET" send-keys -t "$TARGET" C-m
+  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- C-m || log_notifier "C-m failed (rc $?)"
   while [ "$waited" -lt "$SUBMIT_CONFIRM_TIMEOUT" ]; do
     if cap="$(capture_raw)" && ! composer_holds_prompt "$cap" "$prompt"; then
       log_notifier "nudge submitted for $TASKS_DIR"
@@ -809,7 +891,12 @@ submit_task_grown() {
       return 0
     fi
     log_notifier "prompt for $filename is staged but unsent; resuming its submission"
-    press_enter_and_confirm "$filename" "$prompt" "$incarnation" || return 0
+    own_line "$filename" || return 0
+    if ! press_enter_and_confirm "$filename" "$prompt" "$incarnation"; then
+      drop_line
+      return 0
+    fi
+    drop_line
   elif [ "$live_rc" -eq 0 ]; then
     log_notifier "prompt for $filename was already submitted to this core; awaiting its result, not re-typing"
   elif composer_is_cut_prompt "$raw" "$prompt"; then
@@ -825,6 +912,11 @@ submit_task_grown() {
   started="$(date +%s)"
   while ! has_result "$filename"; do
     tmux -S "$TMUX_SOCKET" has-session -t "=$SESSION" 2>/dev/null || return 0
+    # A payload removed with no findable result can never be answered; the queue head drop releases it.
+    if "$NOTIFIER_PY" "$DISPATCH_PY" head-abandoned "$RESULTS_DIR" "$filename" "$(task_payload "$filename")"; then
+      SUBMIT_ABANDONED=1
+      return 0
+    fi
     if [ $(( $(date +%s) - started )) -ge "$COMPLETION_TIMEOUT" ]; then
       log_notifier "timed out waiting for result: $filename"
       return 0
@@ -854,7 +946,9 @@ mkfifo "$event_dir/events"
 queue_dir="$event_dir/queue"
 PAYLOAD_DIR="$event_dir/payload"
 mkdir -p "$queue_dir" "$PAYLOAD_DIR"
-"$NOTIFIER_PY" -c \
+ANNOUNCED_LOG="$event_dir/announced"
+: > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
+SUTANDO_ANNOUNCED_LOG="$ANNOUNCED_LOG" "$NOTIFIER_PY" -c \
   'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' \
   "$REPO/src/watch-tasks-stream.sh" "$TASKS_DIR" --role standby --inbox "$TASKS_DIR" > "$event_dir/events" &
 watcher_pid=$!
@@ -959,11 +1053,20 @@ process_announced_queue() {
       tmux -S "$TMUX_SOCKET" has-session -t "=$SESSION" 2>/dev/null || exit 1
       return 0
     fi
+    # Checked after the healthy wait so a file archived during that wait is never typed.
+    if "$NOTIFIER_PY" "$DISPATCH_PY" head-abandoned "$RESULTS_DIR" "$filename" "$(task_payload "$filename")"; then
+      log_notifier "dropped $filename from the queue: its task file is gone and no result was found"
+      "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$filename" || true
+      rm -f "$queue_dir/$filename" "$PAYLOAD_DIR/$filename"
+      continue
+    fi
+    SUBMIT_ABANDONED=0
     submit_task "$filename"
     if has_result "$filename"; then
       rm -f "$queue_dir/$filename" "$PAYLOAD_DIR/$filename"
       continue
     fi
+    [ "$SUBMIT_ABANDONED" = 1 ] && continue
     return 0
   done
 }
@@ -971,8 +1074,8 @@ process_announced_queue() {
 # `read || rc=$?`, NOT `if read; then ...; fi; rc=$?` -- the latter's own
 # exit status is 0 whenever the then-branch never ran, erasing read's real one.
 while :; do
-  event="" rc=0
-  IFS= read -r -t "$RETRY_POLL_SEC" event || rc=$?
+  rc=0
+  read_event "$RETRY_POLL_SEC" || rc=$?
   if [ "$rc" -eq 0 ]; then
     case "$event" in
       "TASK_FILE: "*)
@@ -985,6 +1088,7 @@ while :; do
   # macOS's own /bin/bash (3.2) returns 1 for a read TIMEOUT too, same as EOF
   # (unlike a modern bash's >128) -- ask if the watcher's alive instead.
   if kill -0 "$watcher_pid" 2>/dev/null; then
+    queue_lost_announcements
     process_announced_queue  # retry the same announced task; never rescans
     continue
   fi

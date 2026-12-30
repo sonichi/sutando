@@ -53,6 +53,116 @@ class TestResolveCloudOrigin(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
+class TestBaselessStoredCredentialIsProductions(unittest.TestCase):
+    """A stored credential that names no origin (a pre-scoping cloud-auth.json, a metering env
+    without endpoint) is a production credential: on a dev.ag2.space install it binds to the
+    production Cloud, never to dev-sutando. An empty base for a NEW session stays the default."""
+
+    def test_on_a_dev_instance_a_baseless_credential_never_reaches_dev_sutando(self):
+        import importlib
+        import tempfile
+        dev, prod = "https://dev-sutando.ag2.space", "https://sutando.s.space"
+        env = {"AGENT_MXID": "@a:dev.ag2.space", "SUTANDO_METERING_HEADERS": json.dumps({"Authorization": "Bearer sutk_m"})}
+        try:
+            with mock.patch.dict("os.environ", env, clear=True):
+                ca = importlib.reload(cloud_auth)
+                self.assertEqual((ca.DEFAULT_CLOUD_ORIGIN, ca.PRODUCTION_CLOUD_ORIGIN), (dev, prod))
+                self.assertEqual(ca.normalize_base(""), dev, "a new session's default is this install's Cloud")
+                self.assertEqual(ca.credential_base(""), prod)
+                self.assertEqual(ca.credential_base(None), prod)
+                self.assertEqual(ca.credential_base("https://sutando.ag2.ai/"), prod)
+                self.assertEqual(ca.credential_base(dev + "/"), dev, "a credential that names dev stays dev's")
+                self.assertEqual(ca._metering_env_auth(), (prod, "sutk_m"))
+                with tempfile.TemporaryDirectory() as tmp:
+                    ws = Path(tmp) / "ws"
+                    (ws / "state" / "auth").mkdir(parents=True)
+                    (ws / "state" / "auth" / "cloud-auth.json").write_text(json.dumps({"token": "sutk_f"}))
+                    with mock.patch.object(ca.Path, "home", return_value=Path(tmp) / "home"):
+                        found = list(ca._file_candidates(ws))
+                self.assertEqual(found, [(prod, "sutk_f")])
+                self.assertNotIn(dev, [o for o, _ in found])
+        finally:
+            importlib.reload(cloud_auth)
+
+
+class TestDesktopFindsTheSessionOfItsPrimaryConnection(unittest.TestCase):
+    """The desktop gives the core no AGENT_MXID and no AG2_CLOUD_ORIGIN, and stores its session under
+    the key of the Cloud of the homeserver it signed in to. Signed in on dev.s.space, that is the dev
+    Cloud's key; the engine must look there, through the install's primary connection, and may send
+    that bearer to the dev Cloud. An s.space install keeps the production Cloud."""
+
+    DEV = "https://dev-sutando.s.space"
+    PROD = "https://sutando.s.space"
+
+    def setUp(self):
+        import tempfile
+        import connections
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.connections = connections
+        drop = ("AGENT_MXID", "AG2SPACE_USER_ID", "AG2_CLOUD_ORIGIN", "SUTANDO_PACKAGED",
+                "SUTANDO_METERING_HEADERS", "SUTANDO_METERING_ENDPOINT")
+        env = {k: v for k, v in cloud_auth.os.environ.items() if k not in drop}
+        env["SUTANDO_APP_SUPPORT"] = str(self.tmp / "app-support")
+        for p in (mock.patch.dict(cloud_auth.os.environ, env, clear=True),
+                  mock.patch.object(cloud_auth.Path, "home", return_value=self.tmp / "home")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def install(self, server):
+        ws = self.tmp / server / "workspace"
+        row = {"server": server, "instance": "", "gateway_url": f"https://chat.{server}/relay",
+               "token_ref": self.connections.token_ref_for(""), "primary": True, "added_by": "env",
+               "added_at": "2026-12-01T00:00:00Z", "verified": True, "server_source": "identity"}
+        path = self.connections.record_path(ws)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"schema_version": self.connections.SCHEMA_VERSION, "connections": [row]}))
+        self.assertEqual(self.connections.primary_server(ws), server)
+        return ws
+
+    def keychain(self, **sessions):
+        return {cloud_auth.origin_vault_key(origin): tok for origin, tok in sessions.items()}.get
+
+    def test_a_dev_install_reads_the_dev_session(self):
+        ws = self.install("dev.s.space")
+        get = self.keychain(**{self.DEV: "sutk_dev"})
+        self.assertEqual(tuple(cloud_auth.read_cloud_auth(ws, keychain_get=get)), (self.DEV, "sutk_dev"))
+        with mock.patch("workspace_default.resolve_workspace", return_value=ws):
+            self.assertEqual(cloud_auth.resolve_cloud_origin(), self.DEV, "the no-argument form reads the same record")
+
+    def test_the_dev_cloud_is_a_trusted_host(self):
+        try:
+            cloud_auth.check_trusted_base(self.DEV)
+        except cloud_auth.CloudError as exc:
+            self.fail(f"the dev Cloud was refused: {exc.code}")
+
+    def test_an_s_space_install_keeps_the_production_cloud(self):
+        ws = self.install("s.space")
+        get = self.keychain(**{self.PROD: "sutk_prod", self.DEV: "sutk_dev"})
+        self.assertEqual(tuple(cloud_auth.read_cloud_auth(ws, keychain_get=get)), (self.PROD, "sutk_prod"))
+        self.assertEqual(tuple(cloud_auth.read_cloud_auth(ws, keychain_get=self.keychain(**{self.DEV: "sutk_dev"}))),
+                         (None, None), "a dev session never serves a production install")
+        with mock.patch("workspace_default.resolve_workspace", return_value=ws):
+            self.assertEqual(cloud_auth.resolve_cloud_origin(), self.PROD)
+
+    def test_an_identity_or_an_override_still_outranks_the_primary_connection(self):
+        ws = self.install("dev.s.space")
+        get = self.keychain(**{self.PROD: "sutk_prod", self.DEV: "sutk_dev"})
+        with mock.patch.dict(cloud_auth.os.environ, {"AGENT_MXID": "@a:s.space"}):
+            self.assertEqual(tuple(cloud_auth.read_cloud_auth(ws, keychain_get=get)), (self.PROD, "sutk_prod"))
+        with mock.patch.dict(cloud_auth.os.environ, {"AG2_CLOUD_ORIGIN": self.PROD + "/"}):
+            self.assertEqual(tuple(cloud_auth.read_cloud_auth(ws, keychain_get=get)), (self.PROD, "sutk_prod"))
+
+    def test_no_connections_record_is_the_production_cloud_as_before(self):
+        ws = self.tmp / "empty" / "workspace"
+        get = self.keychain(**{self.PROD: "sutk_prod"})
+        self.assertEqual(tuple(cloud_auth.read_cloud_auth(ws, keychain_get=get)), (self.PROD, "sutk_prod"))
+        ws = self.install("dev.s.space")
+        with mock.patch.object(self.connections, "primary_server", side_effect=RuntimeError("unreadable")):
+            self.assertEqual(cloud_auth.resolve_cloud_origin(ws), self.PROD, "a failed read is no primary, not a crash")
+
+
 class TestKeyDerivation(unittest.TestCase):
     def test_matches_desktop_host_keys(self):
         # cloud_session.rs origin_key_suffix: a drifted slug or FNV hash orphans every session.
@@ -64,7 +174,7 @@ class TestKeyDerivation(unittest.TestCase):
     def test_injected_reader_and_signed_out_sentinel(self):
         with mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(cloud_auth.read_keychain_auth(get=lambda k: cloud_auth.SIGNED_OUT_SENTINEL), (None, None))
-            self.assertEqual(cloud_auth.read_keychain_auth(get=lambda k: "sutk_x"), ("https://sutando.ag2.space", "sutk_x"))
+            self.assertEqual(cloud_auth.read_keychain_auth(get=lambda k: "sutk_x"), ("https://sutando.s.space", "sutk_x"))
 
 
 class TestReadCloudAuthOrder(unittest.TestCase):
@@ -131,7 +241,7 @@ class TestReadCloudAuthOrder(unittest.TestCase):
                 "SUTANDO_METERING_HEADERS": json.dumps({"Authorization": "Bearer sutk_metering"}),
                 "SUTANDO_METERING_ENDPOINT": "https://sutando.ag2.space/api/usage/v2"}):
                 self.assertEqual(cloud_auth.read_cloud_auth(ws, keychain_auth=none),
-                                 ("https://sutando.ag2.space", "sutk_metering"))
+                                 ("https://sutando.s.space", "sutk_metering"))
 
 
 class TestSignedOutIsTerminalUnderTheHost(unittest.TestCase):
@@ -184,7 +294,7 @@ class TestStampedAccountIsNeverSwapped(unittest.TestCase):
     """#5261: once the desktop stamped the station for a user, a credential for another
     user (an older cloud-auth.json, the metering token) is refused, never returned."""
 
-    BASE = "https://sutando.ag2.space"
+    BASE = "https://sutando.s.space"
     IDS = {"sutk_A": "u-A", "sutk_A2": "u-A", "sutk_B": "u-B"}
 
     def setUp(self):
@@ -285,6 +395,28 @@ class TestStampedAccountIsNeverSwapped(unittest.TestCase):
         self.assertEqual(self.me_calls, ["sutk_unknown"], "one token is checked once")
         self.assertEqual(cloud_auth.read_cloud_auth(self.ws, user_id=lambda b, t: None).refused, "account_unverified")
 
+    def test_an_unreachable_credential_beside_another_users_reads_as_unverified(self):
+        # The unchecked one may be the stamped user's, so "sign in again" would be the wrong remedy.
+        self.stamp("u-A")
+        self.file("sutk_B")
+        self.metering("sutk_unreachable")
+        auth = cloud_auth.read_cloud_auth(self.ws)
+        self.assertEqual((tuple(auth), auth.refused), ((None, None), "account_unverified"))
+        self.assertIn("try again", cloud_auth.refusal_message(auth))
+
+    def test_a_dead_credential_beside_another_users_still_reads_as_changed(self):
+        self.stamp("u-A")
+        self.file("sutk_B")
+        self.metering("sutk_dead")
+
+        def me(base, token):
+            if token == "sutk_dead":
+                raise cloud_auth.CloudError(401, "unauthenticated")
+            return "u-B"
+        auth = cloud_auth.read_cloud_auth(self.ws, user_id=me)
+        self.assertEqual((tuple(auth), auth.refused, auth.credential_user_ids),
+                         ((None, None), "account_changed", ("u-B",)))
+
     def test_a_stamp_with_no_credential_at_all_is_plain_signed_out(self):
         self.stamp("u-A")
         auth = cloud_auth.read_cloud_auth(self.ws)
@@ -371,7 +503,7 @@ class TestCloudRequest(unittest.TestCase):
             out = cloud_auth.cloud_request("https://sutando.ag2.ai", "sutk_x", "POST", "/api/skills/a/install", {"agentId": "@b"})
         self.assertEqual(out, {"ok": True})
         req = opener.open.call_args.args[0]
-        self.assertEqual(req.full_url, "https://sutando.ag2.space/api/skills/a/install")  # retired origin normalized
+        self.assertEqual(req.full_url, "https://sutando.s.space/api/skills/a/install")  # retired origin normalized
         self.assertEqual(req.get_header("Authorization"), "Bearer sutk_x")
         self.assertEqual(json.loads(req.data), {"agentId": "@b"})
 
@@ -413,6 +545,27 @@ class TestCloudRequestEdges(unittest.TestCase):
         self.assertIsNone(cloud_auth._decode(b""))
         self.assertEqual(cloud_auth._decode(b"<html>"), {"detail": "<html>"})
         self.assertIsNone(cloud_auth._NoRedirect().redirect_request(None, None, 307, "", {}, "https://evil"))
+
+
+class TestDesktopSessionKeyIsFound(unittest.TestCase):
+    """The desktop stores the session under its own origin's key. With no env override, or an
+    empty one, the reader probes that key first and pairs the token with the production origin."""
+
+    KEY = "AG2_CLOUD_TOKEN_HTTPS___SUTANDO_S_SPACE_8755F5E0654F784B"
+
+    def test_s_space_session_key_is_probed_first_and_found(self):
+        self.assertEqual(cloud_auth.origin_vault_key("https://sutando.s.space"), self.KEY)
+        store = {self.KEY: "sutk_desktop"}
+        for env in ({}, {"AG2_CLOUD_ORIGIN": ""}):
+            probed = []
+
+            def get(key):
+                probed.append(key)
+                return store.get(key)
+
+            with mock.patch.dict("os.environ", env, clear=True):
+                self.assertEqual(cloud_auth.read_keychain_auth(get=get), ("https://sutando.s.space", "sutk_desktop"), env)
+            self.assertEqual(probed[0], self.KEY, env)
 
 
 if __name__ == "__main__":

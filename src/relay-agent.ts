@@ -1,15 +1,16 @@
 /**
  * Sutando's relay agent: the voice side's task manager between the voice model and the core, run
- * as the bodhi subagent behind the `work` tool. The model hears the tool's pending message at once;
- * each `work` call waits for its task's result and returns it, and bodhi hands it to the model as a
- * system notification when the model is idle. It keeps a table of every task the user asked for by
+ * as the bodhi subagent behind the NON_BLOCKING `work` tool: each call stays open until its task's
+ * result returns as that call's own response (WHEN_IDLE). It keeps a table of every task the user asked for by
  * voice (what, when, cancel asked, how its result reached the user, which result answered it) and
  * answers from it; a result whose call is gone is delivered another way and reconciled.
  */
 
 import type { PersistentSubagentInstance, SubagentConfig } from 'bodhi-realtime-agent';
 import { frameTaskResult, framedSystem } from './inject-framing.js';
-import type { OpenTask, TurnClassifier, WorkRequestCheck } from './work-request-check.js';
+import type { OpenTask, TurnClassifier, WorkCheck, WorkLane, WorkRequestCheck } from './work-request-check.js';
+import { textSize } from './text-size.js';
+import { errorForLog } from './error-for-log.js';
 
 /** How a voice task's result reached the user. `injected`: handed to the model, turn never confirmed. */
 export type Delivery = 'spoken' | 'injected' | 'dm';
@@ -18,6 +19,8 @@ export type Delivery = 'spoken' | 'injected' | 'dm';
 export interface VoiceTaskRecord {
 	text?: string;
 	submittedAt?: number;
+	/** Which worker lane it went to; quick tasks queue apart from long ones. */
+	lane?: WorkLane;
 	cancelRequested?: boolean;
 	delivery?: Delivery;
 	/** Times the relay handed an unheard result over again. */
@@ -72,8 +75,8 @@ export function createVoiceTaskStore(now: () => number = Date.now) {
 			return [...tasks.entries()].sort((a, b) => (a[1].submittedAt ?? a[1].at) - (b[1].submittedAt ?? b[1].at));
 		},
 		/** A `work` task was submitted (`submittedAt` for a row rebuilt from an older submission). */
-		add(taskId: string, text: string, submittedAt: number = now()): void {
-			update(taskId, (row) => ({ ...row, text: text.slice(0, 200), submittedAt }));
+		add(taskId: string, text: string, submittedAt: number = now(), lane?: WorkLane): void {
+			update(taskId, (row) => ({ ...row, text: text.slice(0, 200), submittedAt, ...(lane ? { lane } : {}) }));
 		},
 		/** The user asked to cancel it. */
 		markCancelRequested(taskId: string): void {
@@ -85,6 +88,10 @@ export function createVoiceTaskStore(now: () => number = Date.now) {
 			update(taskId, deliver);
 			// The tasks answered in this one's result reached the user with it, whichever way it went.
 			for (const [id, row] of [...tasks.entries()]) if (row.answeredBy === taskId) update(id, deliver);
+		},
+		/** A hand-over the session lost before it was spoken: reconcile hands it over again. */
+		unsetHandedOver(taskId: string): void {
+			update(taskId, (row) => (row.delivery === 'injected' ? { ...row, delivery: undefined } : null));
 		},
 		noteReplay(taskId: string): void {
 			update(taskId, (row) => ({ ...row, replays: (row.replays ?? 0) + 1 }));
@@ -199,6 +206,46 @@ export function requestMarks(request: string): string[] {
 	const numbers = request.match(/\d{3,}/g) ?? [];
 	const quoted = [...request.matchAll(/["“「]([^"”」]{2,})["”」]/g)].map((m) => m[1].toLowerCase());
 	return [...new Set([...numbers, ...quoted])];
+}
+
+/** The part of a table row that the supersede rule reads. */
+export type SupersedeRow = Pick<VoiceTaskRecord, 'text' | 'submittedAt' | 'delivery' | 'supersededBy'>;
+
+export interface SupersedeInput {
+	/** The request that corrects. */
+	taskId: string;
+	/** What it corrects, trimmed: a task id, or the misheard number or quoted name. */
+	replaces: string;
+	/** Oldest submission first, as `VoiceTaskStore.list()` returns them: the last match is the most recent. */
+	rows: ReadonlyArray<readonly [string, SupersedeRow]>;
+	now: number;
+	/** What a task id looks like in `rows`, anchored; the default is the voice task table's `task-<digits>`. */
+	idPattern?: RegExp;
+}
+
+export type SupersedePlan =
+	| { action: 'supersede'; id: string }
+	/** `names_nothing`: `replaces` is no id and carries no mark. `no_match`: no unheard request fits it. */
+	| { action: 'none'; why: 'names_nothing' | 'no_match' };
+
+export const TASK_ID = /^task-\d+$/;
+
+/**
+ * The most recent unheard request from the last hour that `replaces` names, by id or by every mark
+ * it carries. Only a whole mark counts: a bare word like "pr" would match every unheard request.
+ */
+export function planSupersede(i: SupersedeInput): SupersedePlan {
+	const since = i.now - SUPERSEDE_WINDOW_MS;
+	// A copy without g/y: `.test` on the caller's own pattern would move its lastIndex.
+	const form = i.idPattern ?? TASK_ID;
+	const byId = new RegExp(form.source, form.flags.replace(/[gy]/g, '')).test(i.replaces);
+	const marks = byId ? [] : requestMarks(i.replaces);
+	if (!byId && marks.length === 0) return { action: 'none', why: 'names_nothing' };
+	const target = i.rows
+		.filter(([id, row]) => id !== i.taskId && row.delivery !== 'spoken' && !row.supersededBy && (row.submittedAt ?? 0) >= since)
+		.filter(([id, row]) => byId ? id === i.replaces : marks.every((m) => requestMarks(row.text ?? '').includes(m)))
+		.pop();
+	return target ? { action: 'supersede', id: target[0] } : { action: 'none', why: 'no_match' };
 }
 
 /** How long a handed-over result waits for the model's turn before the next one goes anyway. */
@@ -353,6 +400,8 @@ export function createHandoffPacer(deps: {
 		}
 	}
 	return {
+		/** Ids of the results queued or on their way: a status answer does not read them out a second time. */
+		held(): string[] { return [...(current ? [current.h] : []), ...queue].flatMap((h) => h.ids); },
 		/** Queue a result; one already queued or on its way for the same task is not queued twice. */
 		submit(h: Handoff): void {
 			if (h.ids.length && busyWith(h.ids)) return;
@@ -424,21 +473,23 @@ export const ASK_WAIT_MAX_MS = 15_000;
  */
 export function createAskDelivery(deps: { inject: (text: string) => void; maxWaitMs?: number; log?: (m: string) => void }) {
 	let speaking = false;
-	let waiting: { text: string; timer: ReturnType<typeof setTimeout> } | null = null;
+	// Held in order while the model speaks: a result and a nudge for another must both go, not the newest alone.
+	const waiting: Array<{ text: string; onDelivered?: () => void }> = [];
+	let timer: ReturnType<typeof setTimeout> | null = null;
 	const flush = () => {
-		if (!waiting) return;
-		const { text, timer } = waiting;
-		clearTimeout(timer);
-		waiting = null;
-		deps.inject(text);
+		if (timer) { clearTimeout(timer); timer = null; }
+		for (const w of waiting.splice(0)) { deps.inject(w.text); w.onDelivered?.(); }
 	};
 	return {
-		ask(text: string): void {
-			if (!speaking) { deps.inject(text); return; }
-			if (waiting) clearTimeout(waiting.timer);
-			const timer = setTimeout(() => { deps.log?.('[RelayAgent] the model is still speaking; asking anyway'); flush(); }, deps.maxWaitMs ?? ASK_WAIT_MAX_MS);
-			timer.unref?.();
-			waiting = { text, timer };
+		/** True when the text went to the model now; false when it waits for the turn to end (then `onDelivered` runs). */
+		ask(text: string, onDelivered?: () => void): boolean {
+			if (!speaking) { deps.inject(text); onDelivered?.(); return true; }
+			waiting.push({ text, onDelivered });
+			if (!timer) {
+				timer = setTimeout(() => { deps.log?.('[RelayAgent] the model is still speaking; asking anyway'); flush(); }, deps.maxWaitMs ?? ASK_WAIT_MAX_MS);
+				timer.unref?.();
+			}
+			return false;
 		},
 		onModelAudio(): void { speaking = true; },
 		onTurnEnd(): void { speaking = false; flush(); },
@@ -465,14 +516,24 @@ export interface RelayAgentDeps<O = unknown> {
 	classify?: TurnClassifier;
 	/** Has the voice model put a question to the user as soon as it stops speaking (falls back to `notice`). */
 	ask?: (text: string) => void;
+	/** Resolves when the session can take a reply: ACTIVE now, or at the next ACTIVE. A reply sent while a connection
+	 *  is being replaced is dropped by the transport, so every reply of a call waits for it. */
+	whenActive?: () => Promise<void>;
 	log?: (msg: string) => void;
 }
 
 /** After the user was asked about a request, the next call within this window is sent as it is. */
 export const ONE_ASK_WINDOW_MS = 2 * 60_000;
 
-/** A request sent this long ago and still unanswered is compared with new ones (a repeat is not sent twice). */
+/** Said right after a request reaches the core: the open `work` call returns its result later. */
+export const WORK_ACKNOWLEDGE = 'The request was sent to the core and is being worked on; its result comes back later as the answer to that work call. Tell the user in one short sentence that you are on it, then carry on with the conversation. Do not call work again for it.';
+
+/** A request sent this long ago and still unanswered is compared with new ones (suspected repeats are marked). */
 export const OPEN_TASK_WINDOW_MS = 30 * 60_000;
+
+/** A task answered this recently is still compared with a new request: the model may re-issue a
+ *  call seconds after its result. That request is sent too, marked as a possible repeat. */
+export const RECENT_ANSWER_WINDOW_MS = 60_000;
 
 interface Waiter {
 	resolve: (text: string) => void;
@@ -502,6 +563,8 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	/** When the voice model last took a turn itself (`work`, or a tool that fetches the answer): the turn check does not send it again. */
 	private lastTakenAt = 0;
 	/** When the work check last had the user asked: the next call's answer is sent as it is. */
+	/** Fresh dials so far; a call compares it with the count when it began. */
+	private boundaries = 0;
 	private askedAt = 0;
 	/** User turns waiting for the turn check (several when the user went on speaking). */
 	private turns: Array<{ text: string; at: number; origin: O | undefined }> = [];
@@ -516,6 +579,28 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		return this.deps.store.list()
 			.filter(([, r]) => !!r.text && !r.delivery && !r.cancelRequested && !r.retired && !r.supersededBy && !r.answeredBy && (r.submittedAt ?? r.at) > now - OPEN_TASK_WINDOW_MS)
 			.map(([id, r]) => ({ id, text: r.text as string }));
+	}
+
+	/** Tasks answered in this session within RECENT_ANSWER_WINDOW_MS (not DM'd): a re-issued call for one is a possible repeat. */
+	recentlyAnswered(now = Date.now()): OpenTask[] {
+		return this.deps.store.list()
+			.filter(([, r]) => !!r.text && (r.delivery === 'injected' || r.delivery === 'spoken') && r.at > now - RECENT_ANSWER_WINDOW_MS)
+			.map(([id, r]) => ({ id, text: r.text as string }));
+	}
+
+	/** A fresh dial (bodhi's `recoverUpstream`, published as `session.reconnectBoundary`) abandons the old
+	 *  connection's calls: every waiting call ends and its result goes another way. A resume keeps them. A call
+	 *  still in its checks when the boundary passed ends when it would start waiting. */
+	noteBoundary(): string[] {
+		this.boundaries++;
+		return this.endAllCalls('continuing');
+	}
+
+	/** Every waiting call ends without its result, which is then delivered another way. */
+	endAllCalls(why: keyof typeof ENDED): string[] {
+		const ended = [...this.waiting.keys()];
+		for (const id of ended) this.endCall(id, why);
+		return ended;
 	}
 
 	/**
@@ -547,38 +632,35 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 					openTasks,
 				}).catch(() => ({ action: 'none' as const }));
 				if (this.lastTakenAt > since) continue; // the voice model's own call came in while the check ran
-				await this.actOnTurn(verdict, taken[0].origin);
+				await this.actOnTurn(verdict, taken[0].origin, taken.map((x) => x.text).join(' '));
 			}
 		} catch (err) {
-			this.deps.log?.(`[RelayAgent] turn check failed: ${err instanceof Error ? err.message : String(err)}`);
+			this.deps.log?.(`[RelayAgent] turn check failed: ${errorForLog(err)}`);
 		} finally {
 			this.turnsRunning = false;
 		}
 	}
 
-	private async actOnTurn(verdict: Awaited<ReturnType<TurnClassifier>>, origin: O | undefined): Promise<void> {
+	private async actOnTurn(verdict: Awaited<ReturnType<TurnClassifier>>, origin: O | undefined, utterance: string): Promise<void> {
 		if (verdict.action === 'none') return;
-		if (verdict.action === 'duplicate') {
-			this.deps.log?.(`[RelayAgent] the user asked again for ${verdict.of}; not sent twice`);
-			return;
-		}
 		if (verdict.action === 'ask') {
-			this.deps.log?.(`[RelayAgent] turn not sent, asking the user: ${verdict.question}`);
+			this.deps.log?.(`[RelayAgent] turn not sent, asking the user (${textSize(verdict.question)})`);
 			const line = framedSystem(`What the user just asked cannot be sent to the core yet. Ask them now, in their language, exactly: "${verdict.question.replace(/"/g, "'")}"`);
 			// Not the notification queue: it can sit behind the model's own answer and the next turn (2026-10-13 00:41:
 			// decided at :16, said at :35, after an unrelated noise turn).
 			(this.deps.ask ?? this.deps.notice)?.(line);
 			return;
 		}
-		const submitted = await this.deps.submit({ task: verdict.task }, origin);
+		const task = verdict.action === 'duplicate' ? utterance : verdict.task;
+		const submitted = await this.deps.submit(verdict.action === 'duplicate' ? { task, possible_repeat_of: verdict.of } : { task }, origin);
 		const taskId = submitted.taskId;
 		if (submitted.status !== 'pending' || typeof taskId !== 'string') {
 			this.deps.log?.(`[RelayAgent] turn check: the request was not taken (${String(submitted.status)})`);
 			return;
 		}
-		this.deps.log?.(`[RelayAgent] ${taskId}: sent by the turn check (the voice model had not called work): ${verdict.task}`);
+		this.deps.log?.(`[RelayAgent] ${taskId}: sent by the turn check (the voice model had not called work): ${textSize(task)}`);
 		// Its result comes like any other with no call waiting: handed to the model when it can speak.
-		this.deps.notice?.(framedSystem(`This request was sent to the core for the user: "${verdict.task.replace(/"/g, "'")}". If you have not already, tell the user in one short sentence that it is being looked into. Do not call work for it.`));
+		this.deps.notice?.(framedSystem(`This request was sent to the core for the user: "${task.replace(/"/g, "'")}". If you have not already, tell the user in one short sentence that it is being looked into. Do not call work for it.`));
 	}
 
 	/**
@@ -591,8 +673,16 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		this.deps.log?.(`[RelayAgent] ${name} answers this turn; the turn check sends nothing`);
 	}
 
-	async invoke(_task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+	async invoke(task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
+		const out = await this.run(task, args, signal);
+		// A reply produced while the connection is being replaced never reaches the model: it waits for ACTIVE.
+		if (this.deps.whenActive) await this.deps.whenActive();
+		return out;
+	}
+
+	private async run(_task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
 		this.lastTakenAt = Date.now();
+		const boundary = this.boundaries;
 		// Taken before the waits below: a room switch during them must not re-address the request.
 		let origin = this.deps.captureOrigin?.();
 		if (this.deps.speech) {
@@ -618,42 +708,47 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		}
 		// bodhi cancelled the call (tool cancellation, the session closing) while it waited for the user or the check.
 		if (signal?.aborted) return framedSystem(ENDED.not_sent);
+		let lane: WorkLane | undefined;
+		let possibleRepeatOf: string | undefined;
 		if (this.deps.check) {
 			// A request with a blank in it (which PR? which file?) is not submitted: the user is asked.
-			const verdict = await this.deps.check({ task: String(args.task ?? ''), recentConversation: this.deps.recentConversation?.() ?? '', openTasks: this.openTasks() }, signal)
-				.catch(() => ({ action: 'submit' as const }));
+			const verdict = await this.deps.check({ task: String(args.task ?? ''), recentConversation: this.deps.recentConversation?.() ?? '', openTasks: this.openTasks(), answeredTasks: this.recentlyAnswered() }, signal)
+				.catch((): WorkCheck => ({ action: 'submit' }));
 			if (signal?.aborted) return framedSystem(ENDED.not_sent);
+			if (verdict.action === 'submit') lane = verdict.lane;
 			// One question per request: the answer is sent as it is, even if the check still finds it vague
 			// ("the latest one") - the user is not interrogated (review of #5348).
 			if (verdict.action === 'ask' && Date.now() - this.askedAt < ONE_ASK_WINDOW_MS) {
 				this.deps.log?.(`[RelayAgent] the user was already asked about this; sending it as it is`);
 			} else if (verdict.action === 'ask') {
 				this.askedAt = Date.now();
-				this.deps.log?.(`[RelayAgent] not submitted, asking the user: ${verdict.question}`);
+				this.deps.log?.(`[RelayAgent] not submitted, asking the user (${textSize(verdict.question)})`);
 				return framedSystem(`Nothing was submitted: the request does not say what it is about. Ask the user now, in their language, exactly: "${verdict.question.replace(/"/g, "'")}" Then, with their answer, call work again.`);
 			}
 			if (verdict.action === 'duplicate') {
-				// The same request is already with the core (2026-10-12: PR 5333 was sent twice). This call
-				// waits for that task's result instead, unless another call already does.
-				this.deps.log?.(`[RelayAgent] ${verdict.of}: asked again; not sent twice`);
-				if (this.waiting.has(verdict.of)) return framedSystem('This request was already sent to the core and its result will be told when it comes. Tell the user so in one short sentence.');
-				return new Promise<string>((resolve, reject) => {
-					this.waiting.set(verdict.of, { resolve, reject });
-					signal?.addEventListener('abort', () => { this.endCall(verdict.of, 'continuing'); }, { once: true });
-				});
+				// Marked, never dropped: the user's turn is reported only after this call, so silence since the answer cannot be shown here.
+				possibleRepeatOf = verdict.of;
 			}
 		}
 		this.askedAt = 0; // this request goes; the next vague one may be asked about again
-		const submitted = await this.deps.submit(args, origin);
+		// The lane is the check's judgement alone: one the voice model wrote into its call is dropped.
+		const { lane: _fromModel, possible_repeat_of: _repeatFromModel, ...ownArgs } = args;
+		const submitted = await this.deps.submit({ ...ownArgs, ...(lane ? { lane } : {}), ...(possibleRepeatOf ? { possible_repeat_of: possibleRepeatOf } : {}) }, origin);
 		const taskId = submitted.taskId;
 		if (submitted.status !== 'pending' || typeof taskId !== 'string') return JSON.stringify(submitted);
 		const replaces = typeof args.replaces === 'string' ? args.replaces.trim() : '';
 		if (replaces) this.supersede(taskId, replaces);
 
-		// The ordinary "working on it" is the tool's pending message; a queue position or an offline core is said now.
-		const unusual = (typeof submitted.queuedAhead === 'number' && submitted.queuedAhead > 0) || submitted.watcherOnline === false;
-		if (unusual && typeof submitted.message === 'string') this.deps.notice?.(framedSystem(submitted.message));
+		// The model is silent while a NON_BLOCKING call is open, so a separate notice acknowledges it (the
+		// call stays open). Sent only once the checks let it through; a queue position or offline core instead.
 		if (signal?.aborted) return framedSystem(ENDED.continuing);
+		if (this.boundaries !== boundary) {
+			// The connection was replaced while this call was in its checks: a call id from the old one.
+			this.deps.log?.(`[RelayAgent] ${taskId}: the connection was replaced before this call could wait; its result goes another way`);
+			return framedSystem(ENDED.continuing);
+		}
+		const unusual = (typeof submitted.queuedAhead === 'number' && submitted.queuedAhead > 0) || submitted.watcherOnline === false;
+		this.deps.notice?.(framedSystem(unusual && typeof submitted.message === 'string' ? submitted.message : WORK_ACKNOWLEDGE));
 		return new Promise<string>((resolve, reject) => {
 			const waiter: Waiter = { resolve, reject };
 			this.waiting.set(taskId, waiter);
@@ -684,28 +779,21 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	}
 
 	/**
-	 * The model said this task corrects an earlier request (`replaces` names it: a task id, or the
-	 * misheard number or quoted name). Only a whole mark counts, never a word like "PR" (review of
-	 * #5348, B4: `replaces: 'pr'` superseded every unheard request), and only the most recent unheard
-	 * request that carries it is superseded: its result is not said, and its waiting call ends.
+	 * The model said this task corrects an earlier request (`replaces`). The one `planSupersede` picks
+	 * has its result left unsaid and its waiting call ended.
 	 */
 	private supersede(taskId: string, replaces: string): void {
-		const since = Date.now() - SUPERSEDE_WINDOW_MS;
-		const byId = /^task-\d+$/.test(replaces);
-		const marks = byId ? [] : requestMarks(replaces);
-		if (!byId && marks.length === 0) {
-			this.deps.log?.(`[RelayAgent] ${taskId}: "replaces" names no task or number (${replaces}); nothing corrected`);
+		const now = Date.now();
+		const plan = planSupersede({ taskId, replaces, rows: this.deps.store.list(), now });
+		if (plan.action === 'none') {
+			// The model's own words for the earlier request: a task id is named, anything else only counted.
+			const id = TASK_ID.test(replaces) ? replaces : null;
+			this.deps.log?.(plan.why === 'names_nothing'
+				? `[RelayAgent] ${taskId}: "replaces" names no task or number (${textSize(replaces)}); nothing corrected`
+				: `[RelayAgent] ${taskId}: no unheard request carries ${id ?? `the ${requestMarks(replaces).length} mark(s) named (${textSize(replaces)})`}; nothing corrected`);
 			return;
 		}
-		const target = this.deps.store.list()
-			.filter(([id, row]) => id !== taskId && row.delivery !== 'spoken' && !row.supersededBy && (row.submittedAt ?? 0) >= since)
-			.filter(([id, row]) => byId ? id === replaces : marks.every((m) => requestMarks(row.text ?? '').includes(m)))
-			.pop();
-		if (!target) {
-			this.deps.log?.(`[RelayAgent] ${taskId}: no unheard request carries "${replaces}"; nothing corrected`);
-			return;
-		}
-		const [id] = target;
+		const { id } = plan;
 		this.deps.store.setSupersededBy(id, taskId);
 		this.endCall(id, 'delivered_separately');
 		this.deps.log?.(`[RelayAgent] ${id}: corrected by ${taskId}; its result will not be said`);

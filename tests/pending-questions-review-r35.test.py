@@ -11,6 +11,12 @@ bucket only; (4) the Questions UI shows the outage beside the rows it holds loca
 marker write that would fail never makes a reachable room read as unavailable; (6) the manifest
 field is in the canonical schema, the linter validates it, the collab URL is declared config.
 No real room: the fake capability and in-process store of the room-db suite."""
+
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import datetime as _dt
 import importlib
 import importlib.util
@@ -37,7 +43,7 @@ compat = importlib.import_module("pending_questions_compat")
 local_record = importlib.import_module("local_record")
 ADAPTER = Path(adapter.__file__)
 SKILL = REPO / "skills" / "pending-questions"
-ENV = {k: v for k, v in os.environ.items()
+ENV = {k: v for k, v in isolated_child_env().items()
        if k not in ("SUTANDO_INSTANCE_ID", "SUTANDO_WORKSPACE_DIR", "SUTANDO_TASKS_DIR", "PENDING_QUESTIONS_ROOM")}
 
 
@@ -468,13 +474,13 @@ class ManifestContract(unittest.TestCase):
         cmd = [sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "resolve", "--workspace", str(ws)]
         r = subprocess.run(cmd + ["ask-never-existed"], capture_output=True, text=True, timeout=120, env=ENV)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("no held question ask-never-existed", r.stdout)
+        self.assertIn("no held question (what was given)", r.stdout)
         r = subprocess.run(cmd + [held["ask_id"], "--answered"], capture_output=True, text=True, timeout=120, env=ENV)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("recorded locally as Answered", r.stdout)
         self.assertEqual(sorted(pqs.Outbox(ws).closes()), [held["ask_id"]])
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=ENV)
-        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.returncode, 64, "a usage error, never the status 2")
         self.assertIn("resolve needs an ask id", r.stderr)
 
 

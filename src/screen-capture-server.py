@@ -27,6 +27,8 @@ from pathlib import Path
 # Cross-platform OS helpers. `sutando_platform.notify` + `sutando_platform.capture_screen`
 # branch on sys.platform so the legacy macOS code paths stay verbatim.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from secret_compare import secret_equal  # noqa: E402
+from sutando_platform import screen_capture_permitted  # noqa: E402
 from sutando_platform import capture_screen as _platform_capture_screen, notify as _platform_notify, resize_image as _platform_resize_image, is_macos, is_windows  # noqa: E402
 
 PORT = 7845
@@ -79,33 +81,6 @@ def _load_or_create_capture_token() -> str | None:
 CAPTURE_TOKEN = _load_or_create_capture_token()
 
 
-_PREFLIGHT = "unset"
-
-
-def screen_capture_permitted():
-    """True/False from CGPreflightScreenCaptureAccess, or None when unknowable.
-
-    Preflight only — never CGRequestScreenCaptureAccess, which raises a system
-    prompt and would make a capture request user-visible.
-    """
-    global _PREFLIGHT
-    if _PREFLIGHT == "unset":
-        try:
-            import ctypes
-            import ctypes.util
-            _cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
-            _fn = _cg.CGPreflightScreenCaptureAccess
-            _fn.restype = ctypes.c_bool
-            _fn.argtypes = []
-            _PREFLIGHT = _fn
-        except Exception:
-            _PREFLIGHT = None
-    if _PREFLIGHT is None:
-        return None
-    try:
-        return bool(_PREFLIGHT())
-    except Exception:
-        return None
 # Web-client endpoint for agent-state reporting. When a /capture happens we
 # flash state=seeing on the menu-bar avatar for ~1.5s — makes screen-capture
 # visible to the user without them needing to watch the web UI.
@@ -359,7 +334,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _require_capture_token(self) -> bool:
         """Fail closed unless the request carries the startup capture token."""
         supplied = self.headers.get("X-Sutando-Capture-Token", "")
-        if CAPTURE_TOKEN and supplied and secrets.compare_digest(supplied, CAPTURE_TOKEN):
+        if secret_equal(supplied, CAPTURE_TOKEN):
             return True
         self._send_json(403, {"status": "error", "error": "forbidden"})
         return False

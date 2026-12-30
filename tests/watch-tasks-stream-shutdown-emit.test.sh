@@ -156,7 +156,8 @@ fi
 # Real shutdown recovery: the structural checks above accept any plain `"$var"`,
 # so only an end-to-end TERM proves recovery names the payload, not the sentinel.
 RTMP="$(mktemp -d)"
-RWS="$RTMP/ws"; RINBOX="$RWS/deliveries/w-test"
+# Not under deliveries/: that inbox is a worker's, and a worker never runs the core's handler.
+RWS="$RTMP/ws"; RINBOX="$RWS/inbox/w-test"
 mkdir -p "$RWS/tasks" "$RINBOX" "$RWS/results"
 RPAYLOAD="$RWS/tasks/task-probe1.txt"
 printf 'id: task-probe1\naccess_tier: owner\ntask: resolve me\n' > "$RPAYLOAD"
@@ -168,17 +169,19 @@ printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$RPAYLOAD" > "$RRESOLVER"; chmod +x 
 # Accepts the probe, then the real run only sleeps, so the task is still
 # RUNNING when TERM lands: that forces the shutdown path, not the failure one.
 RHANDLER="$RTMP/handler.sh"
-cat > "$RHANDLER" << 'HEOF'
+cat > "$RHANDLER" << HEOF
 #!/bin/sh
-for a in "$@"; do [ "$a" = "--probe" ] && exit 0; done
+for a in "\$@"; do [ "\$a" = "--probe" ] && exit 0; done
+: > "$RTMP/handler-began"
 sleep 30
 HEOF
 chmod +x "$RHANDLER"
 
 run_shutdown_sweep() {  # $1 = 1 to set SUTANDO_INBOX_RESOLVER, 0 to leave it unset
-    local with_resolver="$1" outfile="$RTMP/sweep-$1.out" pid i resolver_env=""
+    local with_resolver="$1" outfile="$RTMP/sweep-$1.out" pid i began=no resolver_env=""
     [ "$with_resolver" -eq 1 ] && resolver_env="$RRESOLVER"
     : > "$outfile"
+    rm -f "$RTMP/handler-began"
     set -m
     SUTANDO_INBOX_RESOLVER="$resolver_env" SUTANDO_WORKSPACE_DIR="$RWS" \
       SUTANDO_RESULTS_DIR="$RWS/results" SUTANDO_INSTANCE="w-test-$1" \
@@ -186,15 +189,16 @@ run_shutdown_sweep() {  # $1 = 1 to set SUTANDO_INBOX_RESOLVER, 0 to leave it un
       bash "$WATCHER" "$RINBOX" --role standby --inbox "$RINBOX" > "$outfile" 2>"$RTMP/sweep-$1.err" &
     pid=$!
     set +m
-    # Wait for the handler to be RUNNING, not merely probed: TERM landing
-    # before the marker moves leaves the sweep legitimately nothing to recover.
-    for i in $(seq 1 60); do
-        [ -n "$(ls "$RTMP"/sutando-task-dispatch.*/running/ 2>/dev/null)" ] && break
+    # Wait for the handler to be RUNNING, not merely probed: a TERM before that
+    # finds no claim, and the watcher rightly has nothing to leave.
+    for i in $(seq 1 300); do
+        [ -e "$RTMP/handler-began" ] && { began=yes; break; }
         sleep 0.1
     done
+    [ "$began" = yes ] || echo "  the handler never began; the watcher wrote: $(cat "$RTMP/sweep-$1.err")" >&2
     kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
-    printf '%s|%s|%s\n' \
+    printf '%s|%s|%s|%s\n' "$began" \
         "$(grep -c 'TASK_FILE:' "$outfile" 2>/dev/null || true)" \
         "$(grep -c 'leaving .* to the next watcher' "$RTMP/sweep-$1.err" 2>/dev/null || true)" \
         "$(grep -o 'leaving [^ ]* to the next watcher' "$RTMP/sweep-$1.err" 2>/dev/null | head -1)"
@@ -203,8 +207,12 @@ run_shutdown_sweep() {  # $1 = 1 to set SUTANDO_INBOX_RESOLVER, 0 to leave it un
 # A TERM mid-run announces NOTHING: the claim is left to the next watcher's
 # sweep (#4816 was this announce running the task twice). The log line still
 # names what was left, resolved when a resolver is configured, bare otherwise.
-IFS='|' read -r n_emit n_left left_line <<< "$(run_shutdown_sweep 1)"
+# Into a variable first: bash 3.2 applies the IFS of the read inside its $(...) too,
+# where `$(seq ...)` is then one word and the wait a single pass.
+swept="$(run_shutdown_sweep 1)"
+IFS='|' read -r began n_emit n_left left_line <<< "$swept"
 echo "  shutdown mid-run, resolver configured: emits=$n_emit left=$n_left ${left_line:-<nothing>}"
+check "the handler had begun when the TERM came" "yes" "$began"
 check "a TERM mid-run announces no TASK_FILE to the live core" "0" "$n_emit"
 check "...and logs exactly one 'leaving to the next watcher' line" "1" "$n_left"
 check "...naming the RESOLVED payload, not the sentinel" \
@@ -216,8 +224,10 @@ check "no terminal refusal was published" "0" "$(ls "$RWS/results" 2>/dev/null |
 # what the watcher dispatched); without it, "names the payload" above would
 # pass even if resolution never engaged.
 : > "$RINBOX/task-probe1.txt"
-IFS='|' read -r n_emit n_left left_line <<< "$(run_shutdown_sweep 0)"
+swept="$(run_shutdown_sweep 0)"
+IFS='|' read -r began n_emit n_left left_line <<< "$swept"
 echo "  shutdown mid-run, no resolver:          emits=$n_emit left=$n_left ${left_line:-<nothing>}"
+check "...without a resolver too, the handler had begun when the TERM came" "yes" "$began"
 check "...with no resolver configured, still nothing is announced" "0" "$n_emit"
 check "...and the control logs the unresolved inbox entry, not the payload" \
       "leaving $RINBOX/task-probe1.txt to the next watcher" "$left_line"

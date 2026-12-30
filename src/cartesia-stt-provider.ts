@@ -10,6 +10,8 @@
  */
 
 import type { STTProvider, STTAudioConfig } from 'bodhi-realtime-agent';
+import { textSize } from './text-size.js';
+import { errorForLog } from './error-for-log.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 const MAX_BUFFER_BYTES = 25 * 1024 * 1024; // 25 MB safety cap
@@ -119,12 +121,12 @@ export class CartesiaSTTProvider implements STTProvider {
 				if (this.generation !== gen) return; // stale — session was stopped+restarted
 				const text = data?.text?.trim();
 				if (text && this.onTranscript) {
-					console.log(`${ts()} [CartesiaSTT] Transcript (turn ${turnId}): "${text.slice(0, 80)}${text.length > 80 ? '...' : ''}"`);
+					console.log(`${ts()} [CartesiaSTT] Transcript (turn ${turnId}): ${textSize(text)}`);
 					this.onTranscript(text, turnId);
 				}
 			})
 			.catch(err => {
-				console.error(`${ts()} [CartesiaSTT] Transcription error:`, err.message);
+				console.error(`${ts()} [CartesiaSTT] Transcription error:`, errorForLog(err));
 			});
 	}
 

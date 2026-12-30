@@ -1,14 +1,16 @@
-"""Windows cron fires require the exact dispatcher named by this workspace."""
+"""Windows cron fires: the exact dispatcher consumes prompts, and shell jobs stop at their limit."""
 import importlib.util
 import json
 import ntpath
 import os
 from pathlib import Path, PureWindowsPath
+import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
@@ -17,14 +19,18 @@ cron = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cron)
 
 
-class WindowsConsumer(unittest.TestCase):
+class WindowsView(unittest.TestCase):
     def setUp(self):
         # Patch only the runner's OS view; pathlib and file locking use the real host.
-        windows = SimpleNamespace(**{**vars(os), 'name': 'nt', 'path': ntpath})
+        view = {k: v for k, v in vars(os).items() if k not in ('getpgid', 'killpg')}
+        windows = SimpleNamespace(**{**view, 'name': 'nt', 'path': ntpath})
         for name, value in [('os', windows), ('REPO_ROOT', PureWindowsPath('C:/cron fixture/checkout'))]:
             patcher = patch.object(cron, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+
+class WindowsConsumer(WindowsView):
 
     def test_exact_pid_executable_and_script_are_required(self):
         with tempfile.TemporaryDirectory(prefix='cron consumer ') as folder:
@@ -83,6 +89,103 @@ class WindowsConsumer(unittest.TestCase):
                 self.assertEqual(len(tasks), 1)
                 self.assertIn('task: Return OK', tasks[0].read_text())
                 self.assertEqual(cron.run(now_epoch=1700000040), [])
+
+    @unittest.skipUnless(os.name == 'nt', 'needs a real junction')
+    def test_dispatcher_started_through_a_junction_is_accepted(self):
+        import _winapi
+        with tempfile.TemporaryDirectory(prefix='cron junction ') as folder:
+            checkout, alias = Path(folder, 'checkout'), Path(folder, 'alias')
+            for name in ('task-dispatcher.ps1', 'other.ps1'):
+                (checkout / 'src' / name).parent.mkdir(parents=True, exist_ok=True)
+                (checkout / 'src' / name).write_text('')
+            (checkout / 'state').mkdir()
+            (checkout / 'state/task-dispatcher.pid').write_text('123')
+            _winapi.CreateJunction(str(checkout), str(alias))
+            self.addCleanup(lambda: os.path.lexists(alias) and os.rmdir(alias))
+            with patch.multiple(cron, WORKSPACE=checkout, REPO_ROOT=checkout):
+                for name, expected in (('task-dispatcher.ps1', True), ('other.ps1', False)):
+                    row = f'123 1 pwsh.exe -File "{alias / "src" / name}"\n'
+                    with self.subTest(name=name), patch('sutando_platform.process_snapshot', return_value=row):
+                        self.assertEqual(cron.local_core_alive(), expected)
+            os.rmdir(alias)
+
+
+class WindowsShellJobs(WindowsView):
+    def test_timeout_is_logged_with_the_result_of_the_tree_kill(self):
+        stopped = Mock(returncode=0)
+        cases = [
+            (stopped, 'process tree killed'), (Mock(returncode=128), 'process tree killed'),
+            (Mock(returncode=1), 'may still run (taskkill returned 1)'),
+            (FileNotFoundError('no taskkill'), 'may still run (no taskkill)'),
+            (subprocess.TimeoutExpired('taskkill', 60), 'may still run ('),
+        ]
+        for outcome, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory(prefix='cron timeout ') as folder:
+                process = Mock(pid=4242)
+                process.communicate.side_effect = [subprocess.TimeoutExpired('job', 2), ('partial', '')]
+                with patch.object(cron, 'STATE_FILE', Path(folder, 'state/cron.json')), \
+                        patch.object(cron.subprocess, 'Popen', return_value=process), \
+                        patch.object(cron.subprocess, 'run', side_effect=[outcome]) as run:
+                    self.assertEqual(cron._run_shell_job('slow', 'job', 2), 124)
+                    log = cron._shell_log_path('slow').read_text()
+                self.assertEqual(ntpath.basename(run.call_args.args[0][0]), 'taskkill.exe')
+                self.assertEqual(run.call_args.args[0][1:], ['/PID', '4242', '/T', '/F'])
+                process.kill.assert_called_once_with()
+                self.assertIn('slow exceeded 2s; ', log)
+                self.assertIn(expected, log)
+                self.assertIn('partial', log)
+
+    @unittest.skipUnless(os.name == 'nt', 'needs real Windows processes')
+    def test_timeout_stops_every_descendant_before_the_lock_is_released(self):
+        with tempfile.TemporaryDirectory(prefix='cron tree ') as folder:
+            beat = Path(folder, 'beat.txt')
+            Path(folder, 'leaf.py').write_text(
+                'import itertools, pathlib, sys, time\n'
+                'for i in itertools.count():\n'
+                '    pathlib.Path(sys.argv[1]).write_text(str(i)); time.sleep(0.2)\n')
+            Path(folder, 'parent.py').write_text(
+                'import subprocess, sys\n'
+                'subprocess.run([sys.executable, "leaf.py", sys.argv[1]])\n')
+            with patch.object(cron, 'STATE_FILE', Path(folder, 'state/cron.json')), \
+                    patch.object(cron, 'REPO_ROOT', Path(folder)):
+                command = f'"{sys.executable}" parent.py "{beat}"'
+                self.assertEqual(cron._run_shell_job('tree', command, 5), 124)
+                last = beat.read_text()
+                self.assertIn('process tree killed', cron._shell_log_path('tree').read_text())
+                time.sleep(1.5)
+                self.assertEqual(beat.read_text(), last, 'a descendant still ran after the lock was released')
+                self.assertEqual(cron._run_shell_job('tree', 'exit 0', 30), 0)
+
+    @unittest.skipUnless(os.name == 'nt', 'needs PowerShell and a real detached process')
+    def test_a_tick_does_not_wait_for_its_shell_job(self):
+        with tempfile.TemporaryDirectory(prefix='cron tick ') as folder:
+            done = Path(folder, 'done.txt')
+            tick = Path(folder, 'tick.py')
+            tick.write_text(
+                'import importlib.util, pathlib, sys\n'
+                f'sys.path.insert(0, {str(ROOT / "src")!r})\n'
+                f'spec = importlib.util.spec_from_file_location("cron", {str(ROOT / "src/cron-runner.py")!r})\n'
+                'cron = importlib.util.module_from_spec(spec); spec.loader.exec_module(cron)\n'
+                f'cron.STATE_FILE = pathlib.Path({str(Path(folder, "state/cron.json"))!r})\n'
+                f'cron.REPO_ROOT = pathlib.Path({folder!r})\n'
+                'cron._launch_shell_job("slow", sys.argv[1], 120)\n')
+            Path(folder, 'job.py').write_text(
+                f'import pathlib, time; time.sleep(20); pathlib.Path({str(done)!r}).write_text("done")')
+            # Same redirection as src/cron-runner.ps1.
+            wrapper = '& $env:TICK_PYTHON $env:TICK_SCRIPT $env:TICK_COMMAND *>> $env:TICK_LOG; exit $LASTEXITCODE'
+            env = {**os.environ, 'TICK_PYTHON': sys.executable, 'TICK_SCRIPT': str(tick),
+                   'TICK_COMMAND': f'"{sys.executable}" job.py', 'TICK_LOG': str(Path(folder, 'tick.log'))}
+            result = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command', wrapper], env=env, timeout=90)
+            self.assertEqual(result.returncode, 0)
+            self.assertFalse(done.exists(), 'the tick waited for its shell job')
+            deadline = time.monotonic() + 90
+            while not done.exists() and time.monotonic() < deadline:
+                time.sleep(0.5)
+            self.assertTrue(done.exists(), 'the shell job did not outlive its tick')
+            log = Path(folder, 'logs/cron')
+            while not list(log.glob('*.log')) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            self.assertIn('exit_code=0', next(log.glob('*.log')).read_text())
 
 
 if __name__ == '__main__':

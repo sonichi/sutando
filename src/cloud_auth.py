@@ -12,7 +12,9 @@ Lookup order (read_cloud_auth):
      workspace, legacy Electron location.
   2. The desktop host's Keychain session. The Tauri host stores the sutk_ ONLY
      there, under a key bound to the origin it was minted against
-     (cloud_session.rs origin_key_suffix — mirrored byte-for-byte below).
+     (cloud_session.rs origin_key_suffix — mirrored byte-for-byte below): the
+     Cloud of the homeserver it signed in to, which resolve_cloud_origin finds
+     through the install's primary connection.
      Under the desktop host (SUTANDO_APP_SUPPORT in the core's environment, or
      SUTANDO_PACKAGED=1 on the sidecar) the Keychain is the ONLY record
      consulted: it is the session the app is signed into, the host writes no
@@ -47,16 +49,21 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+import dotspace
 from station_stamp import read_station_stamp
 
-# Hosts the bearer may be sent to. Anything else aborts rather than forwarding
-# the owner's token.
-TRUSTED_API_HOSTS = frozenset({"sutando.ag2.ai", "sutando.ag2.space"})
+# Hosts the bearer may be sent to (every configured DotSpace's cloud, plus the retired host).
+# Anything else aborts rather than forwarding the owner's token.
+TRUSTED_API_HOSTS = dotspace.trusted_cloud_hosts()
 
-DEFAULT_CLOUD_ORIGIN = "https://sutando.ag2.space"
-# sutando.ag2.ai 307s to .space and clients drop Authorization across the
-# cross-origin redirect, so a bearer sent there reads back as a bogus 401.
-RETIRED_CLOUD_ORIGINS = ("https://sutando.ag2.ai",)
+# This install's DotSpace's cloud; per install, not per connection (see docs/dotspace.md).
+DEFAULT_CLOUD_ORIGIN = dotspace.default_cloud_origin()
+# The shared production Cloud. A retired-origin, bare-key or base-less stored credential belongs
+# HERE, whatever instance this install is on; it is never re-paired with another origin.
+PRODUCTION_CLOUD_ORIGIN = dotspace.PRODUCTION_CLOUD_ORIGIN
+# Earlier hosts of the production Cloud. A bearer sent to one can cross a redirect that drops
+# Authorization and read back as a bogus 401, so it always goes to PRODUCTION_CLOUD_ORIGIN.
+RETIRED_CLOUD_ORIGINS = tuple(f"https://{host}" for host in dotspace.RETIRED_CLOUD_HOSTS)
 # What the desktop host overwrites the Keychain token with on sign-out (its
 # vault CLI has no delete verb); must read as "not signed in".
 SIGNED_OUT_SENTINEL = "__signed_out__"
@@ -65,12 +72,20 @@ REQUEST_TIMEOUT_S = 30
 
 
 def normalize_base(base: str) -> str:
-    """A retired production origin IS the current one — never send a bearer to
-    it (the 307 to the new host drops Authorization → a misleading 401)."""
+    """A retired production origin IS the production one — never send a bearer to
+    it (the 307 to the new host drops Authorization → a misleading 401); empty
+    is this install's default, for a NEW session (a stored one: `credential_base`)."""
     base = (base or "").strip().rstrip("/")
-    if base in RETIRED_CLOUD_ORIGINS or not base:
-        return DEFAULT_CLOUD_ORIGIN
-    return base
+    if base in RETIRED_CLOUD_ORIGINS:
+        return PRODUCTION_CLOUD_ORIGIN
+    return base or DEFAULT_CLOUD_ORIGIN
+
+
+def credential_base(base: str) -> str:
+    """The origin a STORED credential belongs to: the one it names, normalised; none named
+    (a pre-scoping cloud-auth.json, a metering env without endpoint) is production's, never
+    this install's — a production bearer is never re-paired with another instance's Cloud."""
+    return normalize_base(base) if (base or "").strip() else PRODUCTION_CLOUD_ORIGIN
 
 
 def fnv1a64(s: str) -> int:
@@ -88,9 +103,24 @@ def origin_vault_key(origin: str) -> str:
     return f"AG2_CLOUD_TOKEN_{slug}_{fnv1a64(origin):016X}"
 
 
-def resolve_cloud_origin() -> str:
-    """The env override, with a retired production origin read as the current one."""
-    return normalize_base(os.environ.get("AG2_CLOUD_ORIGIN", ""))
+def resolve_cloud_origin(workspace: Path | None = None) -> str:
+    """The env override, with a retired production origin read as the current one; unset, the Cloud
+    of this install's DotSpace, whose server the primary connection in `workspace` names when no
+    identity variable does (the desktop host sets neither, and keys its session by that Cloud)."""
+    override = os.environ.get("AG2_CLOUD_ORIGIN", "")
+    if override.strip():
+        return normalize_base(override)
+    return normalize_base(dotspace.default_cloud_origin(primary_server=_primary_server(workspace)))
+
+
+def _primary_server(workspace: Path | None) -> str:
+    """The primary connection's server; "" where the record cannot be read, which leaves the
+    identity variables and the legacy entry to decide, as before the record existed."""
+    try:
+        import connections
+        return connections.primary_server(workspace)
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def keychain_get(key: str) -> str | None:
@@ -111,22 +141,25 @@ def keychain_get(key: str) -> str | None:
 
 
 def keychain_candidates(get: Callable[[str], str | None] | None = None, *,
-                        signed_out_is_terminal: bool = False) -> Iterator[tuple[str, str]]:
-    """Every (apiBase, token) the Keychain holds, in read_keychain_auth's order."""
+                        signed_out_is_terminal: bool = False,
+                        workspace: Path | None = None,
+                        origin: str | None = None) -> Iterator[tuple[str, str]]:
+    """Every (apiBase, token) the Keychain holds, in read_keychain_auth's order; `origin` names
+    the Cloud to look up instead of this install's."""
     get = get or keychain_get  # resolved at call time, so a patched reader is honoured
-    origin = resolve_cloud_origin()
+    origin = normalize_base(origin) if origin else resolve_cloud_origin(workspace)
     if signed_out_is_terminal and get(origin_vault_key(origin)) == SIGNED_OUT_SENTINEL:
         return
-    candidates = [origin]
-    if origin == DEFAULT_CLOUD_ORIGIN:
-        candidates.extend(RETIRED_CLOUD_ORIGINS)
-    keys = [origin_vault_key(o) for o in candidates]
-    # Pre-origin-scoping installs stored a bare, unscoped key.
-    keys.append("AG2_CLOUD_TOKEN")
-    for key in keys:
+    # (origin the credential belongs to, key it is stored under): a token is only ever paired
+    # with the origin it was stored for; the retired and the bare pre-scoping key are production's.
+    pairs = [(origin, origin_vault_key(origin))]
+    if origin == PRODUCTION_CLOUD_ORIGIN:
+        pairs.extend((PRODUCTION_CLOUD_ORIGIN, origin_vault_key(o)) for o in RETIRED_CLOUD_ORIGINS)
+    pairs.append((PRODUCTION_CLOUD_ORIGIN, "AG2_CLOUD_TOKEN"))
+    for bound_to, key in pairs:
         tok = get(key)
         if tok and tok != SIGNED_OUT_SENTINEL:
-            yield origin, tok
+            yield bound_to, tok
 
 
 def read_keychain_auth(get: Callable[[str], str | None] | None = None, *,
@@ -211,7 +244,7 @@ def _file_candidates(ws: Path) -> Iterator[tuple[str, str]]:
             if p.exists():
                 d = json.loads(p.read_text())
                 if d.get("token"):  # signed in == has token (matches desktop)
-                    yield normalize_base(d.get("apiBase") or ""), d["token"]
+                    yield credential_base(d.get("apiBase") or ""), d["token"]
         except Exception:
             continue
 
@@ -226,7 +259,7 @@ def _candidates(ws: Path, keychain_auth: Callable[[], tuple] | None,
         if tok:
             yield base, tok
     else:
-        yield from keychain_candidates(keychain_get, signed_out_is_terminal=host)
+        yield from keychain_candidates(keychain_get, signed_out_is_terminal=host, workspace=ws)
     base, tok = _metering_env_auth()
     if tok:
         yield base, tok
@@ -261,7 +294,7 @@ def read_cloud_auth(ws: Path, keychain_auth: Callable[[], tuple] | None = None,
     unknown = False
     for base, tok in _candidates(ws, keychain_auth, keychain_get):
         # Keyed like the id cache: one token on an unusable base must still be tried on its real one.
-        key = (normalize_base(base or DEFAULT_CLOUD_ORIGIN), tok)
+        key = (credential_base(base), tok)
         if key in tried:
             continue
         tried.add(key)
@@ -275,7 +308,8 @@ def read_cloud_auth(ws: Path, keychain_auth: Callable[[], tuple] | None = None,
             return CloudAuth(base, tok, stamp_user_id=stamped, credential_user_ids=(uid,))
         if uid and uid not in others:
             others.append(uid)
-    if others:
+    # A credential we could not check may be the stamped user's: that is unverified, not changed.
+    if others and not unknown:
         return CloudAuth(None, None, "account_changed", stamped, others)
     # Only dead or unsendable credentials left is plainly signed out, not a cloud outage.
     return CloudAuth(None, None, "account_unverified" if unknown else None, stamped if unknown else None)
@@ -303,7 +337,7 @@ def _metering_env_auth():
             tok = auth.split(" ", 1)[1] if auth.lower().startswith("bearer ") else auth
             base = os.environ.get("SUTANDO_METERING_ENDPOINT", "").replace("/api/usage/v2", "")
             if tok:
-                return normalize_base(base), tok
+                return credential_base(base), tok
         except Exception:
             pass
     return None, None

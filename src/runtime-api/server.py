@@ -56,13 +56,14 @@ from rundir import (agent_id as _resolve_agent_id, instance_id,  # noqa: E402
 from dispatcher import RuntimeDispatcher  # noqa: E402
 from agents_view import AgentsView  # noqa: E402
 
-from delivery.readiness import read_ready_result  # noqa: E402
-from identity_view import IdentityView  # noqa: E402
+from identity_source import (build_identity_view,  # noqa: E402
+                             host_label as _host_label)
 
-from tasks_view import TasksView  # noqa: E402
+from tasks_view import TasksView, read_scanned_result  # noqa: E402
 from runtime_view import RuntimeView  # noqa: E402
 
 from schedules_view import SchedulesView  # noqa: E402
+from connections_view import ConnectionsView  # noqa: E402
 
 import instance_registry  # noqa: E402
 from capability_registry import (EphemeralCapabilityRegistry,  # noqa: E402
@@ -77,34 +78,6 @@ def _state_dir() -> Path:
 
 def _log(msg: str) -> None:
     print(f"[runtime-api] {msg}", flush=True)
-
-
-def _channels_dir() -> str | None:
-    """Channel access configs via the canonical resolver (util_paths); None
-    if unresolvable — the identity surface then simply omits channel data."""
-    try:
-        sys.path.insert(0, str(_HERE.parent))
-        from util_paths import claude_home_path  # noqa: PLC0415
-        return str(claude_home_path("channels"))
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _host_label() -> str | None:
-    """This host's per-host label (matches the cores heartbeat basename).
-    SUTANDO_HOST_LABEL wins, else the canonical resolver script; best-effort."""
-    env = os.environ.get("SUTANDO_HOST_LABEL")
-    if env:
-        return env
-    try:
-        import subprocess  # noqa: PLC0415
-        out = subprocess.run(
-            ["bash", str(_HERE.parent.parent / "scripts" / "sutando-config.sh"),
-             "host-label"],
-            capture_output=True, text=True, timeout=10)
-        return out.stdout.strip() or None
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def resolve_actor_id(state_dir) -> str:
@@ -142,10 +115,8 @@ class RuntimeServer:
         self.dispatcher = RuntimeDispatcher(
             self.store, self.ha, self.actor_id,
             agents_view=AgentsView(state_dir) if state_dir else None,
-            identity_view=(IdentityView(state_dir, self.actor_id,
-                                        channels_dir=_channels_dir(),
-                                        host_label=host_label,
-                                        instance=instance_id())
+            identity_view=(build_identity_view(state_dir, self.actor_id,
+                                               host_label)
                            if state_dir else None),
             tasks_view=(TasksView(Path(state_dir).parent / "tasks",
                                   Path(state_dir).parent / "results",
@@ -161,6 +132,10 @@ class RuntimeServer:
             schedules_view=(SchedulesView(Path(state_dir).parent / "hosts"
                                           / host_label / "crons.json")
                             if state_dir and host_label else None),
+            # state_dir is <workspace>/state; the record and bridge logs sit beside it.
+            connections_view=(ConnectionsView(Path(state_dir).parent, _HERE.parent.parent,
+                                              Path(state_dir).parent / "logs")
+                              if state_dir else None),
             capability_registry=capability_registry)
 
     def _register_instance(self) -> None:
@@ -288,10 +263,9 @@ class RuntimeServer:
             interval = float(os.environ.get("SUTANDO_RESULT_POLL_S") or 0.2)
         except ValueError:
             interval = 0.2
-        # Seed only COMPLETE backlog: an unready name must stay unseen so it
-        # is still pushed when it fills, matching _emit_new_results.
-        seen = {f.name for f, _ts in tasks._result_files()
-                if read_ready_result(f) is not None}
+        # Leave unready or replaced entries for the next watcher pass.
+        seen = {path.name for path, mtime_ns in tasks._result_files()
+                if read_scanned_result(path, mtime_ns) is not None}
         while True:
             await asyncio.sleep(interval)
             await self._emit_new_results(tasks, seen)
@@ -424,17 +398,16 @@ class RuntimeServer:
             files = tasks._result_files()  # newest first
         except OSError:
             return
-        for f, ts in reversed([p for p in files if p[0].name not in seen]):
-            # readiness: unreadable/mid-write/empty = not-yet — the name only
-            # enters `seen` after a ready read, so a transient race retries
-            body = read_ready_result(f)
-            if body is None:
+        for path, mtime_ns in reversed(files):
+            if path.name in seen:
                 continue
-            seen.add(f.name)
-            # `ts` is the enumeration mtime; no second stat to lose to archival.
+            ready = read_scanned_result(path, mtime_ns)
+            if ready is None:
+                continue
+            body, ts = ready
+            seen.add(path.name)
             frame = notification_frame("task.result", {
-                "taskId": f.name.removesuffix(".txt"),
-                "result": body, "ts": ts})
+                "taskId": path.stem, "result": body, "ts": ts})
             for w in list(self._subscribers):
                 try:
                     w.write(frame)

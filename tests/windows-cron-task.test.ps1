@@ -35,6 +35,7 @@ function Register-ScheduledTask {
     $calls.Add('register')
 }
 function Start-ScheduledTask { param($TaskName) $calls.Add('start') }
+function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName) $calls.Add('unregister') }
 function Invoke-CronReconciliation($Python, $Reconciler) {
     & $Reconciler
     if ($LASTEXITCODE -ne 0) { throw 'Reconciliation failed' }
@@ -65,7 +66,12 @@ try {
     Set-Content $reconciler '$global:LASTEXITCODE = 9' -Encoding utf8
     $failed = $false
     try { Install-SutandoCronTask -Name 'fixture' -Runner $runner -Repo $temp -Python $python -Reconciler $reconciler } catch { $failed = $true }
-    if (-not $failed -or ($calls -join ',') -ne 'register') { throw 'Started after reconciliation failure' }
+    if (-not $failed -or ($calls -join ',') -ne 'register,unregister') { throw "A new task survived a reconciliation failure: $calls" }
+    $existing = [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = $action.Arguments }) }
+    $calls.Clear()
+    $failed = $false
+    try { Install-SutandoCronTask -Name 'fixture' -Runner $runner -Repo $temp -Python $python -Reconciler $reconciler } catch { $failed = $true }
+    if (-not $failed -or ($calls -join ',') -ne 'register') { throw "Schedules moved earlier lost their task: $calls" }
     $startupTree = [Management.Automation.Language.Parser]::ParseFile(
         (Join-Path $repo 'src/startup.ps1'), [ref]$null, [ref]$null)
     $startupDefinition = $startupTree.Find({ param($node)

@@ -6,7 +6,7 @@ aggregates per slug, and POSTs one batched report to
 POST {cloud}/api/skills/usage as {agentId, events:[{slug, count, lastUsedAt}]}.
 
 Graceful degrade (exit 0, log left in place) when: log empty/missing, no
-AG2_CLOUD_TOKEN in the vault, no agent identity, network/HTTP failure. The
+token for its Cloud in the vault, no agent identity, network/HTTP failure. The
 log is renamed to a .reporting file BEFORE the POST so events arriving during
 the report are never lost; on failure the .reporting content is folded back.
 
@@ -19,7 +19,7 @@ EquipPanel / assignments API use).
 
 Cloud origin is declared in this skill's manifest.json `config` block (the
 config-only manifest convention in skills/MANIFEST.md) and resolved as
-`$AG2_CLOUD_ORIGIN override > manifest default > CLOUD_FALLBACK`.
+`$AG2_CLOUD_ORIGIN override > manifest default > this install's DotSpace cloud`.
 """
 
 import json
@@ -32,16 +32,38 @@ from pathlib import Path
 
 CLOUD_ENV_NAME = "AG2_CLOUD_ORIGIN"
 MANIFEST_PATH = Path(__file__).resolve().parents[1] / "manifest.json"
-# Last-resort only. The manifest's `config` block is the declared source of
-# truth for this default (skills/MANIFEST.md); this constant exists so an
-# unreadable/corrupt manifest degrades to the historical value instead of
-# crashing a cron-invoked reporter. If the two ever disagree, the manifest wins.
-CLOUD_FALLBACK = "https://sutando.ag2.space"
+
+
+def _cloud_fallback() -> str:
+    """Last resort when the manifest's `config` default is unreadable: this install's DotSpace's
+    cloud (core's dotspace); without core, the manifest value, else "" (the report is skipped)."""
+    src = Path(os.path.realpath(__file__)).parents[3] / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    try:
+        from dotspace import default_cloud_origin  # type: ignore
+    except ImportError:
+        return _manifest_default() or ""
+    return default_cloud_origin()
+
+
 MAX_EVENTS = 100  # server cap per report
+
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """A followed 30x would carry Authorization to a host nobody checked; it fails the POST instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open(req: urllib.request.Request, timeout: float):
+    return urllib.request.build_opener(_RefuseRedirect).open(req, timeout=timeout)
 
 
 def _manifest_default(
     key: str = CLOUD_ENV_NAME, manifest_path: Path = MANIFEST_PATH
+
 ) -> "str | None":
     """Read a declared config default out of this skill's manifest.
 
@@ -66,7 +88,7 @@ def resolve_cloud_origin(
 ) -> str:
     """Resolve the cloud origin per the skill-config precedence.
 
-    env override > manifest `config` default > CLOUD_FALLBACK.
+    env override > manifest `config` default > this install's DotSpace cloud.
 
     An env var set to the empty string is treated as UNSET rather than as an
     override to "" — an empty origin would build a garbage URL, and the shell
@@ -94,7 +116,45 @@ def _normalize_origin(origin: str) -> str:
     return normalize_base(origin)
 
 
+# After every helper it may call: a standalone install must import, never NameError.
+CLOUD_FALLBACK = _cloud_fallback()
+
 CLOUD = resolve_cloud_origin()
+
+
+def _production_cloud() -> "str | None":
+    """The one Cloud the bare AG2_CLOUD_TOKEN belongs to; unknown without core's dotspace."""
+    try:
+        from dotspace import PRODUCTION_CLOUD_ORIGIN  # type: ignore
+    except Exception:
+        return None
+    return PRODUCTION_CLOUD_ORIGIN
+
+
+def _cloud_token(origin: str) -> "str | None":
+    """The vault token stored for `origin`, paired as cloud_auth pairs them: the bare key is
+    production's and never goes to another Cloud. Without core, the bare key, to production only."""
+    try:
+        from vault_intercept import get_vault_key  # type: ignore
+    except Exception:
+        return None
+
+    def get(key: str) -> "str | None":
+        try:
+            return get_vault_key(key) or None
+        except Exception:
+            return None
+
+    try:
+        import cloud_auth  # type: ignore
+    except Exception:
+        return get("AG2_CLOUD_TOKEN") if origin.strip().rstrip("/") == _production_cloud() else None
+    target = cloud_auth.normalize_base(origin)
+    found = cloud_auth.keychain_candidates(get, origin=target, signed_out_is_terminal=cloud_auth.keychain_first())
+    for bound_to, token in found:
+        if bound_to == target:
+            return token
+    return None
 
 
 def _skill_dir() -> Path:
@@ -167,12 +227,9 @@ def _report(ws: Path, log: Path, pending: Path) -> int:
     if not agent:
         print("usage-report: AGENT_MXID not set — skipping (log kept)")
         return 0
-    try:
-        from vault_intercept import get_vault_key  # type: ignore
-
-        token = get_vault_key("AG2_CLOUD_TOKEN")
-    except Exception:
-        print("usage-report: no AG2_CLOUD_TOKEN in vault — skipping (log kept)")
+    token = _cloud_token(CLOUD)
+    if not token:
+        print(f"usage-report: no AG2 Cloud token stored for {CLOUD} in the vault — skipping (log kept)")
         return 0
 
     # Claim under the shared lock. The lock is held ONLY across the rename, not
@@ -265,7 +322,7 @@ def _report(ws: Path, log: Path, pending: Path) -> int:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _open(req, timeout=20) as resp:
                 body = json.load(resp)
         except Exception as e:
             fold_back(events[i:])
@@ -284,6 +341,9 @@ def _report(ws: Path, log: Path, pending: Path) -> int:
 
 
 def main() -> int:
+    if not CLOUD:
+        print("skill-usage-report: no cloud origin known (manifest unreadable, core absent); skipping")
+        return 0
     root = repo_root()
     sys.path.insert(0, str(root / "src"))
     try:

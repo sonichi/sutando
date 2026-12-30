@@ -1,6 +1,6 @@
 #!/bin/bash
 # Graceful core-restart orchestrator. Flow, flags and rationale live in
-# notes/graceful-restart-design.md. Exit: 0 ok · 3 prep failed · 4 deferred ·
+# notes/graceful-restart-design.md. Exit: 0 ok · 3 not ready · 4 deferred ·
 # 5 dry-run (nothing killed or restarted).
 set -euo pipefail
 
@@ -49,8 +49,9 @@ retire_prep_task() {
   local res="$WS/results/task-restart-prep-$RID.txt"
   if [ -f "$res" ]; then
     log "drain result: $(head -c 300 "$res" | tr '\n' ' ')"
-    mkdir -p "$WS/results/archive"
-    mv "$res" "$WS/results/archive/" 2>/dev/null || log "drain result NOT archived (mv failed): $res"
+    local month="$WS/results/archive/$(date +%Y-%m)"   # local calendar, as task_archive.archive_month
+    mkdir -p "$month"
+    mv "$res" "$month/" 2>/dev/null || log "drain result NOT archived (mv failed): $res"
   fi
   [ -f "$PREP_TASK" ] || return 0
   mkdir -p "$WS/tasks/archive"
@@ -83,27 +84,43 @@ mtime_of() {  # epoch mtime, or EMPTY if no variant yields a numeric answer
   printf ''
 }
 
-if ! mkdir "$LOCKDIR" 2>/dev/null; then
-  # Age MUST come from the directory's own mtime (mkdir sets it atomically with
-  # the claim); a ts file written after mkdir reopens the race.
-  held_ts="$(mtime_of "$LOCKDIR")"
-  if [ -z "$held_ts" ]; then
-    # Unreadable age -> assume LIVE and defer: fail closed, since the
-    # alternative is a spurious destructive kill.
-    log "another restart is in progress (age unreadable) — deferring, NOT restarting"
-    exit 4
+. "$REPO/src/agent/restart-lock.sh"
+guarded() { restart_lock_guarded "$LOCKDIR" "$@"; }
+
+take_lock() {
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    # Age MUST come from the directory's own mtime (mkdir sets it atomically with
+    # the claim); a ts file written after mkdir reopens the race.
+    local held_ts age
+    held_ts="$(mtime_of "$LOCKDIR")"
+    if [ -z "$held_ts" ]; then
+      # Unreadable age -> assume LIVE and defer: fail closed, since the
+      # alternative is a spurious destructive kill.
+      log "another restart is in progress (age unreadable) — deferring, NOT restarting"
+      return 4
+    fi
+    age=$(( $(date +%s) - held_ts ))
+    if [ "$age" -gt "$LOCK_STALE_S" ]; then
+      log "reaping stale restart lock (age ${age}s > ${LOCK_STALE_S}s, holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'))"
+      rm -rf "$LOCKDIR"
+      mkdir "$LOCKDIR" 2>/dev/null || { log "lost the race to reap — another restart is in progress; deferring"; return 4; }
+    else
+      log "another restart is in progress (holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'), age ${age}s) — deferring, NOT restarting"
+      return 4
+    fi
   fi
-  age=$(( $(date +%s) - held_ts ))
-  if [ "$age" -gt "$LOCK_STALE_S" ]; then
-    log "reaping stale restart lock (age ${age}s > ${LOCK_STALE_S}s, holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'))"
-    rm -rf "$LOCKDIR"
-    mkdir "$LOCKDIR" 2>/dev/null || { log "lost the race to reap — another restart is in progress; deferring"; exit 4; }
-  else
-    log "another restart is in progress (holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'), age ${age}s) — deferring, NOT restarting"
-    exit 4
-  fi
-fi
-printf '%s' "$RID" > "$LOCKDIR/rid"
+  printf '%s' "$RID" > "$LOCKDIR/rid"
+}
+lock_rc=0
+guarded take_lock || lock_rc=$?
+case "$lock_rc" in
+  0) ;;
+  75) log "another restart is taking the lock — deferring, NOT restarting"; exit 4 ;;
+  # Exit 3, not 4: nobody else is restarting, and callers word 3 as "still running, not ready".
+  76) why="Python could not take the restart lock ($LOCKDIR) — NOT restarting; the core is untouched"
+      log "$why"; echo "$why" >&2; exit 3 ;;
+  *) exit 4 ;;
+esac
 # Release only OUR lock. Guarded by the rid so a reaper's lock is never removed.
 RESTART_DECIDED=0
 cleanup_lock() {
@@ -114,7 +131,7 @@ cleanup_lock() {
      { [ "$DRY_RUN" != 1 ] || [ "${GR_RETAIN_LOCK_ON_DECISION:-0}" = 1 ]; }; then
     return 0
   fi
-  own_lock && rm -rf "$LOCKDIR"
+  release_restart_lock "$LOCKDIR" "$RID"
   # Always succeed, or this status overrides the caller's exit code via the trap.
   return 0
 }
@@ -123,6 +140,19 @@ cleanup_lock() {
 # the REAPER's: renewing or acting on it then restarts alongside them.
 own_lock() {
   [ "$(cat "$LOCKDIR/rid" 2>/dev/null || echo '')" = "$RID" ]
+}
+
+renew_lock() { own_lock || return 1; touch "$LOCKDIR" 2>/dev/null || return 2; }
+# Once this returns, the lock is ours and fresh: no peer can take it for LOCK_STALE_S.
+hold_lock_or_defer() {
+  local rc=0
+  guarded renew_lock || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) log "lost the restart lease $1 (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting" ;;
+    *) log "could not renew the restart lock $1, so another run may take it — deferring, NOT restarting" ;;
+  esac
+  exit 4
 }
 
 # A handler MUST exit explicitly: cleanup_lock alone returns and bash resumes
@@ -187,6 +217,9 @@ write_prep_task() {
 }
 do_restart() {
   local reason="$1"
+  retire_prep_task
+  # The last step before the kill: a stall during prep can cost us the lock.
+  hold_lock_or_defer "before the restart"
   if [ "$DRY_RUN" = 1 ]; then
     # Echo the REAL argv: without it the passthrough is unobservable in dry-run.
     log "DRY-RUN — would exec 'start-cli.sh --restart${RESTART_ARGS_STR}' now ($reason). Skipping the actual kill."
@@ -194,11 +227,16 @@ do_restart() {
     # indistinguishable from a real restart to anyone reading the status.
     exit 5
   fi
-  retire_prep_task
   log "restarting core ($reason)… — start-cli.sh's own trace continues in logs/restart-attempts.log"
   # The `+` guard keeps an empty array valid under `set -u` on bash 3.2.
   # GR_START_CLI is a test seam: dry-run never reaches this line.
   export GR_RID="$RID"   # lets the launcher release THIS run's lock if it aborts
+  # GR_HANDOFF_MARK (a caller's per-restart file): the launcher runs now, on either path, so an
+  # exit code from here on is the launcher's, not this script's own 3/4/5.
+  if [ -n "${GR_HANDOFF_MARK:-}" ]; then
+    printf '%s %s\n' "$RID" "$reason" > "$GR_HANDOFF_MARK" 2>/dev/null || log "could not write the hand-off mark $GR_HANDOFF_MARK"
+    unset GR_HANDOFF_MARK
+  fi
   exec bash "${GR_START_CLI:-$REPO/src/agent/start-cli.sh}" --restart ${RESTART_ARGS[@]+"${RESTART_ARGS[@]}"}
 }
 
@@ -220,22 +258,15 @@ else
     i=$((i + 1))
     [ $((i % 15)) -eq 0 ] && log "still busy — waiting (no give-up timer on a healthy core)…"
     # RENEW the DIRECTORY's mtime (the clock the reaper reads): mkdir stamps it
-    # once, so an unrenewed holder gets reaped mid-wait. Only while we own it.
-    if ! own_lock; then
-      log "lost the restart lease while waiting (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting"
-      exit 4
-    fi
-    touch "$LOCKDIR" 2>/dev/null || true
+    # once, so an unrenewed holder gets reaped mid-wait.
+    hold_lock_or_defer "while waiting"
     sleep "$POLL_S"
   done
 fi
 
 # Re-check ownership after the gate: the wait can end via the core going idle
 # rather than a renewal tick, so the loop's own check is not sufficient.
-if ! own_lock; then
-  log "lost the restart lease before prep (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting"
-  exit 4
-fi
+hold_lock_or_defer "before prep"
 
 # ---- Phase 2: prep, direct invocation ------------------------------------
 log "running prep (sync + record, orchestrator-side; the drain task above was the core-side half)…"

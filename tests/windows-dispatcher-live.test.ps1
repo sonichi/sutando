@@ -12,7 +12,7 @@ $workspace = Join-Path $tempRoot ('sutando-dispatcher-live-' + [guid]::NewGuid()
 $shimDir = Join-Path $workspace 'bin'
 $errorModeFile = Join-Path $workspace 'fake-error-mode'
 $staleModeFile = Join-Path $workspace 'fake-stale-once'
-$codexModeFile = Join-Path $workspace 'fake-codex-mode'
+$codexStartedFile = Join-Path $workspace 'codex-started'
 $blockModeFile = Join-Path $workspace 'fake-block-mode'
 $childPidFile = Join-Path $workspace 'fake-child.pid'
 $callsFile = Join-Path $workspace 'fake-claude-calls'
@@ -95,20 +95,8 @@ echo {"type":"result","subtype":"success","is_error":false,"result":"WINDOWS_OWN
 exit /b 0
 '@
     Set-Content -Path (Join-Path $shimDir 'claude.cmd') -Value $shim -Encoding ascii
-    $codexShim = @'
-param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Args)
-$outIndex = [Array]::IndexOf($Args, '-o')
-if ($outIndex -lt 0) { exit 2 }
-$out = $Args[$outIndex + 1]
-if (Test-Path $env:SUTANDO_FAKE_CODEX_FILE) {
-    $mode = (Get-Content $env:SUTANDO_FAKE_CODEX_FILE -Raw).Trim()
-    if ($mode -eq 'fail') { exit 125 }
-    if ($mode -eq 'empty') { [IO.File]::WriteAllText($out, ''); exit 0 }
-}
-[IO.File]::WriteAllText($out, 'WINDOWS_SANDBOX_OK')
-exit 0
-'@
-    Set-Content -Path (Join-Path $shimDir 'codex.ps1') -Value $codexShim -Encoding utf8
+    # Codex is installed but must never be started for a non-owner here: starting it fails the test.
+    Set-Content -Path (Join-Path $shimDir 'codex.ps1') -Value "Set-Content -Path '$codexStartedFile' -Value started" -Encoding utf8
     # Isolate command lookup so the real user-level claude.exe cannot outrank
     # the shim merely because the dispatcher prefers a native executable.
     $pwshDir = Split-Path (Get-Command pwsh -ErrorAction Stop).Source -Parent
@@ -120,7 +108,6 @@ exit 0
     New-Item -ItemType Directory -Force -Path $env:CLAUDE_CONFIG_DIR | Out-Null
     $env:SUTANDO_FAKE_ERROR_FILE = $errorModeFile
     $env:SUTANDO_FAKE_STALE_FILE = $staleModeFile
-    $env:SUTANDO_FAKE_CODEX_FILE = $codexModeFile
     $env:SUTANDO_FAKE_BLOCK_FILE = $blockModeFile
     $env:SUTANDO_FAKE_CHILD_PID = $childPidFile
     $env:SUTANDO_FAKE_CALLS_FILE = $callsFile
@@ -218,29 +205,19 @@ exit 0
     Wait-ForPath $nonOwnerResult
     Wait-ForPath $nonOwnerArchive
     $nonOwnerBody = (Get-Content $nonOwnerResult -Raw).Trim()
-    if ($nonOwnerBody -ne 'WINDOWS_SANDBOX_OK') {
+    if ($nonOwnerBody -ne 'Sandbox unavailable (codex exit 3) — no reply generated.') {
         throw "unexpected non-owner result: $nonOwnerBody"
     }
-
-    Set-Content -Path $codexModeFile -Value 'fail' -Encoding ascii
-    $sandboxFailureId = "task-windows-team-failure-$PID"
-    Write-Task $sandboxFailureId 'Exercise sandbox failure.' 'team'
-    $sandboxFailureResult = Join-Path $workspace "results\$sandboxFailureId.txt"
-    Wait-ForPath $sandboxFailureResult
-    $sandboxFailureBody = (Get-Content $sandboxFailureResult -Raw).Trim()
-    if ($sandboxFailureBody -ne 'Sandbox unavailable (codex exit 125) — no reply generated.') {
-        throw "unexpected sandbox failure result: $sandboxFailureBody"
-    }
-    Remove-Item $codexModeFile
 
     $collaboratorId = "task-windows-unsigned-collaborator-$PID"
     Write-Task $collaboratorId 'Return the unsigned collaborator integration marker.' 'team' -Collaborator
     $collaboratorResult = Join-Path $workspace "results\$collaboratorId.txt"
     Wait-ForPath $collaboratorResult
     $collaboratorBody = (Get-Content $collaboratorResult -Raw).Trim()
-    if ($collaboratorBody -ne 'WINDOWS_SANDBOX_OK') {
-        throw "unsigned collaborator did not use the sandbox path: $collaboratorBody"
+    if ($collaboratorBody -ne 'Sandbox unavailable (codex exit 3) — no reply generated.') {
+        throw "unsigned collaborator was not refused like a non-owner: $collaboratorBody"
     }
+    if (Test-Path $codexStartedFile) { throw 'codex was started for a non-owner task' }
 
     New-Item -ItemType File -Path $errorModeFile | Out-Null
     $errorId = "task-windows-error-$PID"
@@ -313,7 +290,6 @@ exit 0
         stale_session_recovered = ($sessionMap.'windows-ci' -ne 'stale-windows-session')
         non_owner_result = $nonOwnerBody
         non_owner_archived = (Test-Path $nonOwnerArchive)
-        sandbox_failure = $sandboxFailureBody
         unsigned_collaborator_result = $collaboratorBody
         structured_error = $errorBody
         error_archived = (Test-Path $errorArchive)
@@ -328,7 +304,6 @@ exit 0
     $env:CLAUDE_CONFIG_DIR = $oldConfigRoot
     Remove-Item Env:SUTANDO_FAKE_ERROR_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:SUTANDO_FAKE_STALE_FILE -ErrorAction SilentlyContinue
-    Remove-Item Env:SUTANDO_FAKE_CODEX_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:SUTANDO_FAKE_BLOCK_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:SUTANDO_FAKE_CHILD_PID -ErrorAction SilentlyContinue
     Remove-Item Env:SUTANDO_FAKE_CALLS_FILE -ErrorAction SilentlyContinue

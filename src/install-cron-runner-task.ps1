@@ -15,7 +15,7 @@ $runner = Join-Path $PSScriptRoot 'cron-runner.ps1'
 
 function Invoke-CronReconciliation($Python, $Reconciler) {
     & $Python $Reconciler
-    if ($LASTEXITCODE -ne 0) { throw 'Cron ownership reconciliation failed; schedules were not activated.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Cron ownership reconciliation failed; no more schedules were moved to Task Scheduler.' }
 }
 
 function Install-SutandoCronTask {
@@ -41,7 +41,13 @@ function Install-SutandoCronTask {
     Register-ScheduledTask -TaskName $Name -Action $action -Trigger @($timer, $logon) `
         -Settings $settings -Principal $principal -Description 'Runs configured Sutando schedules every minute without expiry (while signed in).' -Force | Out-Null
     if ($Reconciler) {
-        Invoke-CronReconciliation $Python $Reconciler
+        try {
+            Invoke-CronReconciliation $Python $Reconciler
+        } catch {
+            # Schedules moved by an earlier start still need an existing task; a new one has nothing to run.
+            if (-not $existing) { Unregister-ScheduledTask -TaskName $Name -Confirm:$false }
+            throw
+        }
     }
     Start-ScheduledTask -TaskName $Name
 }

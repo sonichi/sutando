@@ -28,8 +28,20 @@ case "${1:-}" in
 esac
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# A run from inside the core inherits its setup-token client secret; it must reach no file or launch.
+. "$REPO/src/claude_setup_token.sh" && claude_drop_setup_token_client
 REBUILD_APP=0
 [ "${1:-}" = "--rebuild-app" ] && REBUILD_APP=1
+
+# startup.sh refuses a Windows host without the opt-in, so a stop before this check would leave the services down.
+if [ "${1:-}" != "--stop-only" ]; then
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
+    if [ "$(bash "$REPO/scripts/sutando-config.sh" launch-route)" != posix ]; then
+      echo "✗ nothing was stopped: this host uses the powershell launch route - run: pwsh -File src/restart.ps1 (or set launch.windows_route to posix)" >&2
+      exit 1
+    fi ;;
+  esac
+fi
 
 # The sentinel IS the clean-exit signal, so a failed write must be visible: a
 # stub interpreter here would let a stop look successful while nothing changed.

@@ -27,6 +27,11 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'packages' / 'ag2-sparrow'))
 from ag2_sparrow import outbox, remote_gateway_bridge as gw, undelivered_quarantine
@@ -299,8 +304,8 @@ class TerminalResultMovedOnce(unittest.TestCase):
                     continue
             ino = ino if ino is not None else (st.st_ino if same else 0)
             mtime = mtime if mtime is not None else (st.st_mtime_ns if same else 0)
-        return self.results / (f'.{TID}.disposing-{pid}-{start}-{acquired}-{ino}-{mtime}-{digest}-{nonce}'
-                               + ('.restore' if restore else ''))
+        name = f'.{TID}.disposing-{pid}-{start}-{acquired}-{ino}-{mtime}-{digest}-{nonce}'
+        return disposal._claim_at_any_length(self.results / (name + ('.restore' if restore else '')))
 
     def live_other_owner(self):
         """A process that is alive and is not this one: the parent."""
@@ -1049,6 +1054,7 @@ class TerminalResultMovedOnce(unittest.TestCase):
         lines = [f'id: {TID}', 'source: ag2space', f'channel_id: {ROOM}', 'user_id: @alice:ag2.space',
                  'access_tier: team'] + [f'{k}: {v}' for k, v in extra.items()] + ['task: Same question']
         (self.tasks / f'{TID}.txt').write_text('\n'.join(lines) + '\n')
+        gw._mark_accepted(TID, '@owner:ag2.space')  # as the bridge does when it accepts a task
 
     def _team_delivered_then_late(self, late, **extra):
         self.bridge()
@@ -1076,7 +1082,8 @@ class TerminalResultMovedOnce(unittest.TestCase):
     def test_a_team_attachment_at_a_delivered_id_is_withheld_for_owner_review(self):
         from ag2_sparrow import team_result_guard as trg
         routed = []
-        with patch.object(gw, '_route_withheld_review', side_effect=lambda p: routed.append(p) or True):
+        with patch.object(gw, '_gateway_owner', return_value='@owner:ag2.space'), \
+                patch.object(gw, '_route_withheld_review', side_effect=lambda p: routed.append(p) or True):
             result, posts = self._team_delivered_then_late('[file: /tmp/private-report.txt]\nBODY-C')
         self.assertFalse(result.exists())
         self.assertEqual(len(self.server.calls), posts)
@@ -1107,7 +1114,7 @@ class TerminalResultMovedOnce(unittest.TestCase):
                 routed = []
                 route = patch.object(gw, '_route_withheld_review',
                                      side_effect=lambda p: routed.append(json.loads(p.read_text())['withheld_body']) or True)
-                with route:
+                with route, patch.object(gw, '_gateway_owner', return_value='@owner:ag2.space'):
                     result, posts = self._team_delivered_then_late('[file: /tmp/b.txt]\nBODY-B')
                     if restart:
                         self.bridge(self.core())             # a fresh process: no in-memory verdicts
@@ -1481,7 +1488,7 @@ class TerminalResultMovedOnce(unittest.TestCase):
                 tmp.write_text('[file: /tmp/d.txt]\nBODY-D')
                 os.replace(tmp, rfile)
             return real(results_dir, rfile, generation, log, directory, names)
-        with patch.object(gw, '_route_withheld_review', return_value=True), \
+        with patch.object(gw, '_route_withheld_review', return_value=True), patch.object(gw, '_gateway_owner', return_value='@owner:ag2.space'), \
                 patch.object(disposal, 'retire_generation', replace_then_retire):
             result, posts = self._team_delivered_then_late('[file: /tmp/c.txt]\nBODY-C')
             self.assertEqual(fired, [1])

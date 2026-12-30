@@ -1,6 +1,6 @@
 ---
 name: make-viral-video
-description: "Build a short news-explainer video tuned for shareability. One striking moment per video; real fetched assets; self-heal validation; pluggable TTS (Gemini-free default, OpenAI fallback)."
+description: "Build a short news-explainer video tuned for shareability. One striking moment per video; real fetched assets; self-heal validation; pluggable TTS (local Kokoro default; Gemini or OpenAI only when chosen)."
 user-invocable: true
 ---
 
@@ -27,7 +27,7 @@ Produces:
 
 - `python3 ≥ 3.10` (PIL for frame composition)
 - `ffmpeg` (encode + ffprobe gate)
-- `gemini` API key (free tier, default) **OR** `openai` API key (fallback)
+- Apple Silicon Mac for the default local TTS (`skills/local-tts`, no API key); otherwise a `gemini` or `openai` API key with `--tts-provider GEMINI|OPENAI`
 - Codex CLI (for script generation per pass)
 
 ## Architecture
@@ -58,7 +58,7 @@ If 3+ assets fail validation, escalate to user (don't ship a video with placehol
 **Phase 3 — Render + pre-publish gate**
 
 1. Compose frames via PIL (templates: hook-card / asset-with-caption / closer-card)
-2. TTS narration via Gemini Flash (free) → fall back to OpenAI on rate-limit / error
+2. TTS narration via local Kokoro (`skills/local-tts`); Gemini Flash (→ OpenAI fallback) or OpenAI only when `--tts-provider` names them
 3. ffmpeg encode
 4. **ffprobe gate**: confirm h264 video stream + aac audio stream + 1280×720 dimensions + duration within ±5s of script estimate
 5. If gate fails → report what's missing + don't post
@@ -75,10 +75,15 @@ Per Chi's "visual needs improvement too":
 
 ## TTS provider + voice selection
 
-Default: `GEMINI` (free tier, 1500 req/day quota) → `OPENAI` (sage voice, ~$0.02/min) fallback.
+Default: `LOCAL` — Kokoro-82M on this Mac via `skills/local-tts` (no API key, no per-call cost). A local failure stops the build with an error; it never falls back to a cloud voice on its own.
+
+Cloud voices only when chosen: `--tts-provider GEMINI` (free tier, 1500 req/day quota, falls back to `OPENAI` on error) or `--tts-provider OPENAI` (sage voice, ~$0.02/min).
+
+Kokoro speaks faster than Aoede (about 175 wpm at speed 1.0 against ~120), so a script budgeted at 120 wpm comes out shorter; `LOCAL_TTS_SPEED` in `skills/local-tts/manifest.json` slows it.
 
 Voice flags (per `render.py --help`):
-- `--gemini-voice {Aoede,Charon,Kore,Puck}` (default `Aoede`)
+- `--local-voice` — a Kokoro voice id (`af_heart` default, `am_michael`, `bf_emma`, …)
+- `--gemini-voice {Aoede,Charon,Kore,Puck}` (default `Aoede`; GEMINI only)
   - **Aoede** — alto/neutral, default, fits documentary tone
   - **Charon** — baritone news-anchor; per Susan/Lucy 2026-05-10: matches news-explainer shape
   - Kore (mid expressive), Puck (high conversational)

@@ -10,6 +10,11 @@ Exit 0 on pass, 1 on fail.
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import asyncio
 import importlib.util
 import os
@@ -293,6 +298,21 @@ class TestHandleMessageCallSite(unittest.TestCase):
         self.assertIn("source: discord", body)
         self.assertIn("access_tier: owner", body)
         self.assertIn("run health check please", body)
+
+    def test_non_owner_instructions_run_the_shared_codex_command(self):
+        from policy.guardrail import CONFINED_CODEX_COMMAND
+        for number, tier in enumerate(("team", "guest")):
+            with self.subTest(tier=tier):
+                bridge.load_tier_map = lambda tier=tier: {"999": tier}
+                self._msg.id = 88900 + number
+                before = set(self._int_dir.glob("task-*.txt"))
+                asyncio.run(bridge._handle_discord_message(self._msg))
+                body = (set(self._int_dir.glob("task-*.txt")) - before).pop().read_text()
+                self.assertIn(f"access_tier: {tier}", body)
+                self.assertIn(f"--max 240 -- {CONFINED_CODEX_COMMAND} -", body)
+                self.assertIn("never run codex any other way", body)
+                self.assertNotIn("codex exec", body)
+                self.assertNotIn("cannot read project files", body)
 
     def test_task_header_carries_receiving_instance_id(self):
         """The header must carry the LOGGED-IN client id, not any id."""

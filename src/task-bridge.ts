@@ -8,19 +8,29 @@
  * injects the result into the Gemini conversation.
  */
 
-import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, appendFileSync, renameSync } from 'node:fs';
-import { appendFile } from 'node:fs/promises';
+import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, renameSync } from 'node:fs';
+// The conversation.log appends below create a missing logs/ folder and report a failed write.
+import { appendLine as appendFileSync, appendLineAsync as appendFile } from './conversation-write-append.js';
 import { join, resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { renderItems } from './voice-conversation-summary.js';
+import type { WorkLane } from './work-request-check.js';
 import { resolveWorkspace } from './workspace_default.js';
 import { tryStampText } from './task_envelope.js';
+import { HEADER_KEYS } from './header_keys.js';
+import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
+import { resolvePython } from './python-binary.js';
+import { isAfterEndLine } from './conversation-store-after-end.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
-import { createVoiceTaskStore, planReconcile } from './relay-agent.js';
+import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
+import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
+import { LOG_WRITE_MAX_CHARS, RESULT_LOG_MAX_CHARS, promptLineText } from './conversation-line-limit.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
 	emitTaskProcessed,
@@ -38,14 +48,16 @@ const OWNER_ACTIVITY_FILE = join(STATE_DIR, 'last-owner-activity.json');
 /** Record that the owner was active on <channel> right now. Atomic write
  * via tmp-then-rename. Read by the proactive-loop status-aware-pivot rule.
  * See notes/team-proposal-coord-loop-2026-04-20.md. */
-function writeOwnerActivity(channel: string, summary: string): void {
+function writeOwnerActivity(channel: string, summary: string, docked?: VoiceSessionOrigin | null): void {
 	try {
 		mkdirSync(STATE_DIR, { recursive: true });
-		const payload = {
+		const payload: Record<string, unknown> = {
 			ts: Math.floor(Date.now() / 1000),
 			channel,
-			summary: summary.slice(0, 80),
+			summary: cleanVaultSet(summary).slice(0, 80),
 		};
+		// Where the session is docked: proactive routing follows `bridge`, never the address.
+		if (docked) { payload.bridge = docked.channel; payload.channel_id = docked.target; }
 		// Per-PID staging: last-owner-activity.json is written by five processes
 		// (this task-bridge + the sparrow/discord/slack/telegram bridges). A shared
 		// '.tmp' name lets two concurrent writers truncate and interleave the same
@@ -87,26 +99,11 @@ function ts(): string { return new Date().toISOString().slice(11, 23); }
 
 /** U+200B — zero-width space; not whitespace, so it survives .trimStart(). */
 const _ZWSP = '​';
-// Kept in lockstep with local_task_protocol.KNOWN_HEADER_KEYS (the Python
-// guard's source of truth). TS can't import the Python tuple, so this list is
-// the mirror; injection-guard-sweep asserts parity so drift fails CI. Synced to
-// the full 38-key set on the 2026-07-13 main merge (main widened the Python side
-// from 14 → 38; the TS guard must defang the same keys or forged interaction_type:
-// / attachments: / media_form: lines slip through here).
-const _HEADER_KEYS = [
-	'id', 'timestamp', 'session_scope', 'task', 'source', 'access_tier', 'user_id',
-	'channel_id', 'priority', 'interaction_type', 'source_message_id',
-	'channel_name', 'guild_name', 'attempts', 'sender_name', 'room_name',
-	'parent_message_id', 'reply_chain_ids', 'reminder', 'author_name', 'author_id', 'chat_id',
-	'thread_ts', 'reply_thread_ts', 'reply_to_event', 'reply_to_me', 'reply_to_sender', 'addressed_to', 'callSid', 'caller',
-	'thread_root', 'source_room_id', 'channel_kind',
-	'receiving_instance',
-	'from', 'call_sid', 'hint', 'instructions', 'transcript',
-	'schedule_name', 'schedule_slot',
-	'content_modalities', 'media_form', 'attachments', 'platform_card',
-	'instance_id', 'collaborator', 'requested_worker', 'wire_source', 'picker_command', 'picker_args', 'hitl_click', 'owner_mentioned', 'task_layout',
-];
-const _HEADER_RE = new RegExp(`^(?:${_HEADER_KEYS.join('|')})\\s*:`, 'i');
+// Generated from local_task_protocol.KNOWN_HEADER_KEYS: a key the Python
+// reader accepts but this guard misses is a forged-header hole.
+const _HEADER_KEYS = HEADER_KEYS;
+// Exported so a test can prove the CONSTRUCTED guard covers every generated key.
+export const _HEADER_RE = new RegExp(`^(?:${_HEADER_KEYS.join('|')})\\s*:`, 'i');
 const _FENCE_RE = /^={3,}/;
 // Every separator str.splitlines() / universal-newline readers treat as a
 // line boundary — fold ALL to '\n' so the guard's line-set matches the
@@ -123,7 +120,7 @@ const _LINE_SEP_RE = /\r\n|[\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/g;
  */
 function confineUserContent(text: string): string {
 	if (!text) return text;
-	const normalized = text.replace(_LINE_SEP_RE, '\n');
+	const normalized = cleanVaultSet(text.replace(_LINE_SEP_RE, '\n'));
 	return normalized.split('\n').map(line => {
 		const probe = line.trimStart();
 		if ((_HEADER_RE.test(probe) || _FENCE_RE.test(probe)) && !line.startsWith(_ZWSP)) {
@@ -151,6 +148,7 @@ export function writeChatTask(taskDescription: string): string {
 	const content = [
 		`id: ${taskId}`,
 		`timestamp: ${timestamp}`,
+		`local_time: ${localTimeValue(new Date(timestamp))}`,
 		`source: chat`,
 		`interaction_type: tool_initiated`,
 		`channel_id: local-chat`,
@@ -296,7 +294,7 @@ export function _voiceContextAtAsk(): string | null {
 	const snap = _readSnapshot();
 	if (!snap) return null;
 	const items = Array.isArray(snap.items) ? snap.items : [];
-	const recent = renderItems(items.filter((i) => i.role === 'user' || i.role === 'assistant').slice(-CONTEXT_RECENT_ITEMS));
+	const recent = renderItems(items, CONTEXT_RECENT_ITEMS);
 	const summary = typeof snap.summary === 'string' ? snap.summary.trim() : '';
 	const parts = [summary ? `summary of the conversation before these turns:\n${summary}` : '', recent].filter(Boolean);
 	return parts.length ? parts.join('\n\n') : null;
@@ -306,8 +304,6 @@ export function _voiceContextAtAsk(): string | null {
 export const SPOKEN_MAX_CHARS = 2000;
 const _capUtterance = (text: string): string =>
 	text.length > SPOKEN_MAX_CHARS ? `${text.slice(0, SPOKEN_MAX_CHARS)} [… ${text.length - SPOKEN_MAX_CHARS} more characters]` : text;
-/** User items that are the runtime's own markers, not the owner's words. */
-const _NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
 
 /** The real user utterances of the CURRENT turn (newest last): user items after the last
  *  assistant item, plus the transcription still buffered by the runtime. Bound to the turn
@@ -317,18 +313,26 @@ export function _spokenTurns(count = 2, provider: VoiceTurnsProvider | null = _v
 	if (!snap) return [];
 	const items = Array.isArray(snap.items) ? snap.items : [];
 	const spoken: string[] = [];
+	const at: number[] = [];
 	for (let i = items.length - 1; i >= 0 && spoken.length < count; i--) {
 		const it = items[i];
 		if (!it) continue;
 		if (it.role === 'assistant') break;   // the turn boundary: everything older is a previous turn
 		if (it.role !== 'user' || typeof it.content !== 'string') continue;
 		const text = it.content.trim();
-		if (!text || _NOT_OWNER_WORDS.some((m) => text.startsWith(m))) continue;
+		if (!text || NOT_OWNER_WORDS.some((m) => text.startsWith(m))) continue;
 		spoken.unshift(text);
+		at.unshift(i);
 	}
 	const pending = typeof snap.pendingInput === 'string' ? snap.pendingInput.trim() : '';
-	if (pending && !spoken.includes(pending)) spoken.push(pending);
-	return spoken.slice(-count).map(_capUtterance);
+	const late = !!pending && !spoken.includes(pending);
+	if (!spoken.length && !late) return [];
+	// Cleaned with every turn before them: these may hold the value of a command given in an earlier turn.
+	const said = items.filter((it) => it && typeof it.content === 'string');
+	const { texts } = cleanVaultTurns(late ? [...said, { role: 'user', content: pending }] : said);
+	const words = at.map((i) => texts[said.indexOf(items[i])].trim());
+	if (late) words.push(texts[texts.length - 1]);
+	return words.slice(-count).map(_capUtterance);
 }
 
 /** How long a task write waits for the current turn's transcription to land. */
@@ -376,6 +380,11 @@ export async function _awaitSpokenTurns(
 
 export function getVoiceSessionOrigin(): VoiceSessionOrigin | null {
 	return _voiceSessionOrigin;
+}
+
+/** A copy of the live origin that a later rebind or adapter mutation cannot change. */
+export function snapshotVoiceSessionOrigin(): VoiceSessionOrigin | null {
+	return _voiceSessionOrigin ? { ..._voiceSessionOrigin, headers: { ..._voiceSessionOrigin.headers } } : null;
 }
 
 export function setVoiceTaskOriginResolver(resolver: VoiceTaskOriginResolver | null): void {
@@ -454,7 +463,7 @@ const DEFAULT_TASK_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour default
 // from submission (user feedback P1-4: a 10-minute task timed out in the queue
 // behind other work, the agent said it "ran out of time", and the task file
 // was archived out from under the core).
-type PendingTask = { submittedAt: number; timeoutMs: number; dmOnTimeout: boolean; taskText: string; startedAt?: number };
+type PendingTask = { submittedAt: number; timeoutMs: number; dmOnTimeout: boolean; taskText: string; startedAt?: number; lane?: WorkLane };
 const _pendingTasks = new Map<string, PendingTask>();
 /** Test-only: the pending map, to seed and inspect around _sweepTimeouts. */
 export const _pendingTasksForTest = _pendingTasks;
@@ -557,14 +566,14 @@ export function voiceTaskState(taskId: string): VoiceTaskState {
 }
 
 /** Voice tasks still awaiting a result, latest first: this process's pending ones plus the table's (after a restart). */
-function _openVoiceTasks(): Array<{ id: string; text: string; submittedAt: number }> {
-	const open = new Map<string, { id: string; text: string; submittedAt: number }>();
+function _openVoiceTasks(): Array<{ id: string; text: string; submittedAt: number; lane?: WorkLane }> {
+	const open = new Map<string, { id: string; text: string; submittedAt: number; lane?: WorkLane }>();
 	for (const [id, row] of voiceTaskStore.list()) {
 		if (row.submittedAt === undefined || row.cancelRequested) continue;
 		const state = voiceTaskState(id);
-		if (state === 'queued' || state === 'started') open.set(id, { id, text: row.text ?? '', submittedAt: row.submittedAt });
+		if (state === 'queued' || state === 'started') open.set(id, { id, text: row.text ?? '', submittedAt: row.submittedAt, lane: row.lane });
 	}
-	for (const [id, p] of _pendingTasks) open.set(id, { id, text: p.taskText, submittedAt: p.submittedAt });
+	for (const [id, p] of _pendingTasks) open.set(id, { id, text: p.taskText, submittedAt: p.submittedAt, lane: p.lane });
 	return [...open.values()].filter((t) => !_cancelledVoiceTasks.has(t.id)).sort((a, b) => b.submittedAt - a.submittedAt);
 }
 
@@ -602,6 +611,14 @@ export interface VoiceTaskRow {
 	delivery?: 'spoken' | 'injected' | 'dm';
 	/** Ended with nothing to hear: nothing is pending for the user. */
 	retired?: boolean;
+}
+
+/** A finished voice task's result text, for a status answer that can say it at once; null when none is on disk. */
+export function voiceTaskResultText(taskId: string): string | null {
+	const row = voiceTaskStore.get(taskId);
+	const source = row?.answeredBy ?? taskId;
+	const text = _hasResult(source) ? _readResultText(source) : null;
+	return text ? stripVoiceControlLines(text).trim() : null;
 }
 
 /** The relay agent's view for status answers: voice tasks from the last few hours, oldest first. */
@@ -678,8 +695,11 @@ export function reconcileVoiceTasks(deliver: RelayDeliver, isInFlight: (taskId: 
 
 /** How many of the user's other voice tasks are still open ahead of `taskId`. */
 export function voiceTasksAhead(taskId: string): number {
-	const self = voiceTaskStore.get(taskId)?.submittedAt ?? Date.now();
-	return _openVoiceTasks().filter((t) => t.id !== taskId && t.submittedAt <= self).length;
+	const me = voiceTaskStore.get(taskId);
+	const self = me?.submittedAt ?? _pendingTasks.get(taskId)?.submittedAt ?? Date.now();
+	// A quick task waits only behind quick ones: the core does it at once, apart from the long work it has.
+	const quick = (me?.lane ?? _pendingTasks.get(taskId)?.lane) === 'quick';
+	return _openVoiceTasks().filter((t) => t.id !== taskId && t.submittedAt <= self && (t.lane === 'quick') === quick).length;
 }
 
 /** A task the voice agent submitted: only these may be reported as cancelled outright. */
@@ -713,9 +733,11 @@ export function _resetVoiceTaskCancelsForTest(): void {
 	_cancelledVoiceTasks.clear();
 }
 
-// Dedup window: identical task text within 2 minutes → return existing taskId.
-const DEDUP_WINDOW_MS = 2 * 60 * 1000;
-const normalizeTask = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 150);
+// Identical task text still pending within this window is marked as a possible repeat; it is always sent.
+const REPEAT_WINDOW_MS = 2 * 60 * 1000;
+const normalizeTask = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim();
+// Ids are clock-based: two requests in one millisecond must not share a file.
+let lastVoiceTaskId = 0;
 
 /** True if the task file (in tasks/, tasks/processed/, or tasks/archive/
  * — including month-partitioned subdirs `tasks/archive/YYYY-MM/`) is
@@ -896,10 +918,11 @@ export function _forwardOfflineThenArchive(
 
 /** Every header line of a voice task above `task:`; one writer for the work and cancel tools. An
  *  origin-bound task stays `source: voice`, takes the target as `channel_id`, and adds the adapter's keys. */
-export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId: string, origin: VoiceSessionOrigin | null): string {
+export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId: string, origin: VoiceSessionOrigin | null, lane?: WorkLane, possibleRepeatOf?: unknown): string {
 	const lines = [
 		`id: ${taskId}`,
 		`timestamp: ${timestamp}`,
+		`local_time: ${localTimeValue(new Date(timestamp))}`,
 		`source: voice`,
 		`interaction_type: realtime_audio`,
 		// Media-form axis on live-plane tasks: the payload originates from a continuous
@@ -911,15 +934,26 @@ export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId:
 		if (!_HEADER_KEYS.includes(key) || typeof value !== 'string') continue;
 		lines.push(`${key}: ${value.replace(/[\r\n]+/g, ' ')}`);
 	}
+	// The relay's check judged it quick (one lookup, command or short generation) or long (building, writing,
+	// research): the core does a quick one at once and gives a long one to a subagent, so neither waits on the other.
+	if (lane) lines.push(`lane: ${lane}`);
+	if (typeof possibleRepeatOf === 'string' && TASK_ID.test(possibleRepeatOf)) lines.push(`possible_repeat_of: ${possibleRepeatOf}`);
 	lines.push(`user_id: ${ownerId}`, 'access_tier: owner', 'priority: urgent');
 	return lines.join('\n') + '\n';
 }
 
-/** Tells the core a voice session ended: its facts as the task line, its spoken lines below. Low priority. */
-export async function submitVoiceSessionEndTask(summary: string, transcript: string): Promise<string> {
+/** Tells the core a voice session ended: its facts as the task line, its spoken lines below. Low priority.
+ *  `interaction_type: system_event`, as the phone call-end summary has: the call-end lifecycle wrote it, not
+ *  something the owner said, so readers that put the owner's own requests first (task_watch_owner.py) leave it.
+ *  A docked call's room rides as `voice_room_id`, metadata only: the result is delivered as an undocked one. */
+export async function submitVoiceSessionEndTask(summary: string, transcript: string, origin: VoiceSessionOrigin | null = null): Promise<string> {
 	const taskId = `task-${Date.now()}`;
 	const ownerId = process.env.SUTANDO_DM_OWNER_ID || 'voice-local';
-	const header = buildVoiceTaskHeader(taskId, new Date().toISOString(), ownerId, null).replace('priority: urgent', 'priority: low');
+	const room = _usableOrigin(origin)?.target;
+	const header = buildVoiceTaskHeader(taskId, new Date().toISOString(), ownerId, null)
+		.replace('interaction_type: realtime_audio', 'interaction_type: system_event')
+		.replace('priority: urgent', 'priority: low') +
+		(room ? `voice_room_id: ${room}\n` : '');
 	const body = transcript ? `\n\n--- the session's spoken lines (may contain ASR errors) ---\n${confineUserContent(transcript)}\n` : '\n';
 	await _delegation.submitTask(taskId, `${header}task: ${confineUserContent(summary)}${body}`);
 	console.log(`${ts()} [TaskBridge] Session-end task: ${taskId}`);
@@ -1018,6 +1052,52 @@ export function _shouldFallthrough(file: string): boolean {
 	return file.startsWith('task-') || file.startsWith('voice-') || file.startsWith('proactive-');
 }
 
+const WATCHED_TASKS_SCRIPT = fileURLToPath(new URL('./watched_tasks.py', import.meta.url));
+const WITHHELD_ASK_AGAIN_MS = 60_000;
+const WITHHELD_ASK_AT_ONCE = 200;
+type Withheld = 'yes' | 'no' | 'unknown' | 'failed';
+const _withheld = new Map<string, { said: Withheld; until: number }>();
+let _withheldAsking = false;
+
+/** Asks src/watched_tasks.py, in the background, which of these results/ files voice must leave alone. */
+function askWithheld(files: string[], done: (said: string[] | null) => void): void {
+	const py = resolvePython();
+	if (!py) { done(null); return; }
+	execFile(py, [WATCHED_TASKS_SCRIPT, 'withheld', '--channel', 'voice', '--state', STATE_DIR, '--tasks', TASK_DIR, ...files],
+		{ timeout: 10_000 }, (err, stdout) => done(err ? null : String(stdout).trim().split('\n')));
+}
+
+/** The files voice may not show, log or speak now: about a message that was only read, an owner notice, or not told
+ *  yet. `again` runs once an answer is in. When nobody can be asked, only voice's own tasks go on. */
+export function withheldFromVoice(files: string[], again: () => void, now = Date.now(), ask = askWithheld): Set<string> {
+	const results = files.filter(f => f.startsWith('task-') || f.startsWith('proactive-'));
+	const present = new Set(results);
+	for (const known of _withheld.keys()) if (!present.has(known)) _withheld.delete(known);
+	const open = results.filter(f => !((_withheld.get(f)?.until ?? 0) > now));
+	if (open.length > 0 && !_withheldAsking) {
+		_withheldAsking = true;
+		const asked = open.slice(0, WITHHELD_ASK_AT_ONCE);
+		ask(asked, said => {
+			_withheldAsking = false;
+			const whole = said !== null && said.length === asked.length;
+			if (!whole) console.error(`${ts()} [TaskBridge] ${asked.length} result file(s) could not be checked for watched messages; asked again later`);
+			asked.forEach((f, i) => {
+				const word: Withheld = !whole ? 'failed' : said[i] === 'yes' || said[i] === 'no' ? said[i] : 'unknown';
+				_withheld.set(f, { said: word, until: word === 'yes' || word === 'no' ? Infinity : now + WITHHELD_ASK_AGAIN_MS });
+			});
+			again();
+		});
+	}
+	const ours = (f: string) => {
+		const id = _offlineCopyTask(f) ?? f.replace(/\.txt$/, '');
+		return _pendingTasks.has(id) || _isVoiceTask(id);
+	};
+	return new Set(results.filter(f => {
+		const said = _withheld.get(f)?.said;
+		return !(said === 'no' || (said === 'failed' && ours(f)));
+	}));
+}
+
 /** Mirrors proactive_routing._DESTINATION_RE on a proactive-* name. */
 export const DESTINED_PROACTIVE_RE = /^proactive-.*\.to-[a-z0-9_-]+\.txt$/;
 
@@ -1068,7 +1148,8 @@ export function queuedAheadInstruction(queuedAhead: number): string {
 }
 
 /** What the model is told when `work` has queued the task; the result follows when the core finishes. */
-export const WORK_PENDING_MESSAGE = 'Task has been queued and is being processed. The result will be spoken when ready. Do NOT tell the user the task is done — say you are working on it.';
+/** Said instead of the plain acknowledgement for an out-of-the-ordinary submission (a queue position). */
+export const WORK_SUBMITTED_MESSAGE = 'The task is with the core; this work call returns its result when it is done. Do NOT tell the user the task is done.';
 
 /** What a `work` call carries from the moment it was made: where it was asked, and the words around it. */
 export type WorkOrigin = { origin: VoiceSessionOrigin | null; turns: VoiceTurnsBinding; recentAtAsk: string };
@@ -1076,7 +1157,7 @@ const WORK_ORIGIN = Symbol('workOrigin');
 
 /** The task belongs to the origin, and the words, it was asked from, even if the session moves or the adapter mutates its record later. */
 export function captureWorkOrigin(): WorkOrigin {
-	const origin = _voiceSessionOrigin ? { ..._voiceSessionOrigin, headers: { ..._voiceSessionOrigin.headers } } : null;
+	const origin = snapshotVoiceSessionOrigin();
 	let recentAtAsk = '';
 	try { recentAtAsk = _voiceContextAtAsk() ?? getRecentConversation(4); } catch { /* best effort */ }
 	return { origin, turns: captureVoiceTurns(), recentAtAsk };
@@ -1089,7 +1170,13 @@ export const workTool: ToolDefinition = {
 		'research, writing, translation, file changes, system queries, explanations, analysis. ' +
 		'This is how Sutando thinks and acts. Results are spoken back when ready.',
 	parameters: z.object({
-		task: z.string().describe('Full description of the task to perform'),
+		task: z
+			.string()
+			.describe(
+				'Full description of the task to perform. Keep dates as the user said them ("today", "yesterday", ' +
+				'"the day before yesterday", "this week"), never with a calendar date added: your date can be a day off, ' +
+				'and the core turns them into dates in the owner\'s time zone.'
+			),
 		replaces: z
 			.string()
 			.optional()
@@ -1117,15 +1204,18 @@ export const workTool: ToolDefinition = {
 				'a timeout DM that shouldn\'t have gone through.'
 			),
 	}),
-	// Runs as the relay agent subagent: the model hears the pending message now, the result when the core finishes.
+	// NON_BLOCKING with no pendingMessage: the call stays open and the result returns under its own id
+	// (WHEN_IDLE). A pendingMessage would answer the call at once and close it.
 	execution: 'background',
-	pendingMessage: WORK_PENDING_MESSAGE,
+	behavior: 'NON_BLOCKING',
 	async execute(args) {
-		const { task, timeout_minutes, dm_on_timeout } = args as {
+		const { task: said, timeout_minutes, dm_on_timeout } = args as {
 			task: string;
 			timeout_minutes?: number;
 			dm_on_timeout?: boolean;
 		};
+		// Cleaned once, before any log, table or card keeps it.
+		const task = cleanVaultSet(said);
 
 		// Redirect pure screen-viewing tasks to inline tools (faster, no round-trip)
 		// Narrow match: only "describe/look at my screen" — not scroll, screenshot,
@@ -1190,25 +1280,11 @@ export const workTool: ToolDefinition = {
 			console.log(`${ts()} [TaskBridge] WARNING: watcher offline — task will be queued for next cron pass`);
 		}
 
-		// Dedup: if the same task text is already pending (within DEDUP_WINDOW_MS),
-		// return the existing taskId instead of writing a duplicate task file.
-		const normalizedTask = normalizeTask(task);
 		const now = Date.now();
-		for (const [existingId, pending] of _pendingTasks) {
-			if (
-				normalizeTask(pending.taskText) === normalizedTask &&
-				now - pending.submittedAt < DEDUP_WINDOW_MS
-			) {
-				console.log(`${ts()} [TaskBridge] Dedup: task matches ${existingId} (submitted ${Math.round((now - pending.submittedAt) / 1000)}s ago)`);
-				return {
-					status: 'duplicate',
-					taskId: existingId,
-					message: `Task already pending as ${existingId}. Do NOT submit again — tell the user you are already working on it.`,
-				};
-			}
-		}
+		const possibleRepeatOf = args.possible_repeat_of
+			?? [..._pendingTasks].find(([, p]) => normalizeTask(p.taskText) === normalizeTask(task) && now - p.submittedAt < REPEAT_WINDOW_MS)?.[0];
 
-		const taskId = `task-${Date.now()}`;
+		const taskId = `task-${lastVoiceTaskId = Math.max(Date.now(), lastVoiceTaskId + 1)}`;
 		// Resolve per-task timeout. 0 → no timeout. Negative or NaN → default.
 		// Cap at 6 hours to prevent runaway pending-state if the voice agent
 		// hallucinates a giant value.
@@ -1218,8 +1294,9 @@ export const workTool: ToolDefinition = {
 			else if (timeout_minutes > 0) timeoutMs = Math.min(timeout_minutes, 360) * 60 * 1000;
 		}
 		// Reserved before the first await: an identical call during the spoken-turn wait
-		// must meet this entry in the dedup check above, not write a second task file.
-		const pendingEntry = () => ({ submittedAt: Date.now(), timeoutMs, dmOnTimeout: dm_on_timeout === true, taskText: task });
+		// must meet this entry in the repeat check above, so its task is marked.
+		const lane: WorkLane | undefined = (args as { lane?: unknown }).lane === 'quick' ? 'quick' : (args as { lane?: unknown }).lane === 'long' ? 'long' : undefined;
+		const pendingEntry = () => ({ submittedAt: Date.now(), timeoutMs, dmOnTimeout: dm_on_timeout === true, taskText: task, lane });
 		_pendingTasks.set(taskId, pendingEntry());
 		try {
 			const timestamp = new Date().toISOString();
@@ -1263,11 +1340,11 @@ export const workTool: ToolDefinition = {
 			const originGuidance = origin?.contextLine ? `\n${origin.contextLine.replace(/[\r\n]+/g, ' ')}` : '';
 			_rememberTaskOrigin(taskId, origin);
 			const content =
-				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin) +
+				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin, lane, possibleRepeatOf) +
 				`task: ${confineUserContent(task)}${originGuidance}${spokenBlock}${contextBlock}\n`;
 			await _delegation.submitTask(taskId, content);
 		} catch (err) {
-			_pendingTasks.delete(taskId);   // nothing was written: the reservation must not dedup a retry
+			_pendingTasks.delete(taskId);   // nothing was written: a retry must not be marked as a repeat of it
 			throw err;
 		}
 		// Default FALSE (Susan PR #578 silent-timeout contract restored after
@@ -1275,10 +1352,10 @@ export const workTool: ToolDefinition = {
 		// default was producing unwanted DMs). Caller must explicitly pass
 		// dm_on_timeout: true on critical tasks where they want the fallback.
 		_pendingTasks.set(taskId, pendingEntry());
-		voiceTaskStore.add(taskId, task);
+		voiceTaskStore.add(taskId, task, undefined, lane);
 		// Record owner activity for status-aware-pivot in proactive loop
-		writeOwnerActivity('voice', task);
-		console.log(`${ts()} [TaskBridge] Task ${taskId}: ${task.slice(0, 100)}`);
+		writeOwnerActivity('voice', task, origin);
+		console.log(`${ts()} [TaskBridge] Task ${taskId}${lane ? ` (${lane})` : ''}: ${task.slice(0, 100)}`);
 		_sendTaskStatus?.(taskId, 'working', task.slice(0, 60));
 		// The user's own voice tasks still open ahead of this one, from the relay agent's table.
 		const queuedAhead = voiceTasksAhead(taskId);
@@ -1287,7 +1364,7 @@ export const workTool: ToolDefinition = {
 			taskId,
 			queuedAhead,
 			watcherOnline,
-			message: (watcherOnline ? WORK_PENDING_MESSAGE
+			message: (watcherOnline ? WORK_SUBMITTED_MESSAGE
 				: 'Task has been saved. The processing engine will pick it up on its next pass (within a few minutes). Tell the user the task is queued and will be handled shortly.')
 				+ queuedAheadInstruction(queuedAhead),
 		};
@@ -1305,16 +1382,10 @@ export const submitWorkTask = (args: Record<string, unknown>, at?: WorkOrigin) =
 // and inject them into the conversation via a callback
 // ---------------------------------------------------------------------------
 
-/** Append a message to the persistent conversation log. The text cap
- *  matches Discord's per-message limit (2000 chars) so a single transcript
- *  line never exceeds what could legitimately appear elsewhere in the
- *  conversation. The previous 200-char cap was aggressive — it truncated
- *  ordinary user/assistant turns mid-sentence, especially in CJK where one
- *  character can render as multiple bytes. Lifted to LOG_LINE_MAX_CHARS;
- *  override via SUTANDO_LOG_LINE_MAX_CHARS env if a host wants tighter logs. */
-const LOG_LINE_MAX_CHARS = Number(process.env.SUTANDO_LOG_LINE_MAX_CHARS) || 2000;
-export function logConversation(role: string, text: string, sessionId?: string, at: Date = new Date()): void {
-	const capped = text.replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
+/** Append a message to the persistent conversation log, one line per turn, whole. Only
+ *  SUTANDO_LOG_LINE_MAX_CHARS (or `maxChars`, for a written result) cuts it. */
+export function logConversation(role: string, text: string, sessionId?: string, at: Date = new Date(), maxChars: number = LOG_WRITE_MAX_CHARS): void {
+	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, maxChars);
 	const line = `${at.toISOString()}|${role}|${capped}\n`;
 	try { appendFileSync(CONVERSATION_LOG, line); } catch { /* best effort */ }
 	recordConversation(role, capped, sessionId, { tsUnix: at.getTime() / 1000 }); // #603 sqlite mirror — best-effort, swallowed inside
@@ -1323,7 +1394,7 @@ export function logConversation(role: string, text: string, sessionId?: string, 
 /** logConversation without blocking: the log line through fs/promises, the sqlite row through
  *  the store's worker. Resolves when both are written; failures are logged, never thrown. */
 export async function logConversationAsync(role: string, text: string, sessionId?: string, at: Date = new Date()): Promise<void> {
-	const capped = text.replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
+	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, LOG_WRITE_MAX_CHARS);
 	try { await appendFile(CONVERSATION_LOG, `${at.toISOString()}|${role}|${capped}\n`); } catch { /* best effort */ }
 	await recordConversationAsync(role, capped, sessionId, { tsUnix: at.getTime() / 1000 });
 }
@@ -1394,7 +1465,7 @@ export function getRecentConversation(count = 10): string {
 	// could replay a stale window. Current-session window is small.
 	if (!existsSync(CONVERSATION_LOG)) return '';
 	try {
-		const allLines = readFileSync(CONVERSATION_LOG, 'utf-8').trim().split('\n');
+		const allLines = readFileSync(CONVERSATION_LOG, 'utf-8').trim().split('\n').filter((l) => !isAfterEndLine(l));
 		// Find the last SESSION_END marker and keep only lines after it
 		let lastBoundary = -1;
 		for (let i = allLines.length - 1; i >= 0; i--) {
@@ -1407,7 +1478,7 @@ export function getRecentConversation(count = 10): string {
 		const lines = currentSession.slice(-count);
 		return lines.map(l => {
 			const [, role, text] = l.split('|', 3);
-			return role && text ? `${role}: ${text}` : '';
+			return role && text ? `${role}: ${promptLineText(role, text)}` : '';
 		}).filter(Boolean).join('\n');
 	} catch { return ''; }
 }
@@ -1425,7 +1496,7 @@ export function startContextDropWatcher(onContextDrop: (content: string) => void
 	setInterval(() => {
 		if (existsSync(CONTEXT_DROP_FILE)) {
 			try {
-				const content = readFileSync(CONTEXT_DROP_FILE, 'utf-8').trim();
+				const content = cleanVaultSet(readFileSync(CONTEXT_DROP_FILE, 'utf-8').trim());
 				if (content) {
 					console.log(`${ts()} [TaskBridge] Context drop detected: ${content.slice(0, 100)}`);
 					// Always write a task for sutando-core (reliable path)
@@ -1438,6 +1509,7 @@ export function startContextDropWatcher(onContextDrop: (content: string) => void
 					const taskContent =
 						`id: ${taskId}\n` +
 						`timestamp: ${new Date().toISOString()}\n` +
+						`local_time: ${localTimeValue()}\n` +
 						`source: context-drop\n` +
 						`interaction_type: system_event\n` +
 						`channel_id: local-hotkey\n` +
@@ -1671,11 +1743,10 @@ export function _sweepTimeouts(onResult: (msg: string) => void, now: number = Da
 			if (dmOnTimeout) {
 				try {
 					const proactiveTs = Math.floor(Date.now() / 1000);
-					const proactivePath = join(RESULT_DIR, `proactive-timeout-${taskId}-${proactiveTs}.txt`);
 					const dmBody = taskSnippet
 						? `⏱ Task '${taskSnippet}' timed out after ${minutes}m. The processing engine may need to be restarted, or the task may need a longer timeout via timeout_minutes.`
 						: `⏱ Task ${taskId} timed out after ${minutes}m.`;
-					writeFileSync(proactivePath, dmBody);
+					publishResultFile(`proactive-timeout-${taskId}-${proactiveTs}.txt`, dmBody);
 					console.log(`${ts()} [TaskBridge] Wrote DM-on-timeout proactive file for ${taskId}`);
 				} catch (e) {
 					console.error(`${ts()} [TaskBridge] Failed to emit DM-on-timeout for ${taskId}:`, e);
@@ -1703,33 +1774,16 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 	}
 	console.log(`${ts()} [TaskBridge] Watching for results in ${RESULT_DIR}`);
 
-	// Check every 2 seconds for new result files
-	setInterval(() => {
-		// Defensive try/catch around the timeout-check loop. Without this,
-		// a single throw during _pendingTasks iteration (corrupt entry,
-		// race with concurrent delete/set, unhandled rejection in a
-		// destructure of `pending`) takes down the visible behavior of
-		// this tick — the readdir block below has its own try/catch, but
-		// the loop above did not. Observed live 2026-05-16: post-restart
-		// voice-agent's result-watcher fell silent (no TaskBridge log
-		// lines across 30+ minutes) while the 30s health monitor's
-		// setInterval kept firing normally — same Node process, same
-		// event loop, so the only differential was an early throw in
-		// this body that propagated past the setInterval callback.
-		try {
-			_sweepTimeouts(onResult);
-		} catch (err) {
-			console.error(`${ts()} [TaskBridge] timeout-check loop threw (non-fatal, continuing watch):`, err);
-		}
-
+	const scan = (): void => {
 		try {
 			const files = readdirSync(RESULT_DIR).filter(f => f.endsWith('.txt')).sort();
 			if (files.length === 0) return;
 
 			const clientConnected = isClientConnected();
+			const withheld = withheldFromVoice(files.filter(f => !_deliveredResults.has(f)), scan);
 
 			for (const file of files) {
-				if (_deliveredResults.has(file)) continue;
+				if (_deliveredResults.has(file) || withheld.has(file)) continue;
 				const path = join(RESULT_DIR, file);
 				// `[dm-only]` is a Discord-routing privacy marker (see
 				// src/result_markers.py) — on the Python bridge side it suppresses
@@ -1929,7 +1983,7 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 					if (registersTask) _sendTaskStatus?.(taskId, 'done', result.slice(0, 60), result);
 					_deliveredResults.add(file);
 					_pendingTasks.delete(taskId);
-					logConversation('core-agent', `[task:${taskId}] ${result.slice(0, LOG_LINE_MAX_CHARS)}`);
+					logConversation('core-agent', `[task:${taskId}] ${result.slice(0, RESULT_LOG_MAX_CHARS)}`, undefined, undefined, RESULT_LOG_MAX_CHARS);
 					// An origin-bound voice result is spoken AND written: to its origin, or to the
 					// owner's DM when the core marked it `[dm-only]` — and voice is told which.
 					const taskOrigin = registersTask && !foreignOrigin ? voiceTaskOrigin(taskId) : null;
@@ -1976,5 +2030,27 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 				console.error(`${ts()} [TaskBridge] result-scan threw (non-fatal):`, err);
 			}
 		}
+	};
+
+	// Check every 2 seconds for new result files
+	setInterval(() => {
+		// Defensive try/catch around the timeout-check loop. Without this,
+		// a single throw during _pendingTasks iteration (corrupt entry,
+		// race with concurrent delete/set, unhandled rejection in a
+		// destructure of `pending`) takes down the visible behavior of
+		// this tick — the readdir block below has its own try/catch, but
+		// the loop above did not. Observed live 2026-05-16: post-restart
+		// voice-agent's result-watcher fell silent (no TaskBridge log
+		// lines across 30+ minutes) while the 30s health monitor's
+		// setInterval kept firing normally — same Node process, same
+		// event loop, so the only differential was an early throw in
+		// this body that propagated past the setInterval callback.
+		try {
+			_sweepTimeouts(onResult);
+		} catch (err) {
+			console.error(`${ts()} [TaskBridge] timeout-check loop threw (non-fatal, continuing watch):`, err);
+		}
+
+		scan();
 	}, 2000);
 }

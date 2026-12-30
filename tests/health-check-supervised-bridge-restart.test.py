@@ -53,6 +53,12 @@ Exit code: 0 on pass, 1 on fail.
 """
 
 from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import importlib.util
 import os
 import subprocess
@@ -267,6 +273,7 @@ def with_host(host, fn):
            "REMOTE_TASK_TOKEN": "gw-test"}
     with tempfile.TemporaryDirectory() as td:
         with mock.patch.object(hc, "WORKSPACE_DIR", Path(td)), \
+             mock.patch.object(hc, "_sparrowd_core_opted_in", return_value=False), \
              mock.patch.object(hc, "_bridge_interpreter", return_value="python3"), \
              mock.patch.object(hc, "_load_channel_env", return_value=env), \
              mock.patch.object(hc, "token_from_vault", return_value=""), \

@@ -12,6 +12,11 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 import outbox as ob
@@ -60,9 +65,7 @@ class WindowsOutbox(unittest.TestCase):
             ("D", "import runpy; runpy.run_path('src/remote-gateway-bridge.py', run_name='gateway_import_test')", None),
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            env = {key: value for key, value in os.environ.items()
-                   if key.upper() != "PYTHONPATH"
-                   and not key.upper().startswith(("REMOTE_", "AG2_", "AGENT_CONNECT_"))}
+            env = hermetic_env()
             env.update(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=tmp, PYTHONUTF8="1",
                        CLAUDE_CONFIG_DIR=str(Path(tmp) / "config"), USERPROFILE=tmp,
                        REMOTE_TASK_TOKEN="a3-import-test", REMOTE_TASK_URL="https://example.invalid")
@@ -86,6 +89,13 @@ class WindowsOutbox(unittest.TestCase):
             self.assertGreater(first.start_usec, 0)
             for _ in range(100):
                 self.assertEqual(ob.process_identity(pid), first)
+
+    def test_pid_alive_before_and_after_wait(self):
+        p = self.child()
+        self.assertIs(ob.pid_alive(p.pid), True)
+        p.terminate()
+        p.wait(timeout=10)
+        self.assertIs(ob.pid_alive(p.pid), False)
 
     def test_clean_exit(self):
         p = self.child("pass")
@@ -117,7 +127,7 @@ class WindowsOutbox(unittest.TestCase):
 
     def test_input_validation_precedes_binding(self):
         with patch.object(ob, "_windows_api", side_effect=AssertionError) as api:
-            for pid in (0, -1, 0x100000000, 1 << 80, "123", None):
+            for pid in (True, 0, -1, 0x100000000, 1 << 80, "123", None):
                 self.assertEqual(ob.process_identity(pid).state, ob.OwnerState.UNKNOWN)
             api.assert_not_called()
 

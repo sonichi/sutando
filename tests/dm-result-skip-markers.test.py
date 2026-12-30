@@ -18,6 +18,11 @@ Run: python3 tests/dm-result-skip-markers.test.py
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import importlib.util
 import io
 import contextlib
@@ -43,7 +48,7 @@ class SkipMarkers(unittest.TestCase):
             called["voice"] = True
             return False
 
-        def fake_send(_t):
+        def fake_send(_t, _ended=None, begin=None):
             called["send"] = True
             return True
 

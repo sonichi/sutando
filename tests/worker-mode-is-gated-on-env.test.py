@@ -25,6 +25,10 @@ import time
 import unittest
 from pathlib import Path
 
+from _helpers.launcher_stubs import PGREP_STUB
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.process_group import popen_bound  # noqa: E402
+
 
 @contextlib.contextmanager
 def scratch():
@@ -39,10 +43,6 @@ def scratch():
 
 REPO = Path(__file__).resolve().parent.parent
 
-# The launcher polls `pgrep -ax claude`, then `ps -o args=` for `--name $SESSION`:
-# the stub reports the launched stub's own pid, and the real ps shows its argv.
-PGREP_STUB = ('[ "$*" = "-ax claude" ] || exit 0\n'
-              '[ -s "$HOME/claude.pid" ] && echo "$(cat "$HOME/claude.pid") claude"\n')
 
 
 def _launch_argv(extra_env: dict, pgrep_stub: str = PGREP_STUB,
@@ -77,10 +77,9 @@ def _launch_argv(extra_env: dict, pgrep_stub: str = PGREP_STUB,
         shutil.copytree(REPO / "src", root / "src", symlinks=True)
         shutil.copytree(REPO / "scripts", root / "scripts", symlinks=True)
         (root / "skills" / "worker-pool" / "scripts").mkdir(parents=True)
-        shutil.copy2(
-            REPO / "skills" / "worker-pool" / "scripts" / "launch-worker-session.sh",
-            root / "skills" / "worker-pool" / "scripts" / "launch-worker-session.sh",
-        )
+        for name in ("launch-worker-session.sh", "worker-mcp-credential.sh", "worker-claude-folder.sh"):
+            shutil.copy2(REPO / "skills" / "worker-pool" / "scripts" / name,
+                         root / "skills" / "worker-pool" / "scripts" / name)
         delivery_script = root / "skills" / "worker-pool" / "scripts" / "pool_delivery.py"
         delivery_script.write_text("# Readable pool writer fixture for launcher preflight.\n")
         ws = td / "workspace"; (ws / "state").mkdir(parents=True)
@@ -95,7 +94,7 @@ def _launch_argv(extra_env: dict, pgrep_stub: str = PGREP_STUB,
         (ws / "state" / "core-supervisor-relay-loop.pid").write_text(str(os.getpid()))
         bind = td / "bin"; bind.mkdir(); (td / "home").mkdir()
         sock = td / "t.sock"
-        for stub, body in (("claude", 'echo $$ > "$HOME/claude.pid"\nsleep 300\n'), ("pgrep", pgrep_stub),
+        for stub, body in (("claude", '[ "$1" = --version ] && exit 0\necho $$ > "$HOME/claude.pid"\nsleep 300\n'), ("pgrep", pgrep_stub),
                            ("lsof", "exit 1\n"), ("launchctl", "exit 1\n")):
             (bind / stub).write_text("#!/bin/bash\n" + body); (bind / stub).chmod(0o755)
         tm = lambda *a: subprocess.run([tmux, "-S", str(sock), *a], capture_output=True, text=True)
@@ -180,9 +179,9 @@ def _watched_dir(extra_env: dict, td: Path) -> tuple[bool, bool]:
         env.pop("SUTANDO_TASKS_DIR", None)
     # The --inbox tag names the same directory the env resolves to.
     inbox = env.get("SUTANDO_TASKS_DIR", str(ws / "tasks"))
-    p = subprocess.Popen(["bash", str(root / "src" / "watch-tasks-stream.sh"), "--role", "standby", "--inbox", inbox],
+    p = popen_bound(["bash", str(root / "src" / "watch-tasks-stream.sh"), "--role", "standby", "--inbox", inbox],
                          cwd=str(root), env=env,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.time() + 6
         while time.time() < deadline and not ((ws / "tasks").is_dir() or (td / "deliveries").is_dir()) and p.poll() is None:
@@ -212,9 +211,9 @@ def _state_root(extra_env: dict, td: Path):
     env = {**os.environ, "SUTANDO_RESULTS_DIR": str(ws / "results"), "SUTANDO_TASKS_DIR": str(inbox),
            "SUTANDO_TASK_EVENT_HANDLER": str(handler), **extra_env}
     env.pop("SUTANDO_WORKSPACE_DIR", None) if "SUTANDO_WORKSPACE_DIR" not in extra_env else None
-    p = subprocess.Popen(["bash", str(root / "src" / "watch-tasks-stream.sh"), "--role", "standby", "--inbox", str(inbox)],
+    p = popen_bound(["bash", str(root / "src" / "watch-tasks-stream.sh"), "--role", "standby", "--inbox", str(inbox)],
                          cwd=str(root), env=env,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     under_ws = ws / "state" / "task-event-handler-claims"
     under_inbox = td / "deliveries" / "state" / "task-event-handler-claims"
     try:
@@ -269,10 +268,9 @@ def _worker_env(extra_env: dict, td: Path) -> list[str]:
         shutil.copytree(REPO / "src", root / "src", symlinks=True)
         shutil.copytree(REPO / "scripts", root / "scripts", symlinks=True)
     (root / "skills" / "worker-pool" / "scripts").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(
-        REPO / "skills" / "worker-pool" / "scripts" / "launch-worker-session.sh",
-        root / "skills" / "worker-pool" / "scripts" / "launch-worker-session.sh",
-    )
+    for name in ("launch-worker-session.sh", "worker-mcp-credential.sh", "worker-claude-folder.sh"):
+        shutil.copy2(REPO / "skills" / "worker-pool" / "scripts" / name,
+                     root / "skills" / "worker-pool" / "scripts" / name)
     ws = td / "ws"; ws.mkdir(exist_ok=True)
     (root / "scripts" / "sutando-config.sh").write_text('#!/bin/bash\ncase "$1" in workspace) echo "%s";; python-bin) echo python3;; *) echo "";; esac\n' % ws)
     stub = td / "bin"; stub.mkdir(exist_ok=True)

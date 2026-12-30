@@ -9,6 +9,12 @@ structure assertions, plus a behavioral test that exec's the real
 `_socket_connected` source with its production filename and line numbers
 against fake handlers. Run: python3 tests/slack-bridge-heartbeat-wedge.test.py
 """
+
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import re
 import types
 from pathlib import Path
@@ -48,25 +54,24 @@ check("healthy-requires-connected-and-no-churn",
       re.search(r"def _socket_healthy\(\)[\s\S]+?_socket_connected\(\)\s+and\s+not\s+_reconnect_churning\(\)", SRC) is not None,
       "_socket_healthy() must be `_socket_connected() and not _reconnect_churning()`")
 
-# 1c. session id is sampled every result_watcher tick, not at heartbeat instants,
+# 1c. session id is sampled every health-thread tick, not at heartbeat instants,
 #     so churn faster than the 60s cadence is still observed.
 check("session-sampled-every-tick",
-      re.search(r"_note_session_sample\(\)\s*\n\s*now = time\.time\(\)", SRC) is not None,
-      "result_watcher must call _note_session_sample() each tick before the heartbeat check")
+      re.search(r"def socket_health_watchdog\([\s\S]+?_note_session_sample\(\)\s*\n\s*now = time\.time\(\)", SRC) is not None,
+      "socket_health_watchdog must call _note_session_sample() each tick")
 
 # 2. _socket_connected() consults the real socket client's is_connected().
 check("socket-connected-checks-is_connected",
       re.search(r"def _socket_connected\(\)", SRC) is not None and "is_connected()" in SRC,
       "_socket_connected() must call the client's is_connected()")
 
-# 3. The handler is wired to the module ref BEFORE handler.start() so the
-#    heartbeat thread (started earlier) can read live state.
+# 3. Wired BEFORE main()'s blocking start so the earlier heartbeat thread reads live state;
+#    the start goes through _start_socket_mode(), which must call handler.start().
 wire = SRC.find("_socket_handler = handler")
-# rfind: the real `handler.start()` call is the LAST occurrence — an earlier
-# mention lives in a code comment.
-start = SRC.rfind("handler.start()")
+start = SRC.find("_start_socket_mode(handler)  # blocks")
+helper = re.search(r"def _start_socket_mode\(handler\)[^\n]*\n(?:[ \t]+[^\n]*\n|\n)*?[ \t]+handler\.start\(\)", SRC)
 check("handler-wired-before-start",
-      wire != -1 and start != -1 and wire < start,
+      wire != -1 and start != -1 and wire < start and helper is not None,
       "_socket_handler must be set before handler.start()")
 
 # Exec the real _socket_connected source standalone: exercises production code
@@ -111,6 +116,7 @@ def _extract(name):
 def make_churn_ns(handler):
     """Fresh namespace holding the real churn code + controllable state."""
     import collections
+    import threading
     ns = {
         "time": types.SimpleNamespace(time=lambda: 0.0),  # tests always pass now=
         "deque": collections.deque,
@@ -118,6 +124,7 @@ def make_churn_ns(handler):
         "_CHURN_WINDOW_S": 300,
         "_CHURN_MAX_SESSIONS": 3,
         "_session_changes": collections.deque(),
+        "_session_lock": threading.Lock(),
         "_last_session_id": None,
         "_churn_logged": False,
         "print": lambda *a, **k: None,  # churn-transition log lines, silenced
@@ -222,8 +229,9 @@ for i, t in [(1, 600), (2, 1200), (3, 1800), (4, 2400)]:
 import os
 import sys
 import tempfile
-import threading
 import time as _time
+
+from _helpers.watcher_passes import WatcherPasses
 
 
 class _StubApp:
@@ -290,7 +298,7 @@ if _mod is not None:
     _mod._session_changes.clear()
     check("realmod-recovery-healthy", _mod._socket_healthy() is True)
 
-    # Loop-level: run the REAL result_watcher thread.
+    # Loop-level: run the REAL result_watcher, one pass at a time.
     for d in (_mod.RESULTS_DIR, _mod.ARCHIVE_RESULTS_DIR, _mod.STATE_DIR,
               _mod.REPO / "tasks"):
         Path(d).mkdir(parents=True, exist_ok=True)
@@ -307,17 +315,15 @@ if _mod is not None:
     now = _time.time()
     _mod._session_changes.clear()
     _mod._session_changes.extend([now - 10, now - 5, now - 1])
-    threading.Thread(target=_mod.result_watcher, daemon=True).start()
-    _time.sleep(2.5)
+    passes = WatcherPasses(_mod)
+    passes.next()
     check("watcher-suppresses-heartbeat-under-churn",
           not hb.exists(),
           "result_watcher must not write the heartbeat while churn is active")
 
-    # Phase B: churn drains — the loop must resume writing within ~2 ticks.
+    # Phase B: churn drains — the loop must resume writing in its next pass.
     _mod._session_changes.clear()
-    deadline = _time.time() + 6
-    while _time.time() < deadline and not hb.exists():
-        _time.sleep(0.25)
+    passes.next()
     check("watcher-resumes-heartbeat-after-churn",
           hb.exists(),
           "result_watcher must resume the heartbeat once churn subsides")

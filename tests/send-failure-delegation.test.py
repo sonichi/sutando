@@ -14,10 +14,15 @@ The source scan is TOKEN-SPECIFIC — it flags inline status comparisons, not th
 words "transient" or "retry" — so renaming cannot satisfy it.
 """
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ
+# Before anything below reads the environment: the park probe imports the gateway bridge.
+isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
@@ -34,12 +39,9 @@ class TestDelegation(unittest.TestCase):
     def test_both_quarantine_sites_consult_the_policy(self):
         # The approval site keeps its own file (the marker IS the obligation) but must
         # still take the CAP from the policy, or it is an unbounded 3s hot loop.
-        # The proactive site consults it through the fence (5b), whose own
-        # consult is pinned below and behaviorally by its unit suite.
-        self.assertIn("_proactive_fence().fail", BRIDGE)
+        # What becomes of a message is unsent_message's to say, for all bridges.
+        self.assertIn("unsent_message.Send(", BRIDGE)
         self.assertIn("send_failure_policy.should_retry", BRIDGE)
-        fence = (REPO / "src" / "proactive_claim_fence.py").read_text()
-        self.assertIn("decide_failed_send(", fence)
 
     def test_no_site_retries_without_a_cap(self):
         # `is_transient` alone answers "could a retry work", never "how many times".
@@ -63,11 +65,9 @@ class TestDelegation(unittest.TestCase):
     def test_the_bridge_does_not_move_the_file_itself(self):
         # The whole point of the extraction: the bridge must not carry its own
         # rename-to-undelivered, which is how the two copies drifted apart.
-        window = BRIDGE.split("failed to DM", 1)[1][:1400]
-        self.assertNotIn('/ "undelivered"', window,
-                         "the file move belongs to the fence executor")
-        self.assertIn("_proactive_fence().fail", window)
-        self.assertIn("continue", window)
+        handler = BRIDGE.split("failed to DM", 1)[1][:400]
+        self.assertIn("send.failed(unsent_message.fate(", handler)
+        self.assertNotIn('/ "undelivered"', BRIDGE.split("async def poll_proactive", 1)[1], "the file move belongs to unsent_message.keep")
 
     def test_the_policy_module_owns_the_move(self):
         policy = (REPO / "src" / "send_failure_policy.py").read_text()
@@ -80,24 +80,50 @@ SPARROW = (REPO / "packages" / "ag2-sparrow" / "ag2_sparrow"
 
 
 class TestSparrowDelegation(unittest.TestCase):
-    """The gateway bridge's failure resolver is a binder, not a third copy."""
+    """The gateway bridge's proactive send keeps no retry of its own: the outbox decides."""
 
     def test_sparrow_delegates_the_transition(self):
-        self.assertIn("resolve_failed_send", SPARROW)
-        body = SPARROW.split("def _resolve_send_failure", 1)[1]
+        self.assertNotIn("def _resolve_send_failure", SPARROW)
+        body = SPARROW.split("def _send_proactive", 1)[1]
         body = body.split("\ndef ", 1)[0]
-        # The binder passes its pid-scoped body and park dir; it must not carry
-        # its own requeue or park move — that is how a third copy starts.
-        self.assertIn("resolve_failed_send(", body)
-        self.assertNotIn("os.link", body)
-        self.assertNotIn(".rename(", body)
+        # The outbox owns the claim, the retry and the outcome; the drain moves the file
+        # as the outcome says and keeps no attempt count, which is how a third copy starts.
+        self.assertIn("core.deliver_one(", body)
+        self.assertNotIn("MAX_TRANSIENT_ATTEMPTS", body)
+        self.assertNotIn("resolve_failed_send", body)
         self.assertNotIn("should_retry", body)
 
     def test_sparrow_parks_to_the_repo_wide_quarantine(self):
-        # results/undelivered/ is what health-check's probe scans; an archive/
-        # subdir is a park with no reader (review blocker, 2026-08-16).
-        self.assertIn('UNDELIVERABLE_RESULTS_DIR = RESULTS_DIR / "undelivered"',
-                      SPARROW)
+        # results/undelivered/ is what health-check's probe scans; an archive/ subdir has no reader.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run(
+                [sys.executable, "-c", _PARK_PROBE], capture_output=True, text=True, timeout=120,
+                env=hermetic_env(tmp, PYTHONPATH=str(REPO / "packages" / "ag2-sparrow"),
+                                 AGENT_CONNECT_RESULT_DIR=str(Path(tmp) / "results"),
+                                 AGENT_CONNECT_TASK_DIR=str(Path(tmp) / "tasks"),
+                                 AGENT_CONNECT_STATE_DIR=str(Path(tmp) / "state"),
+                                 REMOTE_PROACTIVE_ROOM="", AGENT_MXID="@a:ag2.space"))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            results = Path(tmp) / "results"
+            self.assertEqual(out.stdout.strip(), "parked")
+            (parked,) = (results / "undelivered").glob("proactive-park-*.txt")
+            self.assertIn("body", parked.read_text())
+            self.assertFalse(list(results.glob("proactive-park*.txt")), "nothing left queued")
+
+
+# A proactive file whose send times out, through the bridge's real drain: the outbox parks it.
+_PARK_PROBE = """
+import time
+from ag2_sparrow import remote_gateway_bridge as gb
+gb.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+(gb.RESULTS_DIR / "proactive-park.txt").write_text("[channel: !room:ag2.space]\\nbody\\n")
+def slow(*a, **k):
+    raise TimeoutError("no answer")
+gb._req, gb._log, gb.PROACTIVE_ROOM, gb.PROACTIVE_CLAIM_GATE = slow, lambda *a: None, "", None
+gb._ROUTING.update(owner_dm="", loaded=True, next=time.time() + 3600)
+gb._post_proactive()
+print("parked" if list((gb.RESULTS_DIR / "undelivered").glob("proactive-park-*.txt")) else "not parked")
+"""
 
 
 class TestReleaseClaimActuallyReturnsTheBody(unittest.TestCase):

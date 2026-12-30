@@ -32,7 +32,7 @@ import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { z } from 'zod';
 import { existsSync, readFileSync, unlinkSync, mkdirSync, copyFileSync, appendFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { notify as platformNotify } from './platform.js';
-import { inlineTools, personalSkillSetups, personalVoiceSurface, describeVoiceTasks, voiceTaskCounts, voiceTaskStatusSnapshot } from './inline-tools.js';
+import { inlineTools, personalSkillSetups, personalVoiceSurface, describeVoiceTasks, voiceTaskCounts, voiceTaskStatusSnapshot, heardByUser, resultsNotYetTold } from './inline-tools.js';
 import { createClientFrameHub } from './client-frame-hub.js';
 import { runSkillSetups } from './skill-setup-runner.js';
 import { setVisionSession, startVisionControlServer, stopVisionControlServer, setSessionToolUpdater, setVisionSpeechEvidence, getVisionEgressStats, isStreaming, stopStreaming as stopVisionStreaming } from './vision-tools.js';
@@ -59,24 +59,31 @@ function assertMacOS() {
 		process.exit(1);
 	}
 }
-import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask } from './task-bridge.js';
-import { createCallEndReporter, sessionEndTask } from './voice-session-end.js';
+import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
+import { callEndInstruction, createCallEndReporter, sessionEndTask } from './voice-session-end.js';
+import { announceOffline, OfflineNoticeStore } from './voice-offline-notice.js';
 import { framedSystem } from './inject-framing.js';
 import { deliverWithRetry } from './inject-delivery.js';
 import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
+import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
+import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
+import { cleanVaultTurns } from './vault-set-clean.js';
+import { textSize } from './text-size.js';
 import { ConversationLogStore } from './conversation-log-store.js';
+import { sessionLog } from './voice-session-log.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder } from './live-agent-runtime.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
-import { createGeminiTurnClassifier, createGeminiWorkCheck, WORK_CHECK_MODEL } from './work-request-check.js';
+import { WORK_CHECK_MODEL } from './work-request-check.js';
+import { relayChecksFor } from './work-request-rules.js';
 import {
 	classifyTransportClose,
 	fatalCloseForRecovery,
@@ -84,6 +91,7 @@ import {
 	recordTerminalClassification,
 	lastTerminalClassification,
 	clearTerminalClassification,
+	clearRouteRefusalForAttempt,
 	formatVoiceOfflineNotification,
 	formatVoiceRecoveryNotification,
 	type ClassifiedClose,
@@ -91,6 +99,7 @@ import {
 import {
 	createAgentStateProvider,
 	createIsolatedIdleRestore,
+	createVerifierHooks,
 	publishCapabilitiesMarker,
 	publishLifecycleSnapshot,
 	type AgentStateV1,
@@ -270,6 +279,11 @@ function acquirePidLock(): void {
 
 // Model configuration — override via .env for cost/quality tuning
 const VOICE_MODEL = process.env.VOICE_MODEL || 'gemini-2.5-flash';
+/** How long the model may stay silent after the user's turn before stall recovery starts (bodhi's default 5 s). */
+const VOICE_RESPONSE_WATCHDOG_MS = Math.max(2_000, Number(process.env.VOICE_RESPONSE_WATCHDOG_MS) || 5_000);
+/** When the model stalls, bodhi first re-sends the user's last utterance as a complete turn on the same connection;
+ *  only if that fails does it reconnect. Off: VOICE_WATCHDOG_REPLAY=0. */
+const VOICE_WATCHDOG_REPLAY = process.env.VOICE_WATCHDOG_REPLAY !== '0';
 // Per-user voice config (native-audio model + googleSearch grounding) is
 // data, not code: it lives in the workspace, NOT in the git repo.
 //   live config: $SUTANDO_WORKSPACE/config/voice-agent.json
@@ -313,7 +327,7 @@ const VOICE_SHADOW_STT = VOICE_AGENT_CONFIG.shadowStt === true;
 // "divergenceCorrection": true additionally speaks a self-correction when
 // the shadow pass disagrees. Requires shadowStt.
 const VOICE_DIVERGENCE_CORRECTION = VOICE_AGENT_CONFIG.divergenceCorrection === true;
-// The relay agent's text-model checks: on by default; "relayCheck": false turns them off, {"model": …} picks the model.
+// The relay agent's checks: local rules by default; {"judge": "gemini"} opts in to the Gemini judge; "relayCheck": false turns them off.
 const RELAY_CHECK = resolveRelayCheck(VOICE_AGENT_CONFIG, WORK_CHECK_MODEL);
 // Phase 0.5 seams (design §2.1/§2.2): OFF unless configured — with nothing
 // set the VoiceSession config carries neither key and the wire behaviour is
@@ -489,16 +503,16 @@ const getTaskStatus: ToolDefinition = {
 	description:
 		'Check the tasks the user asked for by voice and where each stands now (queued, in progress, cancel requested, done, and whether the user heard the result). ' +
 		'Use for status/progress questions like "any pending tasks?", "how many tasks are there?", "are you working on something?". ' +
-		'pendingTasks is the number to give for "how many pending": tasks whose answer the user has not heard yet, whether the core is still working on them or finished and the result is still to be read. ' +
+		'pendingTasks is the number to give for "how many pending": tasks the core is still working on. A finished result the user has not heard is not pending: it is in resultsNotYetTold. ' +
+		'resultsNotYetTold lists finished results the user has not heard, with the result text: say each of them now, in a sentence, before the count; the user asking "did you lose one?" is usually one of these. ' +
 		'Always call it for these: never answer from memory, the state changes. Do NOT call work just to check progress.',
 	parameters: z.object({}),
 	execution: 'inline',
 	execute: async () => {
 		// The relay agent's table, the same source as the in-line count and get_core_status.
 		const rows = voiceTaskRows();
-		// Pending as the user counts it: not heard an answer yet. 2026-10-11: the core had finished a task
-		// whose result still waited to be read, the count left it out, and the user heard "2" for 3.
-		const counts = voiceTaskCounts(rows);
+		// Pending is what the core still works on; a finished result not yet told is listed apart, to be said first.
+		const counts = voiceTaskCounts(rows, voiceTaskResultText);
 		// What the tool said, so a wrong number out loud can be laid against it (2026-10-12: "one" for 4).
 		console.log(`${ts()} [RelayAgent] get_task_status: pending ${counts.pending} (the core is working on ${counts.working}, done not heard ${counts.doneNotHeard})`);
 		// Counts and states only: a yes/no "in progress" flag was read as "all of them are being worked on".
@@ -506,7 +520,10 @@ const getTaskStatus: ToolDefinition = {
 			pendingTasks: counts.pending,
 			stillBeingWorkedOn: counts.working,
 			doneNotYetHeard: counts.doneNotHeard,
-			tasks: rows.map((r) => ({ task: r.text.slice(0, 60), state: r.state, heard: r.delivery === 'spoken' || r.delivery === 'injected', ...(r.retired ? { endedWithNothingToSay: true } : {}) })),
+			unknownState: counts.unknown,
+			tasks: rows.map((r) => ({ task: r.text.slice(0, 60), state: r.state, heard: heardByUser(r), ...(r.retired ? { endedWithNothingToSay: true } : {}) })),
+			// A finished result the user has not heard goes with its text, so "did you lose one?" is answered on the spot.
+			resultsNotYetTold: resultsNotYetTold(rows, voiceTaskResultText, new Set(heldByPacer())),
 			description: describeVoiceTasks(rows),
 		};
 	},
@@ -532,7 +549,9 @@ let userHasInterrupted = false;
 // post-goodbye farewell turn ("Farewell. Talk to you next time.")
 // accumulates in items AFTER the end_session clear and contaminates
 // the next reconnect.
-let sessionEnding = false;
+const goodbyeWindow = createGoodbyeWindow();
+/** Items said while a goodbye closed the session: marked when their turn ends, read by the log store when it writes. */
+const closingItems = new WeakSet<object>();
 
 // Intentionally unused: kept out of the tool list on purpose — see the
 // "endSession intentionally NOT in the tool list" note at the tools: field below.
@@ -544,7 +563,7 @@ const endSession: ToolDefinition = {
 	execution: 'inline',
 	execute: async (_args, ctx) => {
 		console.log(`${ts()} [end_session] firing (userTurnCount=${userTurnCount}, userHasInterrupted=${userHasInterrupted})`);
-		sessionEnding = true;
+		goodbyeWindow.goodbye();
 		// Write a session-boundary marker to conversation.log so the next
 		// getRecentConversation(N) call trims at this point and doesn't
 		// replay goodbye text from this session into the reconnect
@@ -598,6 +617,10 @@ let voiceSessionRef: VoiceSession | null = null;
 // the sessionEnding turn.end sweep.
 // Runs right before a clear: the call's report keeps what is about to go.
 let beforeConversationClear: () => void = () => {};
+// The goodbye window's hand-over (flush the waiting transcript, mark): first thing before every clear we make.
+let handOverWords: () => void = () => {};
+// Skills told each time the user's speech is transcribed (onUserSpoke).
+const userSpokeHandlers: Array<() => void> = [];
 // The compressed summary of the older conversation (bodhi keeps the slot, sutando fills it).
 const conversationSummary = createConversationSummarizer({
 	context: () => voiceSessionRef?.conversationContext ?? null,
@@ -607,6 +630,7 @@ const conversationSummary = createConversationSummarizer({
 });
 const itemsClear = createConversationClearHelper(
 	(reason) => {
+		handOverWords();
 		beforeConversationClear();
 		const cleared = voiceSessionRef?.resetConversationContext(reason).cleared ?? 0;
 		conversationSummary.clear();
@@ -619,7 +643,8 @@ const itemsClear = createConversationClearHelper(
 const conversationLogStore = new ConversationLogStore({
 	log: (role, text, sessionId, at) => logConversationAsync(role, text, sessionId, at),
 	boundary: (reason) => logSessionBoundaryAsync(reason),
-	suppress: () => sessionEnding,
+	suppress: (item) => closingItems.has(item),
+	settled: async () => { await (voiceSessionRef as any)?.historyWriter?.drain?.(); },
 });
 // P7 D7.3 stale-repeat goodbye guard (Tranche A engine-side). The guard
 // compares against userTurnCount, which resets per logical session — every
@@ -629,7 +654,7 @@ let goodbyeGuard = initialGoodbyeGuard();
 function resetSessionGateState(): void {
 	userTurnCount = 0;
 	userHasInterrupted = false;
-	sessionEnding = false;
+	goodbyeWindow.reset();
 	goodbyeGuard = initialGoodbyeGuard();
 }
 
@@ -645,8 +670,10 @@ function resolveCurrentMode(): ModeState {
 }
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
-/** Skill tools that fetch the answer themselves: the relay agent's turn check leaves those turns alone. */
-const answeringTools = new Set(personalVoiceSurface.answeringTools);
+/** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
+ *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
+ *  a request the voice model routed to get_task_status still reaches the turn check. */
+const answeringTools = new Set([...personalVoiceSurface.answeringTools, 'cancel_task']);
 
 // Injection seam for the tuned factories in voice-agent-config.ts: this
 // module owns the session-gate + mode state; the config module owns the
@@ -736,7 +763,7 @@ const mainAgent: MainAgent = {
 			const turns = ctx.getRecentTurns(2) as Array<{ role?: string; content?: string }>;
 			const lastAssistant = turns.filter(t => t?.role === 'assistant').pop();
 			const lastText = (lastAssistant?.content || '').trim();
-			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length} "${lastText.slice(0, 50)}"`);
+			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length}`);
 			if (lastText.length === 0 || lastText.length >= 80) return;
 			const FAREWELL_START = /^(goodbye|bye\b|farewell|good\s*bye|see you)/i;
 			if (!FAREWELL_START.test(lastText)) return;
@@ -750,15 +777,25 @@ const mainAgent: MainAgent = {
 			}
 			goodbyeGuard = verdict.next;
 			console.log(`${ts()} [Agent] Strict goodbye detected — closing client in 3s`);
+			goodbyeWindow.goodbye();
 			conversationLogStore.markBoundary('voice_goodbye');
 			(ctx as any).sendJsonToClient?.({ type: 'session_end', reason: 'user_goodbye' });
-			setTimeout(() => {
-				try {
-					itemsClear.clear('voice_goodbye');
-					const ct = (voiceSessionRef as any)?.clientTransport;
-					ct?.client?.close(4000, 'goodbye');
-				} catch {}
-			}, 3000);
+			scheduleGoodbyeClose({
+				win: goodbyeWindow,
+				client: () => (voiceSessionRef as any)?.clientTransport?.client,
+				now: Date.now,
+				after: (ms, fn) => { setTimeout(fn, ms); },
+				close: () => {
+					try {
+						goodbyeWindow.clientClosed();
+						// No stall recovery for a session that ended: it would reconnect and ask the model to answer.
+						(voiceSessionRef as any)?.reconnector?.disarmResponseWatchdog?.();
+						itemsClear.clear('voice_goodbye');
+						const ct = (voiceSessionRef as any)?.clientTransport;
+						ct?.client?.close(4000, 'goodbye');
+					} catch {}
+				},
+			});
 		} catch (e) {
 			console.error(`${ts()} [Agent] goodbye-detector error:`, e);
 		}
@@ -882,16 +919,19 @@ async function main() {
 	// No client attached for this long parks the upstream (bodhi's upstreamRecovery idle park).
 	const IDLE_TEARDOWN_MS = Number(process.env.SUTANDO_VOICE_IDLE_TEARDOWN_MS) || 60_000;
 
-	// Declared outside the classifier IIFE below so the recovery hook can read it
-	// too; a banner already shown is what makes a recovery notice owed.
-	const voiceNotifiedCategories = new Set<string>();
+	// Shared with the recovery hook below: a banner already shown is what makes a recovery
+	// notice owed. Kept in the workspace, so a restarted agent does not announce it again.
+	const voiceNotifiedCategories = new OfflineNoticeStore(statusPath('voice-offline-notified.json', WORKSPACE_DIR));
+	// Announced by this process but not saved (the alert could not be written): still owes recovery.
+	const voiceTriedCategories = new Map<string, number>();
 
 	// Announce recovery and re-arm the alert. Clearing the set is what lets a later
-	// failure of the same category notify at all; the throttle is once-per-process.
+	// failure of the same category notify at all; the throttle is once per outage.
 	const notifyVoiceRecovered = (): void => {
-		if (voiceNotifiedCategories.size === 0) return;
-		const had = [...voiceNotifiedCategories].join(', ');
+		if (voiceNotifiedCategories.size === 0 && voiceTriedCategories.size === 0) return;
+		const had = [...new Set([...voiceNotifiedCategories, ...voiceTriedCategories.keys()])].join(', ');
 		voiceNotifiedCategories.clear();
+		voiceTriedCategories.clear();
 		console.log(`${ts()} [VoiceRecovered] ACTIVE after ${had} — notifying owner + re-arming alerts`);
 		try {
 			platformNotify(formatVoiceRecoveryNotification(new Date()), 'Sutando — voice online');
@@ -993,27 +1033,42 @@ async function main() {
 	// The relay agent runs every `work` call as a bodhi subagent: submit, then return the core's result.
 	// A `work` call waits until the user has finished speaking (subscribed once the session exists).
 	const speechGate = createSpeechGate();
+/** Resolves once the session is ACTIVE: now, or at the next transition to it. */
+function whenSessionActive(s: VoiceSession): Promise<void> {
+	if ((s.sessionManager as { state?: string }).state === 'ACTIVE') return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const off = s.eventBus.subscribe('session.stateChange', (e: { toState?: string }) => {
+			if (e?.toState !== 'ACTIVE') return;
+			if (typeof off === 'function') (off as () => void)();
+			resolve();
+		});
+	});
+}
+
 	const relayAsk = createAskDelivery({
 		inject: (text) => { void sessionRef?.injectText(text, { mode: 'live' }); },
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
+	// Gemini only when the owner chose it; the turn check exists only then.
+	const relayChecks = relayChecksFor(RELAY_CHECK, { apiKey: () => GEMINI_VOICE_API_KEY, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules });
 	const relayAgent = new RelayAgent({
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
 		store: voiceTaskStore,
 		speech: speechGate,
-		// A text model, not the voice model, decides whether a request is complete enough to submit.
-		check: RELAY_CHECK ? createGeminiWorkCheck({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`) }) : undefined,
+		// The relay, not the voice model, decides whether a request is complete enough to submit.
+		check: relayChecks.check,
 		// From the live conversation, not conversation.log: the log is written asynchronously, so a check that
 		// starts right after a turn would miss the voice model's own reply (2026-10-12 00:06: it missed "哪一个餐馆？"
 		// and sent "那个餐馆的 menu" with the blank in it).
 		recentConversation: () => recentConversationLines(sessionRef?.conversationContext.items ?? [], 8) || getRecentConversation(8),
-		// Every finished user turn too, whatever tool the voice model chose: is it a request for the core?
+		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
-		classify: RELAY_CHECK ? createGeminiTurnClassifier({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules }) : undefined,
+		classify: relayChecks.classify,
 		notice: (text) => { sessionRef?.tryPublishSystemNotification(text); },
 		// A question for the user is said as live input once the model stops speaking, not queued as a notification.
-		ask: (text) => relayAsk.ask(text),
+		ask: (text) => { relayAsk.ask(text); },
+		whenActive: () => (sessionRef ? whenSessionActive(sessionRef) : Promise.resolve()),
 		log: (msg) => console.log(`${ts()} ${msg}`),
 	});
 	setVoiceTaskEndedListener((taskId, why) => { relayAgent.endCall(taskId, why); });
@@ -1022,9 +1077,10 @@ async function main() {
 	const callEnd = createCallEndReporter({
 		sessionId: SESSION_ID,
 		items: () => sessionRef?.conversationContext.items ?? [],
+		origin: snapshotVoiceSessionOrigin,
 		onEnded: async (ended) => {
-			const { summary, transcript } = sessionEndTask(ended);
-			await submitVoiceSessionEndTask(summary, transcript);
+			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
+			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
@@ -1041,6 +1097,7 @@ async function main() {
 	voiceTaskStatus.changed();
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: SESSION_ID,
 		userId: 'user',
 		apiKey: GEMINI_VOICE_API_KEY,
@@ -1060,6 +1117,10 @@ async function main() {
 		inputAudioTranscription: true,
 		whisperProvider: meetingTranscriber,
 		orchestrationMode: 'actor',
+		// Stall recovery: the silence that starts it is tunable per install, and stage one replays the
+		// retained utterance in place instead of reconnecting.
+		responseWatchdogMs: VOICE_RESPONSE_WATCHDOG_MS,
+		watchdogReplayRecovery: VOICE_WATCHDOG_REPLAY,
 		// A lost upstream parks in UPSTREAM_LOST with the WS listener up; bodhi's
 		// upstreamRecovery decides when to redial, park an idle upstream and back off.
 		upstreamLossPolicy: 'hold',
@@ -1078,6 +1139,7 @@ async function main() {
 		onClientConnected: () => callEnd.clientConnected(),
 		onClientDisconnected: () => {
 			callEnd.clientDisconnected();
+			goodbyeWindow.clientClosed();
 			// An origin belongs to the client that announced it; the next client announces its own.
 			if (getVoiceSessionOrigin()) console.log(`${ts()} [SessionOrigin] client gone — origin released`);
 			endVoiceClientSession();
@@ -1111,17 +1173,13 @@ async function main() {
 					}),
 					divergenceCorrection: VOICE_DIVERGENCE_CORRECTION,
 					onTranscriptionDivergence: (live: string, shadow: string, turnId?: number) => {
-						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): live="${live}" shadow="${shadow}"`);
+						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): live=${textSize(live)} shadow=${textSize(shadow)}`);
 					},
 				}
 			: {}),
 		// Step 11/12: when the pinned bodhi supports `?probe=1` probe
 		// interception, hand it the agent.state builder — probes get one
-		// frame + close 1000 without ever touching `this.client`. The Z3
-		// isolated idle-restore arms here too: a probe is the only
-		// probe-shaped hook this repo controls until bodhi exposes a
-		// dedicated probe/verifier-close callback (seam documented on
-		// `createIsolatedIdleRestore().arm`).
+		// frame + close 1000 without ever touching `this.client`.
 		...(bodhiSupportsProbeState
 			? {
 				probeState: (): AgentStateV1 => {
@@ -1131,12 +1189,23 @@ async function main() {
 				},
 			}
 			: {}),
+		// A `?verify=1` connection runs only these hooks, never the real-client attach.
+		...createVerifierHooks({
+			emitImmediate: () => emitAgentState({ immediate: true }),
+			sessionState: (): string => String(session.sessionManager.state),
+			wake: (): void => {
+				// The redial bodhi makes when a real client attaches to a parked session.
+				const { attemptEpoch } = session.recoverUpstream({ reason: 'human-retry', skipContextInjection: false, holdSyntheticUntilFreshSpeech: false });
+				console.log(`${ts()} [AgentState] verifier attached: redialing the parked upstream, attempt ${attemptEpoch}`);
+			},
+			armIdleRestore: () => probeIdleRestore.arm(),
+			log: (m) => console.error(`${ts()} ${m}`),
+		}),
 		hooks: {
 			onSessionStart: (e) => {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started', timestamp: new Date().toISOString() });
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Started: ${e.sessionId}`);
 			},
 			onSessionEnd: (e) => {
@@ -1189,6 +1258,7 @@ async function main() {
 	});
 
 	sessionRef = session;
+	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
@@ -1212,8 +1282,8 @@ async function main() {
 	// =========================================================================
 	// `agent.state` emission + lifecycle snapshot (Step 12 + amendment A9).
 	// One emitter, three triggers: an immediate frame on every accepted real
-	// connection, a repeat frame on every upstream transition, and an atomic
-	// `state/voice-lifecycle.json` publish on every relevant transition
+	// or verifier connection, a repeat frame on every upstream transition, and
+	// an atomic `state/voice-lifecycle.json` publish on every relevant transition
 	// (client attach/detach, initialized flip, upstream change). This module
 	// is the ONLY writer of the lifecycle file (A9) — WS2's control consumer
 	// reads it cross-process.
@@ -1240,7 +1310,7 @@ async function main() {
 			console.error(`${ts()} [AgentState] frame send failed: ${(err as Error)?.message ?? err}`);
 		}
 	};
-	const emitAgentState = (opts: { immediate?: boolean } = {}): void => {
+	const emitAgentState = (opts: { immediate?: boolean } = {}): AgentStateV1 => {
 		const frame = buildAgentState();
 		// A transition includes reason/category changes within 'failed'
 		// (e.g. auth-invalid → quota-exceeded after a key rotation) — those
@@ -1266,12 +1336,19 @@ async function main() {
 				onError: (err) => console.error(`${ts()} [AgentState] lifecycle snapshot write failed: ${(err as Error)?.message ?? err}`),
 			});
 		}
+		return frame;
 	};
 	// Upstream transitions: bodhi's sessionManager publishes
 	// `session.stateChange` on every transitionTo() — the same seam the
 	// health monitor's state reads observe. ACTIVE proves the credential
 	// works again, so it clears the persisted terminal classification (R8)
 	// before the frame is built.
+	// A fresh dial (recoverUpstream) abandons the old connection's calls: a reply to one is dropped at bodhi's
+	// fence. The open calls end at that boundary so each result goes the other way. A resume keeps them.
+	session.eventBus.subscribe('session.reconnectBoundary', () => {
+		const ended = relayAgent.noteBoundary();
+		if (ended.length) console.log(`${ts()} [RelayAgent] connection replaced: ${ended.length} open work call(s) ended; their results are delivered another way (${ended.join(', ')})`);
+	});
 	session.eventBus.subscribe('session.stateChange', (e) => {
 		if ((e as { toState?: string })?.toState === 'ACTIVE') {
 			clearTerminalClassification();
@@ -1295,7 +1372,7 @@ async function main() {
 
 	// Wire voice-failure classifier: when the Gemini Live transport closes
 	// with a non-retryable reason (credits depleted, quota exceeded, key
-	// invalid, model not found), surface an actionable message via the
+	// invalid, ephemeral token expired, model not found), surface an actionable message via the
 	// proactive-result channel + an OS notification. Throttled per category
 	// so the 30s reconnect loop doesn't spam.
 	(() => {
@@ -1318,35 +1395,35 @@ async function main() {
 			// client + the lifecycle snapshot (Step 12).
 			recordTerminalClassification(c);
 			emitAgentState();
-			if (notifiedCategories.has(c.category)) return;
-			notifiedCategories.add(c.category);
-			console.error(`${ts()} [VoiceFailure] ${c.category}: ${c.userMessage} (raw="${c.rawReason}")`);
-			// Surface via proactive-result channel — picked up by web-client
-			// task feed and the Discord/Telegram bridges if configured.
-			try {
-				const tsMs = Date.now();
-				const path = join(WORKSPACE_DIR, 'results', `proactive-voice-${c.category}-${tsMs}.txt`);
-				const body = c.userActionUrl
-					? `${c.userMessage} ${c.userActionUrl}`
-					: c.userMessage;
-				writeFileSync(path, body);
-			} catch (e) {
-				console.error(`${ts()} [VoiceFailure] proactive write failed: ${(e as Error)?.message ?? e}`);
-			}
-			// OS notification — visible even if no browser tab is open. Routed
-			// through the cross-platform platform.notify helper (osascript on
-			// macOS, PowerShell balloon-tip on Windows, notify-send on Linux).
-			try {
+			announceOffline(notifiedCategories, voiceTriedCategories, c.category, () => {
+				console.error(`${ts()} [VoiceFailure] ${c.category}: ${c.userMessage} (raw="${c.rawReason}")`);
+				// Surface via proactive-result channel — picked up by web-client
+				// task feed and the Discord/Telegram bridges if configured.
+				try {
+					const tsMs = Date.now();
+					const body = c.userActionUrl
+						? `${c.userMessage} ${c.userActionUrl}`
+						: c.userMessage;
+					publishResultFile(`proactive-voice-${c.category}-${tsMs}.txt`, body);
+					return true;
+				} catch (e) {
+					console.error(`${ts()} [VoiceFailure] proactive write failed: ${(e as Error)?.message ?? e}`);
+					return false;
+				}
+			}, () => {
+				// OS notification: seen even when no browser tab is open.
 				const safe = formatVoiceOfflineNotification(c.userMessage, new Date());
 				platformNotify(safe, 'Sutando — voice offline');
-			} catch {}
+			});
 		};
 		// A model the startup migration chose can be unavailable for this key; the process holds its
 		// model for life, so only a restart on the reverted config brings voice back.
 		const revertMigrationAndRestart = (): void => {
 			const r = revertModelMigration(VOICE_AGENT_CONFIG_PATH);
 			if (!r.reverted) return;
-			notifiedCategories.add('model_not_found');
+			// The revert notice stands in for this close's offline alert, in this process only: a
+			// restart on the reverted model that also fails must still announce.
+			voiceTriedCategories.set('model_not_found', Date.now() / 1000);
 			const outcome = restartAfterModelRevert(r, VOICE_NATIVE_AUDIO_MODEL, {
 				launchdManaged: isVoiceAgentLaunchdManaged(),
 				restart: (onExit) => fireGuardedRestart(undefined, onExit),
@@ -1401,6 +1478,17 @@ async function main() {
 			} catch { /* test-only */ }
 		}, 250);
 	}
+	// Skills told when the user speaks (onUserSpoke): a change held for a spoken yes is not released by the model alone.
+	(() => {
+		const transport = (session as unknown as { transport?: { onInputTranscription?: (text: string) => void } }).transport;
+		if (!transport) return;
+		const orig = typeof transport.onInputTranscription === 'function' ? transport.onInputTranscription.bind(transport) : null;
+		transport.onInputTranscription = (text: string) => {
+			orig?.(text);
+			if (typeof text !== 'string' || !text.trim()) return;
+			for (const h of userSpokeHandlers) { try { h(); } catch { /* a skill's own fault */ } }
+		};
+	})();
 	// Native audio streams transcript and audio concurrently, so suppression reaches only
 	// the REMAINING chunks of a turn — anything already sent cannot be recalled.
 	(() => {
@@ -1418,7 +1506,7 @@ async function main() {
 				tm.flush = () => { try { reset(); } catch {} origFlush(); };
 			},
 			onBlocked: (buffered) =>
-				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${buffered.slice(0, 120)}`),
+				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${textSize(buffered)}`),
 			log: (m) => console.log(`${ts()} ${m}`),
 		});
 	})();
@@ -1447,7 +1535,7 @@ async function main() {
 	// Durable-channel wiring (context drops, note viewing, task results →
 	// session injection) moved verbatim to live-agent-runtime.ts (step 5a-2).
 	// The Cartesia stuck-session fallback is adapter-provided via opts.
-	const durable = wireDurableChannels(session, { cartesiaApiKey: CARTESIA_API_KEY, generateSpeech, relay: relayAgent });
+	const durable = wireDurableChannels(session, { cartesiaApiKey: CARTESIA_API_KEY, generateSpeech, injectLive: (text, onDelivered) => relayAsk.ask(text, onDelivered), relay: relayAgent });
 
 	// P7 D7.3: the transcript cursor lives in the clear helper so every clear
 	// path rebases it with the items array (G-P7-8).
@@ -1477,27 +1565,23 @@ async function main() {
 		summary: session.conversationContext.summary,
 	}));
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
+	// The goodbye window follows the session's own events: after bodhi's history writer and the call report, before the logger below.
+	handOverWords = wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear }).handOver;
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
-		// If end_session fired this session, keep clearing items so
-		// bodhi's reconnect replay path has nothing goodbye-flavored
-		// to inject on the next reconnect. Items re-accumulate during
-		// the post-goodbye "Farewell. Talk to you next time." turns.
-		if (sessionEnding && Array.isArray(items) && items.length > 0) {
-			itemsClear.clear('session-ending-turn-end');
-			return;
-		}
-		for (const item of items.slice(itemsClear.cursor.index)) {
+		const cleaned = cleanVaultTurns(items).texts;
+		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
 			if (item.role === 'user' || item.role === 'assistant') {
-				console.log(`${ts()}   [${item.role}] ${item.content}`);
+				const said = cleaned[n];
+				console.log(`${ts()}   [${item.role}] ${textSize(said)}${said.startsWith('[System:') ? ' (system message)' : ''}`);
 				const evtRole = item.role === 'user' ? 'user' : 'sutando';
 				// utterance event push removed per #1052 — canonical record is
 				// the voice-table row ConversationLogStore writes
 				// (kind='user'/'agent', ts_unix). session_events keeps only
 				// lifecycle entries to stop triple-encoding the same atom.
-				recorder.transcript.push({ role: evtRole, text: item.content || '' });
+				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${item.content}\n`); } catch {}
+				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get
 				// role='user' from bodhi's sendContent/transport but their
@@ -1506,14 +1590,14 @@ async function main() {
 				if (item.role === 'user' && item.content && !item.content.startsWith('[System:')) {
 					userTurnCount++;
 					// The relay agent looks at every request, not only the ones the voice model sent with work.
-					relayAgent.onUserTurn(item.content);
+					relayAgent.onUserTurn(said);
 				}
 			}
 		}
 		itemsClear.cursor.index = items.length;
 	});
 	// After the logger: a summary moves items, and the cursor moves with them (onEvicted).
-	session.eventBus.subscribe('turn.end', () => { if (!sessionEnding) void conversationSummary.onTurnEnd(); });
+	session.eventBus.subscribe('turn.end', () => { if (!goodbyeWindow.ending()) void conversationSummary.onTurnEnd(); });
 
 	// Track user interruption events as a secondary signal for the
 	// end_session gate. bodhi fires turn.interrupted whenever the user's
@@ -1546,6 +1630,7 @@ async function main() {
 		setVoiceSessionOrigin,
 		getVoiceSessionOrigin,
 		setVoiceTaskOriginResolver,
+		onUserSpoke: (handler) => { userSpokeHandlers.push(handler); },
 	}, (msg, detail) => console.error(`${ts()} ${msg}`, detail));
 
 	// Audio-duck relay: flag the slide server (localhost:7877) when Sutando is
@@ -1695,6 +1780,7 @@ async function main() {
 			}
 			// P7 D7.1: new client connection = new (pending) ledger epoch; the
 			// epoch value is minted on first heartbeat sight (nonce mapping).
+			goodbyeClientConnecting({ win: goodbyeWindow, itemsClear });
 			audioHealth.onClientConnected();
 			// Z3 fence: a REAL connection invalidates any pending
 			// probe/verifier idle-restore — the restore must never tear the
@@ -1704,12 +1790,13 @@ async function main() {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started:client_connect', timestamp: new Date().toISOString() });
-				// bodhi's onSessionStart won't re-fire (#1372 above), so start the
-				// usage ticker here too — otherwise this reconnect session emits no usage.
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Client connected after prior flush — reset metrics buffer`);
 			}
 			writeVoiceState(true);
+			// This attach's dial (or the one in flight) asks Google again; a stale region refusal must not answer first.
+			if (/^(UPSTREAM_LOST|CONNECTING|RECONNECTING)$/.test(String(session.sessionManager.state)) && clearRouteRefusalForAttempt()) {
+				console.log(`${ts()} [VoiceFailure] client attached: region refusal cleared, its dial asks again`);
+			}
 			origConnect();
 			// Step 12: immediate `agent.state` frame on every accepted real
 			// connection (after origConnect so `clientAttached` reads true),
@@ -1744,7 +1831,10 @@ async function main() {
 			console.log(`${ts()} [CallResult] Queueing call result for the conversation`);
 			// Same queue as task results, so a call that lands with them is spoken in turn, not over them.
 			durable.enqueue({ text: `[System: The phone call just completed. Tell the user this result naturally.]\n\nCall transcript:\n${transcript}`, framed: true });
-		} catch (err) { console.error(`${ts()} [CallResult] Error:`, err); }
+		} catch (err) {
+			// Only its name: a JSON error quotes the file, which holds the call's transcript.
+			console.error(`${ts()} [CallResult] Error: ${(err as Error)?.name ?? 'unknown'}`);
+		}
 	}, 2000);
 
 	// L2 initialized (Step 12): tools are loaded, the VoiceSession is

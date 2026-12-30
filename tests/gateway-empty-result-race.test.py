@@ -12,14 +12,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _helpers.hermetic_gateway import assert_hermetic, isolate_then_import  # noqa: E402
+_GW, _IMPORT_READS = isolate_then_import()   # before anything else imports the bridge
+
 _REPO = Path(__file__).resolve().parent.parent
 _PKG = _REPO / "packages" / "ag2-sparrow"
 if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers.hermetic_gateway import assert_hermetic, isolate_then_import  # noqa: E402
-_GW, _IMPORT_READS = isolate_then_import()   # before anything else imports the bridge
 
 TID = "task-22d83e59601f3a1fef"
 
@@ -71,7 +72,7 @@ class _Harness:
 
     def archived(self) -> list[Path]:
         adir = self.gw.ARCHIVE_RESULTS_DIR
-        return sorted(adir.glob(f"{TID}-*.txt")) if adir.exists() else []
+        return sorted(adir.glob(f"*/{TID}-*.txt")) if adir.exists() else []
 
 
 class _Outcome:

@@ -367,6 +367,16 @@ def due_since(expr: str, last_epoch: int, now_epoch: int) -> bool:
     return latest_due_since(expr, last_epoch, now_epoch) is not None
 
 
+def _same_windows_path(left: str, right: str) -> bool:
+    """Compare paths; a junction or a subst drive can give one file two spellings."""
+    if os.path.normcase(left) == os.path.normcase(right):
+        return True
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
 def local_core_alive(now_epoch: Optional[int] = None) -> bool:
     """Whether this host's core heartbeat is fresh enough to accept work."""
     if os.name == 'nt':
@@ -378,7 +388,7 @@ def local_core_alive(now_epoch: Optional[int] = None) -> bool:
         except (OSError, ValueError):
             return False
         snapshot = process_snapshot()
-        expected = os.path.normcase(str(REPO_ROOT / 'src' / 'task-dispatcher.ps1'))
+        expected = str(REPO_ROOT / 'src' / 'task-dispatcher.ps1')
         for row in (snapshot or '').splitlines():
             fields = row.split(None, 2)
             if len(fields) != 3 or fields[0] != str(pid):
@@ -388,7 +398,7 @@ def local_core_alive(now_epoch: Optional[int] = None) -> bool:
                 index = [arg.lower() for arg in argv].index('-file')
                 executable = ntpath.basename(argv[0]).lower()
                 return (executable in ('pwsh.exe', 'powershell.exe') and
-                        os.path.normcase(argv[index + 1]) == expected)
+                        _same_windows_path(argv[index + 1], expected))
             except (ValueError, IndexError):
                 return False
         return False
@@ -531,9 +541,13 @@ def _shell_timeout_for(entry: dict) -> int:
     return raw if raw > 0 else SHELL_COMMAND_TIMEOUT_S
 
 
-def _kill_process_tree(process: "subprocess.Popen[str]") -> None:
+def _kill_process_tree(process: "subprocess.Popen[str]") -> Optional[str]:
     """Signal the whole group: with shell=True the child is a shell, so killing
-    only its pid leaves the grandchildren that hold the pipes running."""
+    only its pid leaves the grandchildren that hold the pipes running.
+
+    Returns a problem to log when Windows could not confirm that the tree stopped."""
+    if os.name == "nt":
+        return _kill_windows_tree(process)
     try:
         pgid = os.getpgid(process.pid)
     except OSError:
@@ -548,6 +562,24 @@ def _kill_process_tree(process: "subprocess.Popen[str]") -> None:
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+def _kill_windows_tree(process: "subprocess.Popen[str]") -> Optional[str]:
+    """Windows has no group to signal, so taskkill follows the parent links.
+
+    The open process handle keeps the pid from being reused. A busy host needs
+    several seconds to list its processes, and the job lock is held meanwhile."""
+    taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+    problem = None
+    try:
+        code = subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60, check=False).returncode
+        if code not in (0, 128):  # 128: the process had already exited
+            problem = f"taskkill returned {code}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        problem = str(exc)
+    process.kill()
+    return problem and f"part of its process tree may still run ({problem})"
 
 
 def _run_shell_command(name: str, command: str, timeout_s: int = SHELL_COMMAND_TIMEOUT_S) -> int:
@@ -578,14 +610,14 @@ def _run_shell_command(name: str, command: str, timeout_s: int = SHELL_COMMAND_T
             stdout, stderr = process.communicate(timeout=timeout_s)
             returncode = process.returncode
         except subprocess.TimeoutExpired:
-            _kill_process_tree(process)
+            problem = _kill_process_tree(process)
             try:
                 stdout, stderr = process.communicate(timeout=10)
             except subprocess.TimeoutExpired:
                 stdout, stderr = "", ""
             returncode = 124
             stderr = (stderr or "") + (
-                f"cron-runner: {name} exceeded {timeout_s}s; process tree killed\n"
+                f"cron-runner: {name} exceeded {timeout_s}s; {problem or 'process tree killed'}\n"
             )
     except OSError as exc:
         returncode = 127
@@ -657,8 +689,11 @@ def _launch_shell_job(name: str, command: str, timeout_s: int) -> "subprocess.Po
         "--state-file", str(STATE_FILE), "--cwd", str(REPO_ROOT),
         "--", command,
     ]
+    # The PowerShell wrapper reads a tick's output until every holder closes it, so on Windows an
+    # inherited pipe would keep the tick open for the whole job. The job keeps its own log.
+    output = subprocess.DEVNULL if os.name == "nt" else None
     return subprocess.Popen(
-        argv, cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL,
+        argv, cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL, stdout=output, stderr=output,
         start_new_session=True, close_fds=True,
     )
 
@@ -690,10 +725,34 @@ def emit_task(name: str, entry: dict) -> Path:
              if p.name[len(prefix):-4].isdigit()),
             key=lambda p: int(p.name[len(prefix):-4]),
         )
-        if pending:
-            print(f"cron-runner: coalesced {name!r} into outstanding {pending[0].stem}", file=sys.stderr)
-            return pending[0]
+        for task_file in pending:
+            if _retired_if_answered(task_file):
+                continue
+            print(f"cron-runner: coalesced {name!r} into outstanding {task_file.stem}", file=sys.stderr)
+            return task_file
         return _emit_new_task(name, entry)
+
+
+def _retired_if_answered(task_file: Path) -> bool:
+    """True when `task_file` already has an answer and has left the live queue.
+
+    A publisher that stops between archiving the answer and moving the task leaves an answered task
+    in tasks/; coalescing into it would swallow every later fire. Fails open to "still outstanding"."""
+    workspace = TASKS_DIR.parent
+    try:
+        import task_archive
+        import task_disposition
+        if task_disposition.task_disposition(workspace, task_file.stem) != task_disposition.ANSWERED:
+            return False
+        log = lambda m: print(f"cron-runner: {m.strip()}", file=sys.stderr)  # noqa: E731
+        if not task_archive.archive_file(task_file, "tasks", task_file.stem, tasks_dir=TASKS_DIR / "archive",
+                                         results_dir=workspace / "results" / "archive", log=log):
+            return False
+    except Exception as exc:  # noqa: BLE001 — a failed check must never cost the fire
+        print(f"cron-runner: could not check {task_file.stem} for an answer: {exc}", file=sys.stderr)
+        return False
+    print(f"cron-runner: retired {task_file.stem}, already answered", file=sys.stderr)
+    return True
 
 
 def _emit_new_task(name: str, entry: dict) -> Path:
@@ -766,6 +825,8 @@ def run(now_epoch: Optional[int] = None) -> list:
     # write-back. See _state_lock for the race this closes.
     held: list = []
     with _state_lock(STATE_FILE):
+        # A state file proves this runner has ticked here before.
+        ticked_before = STATE_FILE.exists()
         state = _load_json(STATE_FILE, {})
         for entry in crons:
             if not entry.get("launchd"):
@@ -785,14 +846,17 @@ def run(now_epoch: Optional[int] = None) -> list:
                 )
                 state[name] = now_epoch
                 continue
-            # When state is absent (first run or after reinstall), look back the
-            # full catch-up window so a daily cron missed during a restart or
-            # sleep cycle is still emitted on the next tick.
+            # No state file (first run, reinstall): look back the full catch-up
+            # window so a daily cron missed across a restart still fires.
             last = int(state.get(name, now_epoch - MAX_CATCHUP_SECONDS))
             try:
                 due_epoch = latest_due_since(expr, last, now_epoch)
             except ValueError as e:
                 print(f"cron-runner: skipping {name}: {e}", file=sys.stderr)
+                continue
+            if ticked_before and name not in state:
+                # Added since the last tick: no slot before now was ever owed.
+                state[name] = now_epoch
                 continue
             if due_epoch is not None:
                 # Direct shell jobs must stay claimable and idempotent like prompt jobs; only
@@ -811,6 +875,7 @@ def run(now_epoch: Optional[int] = None) -> list:
                 elif not core_alive:
                     # Preserve the previous boundary so a short outage can
                     # recover this slot after the heartbeat returns.
+                    state[name] = last
                     held.append(name)
                     continue
                 else:

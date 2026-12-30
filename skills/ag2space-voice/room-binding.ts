@@ -1,12 +1,14 @@
 // Room binding for AG2 Space voice sessions: a room the client names becomes the
 // session's origin only on the gateway bridge's membership verdict.
 
-import { writeFileSync, readFileSync, mkdirSync, renameSync } from 'node:fs';
+import { writeFileSync, readFileSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { resolveWorkspace } from '../../src/workspace_default.js';
 import type { VoiceSessionOrigin } from '../../src/task-bridge.js';
-import { MATRIX_ROOM_ID_RE, parseSessionContextFrame, type VoiceSessionRoom } from './session-context.js';
+import { MATRIX_ROOM_ID_RE, NOT_A_ROOM_ID, parseSessionContextFrame, roomNamesItsServer, unusableRoomId, type VoiceSessionRoom } from './session-context.js';
 
 /** The bridge tag: results are claimed by the gateway bridge as `.to-ag2space`. */
 export const ORIGIN_CHANNEL = 'ag2space';
@@ -53,17 +55,19 @@ export function readVoiceRoomVerdict(room: string, nowSec = Date.now() / 1000): 
 const _unverified = (room: string, reason: string): VoiceRoomVerdict =>
 	({ room_id: room, verified: false, reason, checked_at: Date.now() / 1000 });
 
-/** Ask the gateway bridge whether owner and agent are joined in `room`. A fresh
- *  verdict on disk answers at once; silence until `timeoutMs` is a refusal. */
+/** Ask the gateway bridge whether owner and agent are joined in `room`. A fresh verdict on disk
+ *  answers at once, but only for a room whose connection is fixed by its id: for any other, the
+ *  connection serving it now is asked every time. Silence until `timeoutMs` is a refusal. */
 export async function requestVoiceRoomVerdict(room: string, opts: { timeoutMs?: number; pollMs?: number } = {}): Promise<VoiceRoomVerdict> {
-	if (!MATRIX_ROOM_ID_RE.test(room)) return _unverified(room, 'not a matrix room id');
-	const cached = readVoiceRoomVerdict(room);
+	if (!MATRIX_ROOM_ID_RE.test(room)) return _unverified(room, NOT_A_ROOM_ID);
+	const cached = roomNamesItsServer(room) ? readVoiceRoomVerdict(room) : null;
 	if (cached) return cached;
 	const timeoutMs = opts.timeoutMs ?? VOICE_ROOM_VERDICT_TIMEOUT_MS;
 	const pollMs = opts.pollMs ?? 100;
 	try {
 		mkdirSync(VOICE_ROOM_CHECK_DIR, { recursive: true });
 		const key = voiceRoomCheckKey(room);
+		if (!roomNamesItsServer(room)) rmSync(join(VOICE_ROOM_CHECK_DIR, `${key}.verdict.json`), { force: true });
 		const tmp = join(VOICE_ROOM_CHECK_DIR, `${key}.request.json.tmp`);
 		writeFileSync(tmp, JSON.stringify({ room_id: room, requested_at: Date.now() / 1000 }));
 		renameSync(tmp, join(VOICE_ROOM_CHECK_DIR, `${key}.request.json`));
@@ -136,7 +140,7 @@ export type SessionRoomChange = 'none' | 'entered' | 'left';
 export interface SessionRoomBinding {
 	change: SessionRoomChange;
 	room: VoiceSessionRoom | null;
-	/** Set when the frame named a room the gateway bridge would not vouch for. */
+	/** Set when the frame named a room the gateway bridge would not vouch for, or an id that is no room's. */
 	refused?: { id: string; reason: string };
 }
 
@@ -184,7 +188,10 @@ export function createRoomBinding(port: OriginPort): RoomBinding {
 			const room = parseSessionContextFrame(msg);
 			if (room === undefined) return undefined;
 			const mine = ++seq;
-			if (!room) return applyVerified(null);
+			if (!room) {
+				const id = unusableRoomId(msg);
+				return id ? { ...applyVerified(null), refused: { id, reason: NOT_A_ROOM_ID } } : applyVerified(null);
+			}
 			if (bound && bound.id !== room.id) {
 				released = bound;
 				setBound(null);
@@ -214,6 +221,29 @@ export function sessionRoomNotice(change: SessionRoomChange, room: VoiceSessionR
 	}
 	return null;
 }
+
+/** current_room: the room the session is docked in when asked, read from the binding, never from what the model was told. */
+export function createCurrentRoomTool(current: () => VoiceSessionRoom | null): ToolDefinition {
+	return {
+		name: 'current_room',
+		description:
+			'The AG2 Space room this voice session is docked in right now: the room the user has open, when you are in it. ' +
+			'Call it whenever the user asks which room you are in or whether you are in this room. ' +
+			'Returns {docked:true, room} or {docked:false}: not docked means you are in the owner\'s DM, not in any room.',
+		parameters: z.object({}),
+		execution: 'inline',
+		async execute() {
+			const room = current();
+			return room ? { docked: true, room: room.name || room.id } : { docked: false, room: null };
+		},
+	};
+}
+
+/** The prompt rule that goes with current_room; present only when the tool is declared. */
+export const CURRENT_ROOM_PROMPT_RULE = '- WHERE YOU ARE: which room you are in now, or whether you are in this room, is answered by current_room, every time — never from memory, an earlier notice, recent context or an earlier answer: the user moves between rooms, so an earlier answer is never the answer now. Not docked → say plainly you are in their DM, not in a room.';
+
+/** What the relay agent's turn check is told: where the session is docked is the voice model's own question. */
+export const CURRENT_ROOM_TURN_CHECK_RULE = '- none: which room the assistant is in now, or whether it is in this room, is answered by the assistant itself with current_room. It is never work.';
 
 /** The voice-context line for the docked room; none in the DM. */
 export function roomContextLines(room: VoiceSessionRoom | null): string[] {

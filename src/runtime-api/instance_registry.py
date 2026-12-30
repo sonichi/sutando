@@ -28,6 +28,9 @@ from pathlib import Path
 
 from instance_key import instance_key
 
+sys.path.append(str(Path(__file__).resolve().parent.parent))  # lint-workspace-resolution: allow-repo-root
+from terminal_session import TerminalSession  # noqa: E402
+
 SCHEMA_VERSION = 1
 
 
@@ -366,8 +369,11 @@ def attach_command(manifest: dict) -> dict:
     if not sock or not session:
         return {"ok": False, "error": "manifest has no runtime.tmux_socket + "
                                       "runtime.session to attach to"}
-    return {"ok": True,
-            "argv": ["tmux", "-S", sock, "attach-session", "-t", session]}
+    try:
+        argv = TerminalSession(sock, session).attach_argv()
+    except ValueError as e:
+        return {"ok": False, "error": f"manifest runtime.session: {e}"}
+    return {"ok": True, "argv": argv}
 
 
 def attach(agent_id: str, instance: str | None = None) -> dict:

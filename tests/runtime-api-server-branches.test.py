@@ -10,6 +10,11 @@ Run: python3 tests/runtime-api-server-branches.test.py   (stdlib only)
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import asyncio
 import json
 import os
@@ -23,6 +28,8 @@ sys.path.insert(0, str(REPO / "src" / "runtime-api"))
 sys.path.insert(0, str(REPO / "src"))
 
 import server as srv  # noqa: E402
+import identity_source  # noqa: E402
+import tasks_view  # noqa: E402
 
 
 class _DeadWriter:
@@ -188,7 +195,7 @@ class HelperFallbacks(unittest.TestCase):
     def test_channels_dir_none_when_resolver_unimportable(self):
         import unittest.mock as mock
         with mock.patch.dict(sys.modules, {"util_paths": None}):
-            self.assertIsNone(srv._channels_dir())
+            self.assertIsNone(identity_source.channels_dir())
 
     def test_host_label_resolves_via_repo_script(self):
         import subprocess
@@ -202,7 +209,7 @@ class HelperFallbacks(unittest.TestCase):
              mock.patch("subprocess.run", fake_run):
             os.environ.pop("SUTANDO_HOST_LABEL", None)
             # exact value: the success path must surface the script's label
-            self.assertEqual(srv._host_label(), "lab-host")
+            self.assertEqual(identity_source.host_label(), "lab-host")
 
     def test_watchers_fall_back_on_malformed_poll_interval(self):
         import unittest.mock as mock
@@ -228,9 +235,9 @@ class HelperFallbacks(unittest.TestCase):
 
     def test_host_label_none_when_script_fails(self):
         import unittest.mock as mock
-        with mock.patch.object(srv, "_HERE",
+        with mock.patch.object(identity_source, "_HERE",
                                Path(tempfile.mkdtemp()) / "src" / "runtime-api"):
-            self.assertIsNone(srv._host_label())
+            self.assertIsNone(identity_source.host_label())
 
     def test_enrolled_agent_id_absent_and_corrupt(self):
         # The reader moved to rundir.py so daemon, CLI and shell share it.
@@ -290,22 +297,23 @@ class EmitNewResults(unittest.TestCase):
         f = rdir / "task-race.txt"
         f.write_text("race body")
 
-        real_read = srv.read_ready_result
+        mtime_ns = f.stat().st_mtime_ns
+        real_read = tasks_view.read_ready_result_with_identity
 
         def read_then_unlink(p):
-            body = real_read(p)
-            if body is not None:
+            ready = real_read(p)
+            if ready is not None:
                 Path(p).unlink()      # concurrent archival wins the gap
-            return body
+            return ready
 
         live = _LiveWriter()
         s._subscribers.add(live)
         seen: set = set()
         import unittest.mock as mock
-        with mock.patch.object(srv, "read_ready_result", read_then_unlink):
+        with mock.patch.object(tasks_view, "read_ready_result_with_identity", read_then_unlink):
             class _T:
                 def _result_files(self):
-                    return [(f, 1787000000)]
+                    return [(f, mtime_ns)]
             run(s._emit_new_results(_T(), seen))
         joined = b"".join(live.frames).decode(errors="replace")
         self.assertIn("race body", joined)
@@ -333,7 +341,7 @@ class EmitNewResults(unittest.TestCase):
 
         class _Tasks:
             def _result_files(self):
-                return [(good, 1787000000), (bad, 1787000001)]
+                return [(good, good.stat().st_mtime_ns), (bad, bad.stat().st_mtime_ns)]
 
         live = _LiveWriter()
         dead = _DeadWriter()

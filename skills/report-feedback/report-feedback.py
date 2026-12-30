@@ -39,6 +39,7 @@ import cloud_auth  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
+from vault_set_grammar import names_the_command  # noqa: E402
 
 # Hosts /api/feedback may redirect between. Credentials are re-sent ONLY to
 # these; any other target aborts rather than forwarding the owner's token.
@@ -53,9 +54,9 @@ RETIRED_CLOUD_ORIGINS = cloud_auth.RETIRED_CLOUD_ORIGINS
 SIGNED_OUT_SENTINEL = cloud_auth.SIGNED_OUT_SENTINEL
 
 # Owner prefs written by the desktop Settings UI (host is the single writer).
-# autoReport defaults ON; sendLogs defaults OFF. The log excerpt is the part
-# that carries incidental owner data, so it is opt-in rather than opt-out.
-PREFS_DEFAULTS = {"autoReport": True, "sendLogs": False, "askFirst": False}
+# Both default OFF: an automatic report leaves the machine, so absence of the
+# file or key is not consent. Only an explicit true from the Settings toggle files.
+PREFS_DEFAULTS = {"autoReport": False, "sendLogs": False, "askFirst": False}
 # Ask-first: an automatic report is parked as a draft and the owner gets a card
 # (File / File without logs / Skip) instead of a filing; the reply files or drops it.
 DRAFTS_DIR = "feedback-drafts"
@@ -206,6 +207,8 @@ def _redact(text: str) -> str:
     """
     if not text:
         return text
+    # A line that names the vault command goes whole.
+    text = "\n".join("<line removed: vault command>" if names_the_command(line) else line for line in text.split("\n"))
     # Authorization: Bearer <tok>  /  "Bearer abc123"
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer <redacted>", text)
     # token=... / api_key: "..." / key=... / secret=... / password=... / authorization=...
@@ -278,7 +281,7 @@ def why_no_logs(ws: Path) -> str:
     try:
         if not logs.is_dir():
             return f"no logs directory at {logs} (reporter ran outside a live workspace)"
-        if not any(f.suffix == ".log" for f in logs.iterdir()):
+        if not any(_attachable_logs(logs)):
             return f"{logs} has no .log files"
     except OSError as exc:
         return f"{logs} could not be listed ({type(exc).__name__})"
@@ -292,13 +295,12 @@ def read_prefs(ws: Path) -> dict:
 
     Written by the desktop Settings toggles ("File automatic bug reports",
     "Send logs with bug reports"). Missing file, missing key, or a non-bool
-    value all read as PREFS_DEFAULTS: autoReport ON, sendLogs OFF.
+    value all read as PREFS_DEFAULTS: autoReport OFF, sendLogs OFF.
 
-    The two defaults differ on purpose. Absence of the file must never disable
-    REPORTING on installs that predate the toggles. But absence is not consent
-    either, and the log excerpt is the part that carries incidental owner data
-    (paths with usernames, hostnames, workspace content), so it is opt-in: an
-    owner who has never opened Settings ships no logs.
+    Absence is not consent. An automatic report sends the owner's error context
+    to the cloud, and the log excerpt adds incidental owner data (paths with
+    usernames, hostnames, workspace content), so both are opt-in: an owner who
+    has never turned the toggles on files nothing automatically.
     """
     prefs = dict(PREFS_DEFAULTS)
     try:
@@ -306,7 +308,6 @@ def read_prefs(ws: Path) -> dict:
         for k in prefs:
             if isinstance(d.get(k), bool):
                 prefs[k] = d[k]
-        # The room the ask-first card goes to (the owner's DM); a string, unlike the switches.
     except Exception:
         pass
     return prefs
@@ -401,25 +402,23 @@ def decision_for_reply(text: str) -> str | None:
 def hitl_manager(ws: Path):
     """The engine's HITL store: the bridge projects what is created here and applies the clicks."""
     _engine_modules()
-    from hitl.manager import HitlManager, HitlStore, default_store  # type: ignore
+    from hitl.cards import manager_for  # type: ignore
 
-    return HitlManager(HitlStore(default_store(ws)))
+    return manager_for(ws)
 
 
 def register_ask(ws: Path, draft_id: str, title: str, device: str) -> str:
     """One HumanRequirement per draft: the card the owner sees, keyed to the draft by guard."""
     _engine_modules()
-    from hitl.schema import Action, HumanRequirement  # type: ignore
+    from hitl.cards import create_choice  # type: ignore
 
-    req = HumanRequirement(
-        kind="choice", runtime=HITL_RUNTIME, title="File a bug report?",
-        message=f"I hit what looks like a Sutando/AG2 Space defect: {title}. File it to the team?",
-        guard=draft_id, device={"id": f"{HITL_RUNTIME}:{draft_id}", "name": device},
-        actions=[Action(id=a["id"], kind=a["kind"], label=a["label"]) for a in ASK_ACTIONS],
-        subject={"draft_id": draft_id, "title": title},
-        turn_on_action=True,  # the click reaches the core as a task, so the Stop hook runs at once
-    )
-    return hitl_manager(ws).create(req).id
+    # turn_on_action (the helper's default): the click reaches the core as a task, so the Stop hook runs at once
+    return create_choice(
+        f"I hit what looks like a Sutando/AG2 Space defect: {title}. File it to the team?",
+        ASK_ACTIONS, draft_id, {"draft_id": draft_id, "title": title},
+        runtime=HITL_RUNTIME, title="File a bug report?",
+        device={"id": f"{HITL_RUNTIME}:{draft_id}", "name": device}, manager=hitl_manager(ws),
+    ).id
 
 
 def requirement_for_draft(manager, draft_id: str):
@@ -438,18 +437,16 @@ HELD_ACTIONS = [
 def register_held(ws: Path, manager, draft_id: str, title: str, device: str) -> str:
     """The post got no answer: a new card says so and asks again. Same guard grammar with a suffix,
     so the store dedupes a repeat and the click's task path is the same one."""
-    from hitl.schema import Action, HumanRequirement  # type: ignore
+    _engine_modules()
+    from hitl.cards import create_choice  # type: ignore
 
-    req = HumanRequirement(
-        kind="choice", runtime=HITL_RUNTIME, title="Bug report: filed or not?",
-        message=(f"The report \"{title}\" was sent but no answer came back, so it may or may not be filed. "
-                 f"File it again, or skip it?"),
-        guard=f"{draft_id}:held", device={"id": f"{HITL_RUNTIME}:{draft_id}:held", "name": device},
-        actions=[Action(id=a["id"], kind=a["kind"], label=a["label"]) for a in HELD_ACTIONS],
-        subject={"draft_id": draft_id, "title": title, "held": True},
-        turn_on_action=True,
-    )
-    return manager.create(req).id
+    return create_choice(
+        (f"The report \"{title}\" was sent but no answer came back, so it may or may not be filed. "
+         f"File it again, or skip it?"),
+        HELD_ACTIONS, f"{draft_id}:held", {"draft_id": draft_id, "title": title, "held": True},
+        runtime=HITL_RUNTIME, title="Bug report: filed or not?",
+        device={"id": f"{HITL_RUNTIME}:{draft_id}:held", "name": device}, manager=manager,
+    ).id
 
 
 def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool = True) -> dict:
@@ -642,14 +639,23 @@ def record_auto_report(ws: Path, title: str, now: float | None = None) -> None:
         pass  # throttle state is best-effort; never fail the report over it
 
 
+# Files kept to hold what the owner and others said (conversation.log, a terminal pane capture);
+# matched by name so a new file of that kind is left out without an edit here.
+_CONVERSATION_LOG_NAME = re.compile(r"conversation|transcript|chat|message|dialog|history|pane", re.I)
+
+
+def _attachable_logs(logs: Path):
+    return (f for f in logs.iterdir() if f.suffix == ".log" and not _CONVERSATION_LOG_NAME.search(f.stem))
+
+
 def logs_excerpt(ws: Path):
-    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB)."""
+    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB), conversation files excluded."""
     try:
         logs = ws / "logs"
         if not logs.is_dir():
             return None, []
         files = sorted(
-            (f for f in logs.iterdir() if f.suffix == ".log"),
+            _attachable_logs(logs),
             key=lambda f: f.stat().st_mtime,
             reverse=True,
         )[:4]

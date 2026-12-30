@@ -21,15 +21,14 @@ import json
 import os
 import time
 
+from . import diagnostics
 from .chat_secret_filter import filter_chat_secrets
+from .local_task_protocol import local_time_value
+from .vault_set_grammar import redact_vault_commands
 
 MEANINGFUL_TYPES = frozenset({
     "message.created", "message.edited", "reaction.added",
     "member.joined", "member.left",
-    # artifact.updated (be#190, deployed 2026-07-24): vault/doc writes fan out
-    # as events — a doc change in an observed room is exactly the kind of
-    # ambient activity taskify should batch for the Core's attention.
-    "artifact.updated",
 })
 
 # Mirrors the bridge's in-band block (defense-in-depth, not a boundary — the
@@ -99,7 +98,7 @@ class TaskifyHandler:
             self.last_path = self._promote(room)
         except Exception as e:  # noqa: BLE001 — isolated; retried on re-drain
             self._log(f"event-consumer: promotion failed for {room} "
-                      f"(kept for retry): {e}")
+                      f"(kept for retry): {diagnostics.describe(e)}")
             return []
         settled = list(self._seen.get(room) or ())
         self._batch[room] = []
@@ -133,13 +132,14 @@ class TaskifyHandler:
             text = str(content.get("body") or content.get("text") or "")
             # Redact BEFORE the 120-char cut: truncating first can split a token
             # so no pattern matches it, persisting a recognisable partial secret.
-            text = filter_chat_secrets(text).text if text else ""
+            text = filter_chat_secrets(redact_vault_commands(text)).text if text else ""
             text = text.splitlines()[0][:120] if text else ""
             summaries.append(f"- [{ev.get('type')}] {ev.get('actor_id') or '?'}"
                              + (f": {text}" if text else ""))
         body = "\n".join([
             f"id: {task_id}",
             "timestamp: " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "local_time: " + local_time_value(),
             f"task: [taskify] {n} room events — review and act if needed "
             f"(promoted from {n} subscribed events in {room})",
             "source: events-promotion",
