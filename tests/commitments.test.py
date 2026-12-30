@@ -235,6 +235,17 @@ class FarDeadline(_Ws):
         self.assertIn("waits on: the version cut-off", commitments.describe(self.rec(cid)))
         self.assertIn("waits on: the version cut-off", commitments._plain(self.rec(cid)))
 
+    def test_a_time_the_owner_named_is_a_valid_reason_and_the_refusal_says_so(self):
+        far = ("--trigger", f"time:{self.at(3 * 86400)}")
+        rc, _, err = self.try_add(*far)
+        self.assertEqual(rc, 2)
+        self.assertIn('--waits-on "the owner\'s own time"', err)
+        self.assertIn("is not moved", err)
+        rc, out, _ = self.try_add(*far, "--waits-on", "the owner's own time")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.rec(out.strip())["waits_on"], "the owner's own time")
+        self.assertIn("the owner's own time", (SCRIPTS.parent / "SKILL.md").read_text())
+
     def test_a_near_date_needs_no_reason(self):
         rc, out, _ = self.try_add("--trigger", FIRE, "--deadline", self.at(90 * 60))
         self.assertEqual(rc, 0)

@@ -75,6 +75,7 @@ DEFAULT_LEAD_MIN = 60
 DEFAULT_ESCALATION_WAIT_MIN = 30
 DEFAULT_LEAD_WINDOW_MIN = 60
 DEFAULT_FAR_DEADLINE_MIN = 120
+OWNER_TIME = "the owner's own time"
 CLI_PATH = "python3 skills/commitments/scripts/commitments.py"
 DROP, WAIT, ESCALATE = "Drop it", "Keep waiting", "Escalate"
 APPROVE = "Approve"        # the card's button for the proposed choice
@@ -814,7 +815,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
             if (far > 0 and due_at is not None and not (a.waits_on or "").strip()
                     and due_at.timestamp() - hooks.wall() > far):
                 raise ValueError(f"{due_at.isoformat(timespec='minutes')} is more than {_span(far)} away: re-run with "
-                                 "a nearer time, or add --waits-on \"<what it waits for>\"")
+                                 "a nearer time if an agent chose this one, or add --waits-on \"<what it waits for>\"; "
+                                 f"a time the owner named is a valid reason and is not moved: --waits-on \"{OWNER_TIME}\"")
             rec = store.add(ws, asked_by=a.asked_by, quote=a.quote, holder=a.holder, trigger=a.trigger,
                             action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline,
                             summary=a.summary, waits_on=a.waits_on)
