@@ -443,7 +443,8 @@ _MARKER_PRODUCTS = ("AG2 Space", "s.space")
 _BLOCK_RANK = {"room metadata": 0, "reply context": 1, "page context": 2, "private side chat": 2,
                "edit request": 3, "edit request refused": 3}
 _QUOTED_BLOCK = re.compile(
-    r"\[(?:AG2 Space|s\.space) (" + "|".join(sorted(_BLOCK_RANK, key=len, reverse=True)) + r")(?:;([^\]\n]*))?\]\s*")
+    r"\[(?:" + "|".join(map(re.escape, _MARKER_PRODUCTS)) + r") ("
+    + "|".join(sorted(_BLOCK_RANK, key=len, reverse=True)) + r")(?:;([^\]\n]*))?\]\s*")
 _JSON_DECODER = json.JSONDecoder()
 # The fixed paragraph that follows a private side chat's block.
 _SIDE_CHAT_RULE = "This is a private conversation between you and your owner about that page."
