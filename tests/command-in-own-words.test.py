@@ -308,7 +308,7 @@ class Own(unittest.TestCase):
         text = READABLE['one line']
         seen = []
         real_fetch = gw._maybe_fetch_media
-        with patch.object(gw, '_maybe_fetch_media', lambda t, refs: seen.append(t) or real_fetch(t, refs)):
+        with patch.object(gw, '_maybe_fetch_media', lambda t, *rest: seen.append(t) or real_fetch(t, *rest)):
             self.written('task-order', text, 'owner', wake=WAKE, call=SERVE_AGAIN)
         self.assertEqual(seen, [text], 'attachments are read from the request, never from the answer')
         saved, found = gw._cleaned_for_reserve({'id': 'task-held', **BASE, 'task': text, 'access_tier': 'owner',
