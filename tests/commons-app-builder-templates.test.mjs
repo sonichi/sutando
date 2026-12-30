@@ -1520,6 +1520,22 @@ for (const [template, opts] of [['tracker', trackerOpts({ rows: [] })], ['planne
   check('poll/vote-deleted-mid-comment-retry-keeps-the-text', () =>
     assert.equal(dom.byId.get('comment').value, 'A note'));
 }
+/* poll: a comment typed before voting has no button of its own yet, so a sentence says how it is saved. */
+{
+  const rows = [];
+  const r = await run('poll', pollOpts({ rows }));
+  const shown = () => ({ sentence: !r.byId.get('commentNote').hidden, button: !r.byId.get('saveComment').hidden });
+  r.byId.get('comment').value = 'please';
+  r.byId.get('comment').dispatch('input');
+  await settle();
+  check('poll/comment-before-vote-says-how-it-is-saved', () => assert.deepEqual(shown(), { sentence: true, button: false }));
+  r.byId.get('choices').buttons().find((b) => /Coffee/.test(b.textContent)).click();
+  await settle();
+  rows.push({ id: 'r1', cells: { Voter: 'Tester', Choice: 'Coffee', Comment: 'please', 'Created by': ['@me:x'] } });
+  r.fire();
+  await settle(30);
+  check('poll/comment-after-vote-has-its-button-instead', () => assert.deepEqual(shown(), { sentence: false, button: true }));
+}
 /* poll: a comment refused after the vote saved can be retried on its own. */
 {
   const rows = [{ id: 'r1', cells: { Voter: 'Tester', Choice: 'Tea', 'Created by': ['@me:x'] } }];
