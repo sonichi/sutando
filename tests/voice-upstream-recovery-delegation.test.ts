@@ -35,7 +35,9 @@ describe('voice-agent.ts delegates upstream recovery to bodhi', () => {
 	it('keeps no private redial, park timer or silence coordinator', () => {
 		// The one redial is the verifier wake: the call bodhi makes when a real client attaches.
 		assert.equal(src.match(/\.recoverUpstream\(/g)?.length, 1);
-		assert.doesNotMatch(src, /handleClientConnected\(\)|suppressClientAutoActions/);
+		// The gate also tells bodhi that the host owns recovery: only the return greeting may use it, and that
+		// one is on for a single attach to a live upstream (tests/voice-return.test.ts).
+		assert.doesNotMatch(src.replace('suppressClientAutoActions: () => voiceReturn.holdsAutoGreeting(),', ''), /handleClientConnected\(\)|suppressClientAutoActions/);
 		assert.doesNotMatch(src, /voice-redial-scheduler|voice-connect-watchdog|voice-upstream-recovery|voice-silence-recovery-coordinator/);
 		assert.doesNotMatch(src, /idleTeardownTimer|scheduleIdleTeardown/);
 	});

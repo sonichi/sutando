@@ -190,6 +190,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`limit_wording.py`** — The words a CLI uses to name a usage limit ("session", "weekly", "5-hour", "Fable"), as regex text shared by every reader of a refused turn or a limit banner.
 - **`line-lock.sh`** — Sourced: one automated line at a time per session, from its first byte to its Enter.
 - **`live-agent-runtime.ts`** — LiveAgentRuntime — step 5a-2 of the interaction-planes refactor.
+- **`live-transcript.ts`** — Live call transcript files used for recording subtitles and pause/resume gating.
 - **`local_api_gate.py`** — The one gate for the loopback HTTP services' privileged routes.
 - **`local_record.py`** — Local JSON records: one object per file under a directory, each written whole in one rename and read back only when its file name is a safe single path segment that the record itself names.
 - **`local_services.sh`** — Local HTTP service helpers shared by startup.sh and the Codex core launcher, so a core started without startup.sh still serves the local agent API.
@@ -405,6 +406,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`voice-mode-resolver.ts`** — Unified base-mode resolver for the voice agent (issue #1410, supersedes partial fixes #1412 + #1413).
 - **`voice-offline-notice.ts`** — Which voice-offline categories the owner has already been told about, kept in the workspace so the notice is owed once per outage, not once per voice-agent process.
 - **`voice-recovery-config.ts`** — Env settings for bodhi's upstream recovery: whether active-silence recovery is armed and after how many health ticks, and when a stuck dial is replaced.
+- **`voice-return.ts`** — What the voice agent does when a person comes back to a conversation that goes on.
 - **`voice-session-end.ts`** — When the user hangs up, the core gets a task about that call: when it ran, how it ended, and what was said.
 - **`voice-session-log.ts`** — The voice library's `log` option: its lines without the words it quotes: the user's (`text="…"` in the input-transcription line), both transcripts of a shadow-STT divergence, and the instruction text after "Reinforcing directives: ".
 - **`voice-task-status-writer.ts`** — Writes the relay agent's task table out for the status page, the way bodhi's history stores write the conversation: the table lives in memory and calls back after each change; this writes asynchronously, one write at a time, coalescing changes that arrive while a write is in flight (the last state wins).

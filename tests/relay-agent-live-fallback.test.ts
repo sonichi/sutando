@@ -14,7 +14,7 @@ process.env.SUTANDO_TEST_MODE = '1';
 mkdirSync(join(TMP, 'tasks'), { recursive: true });
 mkdirSync(join(TMP, 'results'), { recursive: true });
 
-const { wireDurableChannels } = await import('../src/live-agent-runtime.js');
+const { wireDurableChannels, heldByPacer, resultsOnTheirWay } = await import('../src/live-agent-runtime.js');
 const { RelayAgent } = await import('../src/relay-agent.js');
 const { voiceTaskStore, setVoiceTaskEndedListener } = await import('../src/task-bridge.js');
 
@@ -84,5 +84,14 @@ describe('a result with no open call: notice before any reconnect, live input af
 		assert.equal(live.filter((n) => n.includes('hello world.txt')).length, 0, 'not live input');
 		modelSpeaks('t3');
 		assert.equal(voiceTaskStore.get(id)?.delivery, 'spoken');
+	});
+
+	it('a spoken note without a task id counts as on its way until the model has said it', async () => {
+		assert.equal(resultsOnTheirWay(), 0);
+		writeFileSync(join(TMP, 'results', 'proactive-19100000001.txt'), 'The call with the dentist is over.');
+		await until(() => resultsOnTheirWay() > 0);
+		assert.deepEqual([resultsOnTheirWay(), heldByPacer()], [1, []], 'it has no id, so the list of ids does not show it');
+		modelSpeaks('t4');
+		assert.equal(resultsOnTheirWay(), 0);
 	});
 });
