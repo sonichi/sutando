@@ -15,6 +15,7 @@ import re
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
+import observer_band
 import runtime_models
 
 LOOK_S, SETTLE_S, STEP_S, CLOSE_S, CLOSES = 0.15, 0.3, 3.0, 3.0, 3
@@ -30,7 +31,8 @@ def _answers(pane: str) -> Tuple[List[str], str]:
     and the transcript above those."""
     lines = pane.splitlines()
     rules = [i for i, ln in enumerate(lines) if _RULE.match(ln)]
-    text, said = "\n".join(lines[:rules[-2] if len(rules) > 1 else len(lines)]), []
+    text = observer_band.above_band("\n".join(lines[:rules[-2] if len(rules) > 1 else len(lines)]))
+    said = []
     while "❯ /model" in text:
         at = text.rindex("❯ /model")
         hit = _ANSWER.fullmatch(text[at:])
