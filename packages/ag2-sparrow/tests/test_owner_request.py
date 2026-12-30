@@ -1140,13 +1140,14 @@ class TheCard(World):
                 with self.subTest(field, lead=lead):
                     words = block("send", why=None).replace("\n[/ask-owner]", f"\n{lead}{field}: {value}\n[/ask-owner]")
                     got = self.ask(words)
-                    self.assertEqual((got.line, got.asked), (req.TEXT_LAST, False), got.why)
+                    self.assertEqual((got.line, got.asked), (req.MIXED_UP, False), got.why)
                     self.passes()
                     self.assertEqual((self.space.asks(), self.sent_calls, self.own.lines, self.record()), ([], [], [], None))
 
     def test_4_12_29_text_with_other_lines_still_makes_a_card(self):
         for n, (name, text) in enumerate({"several lines": "One.\n\nTwo.", "note": "Hello.\nNote: lunch at noon.", "mid-line": "Hello.\nI said why: because\nup to: you",
-                           "indented word": "Hello.\n  todo: x", "same line": "why: not a field here"}.items()):
+                           "indented word": "Hello.\n  todo: x", "same line": "why: not a field here",
+                           "capitals": "Agenda:\nTo: all of you\nWhy: we are late"}.items()):
             with self.subTest(name):
                 tid = f"task-17847000001{n}"
                 got = self.ask(block("send", text=text), tid=tid, access_tier="owner")

@@ -141,7 +141,7 @@ class Wired(World):
         self.task(TID, OWNER, ROOM, "Please send it")
         self.reply(f"{ANSWER_TEXT}\n\n" + block("send", text=None, to=f"room {ROOM}").replace(
             "[/ask-owner]", "text: Lunch at noon?\nwhy: they asked\n[/ask-owner]"))
-        self.assertEqual((self.results / f"{TID}.txt").read_text(), f"{ANSWER_TEXT}\n\n{req.TEXT_LAST}")
+        self.assertEqual((self.results / f"{TID}.txt").read_text(), f"{ANSWER_TEXT}\n\n{req.MIXED_UP}")
         self.assertEqual(self.space.posted, [])
 
     def test_7_a_task_file_that_cannot_be_read_still_gets_its_answer_without_the_block(self):
