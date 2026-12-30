@@ -184,6 +184,15 @@ class OnePass(unittest.TestCase):
                 bridge._decision_text({"task": f"[AG2Space{text}x"})
             self.assertLess(time.process_time() - began, 30)
 
+    def test_a_quoted_string_full_of_closing_lines_is_read_in_one_pass(self):
+        closing = "\n[End AG2 Space page context]"
+        quoted = '[AG2 Space page context] {"a": 1} "' + closing * (64_000 // len(closing))
+        began = time.process_time()
+        self.assertEqual(local_task_protocol.quoted_block_spans(quoted), (None, None))
+        text = quoted + '"' + closing + "\nmy words"
+        self.assertEqual(text[local_task_protocol.quoted_block_spans(text)[0]:], "my words")
+        self.assertLess(time.process_time() - began, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -453,14 +453,19 @@ _SIDE_CHAT_END = "about this conversation."
 SENDER_PREFIX_RE = re.compile(r"\A\[AG2Space\s[^\]]+\]\s*")
 
 
-def _in_string(text: str) -> bool:
-    """Whether `text` ends inside a double-quoted JSON string."""
+def _closing_line(closer: "re.Pattern", text: str, start: int) -> "re.Match | None":
+    """The first match of `closer` from `start` after white space and outside a double-quoted JSON string."""
     inside = escaped = False
-    for ch in text:
-        escaped = inside and not escaped and ch == "\\"
-        if ch == '"' and not escaped:
-            inside = not inside
-    return inside
+    at = start
+    for found in closer.finditer(text, start):
+        for ch in text[at:found.start()]:  # the state is carried on, so the text is read once
+            escaped = inside and not escaped and ch == "\\"
+            if ch == '"' and not escaped:
+                inside = not inside
+        at = found.start()
+        if not inside and text[at - 1].isspace():
+            return found
+    return None
 
 
 def _skip_block(text: str, m: "re.Match") -> "tuple[int, dict | None, int] | None":
@@ -479,9 +484,8 @@ def _skip_block(text: str, m: "re.Match") -> "tuple[int, dict | None, int] | Non
     if kind in ("room metadata", "reply context"):
         found = closer.match(text, len(text) - len(text[end:].lstrip()))
     else:
-        # The first closing line after white space and outside a quoted string: what the block quotes may look like one.
-        found = next((c for c in closer.finditer(text, end)
-                      if text[c.start() - 1].isspace() and not _in_string(text[end:c.start()])), None)
+        # What the block quotes may look like its closing line.
+        found = _closing_line(closer, text, end)
     if found is None:
         return None
     rest = text[found.end():].lstrip()
