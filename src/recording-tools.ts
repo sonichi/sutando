@@ -20,6 +20,7 @@ import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
 import { readCaptureToken } from './util_paths.js';
 import { textSize } from './text-size.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
+import { currentTranscriptPath } from './live-transcript.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -515,18 +516,7 @@ export const scrollAndDescribeTool: OutwardTool = {
 			try { recordingPath = JSON.parse(startRaw).path || ''; } catch {}
 			const narratedPath = recordingPath ? recordingPath.replace('.mov', '-narrated.mov') : '';
 			const subtitledPath = recordingPath ? recordingPath.replace('.mov', '-narrated-subtitled.mov') : '';
-			// Set subtitle baseline — pick whichever transcript was updated more recently.
-			// Voice agent writes to -voice.txt; phone conversation-server writes to -CA{sid}.txt via symlink.
-			const voiceTranscript = voiceTranscriptPath();
-			const phoneTranscript = readPhoneCurrent();
-			if (existsSync(voiceTranscript) && phoneTranscript && existsSync(phoneTranscript)) {
-				// Both exist — use whichever was modified more recently
-				const vMtime = statSync(voiceTranscript).mtimeMs;
-				const pMtime = statSync(phoneTranscript).mtimeMs;
-				liveTranscriptResolvedPath = pMtime > vMtime ? phoneTranscript : voiceTranscript;
-			} else {
-				liveTranscriptResolvedPath = (phoneTranscript && existsSync(phoneTranscript)) ? phoneTranscript : (existsSync(voiceTranscript) ? voiceTranscript : '');
-			}
+			liveTranscriptResolvedPath = currentTranscriptPath();
 			liveTranscriptRecordingStart = Date.now();
 			liveTranscriptBaselineLines = countTranscriptLines();
 			if (liveTranscriptResolvedPath) liveMarkerIds.push(markRecordingUses(liveTranscriptResolvedPath));
@@ -864,7 +854,7 @@ export const screenRecordTool: OutwardTool = {
 				demoStateRef.value = 'recording';
 				// Track transcript baseline for live subtitle generation (only if user wants subtitles)
 				if (subtitle) {
-					liveTranscriptResolvedPath = readPhoneCurrent();
+					liveTranscriptResolvedPath = currentTranscriptPath();
 					if (liveTranscriptResolvedPath) liveMarkerIds.push(markRecordingUses(liveTranscriptResolvedPath));
 					liveTranscriptRecordingStart = Date.now();
 					liveTranscriptBaselineLines = countTranscriptLines();
