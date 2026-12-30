@@ -426,6 +426,13 @@ def capture_screen(out_path: str, fmt: str = "png") -> bool:
             fmt_token = "Jpeg" if fmt in ("jpg", "jpeg") else "Png"
             safe = out_path.replace("'", "''")
             script = (
+                # Without this a display scaled above 100% loses its right and bottom part.
+                "$dpi = Add-Type -PassThru -Namespace Sutando -Name Dpi -MemberDefinition "
+                "'[DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr context); "
+                "[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'; "
+                # Windows 10 before 1703 has only the second one.
+                "$real = $false; try { $real = $dpi::SetProcessDpiAwarenessContext([IntPtr]-4) } catch {}; "
+                "if (-not $real) { [void]$dpi::SetProcessDPIAware() }; "
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "Add-Type -AssemblyName System.Drawing; "
                 "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "

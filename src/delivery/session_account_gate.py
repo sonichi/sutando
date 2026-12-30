@@ -29,7 +29,7 @@ import json
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
@@ -66,6 +66,7 @@ FIRST_ANSWERED = "first-answered"
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
 UNVERIFIED, UNCONFIRMED = "unverified", "unconfirmed"
 MOVE_KEYS = ("Up", "Down")
+DRAWN = ("cursor_y", "cursor_x", "history_size", "pane_height", "pane_width")  # what Pane.drawn holds, in tmux's names
 SELECT_POLLS = 6
 SETTLE_S = 0.4
 WAIT_S = 6.0
@@ -77,6 +78,8 @@ class Pane:
     pane_id: str
     pid: int
     command: str
+    # What DRAWN names, at the capture: never part of who the pane is.
+    drawn: Optional[Tuple[int, ...]] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -184,8 +187,8 @@ def account_rows(shown: str, started: str = "") -> Tuple[Tuple[str, ...], ...]:
 
 def parse(text: Optional[str]) -> Optional[Dialog]:
     """The live dialog of KIND on `text`, else None: its last title, an email, its rows up to the key
-    hint under them (exactly the screen's known rows), at most one selected. Anything else (a wrapped
-    row, an unknown or extra row, another question or an input box further down) is None, so a reworded, cut
+    hint under them (exactly the screen's known rows), at most one selected, nothing drawn below the hint.
+    Anything else (a wrapped row, an unknown or extra row, any text further down) is None, so a reworded, cut
     or old screen is never answered."""
     lines = [_SGR.sub("", ln).rstrip() for ln in (text or "").splitlines()]
     titles = [i for i, ln in enumerate(lines)
@@ -194,8 +197,8 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
         return None
     top = titles[-1]
     hint = next((j for j in range(top + 1, len(lines)) if _HINT.search(lines[j])), None)
-    if hint is None or any(_HINT.search(ln) or _clean(ln).startswith(_MARKS) for ln in lines[hint + 1:]):
-        return None  # a key hint or a selected row further down is the live screen's: this one is an old copy
+    if hint is None or any(_clean(ln) for ln in lines[hint + 1:]):
+        return None  # the live question is the last thing drawn: under its key hint only blanks and its frame's edge
     copy = _COPY_TITLE.search(lines[top]) or _CONTINUE_TITLE.search(lines[top])
     account = started = started_line = ""
     if copy:
@@ -324,10 +327,18 @@ def screen_fence(pane: Pane, d: Dialog) -> Optional[str]:
                 + ["#{!=:%s,0}" % r if r else None for r in drawn])
 
 
+def nothing_drawn_since(pane: Pane) -> Optional[str]:
+    """tmux cannot ask what stands under a row, so Enter requires the cursor, the scrolled-off lines and the
+    size the capture had. None (no key) when the capture did not carry them."""
+    if pane.drawn is None:
+        return None
+    return _all(["#{==:#{%s},%d}" % (name, int(v)) for name, v in zip(DRAWN, pane.drawn)])
+
+
 def enter_fence(pane: Pane, d: Dialog, t: int) -> Optional[str]:
-    """screen_fence, and the selected row exactly as drawn."""
+    """screen_fence, the selected row exactly as drawn, and nothing drawn since `pane` was captured."""
     row = exact_row(d.lines[t])
-    return _all([screen_fence(pane, d), "#{!=:%s,0}" % row if row else None])
+    return _all([screen_fence(pane, d), "#{!=:%s,0}" % row if row else None, nothing_drawn_since(pane)])
 
 
 DIALOG, GONE, UNREAD = "dialog", "gone", "unread"
@@ -414,7 +425,7 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
                 or now.started_line != d.started_line or not matches(now, account) or now.caret != t:
             why("screen-differs-after-moves:" + ("selection" if now.caret != t else "rows-or-account"))
             return UNVERIFIED
-        fence = enter_fence(origin, now, t)
+        fence = enter_fence(pane, now, t)
         if fence is None:
             why("no-exact-row-for-enter")
             return UNVERIFIED

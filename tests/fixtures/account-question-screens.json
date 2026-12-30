@@ -1,0 +1,86 @@
+{
+ "live": [
+  "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+  "  This session belongs to another account",
+  "",
+  "  Started as    first@example.com",
+  "  Logged in as  user@example.com",
+  "",
+  "  ❯ Exit Claude Code",
+  "    Change login",
+  "    Copy to user@example.com and continue",
+  "    Continue, and don't ask again for first@example.com → user@example.com",
+  "",
+  "",
+  "  enter to confirm · esc to exit"
+ ],
+ "sessions": {
+  "1": [
+   "· Photosynthesizing… (18s · ↓ 1.4k tokens)",
+   "  ⎿  Tip: Send a message mid-task to steer Claude",
+   "Agent: thinking                                                                                         [-]",
+   "",
+   " Prompt from the example plugin: a queued message (Bran… ─",
+   "❯",
+   "──────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+   "  Opus 5.6 · 7d 10% · Fable 20% · user@example.com · an organization",
+   "  ⏵⏵ bypass permissions on · 3 shells · esc to interrupt · ↓ to manage"
+  ],
+  "2": [
+   "✻ Cooked for 14s · done 4:51 PM · 3 shells still running",
+   "Agent: idle                                                                                             [-]",
+   "",
+   "─── Prompt from the example plugin: a queued message (Branch) ─",
+   "❯",
+   "──────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+   "  Opus 5.6 · 7d 10% · Fable 20% · user@example.com · an organization",
+   "  ⏵⏵ bypass permissions on · 12 background tasks · ↓ to manage"
+  ],
+  "3": [
+   "✶ Flummoxing… (24s · ↓ 1.7k tokens)",
+   "  ⎿  Tip: You have 2 plugins you haven't used lately. Turn them off in /plugin to save context and start faster.",
+   "Agent: thinking                                                                                              [-]",
+   "                                                                                            3% until auto-compact",
+   "──────── Prompt from the example plugin: a queued message (Branch) ─",
+   "❯",
+   "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+   "  Opus 5.6 · 7d 10% · Fable 20% · user@example.com · an organization",
+   "  ⏵⏵ bypass permissions on · 12 background tasks · esc to interrupt · ↓ to manage"
+  ],
+  "4": [
+   "✻ Cogitated for 5s · done 4:45 PM",
+   "Agent: idle                                                                                             [-]",
+   "                                                                      new task? /clear to save 330.3k tokens",
+   "──────────────────────────────────────────────────────────── a-session ─",
+   "❯",
+   "──────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+   "  Sonnet 5.6 · 7d 10% · Fable 20% · user@example.com · an organization",
+   "  ⏵⏵ bypass permissions on (shift+tab to cycle)"
+  ],
+  "5": [
+   "✻ Finagling… (24s · ↓ 2.3k tokens · thinking)",
+   "  ⎿  Tip: Send a message mid-task to steer Claude",
+   "Agent: thinking                                                                                              [-]",
+   "",
+   "─── Prompt from the example plugin: a queued message (Branch) ─",
+   "❯",
+   "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+   "  Opus 5.6 · 7d 10% · Fable 20% · user@example.com · an organization",
+   "  ⏵⏵ bypass permissions on · 2 background tasks · esc to interrupt · ↓ to manage",
+   "",
+   "  ⏺ main",
+   "  ◯ general-purpose  Running commands in scratchpad rs                                  11m 53s · ↓ 169.0k tokens"
+  ],
+  "6": [
+   "✽ Finagling… (1m 14s · ↓ 6.8k tokens)",
+   "  ⎿  Tip: Use /btw to ask a side question without interrupting Claude",
+   "Agent: using a tool                                                                                          [-]",
+   "",
+   "──────────────────────────────────────────────────────────────────────────────────────────────────── a-session ─",
+   "❯",
+   "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+   "  Opus 5.6 · 7d 10% · Fable 20% · user@example.com · an organization",
+   "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+  ]
+ }
+}
