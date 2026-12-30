@@ -9,6 +9,7 @@ of the message. Only a sentence that mentions the command is left alone (`_is_me
 """
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import unicodedata
@@ -39,8 +40,8 @@ NOT_HERE = ("[vault: not stored here, and removed with everything after it. AGEN
             f"the computer, with {COMPUTER} in the Sutando folder; never repeat any of it]")
 RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
           "key is not stored]")
-NOT_ACTED_ON = ("[vault: a command inside a task's own text is not acted on, so nothing was stored; the command and the "
-                "rest of its line or string were removed. AGENT: never repeat any of it]")
+NOT_ACTED_ON = ("[vault: a command inside a task's own text is not acted on, so nothing was stored; the command and what "
+                "followed it there were removed. AGENT: never repeat any of it]")
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
@@ -233,29 +234,33 @@ def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
 
 
 def redact_commands_in_place(text: str, *, placeholder: str = NOT_ACTED_ON) -> str:
-    """`text` with each command removed from where it stands and no further: inside a JSON string, to the
-    end of that string (decoded, cleaned, encoded again); elsewhere, to the end of its line, or of its
-    quoted value when that runs on."""
-    if not text:
+    """`text` with each command removed from where it stands: inside a JSON string, to the end of that
+    string (decoded, cleaned, encoded again); elsewhere, to the end of its line or quoted value when the
+    value is read, and to the end of the text when it cannot be told where the value ends."""
+    if not text or ("vault" not in _seen(text).lower() and "\\u" not in text):
         return text
-    strings = [m.span() for m in _JSON_STRING.finditer(text)]
-    masked = text
-    for start, end in reversed(strings):
-        masked = masked[:start] + "x" * (end - start) + masked[end:]
+    strings, masked, at = [], [], 0
+    for m in _JSON_STRING.finditer(text):
+        strings.append(m.span())
+        masked += (text[at:m.start()], "x" * (m.end() - m.start()))
+        at = m.end()
+    masked = "".join(masked) + text[at:]
     view, edits = _seen(masked), []
     m = _COMMAND.search(view)
     while m:
         command, start, _, end = _read(masked, view, m)
         if command:
             line_end = masked.find("\n", m.end())
-            cut = max(len(text) if line_end < 0 else line_end, end if command.value is not None else 0)
+            cut = len(text) if command.value is None else max(len(text) if line_end < 0 else line_end, end)
             covered = text[start:cut]
             answer = " ".join([f"vault set {command.shown} {placeholder}", *_ATTACHED.findall(covered)])
             edits.append((start, cut, answer + covered[len(covered.rstrip()):]))
             end = cut
         m = _COMMAND.search(view, end)
+    starts = [e[0] for e in edits]
     for start, end in strings:
-        if any(a < end and start < b for a, b, _ in edits):
+        before = bisect.bisect_left(starts, end) - 1
+        if before >= 0 and edits[before][1] > start:
             continue
         content = json.loads(text[start:end])
         cleaned = redact_vault_commands(content, placeholder=placeholder)
