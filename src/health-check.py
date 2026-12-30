@@ -78,7 +78,7 @@ from sutando_platform import (  # noqa: E402
     process_snapshot as _platform_process_snapshot,
     screen_capture_permission,
 )
-from workspace_layout import inspect_layout  # noqa: E402
+from workspace_layout import inspect_layout, is_link  # noqa: E402
 import cron_task_id  # noqa: E402
 from loop_completion import completion_path, read_completion  # noqa: E402
 from cron_loop_policy import (  # noqa: E402
@@ -1685,7 +1685,7 @@ def check_workspace_wiring() -> "dict | None":
         "merge stray files into the durable workspace, then rerun "
         "`python3 src/workspace_layout.py --ensure`"
         if status == "fail"
-        else "`python3 src/workspace_layout.py --ensure` (or restart the core)"
+        else report.get("remedy") or "`python3 src/workspace_layout.py --ensure` (or restart the core)"
     )
     return {
         "name": "workspace-wiring",
@@ -8727,16 +8727,6 @@ def _is_ephemeral(target: str) -> bool:
     return any(t == r or t.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
 
 
-def _is_skill_link(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    try:
-        # Directory junctions are mount-point reparse tags, including on Python 3.11.
-        return path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
-    except (OSError, AttributeError):
-        return False
-
-
 def _is_retired_skill_link(entry: Path, skills_src: Path) -> bool:
     """A dangling symlink straight into this checkout's skills/: the skill was removed here."""
     if not entry.is_symlink() or entry.exists():
@@ -8797,6 +8787,7 @@ def check_skill_symlinks() -> dict:
     # -- harmless that time, which is exactly why it survived unnoticed.
     shadowed: list[str] = []   # real dir where a symlink belongs -> NOT auto-fixed
     misdirected: list[tuple[str, str]] = []  # resolves, but into a temp dir
+    unreadable: list[str] = []
     from skill_audience import developer_opt_in, installable  # noqa: PLC0415
     developer = developer_opt_in()
     for skill_dir in sorted(skills_src.iterdir()):
@@ -8813,14 +8804,18 @@ def check_skill_symlinks() -> dict:
             continue
         skill_name = skill_dir.name
         dst = skills_dst / skill_name
-        is_link = _is_skill_link(dst)
-        if is_link and not dst.exists():
+        try:
+            linked, there = is_link(dst), dst.exists()
+        except OSError:
+            unreadable.append(skill_name)
+            continue
+        if linked and not there:
             broken.append(skill_name)
-        elif not dst.exists() and not is_link:
+        elif not there and not linked:
             unlinked.append(skill_name)
-        elif dst.is_dir() and not is_link:
+        elif dst.is_dir() and not linked:
             shadowed.append(skill_name)
-        elif (is_link and _is_ephemeral(os.path.realpath(dst))
+        elif (linked and _is_ephemeral(os.path.realpath(dst))
               and not _is_ephemeral(str(skills_src.resolve()))):
             # The MISMATCH is the defect, not temp-rootedness: a temp-rooted repo
             # is self-consistent, and another DURABLE clone is a supported layout.
@@ -8835,12 +8830,17 @@ def check_skill_symlinks() -> dict:
         for entry in sorted(skills_dst.iterdir()):
             if entry.name in repo_names:
                 continue
-            if _is_skill_link(entry) and not entry.exists():
+            try:
+                dead = is_link(entry) and not entry.exists()
+            except OSError:
+                unreadable.append(entry.name)
+                continue
+            if dead:
                 (retired if _is_retired_skill_link(entry, skills_src) else orphaned).append(entry.name)
     except OSError:
         pass
 
-    if not unlinked and not broken and not retired and not orphaned and not shadowed and not misdirected:
+    if not unlinked and not broken and not retired and not orphaned and not shadowed and not misdirected and not unreadable:
         return {"name": name, "status": "ok", "detail": f"all {sum(1 for d in skills_src.iterdir() if d.is_dir())} skills linked"}
 
     parts = []
@@ -8852,6 +8852,8 @@ def check_skill_symlinks() -> dict:
         parts.append(f"{len(retired)} left by a removed skill: {', '.join(retired[:4])}{'...' if len(retired) > 4 else ''}")
     if orphaned:
         parts.append(f"{len(orphaned)} dangling not in this repo: {', '.join(orphaned[:4])}{'...' if len(orphaned) > 4 else ''}")
+    if unreadable:
+        parts.append(f"{len(unreadable)} can't be read: {', '.join(unreadable[:4])}{'...' if len(unreadable) > 4 else ''}")
     if misdirected:
         parts.append(
             f"{len(misdirected)} loaded from temp (vanishes on sweep): "
