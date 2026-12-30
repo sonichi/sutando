@@ -32,6 +32,7 @@ LATER = "I can't put this to my owner right now. I'll ask as soon as I can."
 UNCONFIRMED = "I tried to ask my owner, but I can't confirm yet that the question arrived."
 NO_CARD = "I can't get this kind of request approved by card yet. Please ask my owner directly."
 OTHER = "I'm already asking my owner about something else you asked for here. Please send me this one as a new message."
+TEXT_LAST = "I couldn't put this to my owner: the block must end with `text:`, and the other fields go before it."
 NOT_ASKED = "This needs my owner's OK, and I couldn't ask them. Please ask them directly."
 NOT_FOUND = "I couldn't look up what this is about"
 NO_CHAT = "I couldn't find a chat with them"
@@ -44,7 +45,9 @@ AGAIN = "You said yes before, but it has changed since. This is how it is now:"
 AGAIN_UNSURE = "You said yes before. I can't confirm whether it was done, and it has changed since. This is how it is now:"
 AGAIN_ACT = "You said yes before, but what I do on a yes has changed since. This is how it is now:"
 
-_FIELD = re.compile(r"[ \t]*(do|target|new_name|to|text|why):(.*)", re.DOTALL)
+_NAMES = "do|target|new_name|to|text|why"
+_FIELD = re.compile(rf"[ \t]*({_NAMES}):(.*)", re.DOTALL)
+_SLIP = re.compile(rf"[ \t]*(?:{_NAMES}):")
 _SHAPES = {"remove": {"do", "target"}, "rename": {"do", "target", "new_name"}, "send": {"do", "to", "text"}}
 _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
 # Who a message notifies: the whole room, a full id, and a short name as the server's own pattern finds one, here also
@@ -70,6 +73,10 @@ class NoCard(Exception):
     """The block is none of the three acts."""
 
 
+class TextNotLast(NoCard):
+    """A line after `text:` starts with a field name: the field was written in the wrong place."""
+
+
 def switched_on(host: owner_question.Host) -> bool:
     return str(host.cfg.get(SWITCH) or "").strip() == "1"
 
@@ -90,6 +97,8 @@ def fields(words: str) -> dict:
     got: dict = {}
     name = ""
     for line in words.replace("\r\n", "\n").split("\n"):
+        if name == "text" and _SLIP.match(line):
+            raise TextNotLast("a field stands after text")
         if name != "text" and (m := _FIELD.fullmatch(line)):
             name = m[1]
             if name in got:
@@ -301,7 +310,7 @@ def request(host: owner_question.Host, tid: str, headers: dict, message: str, an
             "by": headers.get("user_id") or "", "asked_in": headers.get("source_room_id") or headers.get("channel_id") or "",
             **({} if owner else {"sender_key": task_hold.sender_key(headers.get("user_id") or "")})})
     except NoCard as e:
-        return Request(got.body, line=NO_CARD, why=str(e))
+        return Request(got.body, line=TEXT_LAST if isinstance(e, TextNotLast) else NO_CARD, why=str(e))
     except owner_question.NotAsked as e:
         return Request(got.body, line=owner_question.not_asked_line("", e).strip(), why=str(e))
     except agent_actions.ActionError as e:

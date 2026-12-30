@@ -1133,6 +1133,26 @@ class TheCard(World):
         self.assertEqual(self.own.lines, [f"{LIN} {owner_question.ALREADY_ASKED}\n"])
         self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
 
+    def test_4_12_29_a_field_after_text_gets_no_card_and_the_asker_is_told(self):
+        for field, value in (("do", "send"), ("target", f"page {PAGE} in {ROOM}"), ("new_name", "X"), ("to", f"room {TEAM}"),
+                             ("text", "again"), ("why", "Because.")):
+            for lead in ("", "  "):
+                with self.subTest(field, lead=lead):
+                    words = block("send", why=None).replace("\n[/ask-owner]", f"\n{lead}{field}: {value}\n[/ask-owner]")
+                    got = self.ask(words)
+                    self.assertEqual((got.line, got.asked), (req.TEXT_LAST, False), got.why)
+                    self.passes()
+                    self.assertEqual((self.space.asks(), self.sent_calls, self.own.lines, self.record()), ([], [], [], None))
+
+    def test_4_12_29_text_with_other_lines_still_makes_a_card(self):
+        for n, (name, text) in enumerate({"several lines": "One.\n\nTwo.", "note": "Hello.\nNote: lunch at noon.", "mid-line": "Hello.\nI said why: because\nup to: you",
+                           "indented word": "Hello.\n  todo: x", "same line": "why: not a field here"}.items()):
+            with self.subTest(name):
+                tid = f"task-17847000001{n}"
+                got = self.ask(block("send", text=text), tid=tid, access_tier="owner")
+                self.assertEqual((got.line, got.asked), (req.ASKED, True), got.why)
+                self.assertEqual(task_hold.read_ask(self.results, tid)["act"]["text"], text)
+
     def test_4_12_30_everything_else_gets_no_card_and_no_turn(self):
         page = f"page {PAGE} in {ROOM}"
         for name, words in {
@@ -1673,7 +1693,7 @@ class TheCard(World):
         self.assertEqual(len(self.cards()), 1, "asked once the server answers again")
 
     def test_the_text_read_back_from_the_card_is_the_text_that_is_sent(self):
-        for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "why: a\nto: b"):
+        for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "Note: a\nso to: b"):
             with self.subTest(text):
                 got = self.ask(block("send", text=text))
                 sent = text.strip(" \t\n")
@@ -1825,9 +1845,9 @@ class TheCard(World):
             self.setUp()
 
     def test_the_text_is_the_last_field_and_all_after_it_is_text(self):
-        text = "Agenda:\nto: all of you\nwhy: we are late\n\ndo: come"
+        text = "Agenda:\nNote: all of you\nwe are late, why: not\n\nCome"
         self.ask(block("send", text=text))
-        self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> to: all of you", "> why: we are late", "> "])
+        self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> Note: all of you", "> we are late, why: not", "> "])
         self.yes()
         self.passes()
         self.assertEqual(self.done[0][2], {"body": text, "plain": True})
