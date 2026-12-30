@@ -510,8 +510,20 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     v = verdict or classify_pane(capture, adapter, workspace, socket, session)
     if v.state != "pending" or v.pending not in adapter.automation_leftovers:
         return None
-    if not composer_frame_visible(capture, adapter):
-        return None  # the box runs off the screen bottom: more text may sit below
+    if dialog_below(capture, adapter):
+        return None
+    if composer_boxed(capture, adapter):
+        # A wrapped footer looks like any short question, so only the known hint row may follow it.
+        below = [row for row in after_prompt(capture, adapter).splitlines() if row and not BORDER_LINE.match(row)]
+        if len(below) > 1 and not pane_composer.box_hint_row(below[1]):
+            return None
+    else:
+        rows = capture.split("\n")
+        at = pane_composer.prompt_index(rows, adapter)
+        if at and BORDER_LINE.match(_SGR.sub("", rows[at - 1])):
+            return None  # a box whose lower rule is not on the screen
+        if not composer_frame_visible(capture, adapter):
+            return None  # the box runs off the screen bottom: more text may sit below
     return v.pending if composer_text(capture, adapter) == v.pending else None
 
 

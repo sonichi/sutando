@@ -311,6 +311,27 @@ class CodexBoxedComposer(unittest.TestCase):
                 self.assertIsNone(pg.composer_text(pane, pg.CODEX))
                 self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
 
+    def test_a_rejected_startup_in_the_box_is_a_leftover_and_nothing_else_is(self):
+        for below in ((self.FOOTER, self.WARNING), (self.FOOTER, self.HINTS), (self.FOOTER,)):
+            self.assertEqual(pg.automation_leftover(self.pane("/startup", below=below), pg.CODEX), "/startup", below)
+        cases = {"longer": self.pane("/startup now"), "a second row": self.pane("/startup", "  more"),
+                 "a rule typed under it": self.pane("/startup", "  " + "─" * 77, "  more"), "an empty box": self.pane(""),
+                 "grey text behind it": self.pane("/startup\x1b[2m now\x1b[0m"), "no rule above": self.pane("/startup", top="  text"),
+                 "cut at the bottom": f"{self.RULE}\n\x1b[39m› /startup\n", "no footer": self.pane("/startup", below=()),
+                 "a question below": self.pane("/startup", below=("  Trust this folder?", self.FOOTER)),
+                 "a wrapped footer": self.pane("/startup", below=(self.FULL_FOOTER, "  \x1b[38;5;151mwd\x1b[39m"))}
+        for ask in ("Continue? [y/n]", "Continue? (yes/no)", "Continue? y/n", "Trust this folder?", "Press any key to continue"):
+            cases[ask] = self.pane("/startup", below=(self.FULL_FOOTER, f"  \x1b[38;5;151m{ask}\x1b[39m"))
+        cases["cut above a row like a footer"] = f"{self.RULE}\n\x1b[39m› /startup\n  gpt-5 · my notes\n"
+        cases["a question on the footer row"] = self.pane("/startup", below=("  gpt-5 · /tmp  Continue? [y/n]",))
+        cases["the same without a box"] = "• Done.\n\n› /startup\n\n  gpt-5 · /tmp  Continue? [y/n]\n"
+        for name, pane in list(cases.items()):
+            if "below" not in name:
+                cases[f"{name}, plain rules"] = pane.replace(self.RULE, "─" * 80)
+        for name, pane in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
+
     def test_a_box_that_is_cut_or_has_something_else_under_it_is_not_read(self):
         cases = {"no rule above": self.pane(self.PROMPT, top="  text"),
                  "no lower rule": f"{self.RULE}\n› {self.PROMPT}\n",
