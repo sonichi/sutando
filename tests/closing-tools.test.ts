@@ -1,8 +1,9 @@
 // Run: npx tsx --test --test-force-exit tests/closing-tools.test.ts
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, describe, it } from 'node:test';
 import { QwenRealtimeTransport } from 'bodhi-realtime-agent';
 
@@ -15,19 +16,30 @@ after(() => rmSync(workspace, { recursive: true, force: true }));
 
 const { CLOSING_REFUSAL, refuseOutwardWhileClosing } = await import('../src/closing-tools.js');
 const { inlineTools, forHostPlatform } = await import('../src/inline-tools.js');
-const room = await import('../skills/ag2space-voice/room-read.js');
-const actions = await import('../skills/ag2space-voice/room-actions.js');
+const { workTool } = await import('../src/task-bridge.js');
 
 type Shown = { name: string; outward?: boolean; execute: (...a: never[]) => unknown };
-const deps = { client: () => null, currentRoom: () => null, index: {}, log: () => {} } as never;
-const zoom = (await import('../skills/zoom/tools.js')).tools as Shown[];
-// A sibling checkout's skills are scanned too and win by name: this repo's own zoom tools stand in for them.
+// The room tools exist only where the core has an s.space MCP entry and a gateway token.
+const claudeDir = mkdtempSync(join(tmpdir(), 'closing-tools-claude-'));
+writeFileSync(join(claudeDir, '.claude.json'), JSON.stringify({ mcpServers: { 'ag2-space': { command: process.execPath, args: ['-e', ''] } } }));
+process.env.CLAUDE_CONFIG_DIR = claudeDir;
+process.env.REMOTE_TASK_TOKEN = 'test';
+after(() => rmSync(claudeDir, { recursive: true, force: true }));
+// What voice-agent composes: work, its own two tools, inlineTools, and each skill's tools and voiceSurface(). A sibling
+// checkout's skills win by name in inlineTools, so this repo's own skills are loaded from their modules.
+const skillsDir = fileURLToPath(new URL('../skills/', import.meta.url));
+const skillTools: Shown[] = [];
+for (const dir of readdirSync(skillsDir).sort()) {
+	let manifest: { enabled?: boolean; tools?: string };
+	try { manifest = JSON.parse(readFileSync(join(skillsDir, dir, 'manifest.json'), 'utf8')); } catch { continue; }
+	if (!manifest.enabled || !manifest.tools) continue;
+	const mod = await import(pathToFileURL(join(skillsDir, dir, manifest.tools)).href);
+	skillTools.push(...(mod.tools ?? []), ...(typeof mod.voiceSurface === 'function' ? mod.voiceSurface().tools ?? [] : []));
+}
 const shown: Shown[] = [
-	...(inlineTools as Shown[]).filter((t) => !zoom.some((z) => z.name === t.name)),
-	...zoom,
-	...[room.createReadRoomTool, room.createSearchRoomTool, room.createSearchCommonsTool, room.createReadPageTool, room.createWritePageTool,
-		room.createAddCommentTool, room.createSendMessageTool, room.createNavigateSpaceTool, actions.createFindActionsTool,
-		actions.createDescribeActionTool, actions.createRunActionTool].map((make) => make(deps) as Shown),
+	workTool as Shown,
+	...(inlineTools as Shown[]).filter((t) => !skillTools.some((s) => s.name === t.name)),
+	...skillTools,
 ];
 
 // Every tool the voice agent shows that is not outward: a new tool in neither place fails the test below.
@@ -38,18 +50,18 @@ const SAFE = new Set([
 	'replay_video', 'close_video', 'show_view', 'read_note', 'save_note', 'recent_context', 'send_vision_frame', 'start_vision',
 	'stop_vision', 'set_active_artifact', 'query_active_artifact', 'clear_active_artifact', 'switch_voice_config', 'slide_control',
 	'fullscreen', 'create_chat_task', 'triage_email', 'read_email', 'search_email', 'add_to_vault', 'run_dream',
-	'activate_screen_companion', 'deactivate_screen_companion', 'vision_query', 'take_note', 'look_up_reference', 'dismiss',
+	'activate_screen_companion', 'deactivate_screen_companion', 'vision_query', 'take_note', 'look_up_reference',
 	'make_folder', 'navigate_ui', 'current_room', 'read_room', 'search_room', 'search_commons', 'read_page', 'list_rooms',
 	'navigate_space', 'find_room_actions', 'describe_room_action',
 ]);
 const OUTWARD = [
-	'call_contact', 'join_gmeet', 'join_zoom', 'summon', 'send_message', 'add_comment', 'write_page', 'run_room_action',
+	'call_contact', 'join_gmeet', 'join_zoom', 'summon', 'dismiss', 'send_message', 'add_comment', 'write_page', 'run_room_action',
 	'type_text', 'press_key', 'click', 'click_control', 'close_tab', 'open_url', 'open_file', 'delete_note',
 ];
 // A tool this host does not show (macOS-only elsewhere) may be missing; any other must be shown.
 const hidden = OUTWARD.filter((n) => forHostPlatform([{ name: n }]).length === 0);
 const expectedOutward = OUTWARD.filter((n) => !hidden.includes(n));
-const unclassified =(tools: Shown[]) => tools.filter((t) => !t.outward && !SAFE.has(t.name)).map((t) => t.name);
+const unclassified = (tools: Shown[]) => tools.filter((t) => !t.outward && !SAFE.has(t.name)).map((t) => t.name);
 
 describe('closing window: outward tools', () => {
 	it('every tool shown is marked outward or listed safe', () => {

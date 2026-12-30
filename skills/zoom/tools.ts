@@ -324,8 +324,9 @@ set volume output volume 0`;
 	},
 };
 
-export const dismissTool: ToolDefinition = {
+export const dismissTool: OutwardTool = {
 	name: 'dismiss',
+	outward: true,
 	description:
 		'Leave the current Zoom meeting. The opposite of summon/join_zoom. ' +
 		'Use when user says "dismiss", "leave zoom", "end meeting", "leave the call", "hang up zoom".',
