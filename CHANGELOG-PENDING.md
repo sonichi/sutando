@@ -98,7 +98,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
-- Voice: meeting mode takes notes with the app's built-in voice key. That key is a temporary token, which the note-taking connection sent as a permanent one, so Google refused it. And meeting mode no longer ends without a word: if note-taking can't start, stops by itself, or a restart cuts the meeting short, the agent says so in one sentence. ([#7974])
+- Voice: meeting mode takes notes with the app's built-in voice key. That key is a temporary token, which the note-taking connection sent as a permanent one, so Google refused it. And meeting mode no longer ends without a word: if note-taking can't start, stops by itself, or a restart cuts the meeting short, the agent says so in one sentence. ([#7978])
 - worker-pool: the card and the message after an approval name a worker once when its agent has the same name ("Pylon now has its own agent." instead of "pylon is Pylon's own agent now."). ([#7928])
 - ag2-sparrow (claude-local, Codex): an agent whose session starts slowly gets its bridge. When the session took its work root just after the install's 30-second limit, the install counted it as started but had already removed the bridge's unit file, and ended with "its bridge is not installed". ([#7693])
 - pending-questions: a status change that is stopped or killed no longer blocks every later one until a folder is removed by hand. ([#7793])
