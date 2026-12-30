@@ -3554,8 +3554,8 @@ def _traced_owner(p: Path, item: bool) -> str:
 
 def _other_owner(owner: str) -> "bool | None":
     """Whether an owner task or owner outbox item of this install names another person than `owner`, read in
-    slices (None until done). A user_id that is not a full address does not count, nor does the owner of another
-    connection. Files are listed in the first slice; of a task file only the first 8 KB is read."""
+    slices (None until done). A user_id that is not a full address does not count. The owner of another connection in
+    use counts too, unless their name is `owner`'s: then it is one person on two servers. Files are listed in the first slice; of a task file only the first 8 KB is read."""
     st = _OWNER_SCAN
     if st.get("owner") != owner:
         tasks = TASKS_DIR / "archive"
@@ -3566,10 +3566,11 @@ def _other_owner(owner: str) -> "bool | None":
         except Exception as e:  # noqa: BLE001 - unanswerable: nobody is left out, so more is kept
             _log_backoff(("other-owners", type(e).__name__), f"other connections' owners unknown ({diagnostics.describe(e)})")
             live, gone = set(), set()
+        same = {o for o in live if o.split(":", 1)[0] == owner.split(":", 1)[0]}
         st.clear()
         st.update(owner=owner, files=[(p, item) for d, item in dirs for p in sorted(d.glob("*.json" if item else "*.txt"))],
-                  i=0, siblings=live, started=time.time(),
-                  found=any(_SHAPE_ACCOUNT(o) and o != owner for o in gone), next=0.0)
+                  i=0, siblings=same, started=time.time(),
+                  found=any(_SHAPE_ACCOUNT(o) and o != owner for o in gone | (live - same)), next=0.0)
     if not st["found"] and st["i"] < len(st["files"]) and time.monotonic() >= st["next"]:
         end = time.monotonic() + OWNER_SCAN_SLICE_S
         while st["i"] < len(st["files"]) and not st["found"]:
