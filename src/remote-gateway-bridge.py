@@ -670,8 +670,7 @@ def _owns_unaddressed() -> bool:
 
 
 def _connection_owners() -> "tuple[set, set]":
-    """The owners of this install's other core connections: (those whose bridge is connected, the rest). A row that
-    is disabled, parked or not connected is no connection in use: its owner is an earlier person."""
+    """The owners of this install's other core connections: (those whose bridge is connected, the rest)."""
     from connections import read_rows, status_for
     live, gone = set(), set()
     for row in read_rows(WS):  # noqa: F821
