@@ -228,6 +228,17 @@ class FallsBackAndSaysSo(Base):
         self.assertEqual(self.resumed, [COPY1, FIRST])
         self.assertIn(f"reopening '{FIRST}'", out["session_notes"][0])
 
+    def test_a_run_with_no_recorded_start(self):
+        self.transcript(COPY1, FIRST)
+        path = wi.incarnations_path(self.ws, WID)
+        runs = json.loads(path.read_text())
+        del runs["incarnations"][-1]["started_at"]
+        path.write_text(json.dumps(runs))
+        self.seen(COPY1)
+        out = self.recover()
+        self.assertEqual(self.resumed, [FIRST])
+        self.assertIn("not known to be from its last run", out["session_notes"][0])
+
     def test_a_run_whose_start_cannot_be_read(self):
         self.transcript(COPY1, FIRST)
         self.last_run_began(0, text="yesterday")

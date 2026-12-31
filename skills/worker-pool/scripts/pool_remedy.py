@@ -236,8 +236,6 @@ def _within_last_run(workspace, worker_id, at: float) -> bool:
     """Whether an observer started at `at` belongs to the last run: one left over from an earlier run
     can still write the record, with a fresh heartbeat."""
     started = _last_run(workspace, worker_id).get("started_at")
-    if not started:
-        return True
     try:
         return at >= datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
     except (AttributeError, TypeError, ValueError):
