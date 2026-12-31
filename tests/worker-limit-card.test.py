@@ -193,6 +193,12 @@ class ALimitIsNeverSilent(Base):
         self.assertEqual(len(self.new_messages()), 1)
         self.assertIn(got.id, str(self.sent[0]))
 
+    def test_a_shared_card_that_fails_does_not_stop_the_sessions_own_taps(self):
+        with patch.object(wlc, "step", side_effect=RuntimeError("broken")), \
+                patch.object(RA, "run_pending", return_value=[]) as ran:
+            M.recovery_step(self.manager(), self.ws, "/s", session(1), "claude", "worker Ada")
+        self.assertEqual(ran.call_count, 1)
+
     def test_a_card_from_before_stays_that_workers_own_until_it_closes(self):
         with patch.object(wlc, "raise_member", lambda m, ws, req, *a: m.create(req)):
             old = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, session(1),

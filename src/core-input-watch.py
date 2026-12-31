@@ -1688,6 +1688,15 @@ def _awaiting_recovery(workspace, req):
     return recovery_actions.awaiting_executor(workspace, req)
 
 
+def shared_limit_step(manager, workspace):
+    """worker_limit_card.step, apart from this session's own taps: its failure must not keep those from running."""
+    try:
+        import worker_limit_card
+        worker_limit_card.step(manager, workspace)
+    except Exception as exc:  # noqa: BLE001
+        print(f"shared limit card failed: {exc}", file=_sys.stderr)
+
+
 def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=True, retry_cmd=None, script=None):
     """Run each accepted recovery tap on this session's cards; the core's monitor also keeps the
     paused card. Returns the keys owed once the pane is idle, or None. Never fatal."""
@@ -1695,8 +1704,7 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         return None
     try:
         import recovery_actions
-        import worker_limit_card
-        worker_limit_card.step(manager, workspace)
+        shared_limit_step(manager, workspace)
         pending = recovery_actions.has_pending(workspace)
         brain = recovery_actions.session_env(socket, session, "CLAUDE_CONFIG_DIR") if seat and pending else None
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,
