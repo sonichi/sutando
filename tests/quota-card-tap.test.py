@@ -78,6 +78,29 @@ class QuotaCard:
         self.assertIn("reached its usage limit", card["text"])
         return card, f"$card{i + 1}"
 
+    def core_back(self):
+        """One screen reading showed the core ready: no limit is on record, and the card still stands until a
+        second reading confirms it (core_quota_notice.cleared)."""
+        self.assertEqual(self.quota.cleared(by_screen=True), "quota-cleared")
+        self.assertFalse(sci.core_waits(self.ws))
+
+    def typed(self, name):
+        path = self.ws / "tasks" / f"{name}.txt"
+        path.write_text(suite.task("are you there?").replace("id: task-1", f"id: {name}"))
+        return path
+
+    def card_again(self, name):
+        """A typed message during the same stop, answered with its further card, sent in a later second."""
+        self.typed(name)
+        with mock.patch.object(ac, "send_key", lambda *a: f"later-{name}"):
+            self.assertEqual(self.tick(), "quota-card-again")
+        event = self.account_cards()[-1]
+        self.assertIsNotNone(issued_cards.live(self.ws, event), "the further card is the one that acts")
+        return event
+
+    def account_cards(self):
+        return [f"$card{i + 1}" for i, c in enumerate(self.fake.cards()) if c.get("id") == acc.CARD_ID]
+
     def tap_task(self, label, event, name="task-tap", quoted="", **kw):
         kw.setdefault("reply_to_event", event)
         kw.setdefault("card_click", json.dumps({"card_id": acc.CARD_ID, "action": label}))
@@ -200,11 +223,73 @@ class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
 
     def test_a_tap_acts_in_code_when_no_limit_is_on_record(self):
         _, eid = self.quota_card()
-        self.quota.cleared()
-        self.assertFalse(sci.core_waits(self.ws))
+        self.core_back()
         path = self.tap_task("Use alice@example.com · Acme", eid)
         self.assertEqual(self.intercept(path), sci.ANSWERED)
         self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+        self.told_once(path, "Switched to alice@example.com")
+
+    USE = "Use alice@example.com · Acme"
+
+    def assert_does_nothing(self, event, name):
+        """A tap on `event` switches nothing and is answered with the line that the card is out of date."""
+        path = self.tap_task(self.USE, event, name=name, source_message_id=f"${name}")
+        self.assertEqual(self.click(path), {"status": "command", "card": "account", "run": acc.HANDLER, "stale": True})
+        self.assertIn(acc.STALE_LEAD, json.dumps(self.run_(["reply", "--task-file", str(path)])[1]))
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+
+    def test_a_card_whose_stop_is_over_acts_no_more(self):
+        _, eid = self.quota_card()
+        self.quota.cleared()
+        self.assert_does_nothing(eid, "task-late")
+
+    def test_every_card_of_one_stop_acts_and_the_pick_is_made_once(self):
+        _, first = self.quota_card()
+        again = self.card_again("task-typed")
+        self.assertNotEqual(first, again)
+        path = self.tap_task(self.USE, first)
+        self.assertEqual(self.intercept(path), sci.ANSWERED)
+        self.told_once(path, "Switched to alice@example.com")
+        path = self.tap_task(self.USE, again, name="task-second", source_message_id="$second")
+        self.run_(["reply", "--task-file", str(path)])
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+        self.assertEqual(len([c for c in self.fake.cards() if "Switched to alice@example.com" in c.get("text", "")]), 1)
+
+    def test_a_later_card_of_the_stop_acts_too(self):
+        self.quota_card()
+        path = self.tap_task(self.USE, self.card_again("task-typed"))
+        self.assertEqual(self.intercept(path), sci.ANSWERED)
+        self.told_once(path, "Switched to alice@example.com")
+
+    def two_stops(self):
+        """Two cards of one stop, that stop over, and the card of a later one: (the first two, the last)."""
+        _, first = self.quota_card()
+        old = [first, self.card_again("task-typed")]
+        self.quota.cleared()
+        (self.ws / "tasks" / "task-typed.txt").unlink()
+        self.reset_at += 24 * 3600
+        self.quota.now = lambda at=time.time() + 7200: at
+        self.assertEqual(self.tick(), "quota-card")
+        new = self.account_cards()[-1]
+        self.assertIsNotNone(issued_cards.live(self.ws, new))
+        return old, new
+
+    def test_no_card_of_an_earlier_stop_acts_on_a_later_one(self):
+        old, new = self.two_stops()
+        for k, event in enumerate(old):
+            self.assert_does_nothing(event, f"task-old-{k}")
+
+    def test_nor_when_the_earlier_stops_close_never_reached_its_cards(self):
+        self.quota.send.settle = lambda *a, **k: None
+        old, new = self.two_stops()
+        self.assertEqual({issued_cards.retired(self.ws, e)["why"] for e in old}, {"replaced"})
+        for k, event in enumerate(old):     # the second goes through the plain card the first one's answer posted
+            self.assert_does_nothing(event, f"task-old-{k}")
+
+    def test_the_later_stops_own_card_acts(self):
+        _, new = self.two_stops()
+        path = self.tap_task(self.USE, new)
+        self.assertEqual(self.intercept(path), sci.ANSWERED)
         self.told_once(path, "Switched to alice@example.com")
 
     def test_a_click_that_is_no_account_command_is_the_cores_when_it_can_answer(self):
@@ -445,7 +530,7 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
 
     def test_the_task_is_held_from_the_core_while_its_tap_runs(self):
         import task_delegation
-        self.quota.cleared()
+        self.core_back()
         seen = []
 
         def looks(argv, **kw):
@@ -456,7 +541,7 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
 
     def test_a_task_another_agent_holds_is_not_acted_on_here(self):
         import task_delegation
-        self.quota.cleared()
+        self.core_back()
         task_delegation.mark(self.ws, self.path.stem)
         self.assertEqual(self.watcher(), sci.HELD)
         self.assertEqual((getattr(self, "handler_runs", 0), card_tap_outcome.read(self.ws, self.path.stem)), (0, {}))
@@ -483,7 +568,7 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
         self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
 
     def test_a_result_the_core_never_wrote_is_told_from_its_record(self):
-        self.quota.cleared()
+        self.core_back()
         self.assertIn("alice@example.com", self.core_runs_it()["say"])
         self.sign_in(suite.ACCT_B, suite.OAUTH_B)                   # and the core is back on B since
         self.assertEqual((self.watcher(), self.answer(self.path)), (sci.HELD, ""), "the core is about to answer")

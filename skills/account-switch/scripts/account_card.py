@@ -770,8 +770,8 @@ def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, ex
         return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
     if found is not None or stop:
         try:
-            if event:
-                issued_cards.settle(ws, event)
+            if event or stop:
+                issued_cards.settle(ws, event, stop=stop)
         except OSError:
             pass
         # A stop with no record and no message known here posted no card that this computer can name.
@@ -1232,9 +1232,10 @@ def _item_again(ws: Path, carried: dict, event: str, room: str):
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None, item=None) -> dict:
+          execute=None, item=None, stop: str = "") -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps. With
-    `item` the same message carries it, and it is kept for the edit that closes it."""
+    `item` the same message carries it, and it is kept for the edit that closes it. `stop`: the limit or
+    sign-out the card tells of."""
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -1257,7 +1258,7 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
         except Exception:  # noqa: BLE001 - posted; `settle` then closes it with words alone
             pass
     try:
-        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
+        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued, stop=stop)
     except OSError as e:
         return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})",
                 **({"item": item_printed(item)} if item is not None else {})}
@@ -1425,7 +1426,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         # answers with the message already posted.
         op = send_id(ws, f"account-card:stop:{stop}", cur.get("held") or [])
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
-                item=waiting_item(body, args.signed_out, room, op, stop) if stuck else None)
+                item=waiting_item(body, args.signed_out, room, op, stop) if stuck else None, stop=stop)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
