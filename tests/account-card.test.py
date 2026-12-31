@@ -4528,6 +4528,29 @@ class OneStop(LimitOver):
         self.monitor().cleared(by_screen=True)
         self.assertEqual(len(self.edits), 1)
 
+    def test_the_same_cause_two_minutes_after_a_confirmed_recovery_is_a_new_row_no_late_close_reaches(self):
+        import issued_cards
+        reset = self.clock[0] + 4 * 3600
+        self.monitor().hit("3pm", reset)
+        first, stop_a = self.room().ids(), self.monitor().load()["stop"]
+        self.monitor().cleared(by_screen=True)          # one reading, then the limit again: not a recovery
+        self.clock[0] += 30
+        self.monitor().hit("3pm", reset)
+        self.assertEqual((self.room().ids(), self.room().rows()), (first, (1, 1)))
+        self.monitor().cleared(by_screen=True)
+        self.clock[0] += 60
+        self.monitor().cleared(by_screen=True)          # confirmed: nothing waits
+        self.assertEqual(self.room().rows(), (0, 0))
+        self.clock[0] += 120
+        self.assertEqual(self.monitor().hit("3pm", reset), "quota-card")
+        both = self.room().ids()
+        self.assertEqual((len(both), self.room().rows()), (2, (1, 1)))
+        self.assertNotEqual(self.monitor().load()["stop"], stop_a)
+        for _ in range(2):                              # the first stop's close arrives late, and again
+            self.monitor().send.settle("$card1", stop=stop_a)
+            self.assertEqual((self.room().ids(), self.room().rows()), (both, (1, 1)))
+        self.assertIsNotNone(issued_cards.live(self.ws, "$card2"), "the new stop's card still acts")
+
     def test_the_limit_back_right_after_a_reading_of_working_stays_one_row_and_one_id(self):
         reset = self.clock[0] + 4 * 3600
         self.monitor().hit("3pm", reset)
