@@ -4595,6 +4595,22 @@ class OneStop(LimitOver):
             self.assertEqual((self.room().ids(), self.room().rows()), (both, (1, 1)))
         self.assertIsNotNone(issued_cards.live(self.ws, "$card2"), "the new stop's card still acts")
 
+    def test_a_stop_closed_and_back_within_one_second_is_a_new_row_the_old_close_never_reaches(self):
+        self.clock[0] = 1000.1
+        self.monitor().hit()
+        stop_a = self.monitor().load()["stop"]
+        self.clock[0] = 1000.5
+        self.monitor().cleared()                        # a turn was answered: over
+        self.assertEqual(self.room().rows(), (0, 0))
+        self.clock[0] = 1000.9
+        self.assertEqual(self.monitor().hit(), "quota-card")
+        room = self.room()
+        self.assertEqual((len(room.messages), len(room.ids()), room.rows()), (2, 2, (1, 1)))
+        for _ in range(2):                              # the first stop's close arrives late, and again
+            self.monitor().send.settle("$card1", stop=stop_a)
+            self.monitor().send.settle("", stop=stop_a)
+            self.assertEqual(self.room().rows(), (1, 1))
+
     def test_the_limit_back_right_after_a_reading_of_working_stays_one_row_and_one_id(self):
         reset = self.clock[0] + 4 * 3600
         self.monitor().hit("3pm", reset)

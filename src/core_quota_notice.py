@@ -287,11 +287,11 @@ def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print
     return send
 
 
-def stop_id(runtime: str, why: str, since: float) -> str:
-    """The id of one limit or sign-out: who stopped, why, and when it was first seen."""
-    import hashlib
-    key = f"{runtime}|{why or 'quota'}|{int(since)}"
-    return "stop_" + hashlib.sha256(key.encode()).hexdigest()[:16]
+def new_stop_id() -> str:
+    """A new id for one limit or sign-out. Drawn at random, not from the clock or the cause: two stops may
+    share both, in one core or across an owner's agents. The record keeps it from before the first send."""
+    import secrets
+    return "stop_" + secrets.token_hex(8)
 
 
 class StopUnread(Exception):
@@ -545,7 +545,7 @@ class QuotaNotice:
         if not rec.get("since"):
             # One id for this limit or sign-out, from its first sight to its end: every card, retry and
             # close of it names this and nothing else, so a later one of the same cause is never touched.
-            rec = {"since": at, "stop": stop_id(self.runtime or self.name, why, at)}
+            rec = {"since": at, "stop": new_stop_id()}
             on = self._on()
             if on:
                 rec["on"] = on

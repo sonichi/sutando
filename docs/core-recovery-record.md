@@ -73,7 +73,8 @@ keep the rest of the record.
 minted by the notice (`src/core_quota_notice.py`) and only copied here. It does not follow `state`.
 It is in every record, `running` and `idle` included, from the moment the card is posted until the
 recovery is confirmed, so a core that reads healthy with a `stop_id` is not yet known to be back.
-A later stop has another id. It is absent before the card is posted, and for a stop that was told
+A later stop has another id, even one for the same cause in the same second; the id is random, so two
+agents never share one, and it says nothing of when or why. It is absent before the card is posted, and for a stop that was told
 without a card. When the notice's record cannot be read, the last id reported is kept; with none to
 keep, no record is written. An older server ignores the field.
 

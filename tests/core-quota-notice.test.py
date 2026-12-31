@@ -876,6 +876,42 @@ class CardsOver(Base):
         self.assertEqual(q.hit("3pm", reset), "quota-card")
         self.assertNotEqual(self.record()["stop"], first)
 
+    def test_two_stops_within_one_second_have_two_ids_and_a_restart_keeps_each(self):
+        self.now[0] = 1000.1
+        self.send.stops = True
+        self.assertEqual(self.notice().hit(), "quota-card")
+        first = self.record()["stop"]
+        self.can_settle = None                      # its close gets no answer, so it stays owed
+        self.now[0] = 1000.5
+        self.notice().cleared()
+        self.now[0] = 1000.9
+        self.assertEqual(self.notice().hit(), "quota-card")
+        second = self.record()["stop"]
+        self.assertNotEqual(second, first)
+        self.assertRegex(second, r"\Astop_[0-9a-f]{16}\Z")
+        self.can_settle = True
+        for _ in range(3):                          # restarted: the late close names the first stop alone
+            self.now[0] += cqn.RETRY_S * 4
+            self.notice().hit()
+        self.assertEqual((set(self.stops), self.record()["stop"], cqn.open_stop(self.ws)), ({first}, second, second))
+
+    def test_two_agents_stopped_in_the_same_second_for_the_same_cause_have_two_ids(self):
+        self.now[0] = 1000.1
+        self.notice().hit()
+        with tempfile.TemporaryDirectory() as other:
+            q = cqn.QuotaNotice(Path(other), "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0])
+            q.hit()
+            self.assertNotEqual(q.load()["stop"], self.record()["stop"])
+
+    def test_a_first_send_that_fails_is_tried_again_under_the_same_id(self):
+        self.send.stops = True
+        with mock.patch.object(cqn.QuotaNotice, "_send", return_value=False):
+            self.assertEqual(self.notice().hit(), "quota-not-posted")
+        stop = self.record()["stop"]
+        self.now[0] += cqn.RETRY_S
+        self.assertEqual(self.notice().hit(), "quota-card")
+        self.assertEqual((self.record()["stop"], self.sent), (stop, [(stop, False)]))
+
     def test_an_estimate_that_moves_or_goes_missing_ends_no_stop(self):
         """Same account, runtime and cause, and no confirmed recovery between: one stop, one card, none closed."""
         for before, worked in ((1001, False), (-100, True), (1001, True), (-100, False)):
