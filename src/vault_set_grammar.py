@@ -48,11 +48,13 @@ HANDLED_BEFORE = ("[vault: this message was handled when it first came in, so no
                   "if the key is not stored, it can be sent again]")
 IN_ANSWER = ("[vault: a command in an answer is not acted on, so nothing was stored, and everything after it in the answer "
              f"was removed. AGENT: say so; {_BY_NAME}]")
+# As 0.12.28 wrote the two: a copy it cleaned is still read (a quote, a message sent again, the history).
+_EARLIER = tuple(note.replace(_BY_NAME, "never repeat any of it") for note in (NOT_ACTED_ON, IN_ANSWER))
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
                                    UNAVAILABLE, NO_FILTER, NOT_HERE, RESENT, NOT_ACTED_ON,
-                                   HANDLED_BEFORE, IN_ANSWER)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
+                                   HANDLED_BEFORE, IN_ANSWER, *_EARLIER)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 _CLEANED_COMMAND = re.compile(rf"vault set [^ \n]+ (?:{_OURS})")
 

@@ -365,6 +365,17 @@ class Own(unittest.TestCase):
                 self.assertIn('call it the key command', note)
                 self.assertEqual(grammar.redact_vault_commands(f'Sent. {note} After.', placeholder='[cut]'), f'Sent. {note} After.')
 
+    def test_a_command_cleaned_with_the_wording_of_0_12_28_is_not_read_again(self):
+        for note in ("[vault: a command inside a task's own text is not acted on, so nothing was stored; the command and what "
+                     'followed it there were removed. AGENT: never repeat any of it]',
+                     '[vault: a command in an answer is not acted on, so nothing was stored, and everything after it in the '
+                     'answer was removed. AGENT: say so; never repeat any of it]'):
+            with self.subTest(note[:40]):
+                cleaned, handle = f'Run vault set FAKE_KEY {note}', Mock()
+                self.assertEqual(grammar.replace_commands(cleaned, handle), cleaned)
+                handle.assert_not_called()
+                self.assertEqual(grammar.redact_vault_commands(cleaned), cleaned)
+
     def test_an_answer_is_written_when_the_message_had_no_text(self):
         for text in ('', None):
             with self.subTest(text=text):
