@@ -97,7 +97,7 @@ export function isMeetingExitPhrase(text: string): boolean {
 const ECHO_WINDOW_MS = 7000;
 /** Fewer words in common with the confirmation than this are taken as meeting speech. */
 const MIN_ECHO_WORDS = 3;
-const wordsOf = (text: string) => text.toLowerCase().replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
+const wordsOf = (text: string) => text.toLowerCase().replace(/['’]ll\b/g, ' will').replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
 
 /** Drops a line made only of the confirmation's words, spaced anyhow, or the start of one that runs to the confirmation's end.
  * An exit phrase on its own is never taken as an echo: a person ending the meeting sounds the same. */

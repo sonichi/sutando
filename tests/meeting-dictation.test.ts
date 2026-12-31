@@ -137,7 +137,7 @@ describe('meeting dictation', () => {
 		assert.equal(t.mode, 'agent');
 	});
 
-	const ECHOES = ['Sutando, come back. Until then I\'ll stay silent and take notes.', 'Sutando comeback. Until then I’ll stay silent and take notes.', 'Sutando comeback', 'Until then I\'ll stay silent and take notes.'];
+	const ECHOES = ['Sutando, come back. Until then I\'ll stay silent and take notes.', 'Sutando comeback. Until then I’ll stay silent and take notes.', 'Sutando comeback', 'Sutando, come back. Until then I will stay silent and take notes.', 'Until then I\'ll stay silent and take notes.'];
 	for (const echo of ECHOES) it(`an echo of the confirmation is neither noted nor a command: ${echo}`, async () => {
 		const t = setup();
 		await t.md.enter(MEETING_ENTRY_SAY);
@@ -179,9 +179,11 @@ describe('meeting dictation', () => {
 		const t = setup({ now: () => new Date(at) });
 		await t.md.enter(MEETING_ENTRY_SAY);
 		t.provider.say('Take notes.');
+		t.provider.say('I\'ll stay silent until the demo.');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] I'll stay silent until the demo\.\n$/);
 		at += 7_000;
 		t.provider.say('I\'ll stay silent and take notes.');
-		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /Take notes\.\n.*stay silent and take notes\.\n$/);
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /Take notes\.\n.*\n.*stay silent and take notes\.\n$/);
 		t.provider.say(ECHOES[0]);
 		await tick();
 		assert.equal(t.mode, 'agent');
