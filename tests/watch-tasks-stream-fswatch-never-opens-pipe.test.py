@@ -32,6 +32,11 @@ shopt -s extdebug; set -T; trap 'skip "$BASH_COMMAND"' DEBUG
 """
 # Git for Windows 2.24: the reader's open is refused while the same process holds a read-write one.
 REFUSED = "open_event_reader() { tries=$((tries + 1)); echo busy >&2; return 1; }\n"
+# The stand-in runs until its launch has been looked at, however slow the computer is (30 s at most).
+LAUNCHING = """
+stay() { local i; for ((i = 0; i < 300; i++)); do [ -e "$WATCH_RUNTIME_DIR/looked" ] && return; sleep 0.1; done; }
+launched() { rm -f "$WATCH_RUNTIME_DIR/looked"; launch_fswatch; echo "rc=$?"; : > "$WATCH_RUNTIME_DIR/looked"; }
+"""
 
 
 class LaunchFswatch(unittest.TestCase):
@@ -39,8 +44,8 @@ class LaunchFswatch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             td = Path(folder).as_posix()
             script = (f'WATCH_RUNTIME_DIR="{td}"; fswatch_paths=("{td}"); FSWATCH_READER_OPEN=""\n'
-                      f'mkfifo "{td}/events"\n{LAUNCH}{before}\nlaunch_fswatch; echo "rc=$?"\n{after}\n')
-            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=20)
+                      f'mkfifo "{td}/events"\n{LAUNCH}{LAUNCHING}{before}\nlaunched\n{after}\n')
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=90)
             self.assertEqual(r.stderr, "")
             return r.stdout.splitlines()
 
@@ -48,15 +53,15 @@ class LaunchFswatch(unittest.TestCase):
         self.assertEqual(self.launch(SKIP_FSWATCH), ["skipped", "rc=1"])
 
     def test_events_arrive_and_its_end_reads_as_eof_across_a_relaunch(self):
-        fake = 'fswatch() { echo "event $n"; sleep 1; }\nn=1\n'
+        fake = 'fswatch() { echo "event $n"; stay; }\nn=1\n'
         drain = "while IFS= read -r line <&3; do echo \"$line\"; done; echo eof"
-        self.assertEqual(self.launch(fake, f"{drain}\nn=2; launch_fswatch; echo \"rc=$?\"\n{drain}"),
+        self.assertEqual(self.launch(fake, f"{drain}\nn=2; launched\n{drain}"),
                          ["rc=0", "event 1", "eof", "rc=0", "event 2", "eof"])
 
     def test_a_refused_second_open_still_gets_events_eof_and_a_relaunch(self):
-        fake = REFUSED + 'fswatch() { echo "event $n"; sleep 1; }\nn=1\n'
+        fake = REFUSED + 'fswatch() { echo "event $n"; stay; }\nn=1\n'
         drain = "while IFS= read -r line <&3; do echo \"$line\"; done; echo eof"
-        self.assertEqual(self.launch(fake, f"{drain}\nn=2; launch_fswatch; echo \"rc=$?\"\n{drain}\necho \"tries=$tries\""),
+        self.assertEqual(self.launch(fake, f"{drain}\nn=2; launched\n{drain}\necho \"tries=$tries\""),
                          ["rc=0", "event 1", "eof", "rc=0", "event 2", "eof", "tries=1"])
 
     def test_after_a_refused_open_an_fswatch_that_never_starts_is_reported_too(self):
@@ -65,10 +70,10 @@ class LaunchFswatch(unittest.TestCase):
 
     def test_fswatch_holds_no_read_end_so_it_ends_with_the_watcher(self):
         # A write with no reader left must fail; fd 3 or a read-write fd kept open in fswatch would hide that.
-        fake = "fswatch() { { : <&3; } 2>/dev/null && echo 'has fd 3'; { : <&4; } 2>/dev/null && echo 'has fd 4'; sleep 1; }\n"
+        fake = "fswatch() { { : <&3; } 2>/dev/null && echo 'has fd 3'; { : <&4; } 2>/dev/null && echo 'has fd 4'; stay; }\n"
         drain = "while IFS= read -r line <&3; do echo \"$line\"; done"
         for before in ("", REFUSED):
-            self.assertEqual(self.launch(before + fake, f"{drain}\nlaunch_fswatch; echo \"rc=$?\"\n{drain}"), ["rc=0", "rc=0"])
+            self.assertEqual(self.launch(before + fake, f"{drain}\nlaunched\n{drain}"), ["rc=0", "rc=0"])
 
 
 if __name__ == "__main__":
