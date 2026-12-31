@@ -234,10 +234,13 @@ core_is_idle() {
 # A composer holding only text automation types (pane_gate.py's list) is cleared;
 # anything else is the owner's draft and is never touched.
 clear_automation_leftover() {
-  local pane target leftover
+  local pane again target leftover cwd=()
+  [ -z "${SUTANDO_CODEX_CWD:-}" ] || cwd=(--cwd "$SUTANDO_CODEX_CWD")
   target="$(core_target)" || return 1
   pane="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" || return 1
-  leftover="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" leftover --runtime codex --workspace "$WORKSPACE_DIR" --socket "$TMUX_SOCKET" --session "$SESSION" 2>/dev/null)" || return 1
+  leftover="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" leftover --runtime codex --workspace "$WORKSPACE_DIR" --socket "$TMUX_SOCKET" --session "$SESSION" ${cwd[@]+"${cwd[@]}"} 2>/dev/null)" || return 1
+  # The reading takes a moment: whatever was typed or drawn since makes the next round read again.
+  again="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" && [ "$again" = "$pane" ] || return 1
   bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$target" -- C-a C-k || return 1
   log_notifier "cleared rejected automation input '$leftover' from the composer"
 }

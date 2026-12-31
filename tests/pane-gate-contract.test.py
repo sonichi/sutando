@@ -332,6 +332,45 @@ class CodexBoxedComposer(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
 
+    def test_a_wrapped_footer_is_the_model_and_the_folder_alone(self):
+        def footer(*rows):
+            return tuple(f"  \x1b[38;5;151m{row}\x1b[39m" for row in rows)
+        home = os.path.expanduser("~")
+        folder = home + "/Library/Application Support/space.ag2.desktop/engine/sutando"
+        model = "gpt-5.6-codex high · "
+        # Wrapped at the blank, and in the middle of a word too long for the row.
+        at_blank = footer(model + "~/Library/Application", "Support/space.ag2.desktop/engine/sutando")
+        in_word = footer(model + "/" + "d" * (76 - len(model)), "d" * 20 + "/wd")
+        long = "/" + "d" * (76 - len(model) + 20) + "/wd"
+        wide = footer(model + "~/Library/Application Support/space.ag2.desktop/engine/sutando")
+        for name, below, cwd in (("at a blank", at_blank, folder), ("in a word", in_word, long), ("a wide window", wide, folder)):
+            with self.subTest(name):
+                self.assertEqual(pg.automation_leftover(self.pane("/startup", below=below), pg.CODEX, cwd=cwd), "/startup")
+        asks = ("Continue? [y/n]", "Trust this folder?", "Support/space.ag2.desktop/engine/sutando [y/n]")
+        refused = {ask: (self.pane("/startup", below=footer(model + "~/Library/Application", ask)), folder) for ask in asks}
+        srv = "/srv/" + "a" * 50
+        short = footer(model + srv, "Trust this folder? · " + srv)
+        asked = footer(model + "/srv/project-alpha1  Trust this folder? · /srv/project-", "alpha1")
+        before = footer("gpt-5.6-codex high  Trust the folder that is named here? · /srv/project-", "alpha1")
+        press = footer("gpt-5.6 Press Enter · " + srv[:52], srv[52:] + "b" * 9)
+        refused.update({
+            "a question on the first row": (self.pane("/startup", below=asked), "/srv/project-alpha1"),
+            "a short prompt in place of a setting": (self.pane("/startup", below=press), srv + "b" * 9),
+            "a question before the folder": (self.pane("/startup", below=before), "/srv/project-alpha1"),
+            "a question that repeats the folder": (self.pane("/startup", below=short), srv),
+            "a draft": (self.pane("/startup now", below=at_blank), folder), "a longer draft": (self.pane("/startup", "  more", below=at_blank), folder),
+            "another folder": (self.pane("/startup", below=at_blank), folder + "/x"), "the end of the folder": (self.pane("/startup", below=at_blank), "/sutando"),
+            "no folder": (self.pane("/startup", below=at_blank), None), "an empty one": (self.pane("/startup", below=at_blank), ""),
+            "a relative one": (self.pane("/startup", below=at_blank), "sutando"),
+            "a question after the folder": (self.pane("/startup", below=(*at_blank, "  Continue? [y/n]")), folder)})
+        for name, (pane, cwd) in refused.items():
+            with self.subTest(name):
+                self.assertIsNone(pg.automation_leftover(pane, pg.CODEX, cwd=cwd))
+        with mock.patch.object(sys, "stdin", io.StringIO(self.pane("/startup", below=at_blank))), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pg.main(["leftover", "--runtime", "codex", "--cwd", folder]), 0)
+        self.assertEqual(output.getvalue(), "/startup\n")
+
     def test_a_box_that_is_cut_or_has_something_else_under_it_is_not_read(self):
         cases = {"no rule above": self.pane(self.PROMPT, top="  text"),
                  "no lower rule": f"{self.RULE}\n› {self.PROMPT}\n",
