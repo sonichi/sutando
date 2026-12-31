@@ -1734,7 +1734,7 @@ def _say_hook_missing(cfg: dict, now: float) -> None:
         if said.is_file() and said.read_text(encoding="utf-8") == since:
             return
         _cli._write(said, since, 0o600)
-        print(f"{HOOK_MISSING} the hook {_cli.hook_id()} that wakes you for s.space messages has not run since {_utc(hook)}. "
+        print(f"{HOOK_MISSING} the hook {_cli.hook_id()} that wakes you for messages has not run since {_utc(hook)}. "
               "Look for it with your hooks tool. If it is there but switched off, switch it on. If it is not there, run "
               f"`{_cli.command_line(_command(cfg), 'setup', '--mxid', cfg.get('AGENT_MXID') or '<your agent id>')}` once and register the hook "
               "definition it prints, exactly as printed. If your host refuses, stop there. This is said once.")
