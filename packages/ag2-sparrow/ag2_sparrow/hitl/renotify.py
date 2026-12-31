@@ -203,7 +203,7 @@ def body(notice: str, req: HumanRequirement, now: float,
     if notice == RECOVERY:
         tail = (f"resuming {n} queued task{'s' if n != 1 else ''}" if n
                 else "Sutando has continued its work")
-        if req.kind in SIGN_IN_KINDS:
+        if req.kind in SIGN_IN_KINDS or (req.subject or {}).get("sign_in"):
             seat = str((req.device or {}).get("name") or "")
             return f"✓ Signed in{f' ({seat})' if seat else ''} — {tail}."
         return f"✓ Cleared — {_headline(req)}; {tail}."

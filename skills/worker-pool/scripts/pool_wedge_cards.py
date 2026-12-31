@@ -305,6 +305,9 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
     if subject.get("episode"):
         import worker_limit_card
         made = worker_limit_card.raise_member(manager, Path(workspace), req, seat, text, text)
+    elif which == ps.CARD_LOGIN and not subject.get("remedy"):      # a proxy restart is one seat's own button
+        import worker_sign_in_card
+        made = worker_sign_in_card.raise_member(manager, Path(workspace), req, seat)
     else:
         made = manager.create(req)
     return {"worker_id": worker_id, "outcome": "carded", "hitl_id": made.id, "wedge": which}
@@ -470,7 +473,7 @@ def card_worker(req) -> "str | None":
     if subj.get("source") == SOURCE:
         return subj.get("worker_id")
     prefix, session = sup.wi.tmux_session_name(""), str(subj.get("session") or "")
-    return session[len(prefix):] or None if req.kind == "core-blocked" and session.startswith(prefix) else None
+    return session[len(prefix):] or None if req.kind in ("core-blocked", "auth") and session.startswith(prefix) else None
 
 
 def nothing_left(workspace, req, runner=None) -> bool:
@@ -539,5 +542,7 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
             manager.resolve(r.id)
             closed.append(r.id)
     import worker_limit_card
+    import worker_sign_in_card
+    worker_sign_in_card.sync(manager)
     worker_limit_card.sync(manager)         # also after a monitor that stopped between its record and the card
     return closed

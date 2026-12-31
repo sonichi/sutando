@@ -1553,7 +1553,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
     prompt returns the same record, a different one mints a new card. A usage
     limit is keyed on the session instead, whatever its screen shows.
     With `workspace`, the card carries recovery buttons for its session (core or seat),
-    and a worker's usage limit is shown on the card it shares with the other workers at it.
+    and a worker's usage limit or sign-out is shown on the card it shares with the other workers at it.
 
     Returns the requirement, or None when nothing could be raised.
     """
@@ -1561,6 +1561,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
         return None
     try:
         from hitl import core_card, tui_gate
+        from hitl.manager import AUTH_KIND
         limit = core_card.is_limit_episode(kind, prompt)
         controls = None
         if workspace is not None:
@@ -1597,6 +1598,9 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
         if limit and seat and workspace is not None and session.startswith(recovery_actions.WORKER_SESSION):
             import worker_limit_card
             got = worker_limit_card.raise_member(manager, workspace, req, seat, prompt, pane)
+        elif req.kind == AUTH_KIND and seat and workspace is not None and session.startswith(recovery_actions.WORKER_SESSION):
+            import worker_sign_in_card
+            got = worker_sign_in_card.raise_member(manager, workspace, req, seat)
         else:
             got = manager.create(req)
         if got.id == req.id:
@@ -1667,7 +1671,9 @@ def resolve_escalations(manager, session, pane=None, runtime=None, workspace=Non
             done.append(r.id)
         if done:
             import worker_limit_card
+            import worker_sign_in_card
             worker_limit_card.sync(manager)
+            worker_sign_in_card.sync(manager)
         return done
     except Exception as exc:  # noqa: BLE001
         print(f"hitl resolve failed: {exc}", file=_sys.stderr)

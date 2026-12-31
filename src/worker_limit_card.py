@@ -17,7 +17,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 SOURCE = "worker-limit"     # the shared card's `subject.source`
 FACTS = "limit_facts"       # what a worker's own record knows of its limit
@@ -52,9 +52,14 @@ NOT_TAKEN = "The tap did not reach the workers. Please tap again."
 _SEAT = re.compile(r"^(?:worker )?(.*?)(?: \([0-9a-f]{32}\))?$")
 
 
+def seat_name(name: str) -> str:
+    """A worker's own name out of the seat label its monitor or the sweep uses."""
+    return _SEAT.match(name).group(1) or name
+
+
 def is_member(req) -> bool:
     from hitl.manager import ON_SHARED_CARD
-    return bool((req.subject or {}).get(ON_SHARED_CARD))
+    return (req.subject or {}).get(ON_SHARED_CARD) is True
 
 
 def limit_facts(workspace: Path, session: str, runtime: Optional[str], prompt: Optional[str], pane: Optional[str],
@@ -107,7 +112,7 @@ def raise_member(manager, workspace: Path, req, name: str, prompt: Optional[str]
             facts = dict((have.subject or {}).get(FACTS) or {}) if have is not None else {}
             if not _complete(facts, workspace, req.runtime):
                 fresh = {**limit_facts(workspace, str(req.subject["session"]), req.runtime, prompt, pane, facts),
-                         "name": _SEAT.match(name).group(1) or name}
+                         "name": seat_name(name)}
                 if have is not None and fresh != facts:
                     have.subject = {**have.subject, FACTS: fresh}
                     if have.status == STATUS_PENDING and fresh["list_at"] != facts.get("list_at"):
@@ -131,7 +136,7 @@ def _on_its_own(manager, req):
     req.subject = {k: v for k, v in (req.subject or {}).items() if k != ON_SHARED_CARD}
     with manager.store.locked():
         got = manager.create(req)
-        if is_member(got):
+        if (got.subject or {}).get(ON_SHARED_CARD):
             got.subject = {k: v for k, v in got.subject.items() if k != ON_SHARED_CARD}
             manager.store.save(got)
         return got
@@ -144,7 +149,10 @@ def _guard(req) -> str:
 
 
 def _names(members: List) -> str:
-    names = [str(m.subject[FACTS].get("name") or m.subject["session"]) for m in members]
+    return listed([str(m.subject[FACTS].get("name") or m.subject["session"]) for m in members])
+
+
+def listed(names: List[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
@@ -217,24 +225,30 @@ def _card(guard: str, members: List, have=None):
 
 
 def sync(manager, joining=None) -> List[str]:
-    """Make the shared cards say what the open worker records say; returns the ids it raised, edited or
-    closed. Safe to repeat: nothing is written when nothing changed."""
+    """`sync_cards` for the usage-limit cards."""
+    return sync_cards(manager, SOURCE, is_member, _guard, _card, joining)
+
+
+def sync_cards(manager, source: str, member: Callable, guard_of: Callable, card_of: Callable, joining=None) -> List[str]:
+    """Make the shared cards of `source` say what the open worker records say (`member`, grouped by
+    `guard_of`, worded by `card_of`); returns the ids it raised, edited or closed. Safe to repeat:
+    nothing is written when nothing changed."""
     from hitl.schema import STATUS_PENDING
     done = []
     with manager.store.locked():
         active = manager.active()
-        cards = {r.guard: r for r in active if (r.subject or {}).get("source") == SOURCE}
+        cards = {r.guard: r for r in active if (r.subject or {}).get("source") == source}
         causes: Dict[str, List] = {}
-        for m in sorted([r for r in active if is_member(r)] + ([joining] if joining is not None else []),
+        for m in sorted([r for r in active if member(r)] + ([joining] if joining is not None else []),
                         key=lambda r: r.created_at):
-            causes.setdefault(_guard(m), []).append(m)
+            causes.setdefault(guard_of(m), []).append(m)
         for guard, members in causes.items():
             have = cards.pop(guard, None)
-            want = _card(guard, members, have)
+            want = card_of(guard, members, have)
             if have is None:
                 done.append(manager.create(want).id)
-            elif have.status == STATUS_PENDING and (have.title, have.message, have.actions) != (want.title, want.message, want.actions):
-                have.title, have.message, have.actions = want.title, want.message, want.actions
+            elif have.status == STATUS_PENDING and _shown(have) != _shown(want):
+                have.title, have.message, have.actions, have.device = _shown(want)
                 have.revision += 1
                 have.updated_at = time.time()
                 manager.store.save(have)
@@ -243,6 +257,10 @@ def sync(manager, joining=None) -> List[str]:
             manager.resolve(card.id)
             done.append(card.id)
     return done
+
+
+def _shown(card) -> tuple:
+    return card.title, card.message, card.actions, card.device
 
 
 def step(manager, workspace: Path, now: Optional[float] = None) -> None:
