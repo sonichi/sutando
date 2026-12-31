@@ -44,6 +44,7 @@ import commitments_gate as gate  # noqa: E402
 
 import commitments_store as store  # noqa: E402
 import commitments_triggers as triggers  # noqa: E402
+import connections  # noqa: E402
 
 import result_publish  # noqa: E402
 import task_envelope  # noqa: E402
@@ -98,6 +99,7 @@ class _Ws(unittest.TestCase):
         for target, value in (("agent_display_name.profile_name", "Pro Dev"),
                               ("agent_display_name.connection_name", ""),
                               ("connections.is_owner_dm", False),
+                              ("connections.owner_dm", "!owner:hs"),
                               ("local_task_protocol.host_zone_name", "Europe/Berlin")):
             p = mock.patch(target, return_value=value)
             p.start()
@@ -636,7 +638,8 @@ class EarlyReminder(_Clocked):
             commitments._notify_holder({**rec, "room_row": "r1"}, "!agents:hs")
         for run in self.runs:
             self.assertEqual(run[-2], "A reminder: you promised this, and it is still open: s (due Sat Dec 19, 6:00 PM "
-                                      "CET). Please say here when it is done, or what is in the way.")
+                                      "CET). Please check first whether it's already done; this is only a reminder. "
+                                      "Please say here when it is done, or what is in the way.")
         self.assertIn("cm-0000abcd reaches its deadline (Sat Dec 19, 6:00 PM CET): s.", commitments.holder_text(rec))
         self.assertIn("row r1 reaches its deadline (Sat Dec 19, 6:00 PM CET): s.",
                       commitments.holder_text({**rec, "room_row": "r1"}))
@@ -821,11 +824,32 @@ class ReadByPeople(_Clocked):
         self.assertEqual(len(self.posts()), 1)
         said = self.posts()[0][4]
         self.assertIn("you promised this, and it is still open: a shareable line (due ", said)
+        self.assertIn("Please check first whether it's already done; this is only a reminder.", said)
         bare = {"id": a, "holder": "@agent:hs", "status": "due"}
         for text in (said, commitments.room_text(bare), commitments.room_text(bare, urgent=True),
                      commitments.room_text({**self.rec(a), "room_row": "r1"}, urgent=True)):
             for agent_words in (a, "cm-", "r1", "commitments.py", "python3", "`", "done <id>", "holder", "authorization"):
                 self.assertNotIn(agent_words, text)
+
+
+class OwnersDmLookup(unittest.TestCase):
+    """The real lookup, which answers "not the DM" without raising when its record is missing or unreadable."""
+
+    def test_only_a_recorded_owner_dm_lets_another_room_be_posted_to(self):
+        rec = {"id": "cm-0000abcd", "summary": "s", "holder": "@a:hs", "status": "due"}
+        with tempfile.TemporaryDirectory() as ws, mock.patch("connections._workspace", lambda _ws=None: Path(ws)), \
+                mock.patch.object(triggers, "_run", return_value=(0, '{"ok": true}')) as run:
+            record = Path(ws) / "state" / "owner-routing.json"
+            record.parent.mkdir()
+            for text in (None, "{broken", "{}"):
+                if text is not None:
+                    record.write_text(text)
+                self.assertFalse(connections.is_owner_dm("!agents:hs"))
+                self.assertEqual(commitments._notify_holder(rec, "!agents:hs"), commitments.KEPT)
+            record.write_text(json.dumps({"owner_dm": "!owner:hs", "private": True}))
+            self.assertEqual(commitments._notify_holder(rec, "!owner:hs"), commitments.KEPT)
+            run.assert_not_called()
+            self.assertEqual(commitments._notify_holder(rec, "!agents:hs"), commitments.SENT)
 
 
 class LeadFirst(_Clocked):

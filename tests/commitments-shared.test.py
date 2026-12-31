@@ -73,6 +73,7 @@ class _Base(unittest.TestCase):
         for target, value in (("agent_display_name.profile_name", "Pro Dev"),
                               ("agent_display_name.connection_name", ""),
                               ("connections.is_owner_dm", False),
+                              ("connections.owner_dm", "!owner:hs"),
                               ("local_task_protocol.host_zone_name", "Europe/Berlin")):
             p = mock.patch(target, return_value=value)
             p.start()

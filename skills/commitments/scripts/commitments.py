@@ -229,10 +229,12 @@ def _is_self(mxid: str, room: Optional[str]) -> bool:
 
 
 def _owner_dm(room: Optional[str]) -> bool:
-    """Whether `room` is the owner's DM with an agent; one that cannot be told counts as one, so nothing is posted."""
+    """Whether `room` is the owner's DM with an agent. With no owner DM on record it cannot be told, and counts as one."""
     try:
-        from connections import is_owner_dm  # noqa: PLC0415
-        return is_owner_dm(room or "")
+        import connections  # noqa: PLC0415
+        if connections.is_owner_dm(room or ""):
+            return True
+        return not any(connections.owner_dm(row) for row in [{}, *connections.read_rows()])
     except Exception:  # noqa: BLE001 — unknown keeps the text here, where `due` prints it
         return True
 
@@ -267,6 +269,7 @@ def room_text(rec: dict, urgent: bool = False) -> str:
     else:
         text = "something you promised is due. It was recorded without a line I can show here, so please ask me which one."
     ask = "Please say here now how it stands, or what is in the way." if urgent else "Please say here when it is done, or what is in the way."
+    ask = f"Please check first whether it's already done; this is only a reminder. {ask}"
     return f"{'Urgent: ' if urgent else 'A reminder: '}{text} {ask}"
 
 
