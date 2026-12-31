@@ -419,6 +419,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`watched_tasks.py`** — Which tasks are of a message that was only read (a room watched quietly), also when their files are gone.
 - **`watcher-rearm-session-hint.sh`** — SessionStart(compact|resume) hook: when no ready session-role watcher holds this session's inbox, inject the exact command that re-arms it.
 - **`watcher_identity.py`** — Watcher identity: is a process THE task watcher, and which inbox does it read?
+- **`watcher_native_pid.py`** — Bind a Windows watcher's native process identity to its Bash sentinel.
 - **`watcher_rearm.py`** — Which inbox a Claude session owes a task watcher, and the Monitor command that re-arms it.
 - **`watcher_sentinel.sh`** — Ownership protocol for state/watch-tasks-stream.pid — the ONE writer contract.
 - **`web-client.ts`** — Web Audio Client for Sutando
@@ -447,6 +448,9 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core-runtime-record.sh`** — Called only after the adapter confirms its named core is present.
 - **`core-window.sh`** — Core-window policy shared by the runtime launchers: a restart or heal replaces only the core's own window, so sibling windows in the session (gateway lanes, monitor) keep running.
 - **`graceful-restart.sh`** — Graceful core-restart orchestrator.
+- **`host-posix-tools.sh`** — ps, pgrep, pkill and fswatch under Git Bash, which has only a ps without -o; nothing elsewhere.
+- **`host-proc.sh`** — Process and path queries for scripts that may run under Git Bash on Windows, where a native process is not in the shell's own process list.
+- **`host-ps.sh`** — host-ps.sh <ps arguments> | --argv <pid>: what a native Windows program cannot ask about an MSYS pid itself.
 - **`launch-path.sh`** — Launch-PATH policy shared by the runtime launchers and health-check's restart env: the engine-owned directories a core launch needs that a launchd job's PATH lacks.
 - **`restart-guard.sh`** — Shared policy for both runtime launchers: a `--restart` issued from inside the core session kill-sessions the very agent running the command.
 - **`restart-lock.sh`** — The graceful-restart lock's guard: every read-then-change of that lock, by the orchestrator or a launcher, runs whole under one kernel lock, which the kernel frees if the process dies.
@@ -455,6 +459,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`stop-core.sh`** — src/agent/stop-core.sh — stop ONLY the core CLI tmux session (sonichi#2401).
 - **`task-event-handler-lookup.sh`** — Reads the task-event handler declared in a small JSON config file.
 - **`tmux-socket-guard.sh`** — Preconditions on the core's tmux socket, checked by the dispatcher before any launcher runs.
+- **`windows_fswatch.py`** — windows_fswatch.py -- the native half of the Windows `fswatch` in host-posix-tools.sh.
 
 ## `src/agent/agy/`
 

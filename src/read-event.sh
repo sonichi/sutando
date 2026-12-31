@@ -86,8 +86,9 @@ queue_lost_announcements() {
 # session worked on it lately. The Stop hook (src/check-pending-tasks.sh) passes a task over for the same two signs.
 core_has_lost_task() {
   local id="${1##*/}" file="$1" rc=0
+  case "$file" in [A-Za-z]:[\\/]*) id="${id##*\\}" ;; esac
   id="${id%.txt}"
-  case "$file" in /*) ;; *) file="$TASKS_DIR/$file" ;; esac
+  case "$file" in /*|[A-Za-z]:[\\/]*) ;; *) file="$TASKS_DIR/$file" ;; esac
   "$NOTIFIER_PY" "$REPO/src/task_delegation.py" holder "$id" --task-file "$file" --workspace "$WORKSPACE_DIR" >/dev/null 2>&1 || rc=$?
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then
     echo "a background agent has it"

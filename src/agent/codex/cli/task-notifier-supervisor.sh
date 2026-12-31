@@ -16,6 +16,13 @@ TMUX_SOCKET="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"
 SESSION="${SUTANDO_TMUX_SESSION:-sutando-core}"
 # shellcheck source=../../../tasks-dir-resolve.sh
 source "$REPO/src/tasks-dir-resolve.sh"
+# Windows-only helpers. A tree without the file (macOS, Linux) launches as it always did.
+if [ -r "$REPO/src/agent/host-proc.sh" ]; then
+  # shellcheck source=../../host-proc.sh
+  . "$REPO/src/agent/host-proc.sh"
+else
+  sutando_host_windows() { return 1; }
+fi
 # No positional inbox arg for a supervisor invocation -- SUTANDO_TASKS_DIR (if
 # set) or the canonical loader, same as the watcher it's standing in for would
 # resolve. A resolution failure leaves TASKS_DIR empty: role_present() then
@@ -103,7 +110,12 @@ decide_action() {
 # stays in standby), 1 when the nudge could not be delivered or none appeared
 # within the grace (the caller arms the standby instead).
 nudge_and_wait() {
-  "$PY" -c 'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", sys.argv[1], "--nudge"])' "$NOTIFIER" \
+  if sutando_host_windows; then
+    # No setsid or /bin/bash there; a foreground one-shot needs no group of its own.
+    "$BASH" "$NOTIFIER" --nudge
+  else
+  "$PY" -c 'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", sys.argv[1], "--nudge"])' "$NOTIFIER"
+  fi \
     || { echo "task-notifier-supervisor: nudge could not be delivered; arming" >&2; return 1; }
   local waited=0
   while [ "$waited" -lt "$GRACE_PERIOD" ]; do
@@ -136,7 +148,13 @@ NOTIFIER="${SUTANDO_NOTIFIER_SCRIPT:-$REPO/src/agent/codex/cli/task-notifier.sh}
 # set to, is for whoever launches it (core's own default, or a skill's
 # config) to decide -- this script only reads them.
 GRACE_PERIOD="${SUTANDO_NOTIFIER_GRACE_PERIOD:-45}"
-ROLE_POLL="${SUTANDO_NOTIFIER_ROLE_POLL:-5}"
+# Windows: each look at the role costs a second or more of CPU, so it is taken every 30 s there.
+# The grace is counted in the same steps: a standby arms up to one step later.
+if sutando_host_windows; then
+  ROLE_POLL="${SUTANDO_NOTIFIER_ROLE_POLL:-30}"
+else
+  ROLE_POLL="${SUTANDO_NOTIFIER_ROLE_POLL:-5}"
+fi
 # "alert": a Claude seat whose watcher the task-watch Mod hosts. Nothing is typed into the
 # pane; after ALERT_GRACE with no ready session watcher the owner is told once per outage;
 # ALERT_REPEAT > 0 opts into a reminder that often. Both are validated below supervisor_log.
@@ -186,9 +204,14 @@ trap 'stop_child; exit 0' HUP INT TERM
 run_notifier_once() {
   # The notifier leads its own group, so stop_child's group signal ends the
   # notifier's tree and never reaches this supervisor or the tmux session hosting it.
+  if sutando_host_windows; then
+    # No setsid or /bin/bash there: under job control a background job leads its own group.
+    set -m; "$BASH" "$NOTIFIER" & set +m
+  else
   "$PY" -c \
     'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", sys.argv[1]])' \
     "$NOTIFIER" &
+  fi
   child_pid=$!
   # Watch the role verdict while the child runs, UNCONDITIONALLY -- a
   # session-role watcher can arm at any moment and must end this notifier's

@@ -14,8 +14,6 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 from _helpers.process_group import popen_bound
 from _helpers.tmux_screen import shown
 
-isolate_os_environ()
-
 import os
 import re
 import signal
@@ -28,6 +26,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    sys.path.insert(0, str(REPO / "src"))
+    from host_bash import bash_exe
+BASH = bash_exe() if WINDOWS else "/bin/bash"     # named by variables the isolation takes away
+isolate_os_environ()
+PY, ROOT = Path(sys.executable).as_posix(), REPO.as_posix()     # as the shell writes them
 NOTIFIERS = {name: REPO / "src" / "agent" / name / "cli" / "task-notifier.sh" for name in ("claude", "codex")}
 OWN = ("has_result", "filename_is_worker_held", "filename_is_claimed", "enqueue_announced_task")
 LOG, SEND = "SUTANDO_ANNOUNCED_LOG", "emit_dispatch_task_file task-1.txt"
@@ -100,7 +105,7 @@ LIMIT = "  Usage limit reached · resets 5pm\n\n"
 DIALOG = "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Esc to cancel · Tab to amend\n"
 BELOW = "────────\n❯ {}\n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  Usage limit reached · Continuing automatically at 5pm\n"
 MENU = "  You've hit your session limit · resets 5pm\n  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n    2. Switch to usage credits\n  Enter to confirm · Esc to cancel\n"
-TRUST = (REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text()      # captured from Claude Code 2.1.303
+TRUST = (REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text(encoding="utf-8")      # captured from Claude Code 2.1.303
 # Drafts of more than one row. The box grows with them, so its lower rule stands further down.
 TYPED = {
     "two lines": "first line\n  second line",
@@ -138,7 +143,7 @@ def _function(source: str, name: str) -> str:
 
 class Lost(unittest.TestCase):
     def ran(self, name: str, does: str, there: str, interval: int = 1) -> "tuple[list[str], list[str], str]":
-        source = NOTIFIERS[name].read_text()
+        source = NOTIFIERS[name].read_text(encoding="utf-8")
         loop = re.search(r"^while :; do\n(?:(?!^done).*\n)*?.*read_event.*\n(?:(?!^done).*\n)*^done < \"\$event_dir/events\"$", source, re.M).group(0)
         own = "\n".join(_function(source, n) for n in OWN)
         with tempfile.TemporaryDirectory() as td:
@@ -149,21 +154,22 @@ class Lost(unittest.TestCase):
                 (ws / "tasks" / f"task-{n}.txt").write_text(f"id: task-{n}\nsource: x\ntask: hi\n")
             (ws / "screens").mkdir()
             for screen, pane in SCREENS[name].items():
-                (ws / "screens" / screen).write_text(pane)
+                (ws / "screens" / screen).write_text(pane, encoding="utf-8")
+            at = ws.as_posix()
             script = f'''set -euo pipefail
-. "{REPO}/src/read-event.sh"
+. "{ROOT}/src/read-event.sh"
 eval "real_$(declare -f queue_lost_announcements)"
-REPO="{REPO}" LOOKS="{ws}/looks"; : > "$LOOKS"
+REPO="{ROOT}" LOOKS="{at}/looks"; : > "$LOOKS"
 queue_lost_announcements() {{ real_queue_lost_announcements; echo >> "$LOOKS"; while [ -e "$WORKSPACE_DIR/hold" ]; do sleep 0.05; done; }}
 looks() {{ local want=$(( $(wc -l < "$LOOKS") + $1 )); while [ "$(wc -l < "$LOOKS")" -lt "$want" ]; do sleep 0.05; done; }}
-NOTIFIER_PY="{sys.executable}" DISPATCH_PY="{REPO}/src/delivery/task_dispatch.py" WORKSPACE_DIR="{ws}" TASKS_DIR="{ws}/tasks"
-RESULTS_DIR="{ws}/results" INFLIGHT_DIR="{ws}/state/inflight" CLAIMS_DIR="{ws}/claims" DELIVERIES_DIR="{ws}/deliveries"
-event_dir="{ws}/ev" queue_dir="{ws}/ev/queue" PAYLOAD_DIR="{ws}/ev/payload" RETRY_POLL_SEC=1 RETRY_INTERVAL={interval} CORE_RUNTIME={name}
-PANE_GATE_PY="{REPO}/src/delivery/pane_gate.py" TMUX_SOCKET=x SESSION=x
+NOTIFIER_PY="{PY}" DISPATCH_PY="{ROOT}/src/delivery/task_dispatch.py" WORKSPACE_DIR="{at}" TASKS_DIR="{at}/tasks"
+RESULTS_DIR="{at}/results" INFLIGHT_DIR="{at}/state/inflight" CLAIMS_DIR="{at}/claims" DELIVERIES_DIR="{at}/deliveries"
+event_dir="{at}/ev" queue_dir="{at}/ev/queue" PAYLOAD_DIR="{at}/ev/payload" RETRY_POLL_SEC=1 RETRY_INTERVAL={interval} CORE_RUNTIME={name}
+PANE_GATE_PY="{ROOT}/src/delivery/pane_gate.py" TMUX_SOCKET=x SESSION=x
 show() {{ cp "$WORKSPACE_DIR/screens/$1" "$WORKSPACE_DIR/next"; mv "$WORKSPACE_DIR/next" "$WORKSPACE_DIR/screen"; }}
 show "nothing typed"
 core_screen() {{ echo "log: screen" >&3; cat "$WORKSPACE_DIR/screen"; }}; exec 3>&1
-log_notifier() {{ echo "log: $*"; }}; mark_worker_stage() {{ :; }}; pickup_event() {{ :; }}; queue_retry_interval() {{ echo 1; }}
+log_notifier() {{ echo "log: $*"; }}; mark_worker_stage() {{ :; }}; pickup_event() {{ :; }}; queue_retry_interval() {{ echo 1; }}; notifier_batch_enabled() {{ return 1; }}
 {own}
 process_announced_queue() {{
   local f
@@ -180,14 +186,29 @@ process_announced_queue() {{
 {there or ":"}
 ANNOUNCED_LOG="$event_dir/announced"; : > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
 mkfifo "$event_dir/events"
-( set +e; export {LOG}="$ANNOUNCED_LOG"; TASKS_DIR=""; . "{REPO}/src/task-emit.sh"; {does}; looks 3 ) > "$event_dir/events" &
+( set +e; export {LOG}="$ANNOUNCED_LOG"; TASKS_DIR=""; . "{ROOT}/src/task-emit.sh"; {does}; looks 3 ) > "$event_dir/events" &
 watcher_pid=$!
 {loop}
 '''
-            done = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, timeout=120)
+            done = subprocess.run([BASH, "-c", script], capture_output=True, text=True, encoding="utf-8", timeout=120)
         self.assertEqual(done.stderr, "")
         return [line[5:] for line in done.stdout.split("\n") if line.startswith("ran: ")], \
             re.findall(r"never arrived(; .*)", done.stdout), done.stdout
+
+    def test_the_task_file_is_asked_for_where_it_is(self):
+        for task, named, asked in (("task-1", "task-1.txt", "/in/box/task-1.txt"),
+                                   ("task-1", "/ws/tasks/task-1.txt", "/ws/tasks/task-1.txt"),
+                                   ("task-1", "C:/ws/tasks/task-1.txt", "C:/ws/tasks/task-1.txt"),
+                                   ("task-1", "c:\\\\ws\\\\task-1.txt", "c:\\\\ws\\\\task-1.txt"),
+                                   ("a\\task-1", "a\\task-1.txt", "/in/box/a\\task-1.txt")):     # a plain character outside Windows
+            script = f'''. "{ROOT}/src/read-event.sh"
+REPO=x WORKSPACE_DIR=x TASKS_DIR=/in/box NOTIFIER_PY=py
+py() {{ printf '%s\\n' "$*" >&3; return 1; }}
+exec 3>&2
+core_has_lost_task "$1" || :
+'''
+            done = subprocess.run([BASH, "-c", script, "x", named], capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertIn(f" holder {task} --task-file {asked} --workspace", done.stderr, named)
 
     def test_every_case_for_claudes_notifier(self):
         self.every_case("claude", list(CASES))
@@ -219,26 +240,27 @@ watcher_pid=$!
             with self.subTest(queued=queued), tempfile.TemporaryDirectory() as td:
                 if queued:
                     (Path(td) / queued).touch()
-                done = subprocess.run(["/bin/bash", "-c", f'queue_dir="{td}"; core_incarnation() {{ echo 77; }}; note_composer_block() {{ echo "$*"; }}\n'
-                                       + _function(NOTIFIERS["claude"].read_text(), "lost_line_meets_draft") + "\nlost_line_meets_draft task-1.txt"],
-                                      capture_output=True, text=True, timeout=60)
+                done = subprocess.run([BASH, "-c", f'queue_dir="{td}"; core_incarnation() {{ echo 77; }}; note_composer_block() {{ echo "$*"; }}\n'
+                                       + _function(NOTIFIERS["claude"].read_text(encoding="utf-8"), "lost_line_meets_draft") + "\nlost_line_meets_draft task-1.txt"],
+                                      capture_output=True, text=True, encoding="utf-8", timeout=60)
                 self.assertEqual((done.returncode, done.stdout.split("\n")[:-1]), (0, counted), done.stderr)
 
     def test_what_on_the_screen_holds_a_lost_line_back(self):
         for name, screens in SCREENS.items():
             for screen, pane in screens.items():
                 with self.subTest(notifier=name, screen=screen), tempfile.TemporaryDirectory() as td:
-                    (Path(td) / "pane").write_text(pane)
-                    source = NOTIFIERS[name].read_text()
+                    (Path(td) / "pane").write_text(pane, encoding="utf-8")
+                    source = NOTIFIERS[name].read_text(encoding="utf-8")
                     own = re.search(r"^CORE_RUNTIME=.*$", source, re.M).group(0) + "\n" + (
                         _function(source, "capture_view_esc") + "\ncore_screen() { capture_view_esc; }" if name == "claude" else _function(source, "core_screen"))
-                    done = subprocess.run(["/bin/bash", "-c", f'. "{REPO}/src/read-event.sh"\n'
+                    done = subprocess.run([BASH, "-c", f'. "{ROOT}/src/read-event.sh"\n'
                                            f'tmux() {{ echo "$*" >> "{td}/asked"; cat "{td}/pane"; }}; core_target() {{ echo x; }}\n'
-                                           f'NOTIFIER_PY="{sys.executable}" PANE_GATE_PY="{REPO}/src/delivery/pane_gate.py" WORKSPACE_DIR="{td}"\n'
-                                           f'TMUX_SOCKET=x SESSION=x TARGET=x\n{own}\nscreen_holds_lost_line'], capture_output=True, text=True, timeout=60)
+                                           f'NOTIFIER_PY="{PY}" PANE_GATE_PY="{ROOT}/src/delivery/pane_gate.py" WORKSPACE_DIR="{td}"\n'
+                                           f'TMUX_SOCKET=x SESSION=x TARGET=x\n{own}\nscreen_holds_lost_line'], capture_output=True, text=True, encoding="utf-8", timeout=60)
                     self.assertEqual((done.stdout.strip(), done.returncode), (HOLDS[screen], 0) if screen in HOLDS else ("", 1), done.stderr)
-                    self.assertIn(" -e ", (Path(td) / "asked").read_text(), "without its colours a grey suggestion reads as a draft")
+                    self.assertIn(" -e ", (Path(td) / "asked").read_text(encoding="utf-8"), "without its colours a grey suggestion reads as a draft")
 
+    @unittest.skipIf(WINDOWS, "it needs process groups and links")
     def test_each_whole_notifier_queues_a_lost_line_once_no_draft_is_there(self):
         def one(case):
             with tempfile.TemporaryDirectory() as td:
@@ -254,13 +276,13 @@ watcher_pid=$!
         end = time.monotonic() + 60
         while not there() and notifier.poll() is None and time.monotonic() < end:
             time.sleep(0.1)
-        self.assertTrue(there(), (ws / "out").read_text())
+        self.assertTrue(there(), (ws / "out").read_text(encoding="utf-8"))
 
     def whole(self, name: str, screen: str, ws: Path) -> None:
         for d in ("repo/src", "tasks", "results", "state", "bin", "tmp"):
             (ws / d).mkdir(parents=True)
         (ws / "tasks" / "task-1.txt").write_text("id: task-1\nsource: x\ntask: hi\n")
-        (ws / "pane").write_text(SCREENS[name][screen])
+        (ws / "pane").write_text(SCREENS[name][screen], encoding="utf-8")
         (ws / "keys").touch(), (ws / "watcher").touch()
         for entry in REPO.iterdir():
             if entry.name != "src":
@@ -291,30 +313,31 @@ esac
         if name == "codex":                                # a worker's: the core's own types only with a live observer beside it
             (ws / "deliver.py").touch()
             env.update(SUTANDO_INSTANCE_ID="w1", SUTANDO_POOL_DELIVERY_SCRIPT=f"{ws}/deliver.py")
-        with open(ws / "out", "w") as out:
-            notifier = popen_bound(["/bin/bash", str(ws / "repo/src/agent" / name / "cli/task-notifier.sh")], env=env, stdout=out, stderr=out)
+        with open(ws / "out", "w", encoding="utf-8") as out:
+            notifier = popen_bound([BASH, str(ws / "repo/src/agent" / name / "cli/task-notifier.sh")], env=env, stdout=out, stderr=out)
         try:
             if screen == "a draft":
-                self.until(notifier, lambda: DRAFT in (ws / "out").read_text(), ws)
+                self.until(notifier, lambda: DRAFT in (ws / "out").read_text(encoding="utf-8"), ws)
                 if name == "claude":                                # the owner's notice, as for a queued task
-                    self.until(notifier, lambda: "delivery blocked" in (ws / "out").read_text(), ws)
+                    self.until(notifier, lambda: "delivery blocked" in (ws / "out").read_text(encoding="utf-8"), ws)
                 time.sleep(4)                                       # a few more looks
-                self.assertEqual((ws / "out").read_text().count("delivery blocked"), int(name == "claude"))
-                self.assertNotIn(QUEUED, (ws / "out").read_text())
-                self.assertEqual((ws / "keys").read_text(), "", "no key goes to a screen with a draft")
-                (ws / "next").write_text(SCREENS[name]["nothing typed"])
+                self.assertEqual((ws / "out").read_text(encoding="utf-8").count("delivery blocked"), int(name == "claude"))
+                self.assertNotIn(QUEUED, (ws / "out").read_text(encoding="utf-8"))
+                self.assertEqual((ws / "keys").read_text(encoding="utf-8"), "", "no key goes to a screen with a draft")
+                (ws / "next").write_text(SCREENS[name]["nothing typed"], encoding="utf-8")
                 os.replace(ws / "next", ws / "pane")
-            self.until(notifier, lambda: "task-1.txt" in (ws / "keys").read_text(), ws)
-            self.assertEqual((ws / "out").read_text().count("never arrived" + QUEUED), 1)
-            self.assertEqual((ws / "out").read_text().count(DRAFT), int(screen == "a draft"))
+            self.until(notifier, lambda: "task-1.txt" in (ws / "keys").read_text(encoding="utf-8"), ws)
+            self.assertEqual((ws / "out").read_text(encoding="utf-8").count("never arrived" + QUEUED), 1)
+            self.assertEqual((ws / "out").read_text(encoding="utf-8").count(DRAFT), int(screen == "a draft"))
         finally:
-            for pid in [notifier.pid] + [int(p) for p in (ws / "watcher").read_text().split()]:     # each leads a group of its own
+            for pid in [notifier.pid] + [int(p) for p in (ws / "watcher").read_text(encoding="utf-8").split()]:     # each leads a group of its own
                 try:
                     os.killpg(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             notifier.wait()
 
+    @unittest.skipIf(WINDOWS, "it needs process groups and links")
     def test_the_watcher_keeps_the_log_to_itself(self):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
@@ -325,15 +348,15 @@ esac
             (ws / "bin" / "fswatch").chmod(0o755)
             env = isolated_child_env(PATH=f"{ws}/bin:/usr/bin:/bin", TMPDIR=td, SUTANDO_WORKSPACE_DIR=td, SUTANDO_ANNOUNCED_LOG=f"{ws}/announced",
                                      SUTANDO_PY=sys.executable)
-            watcher = popen_bound(["/bin/bash", str(REPO / "src/watch-tasks-stream.sh"), f"{ws}/tasks", "--role", "standby", "--inbox", f"{ws}/tasks"],
-                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            watcher = popen_bound([BASH, str(REPO / "src/watch-tasks-stream.sh"), f"{ws}/tasks", "--role", "standby", "--inbox", f"{ws}/tasks"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
             try:
                 end = time.monotonic() + 60
                 while not (ws / "env").exists() and watcher.poll() is None and time.monotonic() < end:
                     time.sleep(0.05)
                 self.assertTrue((ws / "env").exists(), "the watcher started its fswatch")
-                self.assertNotIn("SUTANDO_ANNOUNCED_LOG", (ws / "env").read_text())
-                self.assertEqual((ws / "announced").read_text(), "TASK_FILE: task-1.txt\n", "it still notes what it announces")
+                self.assertNotIn("SUTANDO_ANNOUNCED_LOG", (ws / "env").read_text(encoding="utf-8"))
+                self.assertEqual((ws / "announced").read_text(encoding="utf-8"), "TASK_FILE: task-1.txt\n", "it still notes what it announces")
             finally:
                 os.killpg(watcher.pid, signal.SIGKILL)
                 watcher.communicate()

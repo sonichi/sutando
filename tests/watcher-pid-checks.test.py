@@ -48,6 +48,34 @@ class ShellPidChecks(unittest.TestCase):
         self.assertEqual(self.verdict(self.windows, seen), (0, ["watcher", "why=watcher inbox"]))
         self.windows.kill.assert_not_called()
 
+    def test_a_windows_watcher_is_known_by_any_name_of_its_shell(self):
+        script = "F:/a b/src/watch-tasks-stream.sh"
+        inbox = ["--role", "session", "--inbox", "/f/W/tasks"]
+        shells = ("bash", "/usr/bin/bash", "bash.exe", "C:\\Program Files\\Git\\usr\\bin\\Bash.EXE")
+        vectors = {n: [shell, script, *inbox] for n, shell in enumerate(shells, 1)}
+        vectors[os.getpid()] = ["bash", script, *inbox]     # an MSYS pid may equal this process's own
+        vectors[9] = ["C:/t/node.exe", script, *inbox]
+        rows = "PID PPID ARGS\n" + "".join(f"{pid} 1 {' '.join(v)}\n" for pid, v in vectors.items())
+        asked = []
+
+        def host(argv, **_kwargs):
+            asked.append(argv)
+            if "--argv" in argv:
+                return SimpleNamespace(returncode=0, stdout="\0".join(vectors[int(argv[-1])]).encode() + b"\0")
+            return SimpleNamespace(returncode=0, stdout=rows)
+        with patch.object(watcher, "WINDOWS", True), patch("host_bash.bash_exe", return_value="B"), \
+                patch.object(watcher.subprocess, "run", side_effect=host), \
+                patch.object(watcher.os.path, "realpath", side_effect=lambda p, **_: str(p)), \
+                patch.object(watcher.os.path, "normcase", side_effect=str.lower):
+            found = watcher.inbox_holders("F:/W/tasks", exclude_pid=2, run=host)
+            self.assertTrue(watcher.role_present("session", "F:/W/tasks", run=host))
+        with patch.object(watcher, "WINDOWS", True), patch("host_bash.bash_exe", return_value="B"), \
+                patch.object(watcher.subprocess, "run", side_effect=OSError("no shell")):
+            self.assertIsNone(watcher.proc_argv_vector(1))
+        self.assertEqual((found.observed, found.undecided), (True, 0))
+        self.assertEqual(sorted(found.holders), sorted((pid, "session") for pid in (1, 3, 4, os.getpid())))
+        self.assertEqual({Path(argv[1]).name for argv in asked}, {"host-ps.sh"})
+
     def on_windows(self, table, alive=True):
         """Windows' process table and liveness check, imitated; `table` None: it can't be read."""
         rows = None if table is None else "PID PPID ARGS\n" + "".join(f"{pid} 1 {cmd}\n" for pid, cmd in table)
