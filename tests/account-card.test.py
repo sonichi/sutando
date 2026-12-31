@@ -4510,6 +4510,38 @@ class OneStop(LimitOver):
                         room = self.room()
                     self.assertEqual(room.rows(), (0, 0))
 
+    def test_working_again_before_the_reset_closes_the_item_once_and_the_clock_alone_never(self):
+        reset = self.clock[0] + 4 * 3600
+        self.monitor().hit("3pm", reset)
+        self.clock[0] = reset + 3600                    # the reset time passes and nothing is read
+        self.monitor().settle_owed()
+        self.assertEqual(self.room().rows(), (1, 1))
+        self.setUp()
+        reset = self.clock[0] + 4 * 3600
+        self.monitor().hit("3pm", reset)
+        self.monitor().cleared(by_screen=True)
+        self.assertEqual(self.room().rows(), (1, 1))    # one reading
+        self.clock[0] += 60
+        self.monitor().cleared(by_screen=True)
+        self.assertEqual(self.room().rows(), (0, 0))    # confirmed, hours before the reset
+        self.clock[0] = reset + 1
+        self.monitor().cleared(by_screen=True)
+        self.assertEqual(len(self.edits), 1)
+
+    def test_the_limit_back_right_after_a_reading_of_working_stays_one_row_and_one_id(self):
+        reset = self.clock[0] + 4 * 3600
+        self.monitor().hit("3pm", reset)
+        ids = self.room().ids()
+        for _ in range(5):
+            self.monitor().cleared(by_screen=True)
+            self.assertEqual(self.room().rows(), (1, 1))
+            self.clock[0] += 20
+            self.monitor().hit("3pm", reset)
+            room = self.room()
+            self.assertEqual((room.ids(), room.rows(), len(room.messages)), (ids, (1, 1), 1))
+            self.clock[0] += 20
+        self.assertEqual(self.edits, [])
+
     def test_a_further_card_carries_no_item_and_asks_nothing(self):
         rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit", "--stop", "stop_a", "--follow"])
         self.assertEqual((rc, out.get("item")), (0, None))

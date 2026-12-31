@@ -32,6 +32,7 @@ from typing import Callable, Optional, Sequence
 
 FILE = ("state", "core-quota-card.json")
 RETRY_S = 60.0
+CONFIRM_S = 60.0    # the core is seen working this long, on live readings, before a limit told is over
 CARDED_KEEP = 100   # the owner messages already answered with the card, this episode
 ROOMED_KEEP = 200   # the room messages already told the limit, this episode
 EVENTS_KEEP = 20    # the cards posted this episode, to change in place once it is over
@@ -365,22 +366,26 @@ class QuotaNotice:
             self.save(dict(rec, told=True, via="notice"))
 
     def cleared(self, by_screen: bool = False) -> str:
-        """The core answered: a later limit is a new card. `by_screen`: only the limit screen is gone, as while
-        a turn runs into the same limit again, so what was told is kept under `last` for that one."""
-        rec = self.load()
+        """The core is working again: the episode is over and its item closes; a later limit is a new one.
+        Called without `by_screen` it is proof by itself (a turn was answered). `by_screen`: one live
+        reading of the screen showed the core ready or working, as it also does while a turn runs into
+        the same limit again. So the episode is kept under `last`, still open, and ends on a further
+        such reading at least CONFIRM_S after the first, with no limit seen between. Nothing ends it
+        but these calls: no clock, no reset time, no reading that is missing or old."""
+        rec, at = self.load(), self.now()
         if not rec.get("since"):
             last = rec.get("last")
-            # Kept for a turn that might run into the same limit: once its reset has passed, it is over too.
-            if isinstance(last, dict) and last.get("reset_at") is not None and self.now() >= float(last["reset_at"]):
+            if isinstance(last, dict) and (not by_screen or at - float(last.get("back") or at) >= CONFIRM_S):
                 if self.retire(last):
                     self.save({})
+            elif isinstance(last, dict) and last.get("back") is None:
+                self.save({"last": dict(last, back=at)})
             else:
                 self.settle_owed()
             return ""
-        keep = by_screen and rec.get("reset_at") is not None
-        if not keep and not self.retire(rec):
+        if not by_screen and not self.retire(rec):
             return ""           # its cards could not be noted as owed: the episode ends on a later pass
-        self.save({"last": rec} if keep else {})
+        self.save({"last": dict(rec, back=at)} if by_screen else {})
         self.health("ok")
         return "quota-cleared"
 
@@ -507,8 +512,9 @@ class QuotaNotice:
             over, rec = over + [rec], {}     # the earlier limit reset and this is a new one
         last = rec.get("last")
         if isinstance(last, dict) and last.get("since") and last.get("name") == self.name and last.get("why") == why \
-                and self._same(last, reset_at):
-            rec = last                   # a turn ran against the limit already told
+                and (self._same(last, reset_at) or last.get("reset_at") is None):
+            # A turn ran against the limit already told, or it is back before it was known to be over.
+            rec = {k: v for k, v in last.items() if k != "back"}
         elif isinstance(last, dict):
             over.append(last)
             rec = {k: v for k, v in rec.items() if k != "last"}

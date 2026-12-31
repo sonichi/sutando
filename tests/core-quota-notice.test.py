@@ -303,8 +303,12 @@ class ClaudeCoreMonitor(Base):
             self.assertEqual((now.get("since"), now.get("stop"), bool(now.get("told"))),
                              (told["since"], told["stop"], True), (settled, pane))
             self.assertTrue(cqn.in_force(now, 0))
-        self.step(RUNNING, WORKED)                      # the core is seen working again: that is the proof
+        self.step(RUNNING, WORKED)                      # the core is seen working again
         self.assertFalse(cqn.in_force(self.record(), 0))
+        back = self.record()["last"]["back"]
+        for pane in ("", None, "   \n"):                # and then nothing is read: that confirms nothing
+            self.step(RUNNING, pane)
+        self.assertEqual((self.record()["last"]["back"], self.record()["last"]["stop"]), (back, told["stop"]))
 
     def test_around_its_reset_the_limit_on_screen_is_todays_and_told_once(self):
         reset, q = time.mktime(time.localtime()[:3] + (8, 30, 0, 0, 0, -1)), self.notice("Claude Code")
@@ -699,6 +703,9 @@ class CardsOver(Base):
         self.assertEqual(self.record()["events"], ["$card1"])
         self.assertEqual(self.settled, [])
         self.assertEqual(q.cleared(by_screen=True), "quota-cleared")
+        self.assertEqual(self.settled, [])                          # one reading is not yet proof
+        self.now[0] += cqn.CONFIRM_S
+        q.cleared(by_screen=True)
         self.assertEqual(self.settled, [("$card1", False)])
         q.cleared(by_screen=True)
         self.assertEqual(self.settled, [("$card1", False)])        # once
@@ -714,6 +721,8 @@ class CardsOver(Base):
         q = self.notice()
         self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
         q.cleared(by_screen=True)
+        self.now[0] += cqn.CONFIRM_S
+        q.cleared(by_screen=True)
         self.assertEqual(self.settled, [("$card1", True)])
 
     def test_a_limit_that_returns_is_a_new_pending_card(self):
@@ -724,17 +733,60 @@ class CardsOver(Base):
         self.assertEqual((len(self.cards), self.record()["events"]), (2, ["$card2"]))
         self.assertEqual(self.settled, [("$card1", False)])        # the new one waits
 
-    def test_a_card_kept_for_a_turn_against_the_same_limit_waits_until_its_reset(self):
+    def test_working_again_before_the_advertised_reset_closes_the_card_once(self):
+        q, reset = self.notice(), self.now[0] + 4 * 3600
+        q.hit("3pm", reset)
+        q.cleared(by_screen=True)                   # the first live reading of the core working
+        self.assertEqual(self.settled, [])
+        self.now[0] += cqn.CONFIRM_S - 1
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [])
+        self.now[0] += 1
+        q.cleared(by_screen=True)                   # still working a minute on: over, hours before the reset
+        self.assertEqual((self.settled, self.record()), ([("$card1", False)], {}))
+        for _ in range(3):
+            self.now[0] += 3600
+            q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", False)])
+
+    def test_the_clock_passing_the_reset_closes_nothing(self):
         q, reset = self.notice(), self.now[0] + 3600
         q.hit("3pm", reset)
-        q.cleared(by_screen=True)                   # only the limit screen is gone
+        self.now[0] = reset + 7200                  # long past it, and nothing was seen
+        self.notice().settle_owed()
+        self.assertEqual((self.settled, self.record()["stop"] != ""), ([], True))
+        self.assertEqual(self.notice().hit("3pm", reset), "")       # still the limit on screen: the same stop
         self.assertEqual(self.settled, [])
-        self.assertEqual(q.hit("3pm", reset), "")   # the same limit again: the card stands
+        q.cleared(by_screen=True)                   # one reading, even past the reset, is one reading
+        self.assertEqual(self.settled, [])
+
+    def test_the_same_limit_back_before_it_was_known_over_is_the_same_stop(self):
+        for reset in (None, self.now[0] + 3600):
+            with self.subTest(reset=reset):
+                self.setUp()
+                q = self.notice()
+                q.hit("3pm" if reset else "", reset)
+                stop = self.record()["stop"]
+                for _ in range(4):                  # a turn runs into it, again and again
+                    q.cleared(by_screen=True)
+                    self.now[0] += 20
+                    self.assertEqual(q.hit("3pm" if reset else "", reset), "")
+                    self.now[0] += 20
+                self.assertEqual((self.record()["stop"], len(self.cards), self.settled), (stop, 1, []))
+                q.cleared(by_screen=True)
+                self.now[0] += cqn.CONFIRM_S
+                q.cleared(by_screen=True)
+                self.assertEqual(len(self.settled), 1)      # and then it closes, once
+
+    def test_the_same_limit_after_it_was_closed_is_a_new_stop(self):
+        q, reset = self.notice(), self.now[0] + 3600
+        q.hit("3pm", reset)
+        first = self.record()["stop"]
         q.cleared(by_screen=True)
-        self.now[0] = reset + 1
+        self.now[0] += cqn.CONFIRM_S
         q.cleared(by_screen=True)
-        self.assertEqual(self.settled, [("$card1", False)])
-        self.assertEqual(self.record(), {})
+        self.assertEqual(q.hit("3pm", reset), "quota-card")
+        self.assertNotEqual(self.record()["stop"], first)
 
     def test_another_limit_ends_the_one_kept_and_the_one_told(self):
         q, reset = self.notice(), self.now[0] + 3600
