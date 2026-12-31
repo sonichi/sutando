@@ -176,6 +176,15 @@ describe('meeting dictation', () => {
 		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] First item is the budget\.\n$/);
 	});
 
+	for (const join of [' We', ', we']) it(`an echoed exit phrase does not end the meeting when speech follows without a full stop: "${join}"`, async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say(`Sutando, come back. Until then I'll stay silent and take notes${join} ship on Friday.`);
+		await tick();
+		assert.equal(t.mode, 'transcription', 'the echo does not end the meeting');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] we ship on Friday\.\n$/i);
+	});
+
 	it('a person can end the meeting in the same line as an echo without a full stop', async () => {
 		const t = setup();
 		await t.md.enter(MEETING_ENTRY_SAY);
