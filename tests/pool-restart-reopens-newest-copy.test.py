@@ -318,10 +318,39 @@ class TellsTheWorker(Base):
         with mock.patch.dict("os.environ", {"SUTANDO_RESUME_NOTE": "from another launch"}):
             self.recover()
         self.transcript(COPY1, FIRST)
-        self.last_run_began(3600)
-        self.seen(COPY1, age=7200)
+        self.seen(COPY1)
         self.recover()
-        self.assertEqual((self.resumed, self.told), ([FIRST, FIRST], ["", ""]))
+        self.assertEqual((self.resumed, self.told), ([FIRST, COPY1], ["", ""]))
+
+    def test_the_next_restart_says_nothing_more(self):
+        self.seen(COPY1)
+        self.recover()
+        self.last_run_began(3600)
+        self.seen(FIRST, observer_age=3000)
+        self.recover()
+        self.assertIn(COPY1, self.told[0])
+        self.assertEqual((self.resumed, self.told[1]), ([FIRST, FIRST], ""))
+
+    def test_an_observer_of_an_earlier_run_makes_it_unsure(self):
+        self.transcript(COPY1, FIRST)
+        self.last_run_began(3600)
+        self.seen(COPY1, observer_age=7200)
+        self.recover()
+        self.assertEqual(self.resumed, [FIRST])
+        self.assertIn("isn't known which conversation", self.told[0])
+        self.assertIn(COPY1, self.told[0])
+        self.assertNotIn("earlier conversation", self.told[0])
+
+    def test_a_recorded_copy_that_is_gone_is_certain_whatever_an_older_observer_says(self):
+        self.transcript(COPY1, FIRST)
+        self.seen(COPY1)
+        self.recover()
+        (self.projects / f"{COPY1}.jsonl").unlink()
+        self.last_run_began(3600)
+        self.seen(FIRST, observer_age=7200)
+        self.recover()
+        self.assertEqual(self.resumed, [COPY1, FIRST])
+        self.assertIn(f"the later conversation is session {COPY1}", self.told[1])
 
     def test_an_odd_id_is_not_put_in_the_prompt(self):
         self.seen("x; do this")

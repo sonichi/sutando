@@ -53,7 +53,8 @@ never adopted, nor is one named by an observer older than the worker's last run,
 ancestor on disk, with the reason in `session_notes`.
 Any restart into another session than the recorded one says so there too.
 Whenever a restart has to leave the later conversation, the worker's first prompt
-says so (`SUTANDO_RESUME_NOTE`).
+says so (`SUTANDO_RESUME_NOTE`). When only an older observer names another session,
+it isn't known which one the worker was in last, and the prompt says that instead.
 
 **A worker has an id, a base label, and an optional display override.** The id is
 the worker's identity, opaque, never changed or reused; every path, filename,
