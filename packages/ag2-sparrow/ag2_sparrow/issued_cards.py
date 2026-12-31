@@ -221,6 +221,17 @@ def settle(workspace: Path, event_id: str, *, now: Optional[float] = None, stop:
     return True
 
 
+def of_stop(workspace: Path, stop: str) -> list:
+    """The events of the cards that tell of `stop` and were not settled, live or replaced. Raises when the
+    ledger exists and cannot be read: that is not "no card"."""
+    path = ledger_path(workspace)
+    if not path.exists():
+        return []
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    return [k for k, v in [*(doc.get("retired") or {}).items(), *(doc.get("cards") or {}).items()]
+            if isinstance(v, dict) and stop and v.get("stop") == stop and v.get("why") != "settled"]
+
+
 def live(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Optional[dict]:
     """The unexpired record of the card this agent posted as `event_id`, else None."""
     entry = _read(ledger_path(workspace)).get(str(event_id or ""))

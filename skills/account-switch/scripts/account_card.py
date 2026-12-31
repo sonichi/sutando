@@ -768,6 +768,19 @@ def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, ex
             _close_also(ws, found, core=core, execute=execute)
     except Exception as e:  # noqa: BLE001 - unread or unwritten: the item may still be pending, so no words
         return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
+    if stop and found is None:
+        # Its cards went out without the item: each one says it is over, and what is done is kept, so a
+        # close asked again goes on where this one stopped.
+        try:
+            todo = issued_cards.of_stop(ws, stop)
+            if event and (issued_cards.retired(ws, event) or {}).get("why") != "settled":
+                todo.append(event)
+            for one in dict.fromkeys(todo):
+                done, code = _over_in_words(ws, one, signed_out, core=core, execute=execute)
+                if code:
+                    return {"status": "unknown", "why": done["why"]}, 3
+        except (OSError, ValueError) as e:
+            return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
     if found is not None or stop:
         try:
             if event or stop:
@@ -776,6 +789,11 @@ def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, ex
             pass
         # A stop with no record and no message known here posted no card that this computer can name.
         return {"status": "posted", "event_id": event, "resolved": found.id if found is not None else None}, 0
+    return _over_in_words(ws, event, signed_out, core=core, execute=execute)
+
+
+def _over_in_words(ws: Path, event: str, signed_out: bool, *, core=None, execute=None) -> tuple:
+    """`settle` for one card that carries no item: its message is edited to say it is over."""
     words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
     try:
         core = core if core is not None else _core(ws)
@@ -1426,7 +1444,8 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         # answers with the message already posted.
         op = send_id(ws, f"account-card:stop:{stop}", cur.get("held") or [])
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
-                item=waiting_item(body, args.signed_out, room, op, stop) if stuck else None, stop=stop)
+                item=waiting_item(body, args.signed_out, room, op, stop)
+                if stuck and not getattr(args, "no_item", False) else None, stop=stop)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
@@ -2484,6 +2503,7 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     s.add_argument("--signed-out", action="store_true", help="the core's login was refused: say so first")
     s.add_argument("--stop", default="", help="the caller's id of this one limit or sign-out")
     s.add_argument("--follow", action="store_true", help="a further card of a stop already told: no new item")
+    s.add_argument("--no-item", action="store_true", help="the card alone, without the request beside it")
     st = sub.add_parser("settle", help="a quota or signed-out card whose limit or sign-out is over")
     st.add_argument("--event", default="")
     st.add_argument("--stop", default="", help="the stop the card stands for, as given to post")

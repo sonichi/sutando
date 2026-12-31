@@ -4846,6 +4846,63 @@ class OneStop(LimitOver):
             self.monitor().settle_owed()
             self.assertEqual(self.waiting(old), old)
 
+    # -- the card alone, its request left to the server --------------------------------------------------
+
+    def without_item(self):
+        """A fresh monitor whose cards carry no item."""
+        import core_quota_notice as cqn
+        return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None,
+                                                                         run=self.run_card, item=False),
+                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude")
+
+    def test_cards_sent_without_the_item_keep_their_stop_here_and_all_close(self):
+        import core_quota_notice as cqn
+        for signed_out in self.each_kind():
+            for cards in (1, 3, 22):
+                with mock.patch.object(self, "monitor", self.without_item):
+                    first = len(self.fake.calls)
+                    self.stop(signed_out, cards)
+                    sent = [f"$card{n + 1}" for n in range(first, len(self.fake.calls))]
+                    stop = cqn.open_stop(self.ws)
+                    for _, arguments, _, _ in self.fake.calls[first:]:
+                        self.assertEqual(set(arguments["extra_content"]), {ac.CARD_KEY})
+                        self.assertNotIn(stop, json.dumps(arguments))
+                    self.assertEqual(self.waiting(sent), sent)
+                    self.monitor().cleared()
+                    self.assertEqual(self.waiting(sent), [], cards)
+                    self.assertEqual(self.manager().store.all(), [])
+
+    def test_a_close_without_the_item_that_stops_half_way_goes_on_where_it_stopped(self):
+        for signed_out in self.each_kind():
+            with mock.patch.object(self, "monitor", self.without_item):
+                self.stop(signed_out, 3)
+                real, edits = self.fake.execute, []
+
+                def execute(action, arguments, **kw):
+                    edits.append(arguments["event_id"])
+                    return {"is_error": True, "code": "UNAVAILABLE"} if len(edits) == 2 else real(action, arguments, **kw)
+                self.fake.execute = execute
+                self.monitor().cleared()
+                self.assertEqual(len(self.waiting(["$card1", "$card2", "$card3"])), 2)
+                self.clock[0] += 3600
+                self.monitor().cleared()
+                self.assertEqual(self.waiting(["$card1", "$card2", "$card3"]), [])
+                self.assertEqual((len(edits), len(set(edits))), (4, 3))         # no card edited twice
+
+    def test_an_unreadable_ledger_is_unknown_not_closed(self):
+        with mock.patch.object(self, "monitor", self.without_item):
+            self.one_clock()
+            self.stop(False, 1)
+            path = acc.issued_cards.ledger_path(self.ws)
+            whole = path.read_text()
+            path.write_text(whole[:30])
+            self.monitor().cleared()
+            self.assertEqual(self.waiting(["$card1"]), ["$card1"])
+            path.write_text(whole)
+            self.clock[0] += 3600
+            self.monitor().cleared()
+            self.assertEqual(self.waiting(["$card1"]), [])
+
 
 if __name__ == "__main__":
     unittest.main()
