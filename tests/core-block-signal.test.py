@@ -23,7 +23,7 @@ import time
 import tomllib
 import unittest
 from contextlib import redirect_stdout
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -415,11 +415,17 @@ class TestCodexArgs(unittest.TestCase):
             handler = tomllib.loads(f"v = {toml_value}")["v"][0]["hooks"][0]
             self.assertEqual(handler["type"], "command")
             self.assertEqual(handler["command"], cbs.codex_hook_command(repo))
-            self.assertIn("with 'quote\" and \\slash", handler["command"].replace("'\"'\"'", "'"))
+            kept = "/slash" if os.name == "nt" else "\\slash"
+            self.assertIn(f"with 'quote\" and {kept}", handler["command"].replace("'\"'\"'", "'"))
         self.assertEqual(tuple(seen), cbs.CODEX_EVENTS)
 
 
-needs_an_app_server = unittest.skipIf(os.name == "nt", "its client waits on a pipe with select, which Windows has for sockets only")
+class TestHookCommandPath(unittest.TestCase):
+    def test_a_windows_checkout_is_named_with_forward_slashes(self):
+        path = mock.Mock(return_value=mock.Mock(resolve=lambda: PureWindowsPath(r"C:\Users\Ann Lee\engine")))
+        with mock.patch.object(cbs, "Path", path):
+            command = cbs.codex_hook_command("engine")
+        self.assertEqual(command, "bash 'C:/Users/Ann Lee/engine/src/core-block-hook.sh' codex")
 
 
 class TestSeedCodexTrust(unittest.TestCase):
@@ -429,10 +435,8 @@ class TestSeedCodexTrust(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = os.path.join(self.tmp.name, "home")
         os.mkdir(self.home)
-        self.codex = os.path.join(self.tmp.name, "codex")
-        with open(self.codex, "w") as f:
-            f.write(f"#!/bin/sh\nexec {sys.executable} {FAKE_APP_SERVER} \"$@\"\n")
-        os.chmod(self.codex, 0o755)
+        self.codex = os.path.join(self.tmp.name, "codex.cmd" if os.name == "nt" else "codex")
+        self.stand_in(FAKE_APP_SERVER)
         self.env = mock.patch.dict(os.environ, {}, clear=False)
         self.env.start()
         for k in ("FAKE_MODE", "FAKE_FOREIGN"):
@@ -441,6 +445,11 @@ class TestSeedCodexTrust(unittest.TestCase):
     def tearDown(self):
         self.env.stop()
         self.tmp.cleanup()
+
+    def stand_in(self, script):
+        start = f'@"{sys.executable}" "{script}" %*\n' if os.name == "nt" else f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n'
+        Path(self.codex).write_text(start)
+        os.chmod(self.codex, 0o755)
 
     def seed(self):
         return cbs.seed_codex_trust("/tmp/r", self.home, self.tmp.name, codex_bin=self.codex, timeout=10)
@@ -451,7 +460,6 @@ class TestSeedCodexTrust(unittest.TestCase):
         except OSError:
             return []
 
-    @needs_an_app_server
     def test_first_seed_trusts_all_five_then_is_idempotent(self):
         self.assertEqual(self.seed(), "trusted")
         w = self.writes()
@@ -461,13 +469,11 @@ class TestSeedCodexTrust(unittest.TestCase):
         self.assertEqual(self.seed(), "already-trusted")
         self.assertEqual(len(self.writes()), 1)
 
-    @needs_an_app_server
     def test_a_foreign_hook_is_never_trusted(self):
         os.environ["FAKE_FOREIGN"] = "1"
         self.assertEqual(self.seed(), "trusted")
         self.assertNotIn("/u/hooks.json:stop:0:0", self.writes()[0]["value"])
 
-    @needs_an_app_server
     def test_a_changed_command_is_trusted_again(self):
         self.seed()
         trust = json.loads(Path(self.home, "fake-trust.json").read_text())
@@ -476,17 +482,16 @@ class TestSeedCodexTrust(unittest.TestCase):
         Path(self.home, "fake-trust.json").write_text(json.dumps(trust))
         self.assertEqual(self.seed(), "trusted")
 
-    @needs_an_app_server
     def test_a_codex_that_never_answers_is_given_up_on_quickly(self):
-        with open(self.codex, "w") as f:
-            f.write("#!/bin/sh\nexec sleep 60\n")
+        silent = Path(self.tmp.name, "silent.py")
+        silent.write_text("import sys\nsys.stdin.read()\n")
+        self.stand_in(silent)
         t0 = time.monotonic()
         with self.assertRaises(TimeoutError):
             cbs.seed_codex_trust("/tmp/r", self.home, self.tmp.name, codex_bin=self.codex, timeout=0.5)
         self.assertLess(time.monotonic() - t0, 5)
-        self.assertLessEqual(cbs.SEED_TIMEOUT_S, 5)
+        self.assertLessEqual(cbs.SEED_TIMEOUT_S, 15 if os.name == "nt" else 5)
 
-    @needs_an_app_server
     def test_failures_raise(self):
         os.environ["FAKE_MODE"] = "exit"
         with self.assertRaises(RuntimeError):
@@ -495,7 +500,18 @@ class TestSeedCodexTrust(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.seed()
 
-    @needs_an_app_server
+    def test_answers_that_arrive_together_are_all_read(self):
+        both = Path(self.tmp.name, "both.py")
+        both.write_text("import json, sys\nsys.stdin.readline()\n"
+                        "sys.stdout.write(''.join(json.dumps({'id': i, 'result': {'n': i}}) + '\\n' for i in (1, 2)))\n"
+                        "sys.stdout.flush()\nsys.stdin.read()\n")
+        self.stand_in(both)
+        srv = cbs._AppServer([self.codex], dict(os.environ), self.tmp.name, 5)
+        try:
+            self.assertEqual([srv.call("a", {}), srv.call("b", {})], [{"n": 1}, {"n": 2}])
+        finally:
+            srv.close()
+
     def test_an_rpc_error_or_a_short_list_raises(self):
         for mode, needle in (("error", "hooks unavailable"), ("partial", "listed 2 of")):
             os.environ["FAKE_MODE"] = mode
@@ -504,7 +520,6 @@ class TestSeedCodexTrust(unittest.TestCase):
             self.assertIn(needle, str(cm.exception))
         self.assertEqual(self.writes(), [])
 
-    @needs_an_app_server
     def test_close_survives_a_process_that_will_not_die(self):
         srv = cbs._AppServer([self.codex, "app-server"], dict(os.environ, CODEX_HOME=self.home), self.tmp.name, 5)
         real_kill = srv.p.kill
@@ -532,7 +547,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         self.assertEqual(cbs.seed_codex_trust("/tmp/r", self.home, self.tmp.name, timeout=30), "already-trusted")
         text = Path(self.home, "config.toml").read_text()
         self.assertEqual(text.count("trusted_hash"), len(cbs.CODEX_EVENTS))
-        self.assertIn('"/<session-flags>/config.toml:stop:0:0"', text)
+        self.assertRegex(text, r"<session-flags>[\\/]+config\.toml:stop:0:0")
 
 
 if __name__ == "__main__":
