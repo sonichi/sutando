@@ -7514,6 +7514,11 @@ _SERVER_BUILT_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook", "automa
 _SERVER_BUILT_TEXT = re.compile(
     r"\s*\[[\w. ]{1,20} (?:answer to your room question|approval outcome|outcome of the Action"
     r"|answer on the screen|Desktop remote action)", re.I)
+# Any opening of the server's, also one this version cannot read, after invisible marks and sender prefixes. A
+# prefix is the name in one word and a sender, in whatever form; an opening has a semicolon after its kind.
+_SERVER_OPENING = re.compile(
+    r"[\s\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]*(?:\[AG2Space\s[^\];]+\]\s*)*\[\s*(?:(?:"
+    + "|".join(map(re.escape, local_task_protocol._MARKER_PRODUCTS)) + r")\b|AG2Space\b(?!\s[^\];]+\]))", re.I)
 
 
 # The mention path adds these to a person's own message; unlike _NOT_A_NEW_MESSAGE (which keeps edits
@@ -7528,7 +7533,8 @@ def _event_task(task: dict) -> bool:
 
 def _command_in_own_words_only(task: dict) -> bool:
     """Whether a command in this task's text is never acted on: only a task that is positively a
-    person's own message (no event type but room.mention, a message interaction, no server mark) is."""
+    person's own message (no event type but room.mention, a message interaction, no server mark, and
+    no server opening left after the quoted blocks this version reads) is."""
     if _event_task(task):
         return True
     mention = task.get("event_type") == "room.mention"
@@ -7537,7 +7543,9 @@ def _command_in_own_words_only(task: dict) -> bool:
     if any(task.get(k) not in (None, "", False, {}, []) for k in _SERVER_BUILT_FIELDS
            if not (mention and k in _MENTION_PATH_FIELDS)):
         return True
-    return bool(_SERVER_BUILT_TEXT.match(str(task.get("task") or "")))
+    text = str(task.get("task") or "")
+    own = text[local_task_protocol.quoted_block_spans(text)[0] or 0:]
+    return bool(_SERVER_BUILT_TEXT.match(text) or _SERVER_OPENING.match(own))
 
 
 def _vault_handled(text: str, sender_tier: str, in_place: bool = False, store: bool = True) -> str:
