@@ -25,6 +25,10 @@ sys.modules["pq_room_db_tests"] = base
 _spec.loader.exec_module(base)
 adapter, pqs, reader, cards = base.adapter, base.pqs, base.reader, base.adapter.cards
 HOST, ROOM = base.HOST, base.ROOM
+REPO = HERE.parent
+PQ = REPO / "skills" / "pending-questions" / "scripts"
+from hitl.projector import fallback_body  # noqa: E402
+from hitl.schema import Action, ActionReply, HumanRequirement, StaleRequirementError  # noqa: E402
 AT = 1_798_000_000.0   # 2026-12-23 04:26 UTC
 WHEN = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(AT))
 
@@ -156,6 +160,192 @@ class Paths(Row):
         closed, errors = pqs.Outbox(self.ws).replay_closes(self.store)
         self.assertEqual((closed, errors), (["ask-1"], []))
         self.assertEqual(self.answer_cell(), f"Approve — answered {WHEN}")
+
+
+class Chose(Row):
+    """`resolve --chose`: the closed card and the row say which option the owner's words picked."""
+
+    def setUp(self):
+        super().setUp()
+        self.m = cards.manager_for(self.ws)
+        self.card = self.m.create(HumanRequirement(
+            kind="choice", runtime=cards.CARD_RUNTIME, message="Merge ask-1?", guard="ask-1",
+            actions=[Action(id="approve", kind="confirmation", label="Approve"),
+                     Action(id="option-1", kind="confirmation", label="Hold")],
+            subject={"ask_id": "ask-1", "choices": {"approve": "merge it"}}, turn_on_action=True))
+
+    def test_a_chosen_option_is_shown_on_the_closed_card_and_the_row(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.answer_cell(), "Answered in chat: Approve")
+        req = self.m.get(self.card.id)
+        wire = req.to_wire()
+        self.assertEqual((req.status, wire["status"]), ("cancelled", "cancelled"))
+        self.assertEqual(wire["outcome"], {"state": "closed", "text": "Answered in chat: Approve"})
+        self.assertTrue(fallback_body(req).endswith("\n\nAnswered in chat: Approve"), fallback_body(req))
+
+    def test_the_option_id_names_it_too(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="option-1")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.answer_cell(), "Answered in chat: Hold")
+
+    def test_it_only_records_and_the_card_takes_no_later_tap(self):
+        adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        req = self.m.get(self.card.id)
+        self.assertIsNone(req.chosen_action)
+        self.assertEqual(cards.answered_cards(self.m), [], "no click turn is offered")
+        with self.assertRaises(StaleRequirementError):
+            self.m.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision, action_id="approve",
+                                            guard=req.guard))
+        self.assertIsNone(self.m.get(self.card.id).chosen_action)
+
+    def tap(self, action_id):
+        req = self.m.get(self.card.id)
+        self.m.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision, action_id=action_id,
+                                        guard=req.guard))
+
+    def test_a_tap_before_the_card_is_closed_wins_and_the_words_change_nothing(self):
+        real = adapter._card_decides
+        adapter._card_decides = lambda ws, ask: self.tap("option-1") or real(ws, ask)   # lands before the lock
+        self.addCleanup(setattr, adapter, "_card_decides", real)
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertFalse(ok)
+        self.assertIn("tap on “Hold” answered", msg)
+        req = self.m.get(self.card.id)
+        self.assertEqual((req.status, req.chosen_action, req.closed_note()), ("in_progress", "option-1", ""))
+        self.assertEqual([c["action_id"] for c in cards.answered_cards(self.m)], ["option-1"], "its click turn comes")
+        self.assertIsNone(self.answer_cell())
+        self.assertIsNone(self.closed_cell())
+
+    def test_a_tap_between_the_cards_close_and_the_rows_write_is_stale_and_the_row_agrees_with_the_card(self):
+        real = adapter._close_row
+        seen = []
+
+        def close_row(*a, **kw):
+            with self.assertRaises(StaleRequirementError):
+                self.tap("option-1")
+            seen.append(self.m.get(self.card.id).closed_note())
+            return real(*a, **kw)
+        with mock.patch.object(adapter, "_close_row", close_row):
+            ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertEqual(seen, ["Answered in chat: Approve"], "the card was closed before the row was written")
+        self.assertIsNone(self.m.get(self.card.id).chosen_action)
+        self.assertEqual(self.answer_cell(), "Answered in chat: Approve")
+
+    def test_the_card_is_closed_under_the_store_lock(self):
+        import subprocess
+        real_cancel, outcome = self.m.cancel, []
+        child = (f"import sys; sys.path[:0]=[{str(REPO / 'src')!r}, {str(PQ)!r}]\n"
+                 "import pending_questions_clicks as c\n"
+                 "from hitl.schema import ActionReply\n"
+                 f"m = c.manager_for({str(self.ws)!r}); m.store.lock_timeout = 0.3\n"
+                 f"r = m.get({self.card.id!r})\n"
+                 "try:\n"
+                 "    m.apply_action(ActionReply(hitl_id=r.id, expected_revision=r.revision, action_id='option-1', guard=r.guard))\n"
+                 "    print('tapped')\n"
+                 "except Exception as e:\n"
+                 "    print(type(e).__name__)\n")
+
+        def cancel(*a, **kw):   # another process taps while the card is being closed
+            outcome.append(subprocess.run([sys.executable, "-I", "-c", child], capture_output=True, text=True,
+                                          timeout=60).stdout.strip())
+            return real_cancel(*a, **kw)
+        with mock.patch.object(self.m, "cancel", cancel):
+            ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", manager=self.m, chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertNotEqual(outcome, ["tapped"])
+        self.assertIsNone(self.m.get(self.card.id).chosen_action)
+
+    def test_a_row_that_cannot_be_written_leaves_the_card_closed_and_a_second_run_finishes(self):
+        with mock.patch.object(adapter, "_close_row", lambda *a, **kw: (False, "room down")):
+            ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertFalse(ok)
+        self.assertIn("row was not written", msg)
+        self.assertIn("run the same command again", msg)
+        self.assertEqual(self.m.get(self.card.id).closed_note(), "Answered in chat: Approve")
+        self.assertIsNone(self.answer_cell())
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.answer_cell(), "Answered in chat: Approve")
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Hold")
+        self.assertFalse(ok, "a closed card takes no other option")
+
+    def with_deadline(self, at):
+        req = self.m.get(self.card.id)
+        req.expires_at = at
+        self.m.store.save(req)
+
+    def test_a_card_past_its_deadline_is_not_live_and_nothing_changes(self):
+        self.with_deadline(time.time() - 5)    # no sweep has run yet: still pending, but overdue
+        self.assertEqual(self.m.get(self.card.id).status, "pending")
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertFalse(ok)
+        self.assertIn("ran out of time", msg)
+        req = self.m.get(self.card.id)
+        self.assertEqual((req.status, req.closed_note()), ("pending", ""))
+        self.assertIsNone(self.answer_cell())
+
+    def test_a_card_closed_with_chose_keeps_its_line_through_the_expiry_sweep(self):
+        self.with_deadline(time.time() + 3600)
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.m.expire_overdue(time.time() + 7200), [], "a closed card is not overdue")
+        req = self.m.get(self.card.id)
+        self.assertEqual(req.status, "cancelled")
+        self.assertEqual(req.to_wire()["outcome"], {"state": "closed", "text": "Answered in chat: Approve"})
+        self.assertTrue(fallback_body(req).endswith("Answered in chat: Approve"))
+
+    def test_an_unknown_option_is_refused_and_nothing_changes(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Reject")
+        self.assertFalse(ok)
+        self.assertIn("not an option", msg)
+        self.assertIn("“Approve”", msg)
+        self.assertEqual(self.m.get(self.card.id).status, "pending")
+        self.assertIsNone(self.answer_cell())
+        self.assertIsNone(self.closed_cell())
+
+    def test_another_how_or_a_tapped_card_is_refused(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", how="expired", chose="Approve")
+        self.assertFalse(ok)
+        self.assertEqual(self.m.get(self.card.id).status, "pending")
+        req = self.m.get(self.card.id)
+        self.m.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision, action_id="option-1",
+                                        guard=req.guard))
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertFalse(ok)
+        self.assertIn("answered the card", msg)
+        self.assertIsNone(self.answer_cell())
+
+    def test_without_chose_the_close_reads_as_before(self):
+        adapter.resolve(self.ws, "ask-1", "Answered", how="chat")
+        req = self.m.get(self.card.id)
+        self.assertEqual(self.answer_cell(), "answered in chat, no button pressed")
+        self.assertNotIn("outcome", req.to_wire())
+        self.assertTrue(fallback_body(req).endswith("— Cancelled."))
+
+    def test_a_long_option_label_still_fits_the_result_line(self):
+        long = "Ship " + "x" * 300
+        wire = HumanRequirement(kind="choice", runtime="r", message="m", status="cancelled",
+                                subject={"closed_note": f"Answered in chat: {long}"}).to_wire()
+        self.assertLessEqual(len(wire["outcome"]["text"]), 200)
+
+    def test_the_reader_passes_chose_only_when_given(self):
+        calls = []
+
+        class Mod:
+            @staticmethod
+            def resolve(ws, ask, status, **kw):
+                calls.append(kw)
+                return True, "ok"
+        with mock.patch.object(reader, "_adapter", lambda a=None: (Mod, None)), mock.patch.object(reader, "forget_recent", lambda w: None):
+            reader.resolve(self.ws, "ask-1", "Answered", how="chat")
+            reader.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertEqual(calls, [{"how": "chat"}, {"chose": "Approve"}])
+        with mock.patch.object(reader, "resolve", lambda *a, **kw: calls.append(kw) or (True, "closed")), \
+                mock.patch.object(reader, "declared", lambda *a, **kw: None):
+            self.assertEqual(reader.main(["resolve", "ask-1", "--chose", "Approve", "--workspace", "/tmp"]), 0)
+        self.assertEqual(calls[-1].get("chose"), "Approve")
 
 
 class Edges(unittest.TestCase):

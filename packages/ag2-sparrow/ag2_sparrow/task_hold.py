@@ -70,11 +70,27 @@ class HoldsUnavailable(OSError):
         super().__init__(errno.ENOTSUP, "task holds are not available on this system")
 
 
+def available() -> bool:
+    """Whether this system can hold a task at all; where it can't, trying again never helps."""
+    return _DIR_FDS
+
+
+def maybe_held(result_dir: Path, tid: str) -> bool:
+    """Where holds can't be read: whether the hold dir may keep something about `tid`. One that can't be listed may."""
+    try:
+        return any(name.startswith(f"{tid}.") and not name.endswith(".asklock")  # a lock stays after a failed ask
+                   for name in os.listdir(Path(result_dir) / HOLD_DIR))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def _open_dir(result_dir: Path, create: bool) -> "int | None":
     """An fd on the literal hold dir; None when it does not exist. A symlink or a
     non-directory there raises ValueError: nothing is ever read or written through it."""
     path = Path(result_dir) / HOLD_DIR
-    if create and not _DIR_FDS:
+    if create and not available():
         raise HoldsUnavailable()  # before the directory is made: an absent one says nothing is held
     if create:
         try:
@@ -85,7 +101,7 @@ def _open_dir(result_dir: Path, create: bool) -> "int | None":
         st = os.lstat(path)
     except FileNotFoundError:
         return None
-    if not _DIR_FDS:
+    if not available():
         raise HoldsUnavailable()
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"{path} is a symlink or not a directory")

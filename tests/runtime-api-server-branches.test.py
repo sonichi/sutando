@@ -197,19 +197,16 @@ class HelperFallbacks(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"util_paths": None}):
             self.assertIsNone(identity_source.channels_dir())
 
-    def test_host_label_resolves_via_repo_script(self):
-        import subprocess
+    def test_host_label_comes_from_the_canonical_resolver_without_a_shell(self):
         import unittest.mock as mock
-
-        def fake_run(argv, **kw):
-            assert argv[0] == "bash" and argv[-1] == "host-label"
-            return subprocess.CompletedProcess(argv, 0,
-                                               stdout="lab-host\n", stderr="")
-        with mock.patch.dict(os.environ, {}, clear=False), \
-             mock.patch("subprocess.run", fake_run):
+        import util_paths  # noqa: PLC0415
+        with mock.patch.dict(os.environ), \
+             mock.patch.object(util_paths, "_host_label", return_value="lab-host"), \
+             mock.patch("subprocess.run", side_effect=AssertionError("started a program")):
             os.environ.pop("SUTANDO_HOST_LABEL", None)
-            # exact value: the success path must surface the script's label
             self.assertEqual(identity_source.host_label(), "lab-host")
+            os.environ["SUTANDO_HOST_LABEL"] = "office"  # wins over the config's own label
+            self.assertEqual(identity_source.host_label(), "office")
 
     def test_watchers_fall_back_on_malformed_poll_interval(self):
         import unittest.mock as mock
@@ -233,10 +230,10 @@ class HelperFallbacks(unittest.TestCase):
             run(drive(s._requests_watcher()))
         tmp.cleanup()
 
-    def test_host_label_none_when_script_fails(self):
+    def test_host_label_none_when_the_resolver_is_unimportable(self):
         import unittest.mock as mock
-        with mock.patch.object(identity_source, "_HERE",
-                               Path(tempfile.mkdtemp()) / "src" / "runtime-api"):
+        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules, {"util_paths": None}):
+            os.environ.pop("SUTANDO_HOST_LABEL", None)
             self.assertIsNone(identity_source.host_label())
 
     def test_enrolled_agent_id_absent_and_corrupt(self):

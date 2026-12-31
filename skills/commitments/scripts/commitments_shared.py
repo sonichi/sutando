@@ -197,7 +197,9 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                     _mark_due(client, row)
             elif early:
                 send(rec, "notified_at", remind, "notified", "shared early holder reminder")
-            if rec["id"] in out["notified"] + out["self_due"]:
+            if hit and _record(ws, rec["id"]).get("notified_at_kept"):
+                out.setdefault("shared_kept", []).append(rid)
+            if rec["id"] in out["notified"] + out["self_due"] + [r["id"] for _ok, r in out.get("kept", ())]:
                 continue
             grace, wait = hooks.grace(), hooks.escalation_wait()
             lead, window = hooks.lead_agent(), hooks.lead_window()
@@ -220,7 +222,7 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                 send(rec, key, surface, "surfaced", "shared overdue question",
                      lambda m, key=key: stage(m) == key and not unproposed(m))
             elif unproposed(marker):
-                if lead and lead != holder:
+                if lead and lead != holder and hooks.lead_hears(lead, pilot.room):
                     send(rec, "lead_notified_at", tell_lead, "lead_notified", "shared overdue report to the lead",
                          lambda m: unproposed(m) and store.lead_again_due(m, now, window),
                          self_bucket="lead_self", unsent={"lead_unreached_at": store.now_iso()},

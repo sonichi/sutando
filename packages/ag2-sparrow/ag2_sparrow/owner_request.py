@@ -32,6 +32,7 @@ LATER = "I can't put this to my owner right now. I'll ask as soon as I can."
 UNCONFIRMED = "I tried to ask my owner, but I can't confirm yet that the question arrived."
 NO_CARD = "I can't get this kind of request approved by card yet. Please ask my owner directly."
 OTHER = "I'm already asking my owner about something else you asked for here. Please send me this one as a new message."
+MIXED_UP = "I got my own request to my owner mixed up, so I haven't asked them. Please send me this once more, or ask them directly."
 NOT_ASKED = "This needs my owner's OK, and I couldn't ask them. Please ask them directly."
 NOT_FOUND = "I couldn't look up what this is about"
 NO_CHAT = "I couldn't find a chat with them"
@@ -51,8 +52,8 @@ _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
 # before a colon (a mail address is none). `plain` changes nothing of that, and an agent that is named gets the message as a task.
 _NOTIFIES = re.compile(r"@room\b|@[^\s:@]+:[^\s:]+|(?<![\w./#=+\-@])@([a-z0-9._=/+\-]+)(?![\w\-/+=@]|\.[\w\-])", re.IGNORECASE)
 # Links a client shows as other words than their address: Markdown's, matrix.to, and the link pages of the spaces, each
-# named `to.` before its server, whichever server that is. A host written with % or with other letters than ASCII could be any.
-_OTHER_WORDS = re.compile(r"\][(:]|://[^\s/?#]*(?:%|[^\x00-\x7f])|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
+# named `to.` before its server, whichever server that is. A host written with %, with other letters than ASCII or with xn-- for them could be any.
+_OTHER_WORDS = re.compile(r"\][(:]|://[^\s/?#]*(?:%|[^\x00-\x7f]|(?<![\w-])xn--)|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
 # States in which this install still waits for the owner, or acts: an equal request joins them.
 _RUNNING = ("sending", "unknown", "open", "approved", "doing", "held")
 
@@ -70,6 +71,10 @@ class NoCard(Exception):
     """The block is none of the three acts."""
 
 
+class TextNotLast(NoCard):
+    """A line after `text:` starts with a field name: the field was written in the wrong place."""
+
+
 def switched_on(host: owner_question.Host) -> bool:
     return str(host.cfg.get(SWITCH) or "").strip() == "1"
 
@@ -85,12 +90,14 @@ def may_ask(headers: dict, askers: str = OWNER_AND_COLLABORATORS) -> str:
 
 
 def fields(words: str) -> dict:
-    """The block's fields; `why` may have several lines, and all that follows `text:` is text, whatever it looks like.
-    NoCard when a field is repeated or a line is in none."""
+    """The block's fields; `why` may have several lines, and all that follows `text:` is text.
+    NoCard when a field is repeated or a line is in none, TextNotLast when a line of the text starts like a field."""
     got: dict = {}
     name = ""
     for line in words.replace("\r\n", "\n").split("\n"):
-        if name != "text" and (m := _FIELD.fullmatch(line)):
+        if m := _FIELD.fullmatch(line):
+            if name == "text":
+                raise TextNotLast(f"{m[1]} stands after text")
             name = m[1]
             if name in got:
                 raise NoCard(f"{name} stands twice")
@@ -301,7 +308,7 @@ def request(host: owner_question.Host, tid: str, headers: dict, message: str, an
             "by": headers.get("user_id") or "", "asked_in": headers.get("source_room_id") or headers.get("channel_id") or "",
             **({} if owner else {"sender_key": task_hold.sender_key(headers.get("user_id") or "")})})
     except NoCard as e:
-        return Request(got.body, line=NO_CARD, why=str(e))
+        return Request(got.body, line=MIXED_UP if isinstance(e, TextNotLast) else NO_CARD, why=str(e))
     except owner_question.NotAsked as e:
         return Request(got.body, line=owner_question.not_asked_line("", e).strip(), why=str(e))
     except agent_actions.ActionError as e:

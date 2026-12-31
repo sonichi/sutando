@@ -29,6 +29,7 @@ except ImportError:
 
 from . import held, renotify
 from .schema import (
+    CLOSED_NOTE,
     Action,
     ActionReply,
     HumanRequirement,
@@ -67,6 +68,8 @@ def _activity(task_ids, to_phase: str, reason: str) -> None:
 # Per process, keyed by store root: ids warned about while still failing, and
 # the (count, error, time) last published for health-check.
 _ARCHIVE_WARNED: Dict[str, set] = {}
+# Ids whose expiry failed on their last try, per store root: each failing spell is warned once.
+_EXPIRY_WARNED: Dict[str, set] = {}
 _ARCHIVE_PUBLISHED: Dict[str, tuple] = {}
 # store root -> {file name: (stat signature, requirement, ledger)}: what the last `entries()` parsed.
 _PARSED: Dict[str, Dict[str, tuple]] = {}
@@ -400,7 +403,7 @@ class HitlManager:
     def get(self, req_id: str) -> Optional[HumanRequirement]:
         return self.store.load(req_id)
 
-    def apply_action(self, reply: ActionReply, patch=None) -> Action:
+    def apply_action(self, reply: ActionReply, patch=None, now: Optional[float] = None) -> Action:
         """Validate the three-layer stale gate; on pass, mark in_progress.
 
         Returns the matched Action for the caller (driver) to execute.
@@ -408,12 +411,17 @@ class HitlManager:
         a stale click must never reach the runtime. `patch(req)`, when given,
         runs after the reload and before the one save, so what it sets on the
         requirement lands in the same write as the acceptance; it is pure and
-        merge-preserving and touches nothing else.
+        merge-preserving and touches nothing else. A click at or past the card's
+        `expires_at` expires the card in this write and is refused as stale.
         """
         with self.store.locked():
             req = self.store.load(reply.hitl_id)
             if req is None:
                 raise MalformedActionError(f"no requirement {reply.hitl_id}")
+            if req.overdue(time.time() if now is None else now):
+                req.transition(STATUS_EXPIRED)
+                self.store.save(req)
+                _activity(req.blocked_task_ids, "RUNNING", STATUS_EXPIRED)
             action = validate_action(req, reply)
             req.chosen_action = action.id
             req.accepted_revision = reply.expected_revision
@@ -485,19 +493,53 @@ class HitlManager:
         """Mark resolved; returns the blocked task ids to resume."""
         return self._terminate(req_id, STATUS_RESOLVED)
 
-    def cancel(self, req_id: str) -> List[str]:
-        return self._terminate(req_id, STATUS_CANCELLED)
+    def cancel(self, req_id: str, note: str = "") -> List[str]:
+        """Cancel; `note` becomes the closed card's result line, saved in the same write."""
+        return self._terminate(req_id, STATUS_CANCELLED, note)
 
     def expire(self, req_id: str) -> List[str]:
         return self._terminate(req_id, STATUS_EXPIRED)
 
-    def _terminate(self, req_id: str, status: str) -> List[str]:
+    def expire_overdue(self, now: float, records: Optional[List[HumanRequirement]] = None) -> List[str]:
+        """Expire every requirement that is `overdue` at `now`; returns their ids. `records` is a
+        listing the caller already holds; each overdue one is still loaded again under the lock.
+        One that cannot be judged or saved is skipped and warned once, so the others still go out."""
+        out: List[str] = []
+        failed: Dict[str, BaseException] = {}
+        listed = self.store.all() if records is None else records
+        for seen in listed:
+            try:
+                if not seen.overdue(now):
+                    continue
+                with self.store.locked():
+                    req = self.store.load(seen.id)
+                    if req is None or not req.overdue(now):
+                        continue  # answered or closed since the scan
+                    req.transition(STATUS_EXPIRED)
+                    self.store.save(req)
+            except (OSError, TypeError) as e:
+                failed[seen.id] = e
+                continue
+            _activity(req.blocked_task_ids, "RUNNING", STATUS_EXPIRED)
+            out.append(req.id)
+        warned = _EXPIRY_WARNED.setdefault(str(self.store.root), set())
+        for req_id, err in failed.items():
+            if req_id not in warned:
+                logging.getLogger("hitl.store").warning("hitl: could not expire %s: %s", req_id, err)
+        # Only the ids this call looked at are settled: a lane sweeps its own cards of a shared store.
+        warned.difference_update(r.id for r in listed)
+        warned.update(failed)
+        return out
+
+    def _terminate(self, req_id: str, status: str, note: str = "") -> List[str]:
         with self.store.locked():
             req = self.store.load(req_id)
             if req is None:
                 return []
             if req.status in TERMINAL_STATUSES:
                 return []
+            if note:
+                req.subject = {**(req.subject or {}), CLOSED_NOTE: note}
             req.transition(status)
             self.store.save(req)
         _activity(req.blocked_task_ids, "RUNNING", status)

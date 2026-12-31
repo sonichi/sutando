@@ -17,6 +17,7 @@ import argparse
 import contextlib
 import difflib
 import hashlib
+import io
 import json
 import math
 import os
@@ -47,6 +48,8 @@ from . import owner_ask
 from .task_fields import item_id, task_fields, valid_mxid
 
 HOOK_ID = "ag2-sparrow-hatch"
+# Same expression as remote_gateway_bridge.AUTH_RECHECK_INTERVAL (a test compares them); the bridge is too heavy to import.
+AUTH_RECHECK_SECONDS = int(os.environ.get("REMOTE_AUTH_RECHECK_INTERVAL") or "30")
 SCRIPT_NAME = f"{HOOK_ID}.sh"
 # The hook script rewrites this every run: "<epoch seconds> <sha256 of the script>".
 HOOK_RUN_FILE = "hatch-hook-last-run"
@@ -345,6 +348,18 @@ def _stage_definition(want: str) -> Path:
     return staged
 
 
+_MUTE_REQUIRED = {"on": False}
+
+
+def required(line: str, body: str = "") -> None:
+    """install's REQUIRED lines; setup mutes them and prints the same facts in its own words."""
+    if _MUTE_REQUIRED["on"]:
+        return
+    print(line)
+    if body:
+        print(body, end="")
+
+
 def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
     """Stage the hook definition for the agent's hooks tool (REQUIRED hook:); never write
     ~/hooks/definitions, which the hooks tool owns. False = refused."""
@@ -362,8 +377,7 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
             _record_script(sha)
         want = render_definition(mxid, reply_command, _script_path(canonical))
         staged = _stage_definition(want)
-        print(f"REQUIRED hook: {staged} (register it through your hooks tool)")
-        print(want, end="")
+        required(f"REQUIRED hook: {staged} (register it through your hooks tool)", want)
         return True
     script_path = str(registered.get("script_path") or _script_path(canonical))
     current = Path(os.path.expanduser(script_path))
@@ -393,8 +407,7 @@ def install_hook(mxid: str, reply_command: str, force: bool) -> bool:
         print(f"unchanged: hook {hook_id()} ({current} and {def_path}; install did not touch them)")
         return True
     staged = _stage_definition(want)
-    print(f"REQUIRED hook: {staged} (update hook {hook_id()} to it through your hooks tool)")
-    print(want, end="")
+    required(f"REQUIRED hook: {staged} (update hook {hook_id()} to it through your hooks tool)", want)
     return True
 
 
@@ -936,7 +949,7 @@ def _install(args) -> int:
         print(f"error: {problem}", file=sys.stderr)
         return 1
     if not valid_mxid(args.mxid):
-        print(f"error: {args.mxid!r} is not an MXID like @my-agent:ag2.space", file=sys.stderr)
+        print("error: --mxid is not an MXID like @my-agent:ag2.space", file=sys.stderr)
         return 2
     # The bridge's GATEWAY_INSTANCE: the install's own name, or one an older install kept.
     instance = _INSTANCE.get("gateway", "")
@@ -1116,7 +1129,42 @@ def sparrow(args) -> int:
     return code
 
 
-def verify(_args) -> int:
+WAIT_POLL_S = 5
+VERIFY_WAIT_MAX_S = 600
+WAIT_CLOCK, WAIT_SLEEP = time.monotonic, time.sleep
+# The checks an unregistered hook fails; nothing else is worth waiting for.
+HOOK_CHECKS = ("hook definition", "hook run", "reply command", "heartbeat")
+
+
+def verify(args) -> int:
+    """The checks once; with --wait N, again every WAIT_POLL_S while only the hook's are failing,
+    up to N seconds, then one line saying ready or what is missing."""
+    wait = getattr(args, "wait", 0) or 0
+    if not (math.isfinite(wait) and 0 <= wait <= VERIFY_WAIT_MAX_S):
+        print(f"error: --wait must be 0 to {VERIFY_WAIT_MAX_S} seconds", file=sys.stderr)
+        return 2
+    if wait == 0:
+        return _verify_checks()
+    deadline = WAIT_CLOCK() + wait
+    while True:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = _verify_checks()
+        failed = [line.split(":", 1)[0][5:] for line in buf.getvalue().splitlines()
+                  if line.startswith("FAIL ")]
+        left = deadline - WAIT_CLOCK()
+        if rc == 0 or left <= 0 or any(name not in HOOK_CHECKS for name in failed):
+            break
+        WAIT_SLEEP(min(WAIT_POLL_S, left))
+    print(buf.getvalue(), end="")
+    if rc == 0:
+        print("ready: every check passed")
+    else:
+        print(f"not ready after waiting up to {wait:g} s: missing: {', '.join(failed)}")
+    return rc
+
+
+def _verify_checks() -> int:
     results: list = []
     registered = registered_definition() or {}
     script = Path(os.path.expanduser(str(registered.get("script_path") or
@@ -1593,7 +1641,6 @@ def _nothing_goes_out(cfg: dict, tid: str, outcome: str) -> bool:
 def wait(args) -> int:
     """Say once in the item's room that it needs a step outside this run. It stays open. Exit 0 only when the room
     was told, by this call or before."""
-    from . import still_open
     cfg = _installed_config()
     found = _wake_item(cfg, Path(args.result_file).expanduser())
     if found is None:
@@ -1601,6 +1648,30 @@ def wait(args) -> int:
     result_dir, task_dir, tid, _item, instance = found
     if _nothing_goes_out(cfg, tid, "nothing posted"):
         return REPLY_NOT_POSTED
+    try:
+        return _wait(result_dir, task_dir, tid, instance)
+    except task_hold.HoldsUnavailable:  # an OSError too, but running it again can't help
+        print("nothing posted: " + _without_holds(result_dir, tid, f"what was said before about {tid} can't be read on "
+              "this system. Don't run wait again; it stays open, answer it with reply"), file=sys.stderr)
+        return REPLY_NOT_POSTED
+
+
+def _without_holds(result_dir: Path, tid: str, otherwise: str) -> str:
+    """What is known of `tid` where holds can't be read; `otherwise` when nothing says it is answered or may be held."""
+    try:
+        settled = task_settled(result_dir, tid)
+    except OSError:  # a result file that can't be read
+        settled = False
+    if settled:
+        return f"{tid}.txt already has a reply or result"
+    if task_hold.maybe_held(result_dir, tid):
+        return (f"{tid} may already wait for your owner's OK, which can't be read on this system. Don't run this again, and "
+                "answer it with reply only once you know what your owner said")
+    return otherwise
+
+
+def _wait(result_dir: Path, task_dir: Path, tid: str, instance: str) -> int:
+    from . import still_open
     fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
     if not fields.get("room_id") or not still_open.is_message(fields):
         print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
@@ -1614,6 +1685,8 @@ def wait(args) -> int:
         return REPLY_NOT_POSTED
     try:
         came = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
+    except task_hold.HoldsUnavailable:
+        raise                             # an OSError too, but running it again can't help
     except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:
         print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
         return REPLY_UNCONFIRMED
@@ -1646,6 +1719,11 @@ def hold(args) -> int:
         return 2
     result_dir, task_dir, tid, _item, instance = found
     if _nothing_goes_out(cfg, tid, "NOT held"):
+        return REPLY_NOT_POSTED
+    if not task_hold.available():
+        print("NOT held: " + _without_holds(result_dir, tid, "holds aren't available on this system yet, and your owner was "
+              "not asked. Don't run hold again; answer the item with reply and say there that it needs your owner's OK"),
+              file=sys.stderr)
         return REPLY_NOT_POSTED
     proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
     if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):
@@ -1967,6 +2045,11 @@ def _answer(args, read_body, silent: bool) -> int:
     if body is None:
         print(f"error: {why}", file=sys.stderr)
         return 2
+    if not silent:
+        body, waits = owner_ask.request(cfg, result_dir, task_dir, tid, instance, body)
+        if waits:
+            print(f"held: {tid} waits for your owner's card; the asker was told. Do nothing more for it")
+            return REPLY_POSTED
     labels = _answer_labels(args, silent)
     item = _delivered_item(cfg, tid, instance, item)
     if item is None:
@@ -2031,6 +2114,12 @@ def _register_device_secrets() -> None:
 SET_TOKEN_REFUSED = 2
 
 
+def shown_agent(value: str) -> str:
+    """An agent id read from a file or an option, for a message: the id when it is one, else only
+    what it is, since a token pasted into that line would otherwise be printed."""
+    return value if valid_mxid(value) else "something that is not an agent id"
+
+
 def _named_agents(device_env: Path, env_text: str) -> "tuple[list[tuple[str, str]], str]":
     """(where, agent id) for each agent the install config or relay.env text names, and a refusal
     reason when the install config exists but cannot be read: it may be all that names the listener."""
@@ -2061,7 +2150,7 @@ def _set_token_target(device_env: Path, agent: str, replace: bool) -> "tuple[str
         return "", [], f"{why}; nothing was written"
     other = [(where, a) for where, a in named if a.lower() != agent.lower()]
     if other and not replace:
-        return "", other, (f"{other[0][0]} names {other[0][1]}, not {agent}; nothing was written. A listener "
+        return "", other, (f"{other[0][0]} names {shown_agent(other[0][1])}, not {shown_agent(agent)}; nothing was written. A listener "
                            "for that agent may use this token file: pass --replace to give it to this agent")
     return old or "", other, ""
 
@@ -2096,11 +2185,109 @@ def set_token(args) -> int:
         print(f"error: the relay token was not saved in {device_env} ({type(e).__name__}); the file is as it was",
               file=sys.stderr)
         return SET_TOKEN_REFUSED
-    print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
-          f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
+    print(f"saved: the relay token in {device_env} (mode 600). A running Sparrow takes it over by itself, "
+          f"within about {AUTH_RECHECK_SECONDS} seconds after the server refuses the old one, unless the new token names another gateway "
+          f"address (then restart it). If none is running: "
+          f"{command_line(HOOK_ID, 'keepalive', 'keepawake')}")
     for where, a in other:
-        print(f"NOTE: {where} still names {a}; run {HOOK_ID} install --mxid {agent} to move the listener")
+        print(f"NOTE: {where} still names {shown_agent(a)}; run {HOOK_ID} install --mxid {agent} "
+              "to move the listener")
     return 0
+
+
+def _token_file_problem(mxid: str) -> str:
+    """Why the token file cannot serve `mxid`, from its mode and its key names only; '' when it can."""
+    path = device_env_path()
+    try:
+        st = path.lstat()
+    except OSError:
+        return f"{path} does not exist"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{path} is not a regular file"
+    if st.st_mode & 0o077:
+        return f"{path} is not mode 600"
+    text, why = gateway_credential_io.read_file(str(path))
+    if why:
+        return f"{path} cannot be read ({why})"
+    pairs = gateway_credential_sources.parse_env_pairs(text or "")
+    if not gateway_credential_sources.token_file_token(text or "").strip():
+        return f"{path} holds no relay token"
+    other = [v.strip() for k, v in pairs if k in agent_identity.ENV_KEYS and v.strip()
+             and v.strip().lower() != mxid.lower()]
+    return f"{path} names {shown_agent(other[0])}, not {shown_agent(mxid)}" if other else ""
+
+
+def _hook_facts(registered: "dict | None", staged_text: str) -> None:
+    if registered is not None and definition_matches(registered, json.loads(staged_text or "{}")):
+        print(f"hook {hook_id()}: already registered, with this definition ({definition_path()})")
+        return
+    print(f"hook {hook_id()}: not registered with this definition yet. The host runs the script "
+          f"every {json.loads(staged_text)['poll_interval_secs']} seconds. The script reads the task "
+          "folder the listener fills, makes no network call, and prints the messages not yet woken "
+          "for; the host then starts the agent with the prompt in the definition. The definition, "
+          "as the hooks tool takes it:")
+    print(staged_text, end="")
+
+
+def _keepalive_facts(cfg: dict) -> None:
+    from . import keepalive
+    last = keepalive.last_keepawake(keepalive.log_path(cfg))
+    if last is not None:
+        print(f"scheduled task {keepalive.task_name()}: has run (last {keepalive._utc(last)})")
+        return
+    print(f"scheduled task {keepalive.task_name()}: no run is logged yet. It is a command every "
+          f"{keepalive.INTERVAL_MIN} minutes that restarts the listener only if it is down and adds "
+          "one line to a log; it posts nothing. Name, interval and the exact command:")
+    print(f"  name: {keepalive.task_name()}\n  every: {keepalive.INTERVAL_MIN} minutes\n"
+          f"  command: {keepalive.scheduled_command(cfg)}")
+
+
+def setup(args) -> int:
+    """Everything a shell can do for a first setup, safe to repeat: the token file is checked (not
+    read out), the result dir made, install run, the listener started. Facts follow, with the hook
+    and scheduled-task definitions in full; only the agent's own tools can register those."""
+    if not valid_mxid(args.mxid):
+        print("error: --mxid is not an MXID like @my-agent:ag2.space", file=sys.stderr)
+        return 2
+    problem = _token_file_problem(args.mxid)
+    if problem:
+        print(f"error: {problem}; nothing was changed. set-token saves the relay token, read from "
+              f"stdin: {command_line(HOOK_ID, 'set-token', '--agent', args.mxid)}", file=sys.stderr)
+        return 2
+    _task, result_dir, state_dir = _install_dirs(args)
+    print(f"setup for {args.mxid}" + (f" (instance {instance()})" if instance() else ""))
+    print(f"token file: {device_env_path()} (mode 600, holds a relay token; not shown)")
+    result_dir.mkdir(parents=True, exist_ok=True)
+    print(f"result folder: {result_dir}")
+    _MUTE_REQUIRED["on"] = True
+    try:
+        rc = install(args)
+    finally:
+        _MUTE_REQUIRED["on"] = False
+    try:
+        cfg = read_config(config_path())
+    except OSError:
+        print(f"setup: install did not finish (exit {rc}); the install config is not there")
+        return rc or 1
+    code, detail = check_sparrow(state_dir, instance=cfg.get("GATEWAY_INSTANCE"))
+    print(f"listener: {detail}" if code == SPARROW_OK else
+          "listener: not running, or not connected yet; verify says which")
+    from . import hook_fetch
+    print("hook fetch: " + ("on (HOOK_FETCH=1): each hook run polls the relay once itself when no "
+                            "listener is serving" if hook_fetch.enabled(cfg) else "off"))
+    staged = staged_definition_path()
+    try:
+        _hook_facts(registered_definition(), staged.read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError):
+        print(f"hook {hook_id()}: no definition was staged (install exit {rc})")
+    _keepalive_facts(cfg)
+    verify_cmd = command_line(cfg.get("REPLY_COMMAND") or HOOK_ID, "verify", "--wait", "60")
+    print(f"{verify_cmd} waits up to 60 seconds for the hook's first run, then says ready or "
+          "names what is missing.")
+    print(f"If the owner later asks to check the wake-up, that is {verify_cmd}. To finish the setup, "
+          "it is registering again what the host declined, from the definitions above (running "
+          f"setup again prints them), then {verify_cmd}.")
+    return rc
 
 
 def wake_context(_args) -> int:
@@ -2142,8 +2329,7 @@ def main(argv=None) -> int:
     def add(name: str, **kw) -> argparse.ArgumentParser:
         return sub.add_parser(name, parents=[named], **kw)
 
-    p = add("install", help="install the Hatch hook script, definition and config")
-    p.add_argument("--mxid", required=True, help="the agent's s.space MXID")
+    p = argparse.ArgumentParser(add_help=False)  # the options install and setup share
     p.add_argument("--task-dir", help="Sparrow's task dir (default: as ag2-sparrow resolves it; "
                    "a named instance's is ~/.ag2-sparrow/instances/<name>/task_dir)")
     p.add_argument("--result-dir", help="Sparrow's result dir (default: as ag2-sparrow resolves it; "
@@ -2173,7 +2359,13 @@ def main(argv=None) -> int:
     p.add_argument("--hook-fetch", action=argparse.BooleanOptionalAction, default=None,
                    help="prototype: the hook itself fetches tasks from the relay when no Sparrow "
                    "is running (default: as the config already says, else off)")
-    p.set_defaults(func=install)
+    for name, func, text in (
+            ("install", install, "install the Hatch hook script, definition and config"),
+            ("setup", setup, "a first setup in one command: check the token file, make the result "
+             "folder, install, start the listener; prints what the agent's own tools still register")):
+        q = sub.add_parser(name, parents=[named, p], help=text)
+        q.add_argument("--mxid", required=True, help="the agent's s.space MXID")
+        q.set_defaults(func=func)
     u = add("uninstall", help="remove what install set up")
     u.add_argument("--service", action="store_true", help="stop, disable and remove the "
                    "ag2-sparrow user service")
@@ -2193,6 +2385,8 @@ def main(argv=None) -> int:
                    f"{keepalive.GAP_MINUTES})")
     k.set_defaults(func=_keepalive)
     v = add("verify", help="check the installed hook")
+    v.add_argument("--wait", type=float, default=0, help="wait up to this many seconds for the hook's "
+                   f"first run (checked every {WAIT_POLL_S} s), then say ready or what is missing")
     v.set_defaults(func=verify)
     s = add("sparrow", help=f"check that Sparrow is running (exit {SPARROW_DOWN}) "
                        f"and connected (exit {SPARROW_NOT_CONNECTED})")
@@ -2258,7 +2452,7 @@ def main(argv=None) -> int:
     t.add_argument("--replace", action="store_true", help="with --agent: write even when another agent is named")
     t.set_defaults(func=set_token)
     args = ap.parse_args(argv)
-    gateway = getattr(args, "gateway_instance", None) if args.cmd == "install" else None
+    gateway = getattr(args, "gateway_instance", None) if args.cmd in ("install", "setup") else None
     gateway = gateway.strip() if gateway is not None else None
     if args.instance is not None:
         name = args.instance.strip()
@@ -2268,8 +2462,8 @@ def main(argv=None) -> int:
             return 2
     elif gateway is not None:
         name = ""  # --gateway-instance alone sets the primary install's, as it always has
-    elif args.cmd == "install":
-        # Only install reads the environment; every command it writes passes --instance.
+    elif args.cmd in ("install", "setup"):
+        # Only install and setup reads the environment; every command it writes passes --instance.
         name = (os.environ.get("GATEWAY_INSTANCE") or "").strip()
     else:
         name = ""

@@ -1133,6 +1133,27 @@ class TheCard(World):
         self.assertEqual(self.own.lines, [f"{LIN} {owner_question.ALREADY_ASKED}\n"])
         self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
 
+    def test_4_12_29_a_field_after_text_gets_no_card_and_the_asker_is_told(self):
+        for field, value in (("do", "send"), ("target", f"page {PAGE} in {ROOM}"), ("new_name", "X"), ("to", f"room {TEAM}"),
+                             ("text", "again"), ("why", "Because.")):
+            for lead in ("", "  "):
+                with self.subTest(field, lead=lead):
+                    words = block("send", why=None).replace("\n[/ask-owner]", f"\n{lead}{field}: {value}\n[/ask-owner]")
+                    got = self.ask(words)
+                    self.assertEqual((got.line, got.asked), (req.MIXED_UP, False), got.why)
+                    self.passes()
+                    self.assertEqual((self.space.asks(), self.sent_calls, self.own.lines, self.record()), ([], [], [], None))
+
+    def test_4_12_29_text_with_other_lines_still_makes_a_card(self):
+        for n, (name, text) in enumerate({"several lines": "One.\n\nTwo.", "note": "Hello.\nNote: lunch at noon.", "mid-line": "Hello.\nI said why: because\nup to: you",
+                           "indented word": "Hello.\n  todo: x", "same line": "why: not a field here",
+                           "capitals": "Agenda:\nTo: all of you\nWhy: we are late"}.items()):
+            with self.subTest(name):
+                tid = f"task-17847000001{n}"
+                got = self.ask(block("send", text=text), tid=tid, access_tier="owner")
+                self.assertEqual((got.line, got.asked), (req.ASKED, True), got.why)
+                self.assertEqual(task_hold.read_ask(self.results, tid)["act"]["text"], text)
+
     def test_4_12_30_everything_else_gets_no_card_and_no_turn(self):
         page = f"page {PAGE} in {ROOM}"
         for name, words in {
@@ -1214,6 +1235,43 @@ class TheCard(World):
                 self.assertTrue(self.ask(block("send", text=text)).asked)
             self.doCleanups()
             self.setUp()
+
+    # What the server finds in a message, text by text, before it looks who is in the room: its own answers, not this
+    # client's. The server's side is to keep the same list; where the two differ, a card would hide who is notified.
+    SERVER_NAMES = {
+        "@ada please look": ["ada"], "ask @ada.": ["ada"], "(@ada)": ["ada"], "hi @ADA!": ["ADA"], "a\n@ada": ["ada"], "@ada, @lin": ["ada", "lin"],
+        "\u201c@ada\u201d": ["ada"], "'@ada'": ["ada"], "@ada?": ["ada"], "@ada;": ["ada"], "@ada-": ["ada"], "@ada..": ["ada"], "@ada\u2026": ["ada"],
+        "@ada's": ["ada"], "*@ada*": ["ada"], "~@ada~": ["ada"], "|@ada|": ["ada"], "<@ada>": ["ada"], "`@ada": ["ada"], "@pat.r": ["pat.r"],
+        "@ada_b": ["ada_b"], "@a/b": ["a/b"], "@ada=b": ["ada=b"], "@ada=": ["ada="], "@1": ["1"], "@roomy": ["roomy"],
+        "@ada:hs": ["@ada:hs"], "hi @ada:hs.example, look": ["@ada:hs.example"], "@pat.r:hs": ["@pat.r:hs"], "x@ada:hs": ["@ada:hs"],
+        "\u00e9@ada": [], "@ada\u00e9": [], "_@ada_": [], "@@ada": [], "-@ada": [], "+@ada": [], "@ada@b": [], "a.example/@ada": [], "#@ada": [], "x=@ada": [],
+        "pat@a.example": [], "ada+x@b.example": [], "5 @ 3": [], "x@": [], "@": [], "@ ada": [], "@ada/notes@2": [], "https://a.example/@ada": [],
+        "https://a.example/?u=@ada": [],
+        "@ada:": [], "@ada: look": [], "`@ada`": [], "``@ada``": [], "```\n@ada\n```": [], "@room": [], "@Room now": [], "@.": [], "@-": []}
+    # Refused although the server finds nobody: to be on the safe side.
+    STRICTER = {"@ada:", "@ada: look", "`@ada`", "``@ada``", "```\n@ada\n```", "@room", "@Room now", "@.", "@-"}
+
+    def test_whatever_the_server_finds_a_name_in_gets_no_card(self):
+        for text, names in self.SERVER_NAMES.items():
+            with self.subTest(text):
+                if names or text in self.STRICTER:
+                    with self.assertRaisesRegex(owner_question.NotAsked, "names somebody with an @"):
+                        req._plain(text)
+                else:
+                    req._plain(text)
+        self.assertFalse([t for t in self.STRICTER if self.SERVER_NAMES[t]])
+
+    def test_a_host_in_its_encoded_form_gets_no_card(self):
+        """`xn--...` is how a host with other letters is written in ASCII: a client may show those letters."""
+        encoded = "t\u043e".encode("idna").decode()         # a look-alike of `to`
+        self.assertTrue(encoded.startswith("xn--"))
+        for text in (f"https://{encoded}.s.space/#/!r:x", f"see https://{encoded.upper()}.S.SPACE", f"https://a@{encoded}.s.space:443/x",
+                     "https://a.xn--p1ai", "http://a.xn--p1ai./x"):
+            with self.subTest(text), self.assertRaisesRegex(owner_question.NotAsked, "a link that they would see as other words"):
+                req._plain(text)
+        for text in ("https://a.example/xn--p1ai", "https://a.example?q=xn--p1ai", "https://foo-xn--p1ai.example", "the word xn--p1ai"):
+            with self.subTest(text):
+                req._plain(text)
 
     def test_a_link_that_a_client_shows_as_other_words_gets_no_card(self):
         for host in ("to.s.space", "to.ag2.space", "to.space", "to.dev.s.space", "TO.S.SPACE", "matrix.to"):
@@ -1636,7 +1694,7 @@ class TheCard(World):
         self.assertEqual(len(self.cards()), 1, "asked once the server answers again")
 
     def test_the_text_read_back_from_the_card_is_the_text_that_is_sent(self):
-        for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "why: a\nto: b"):
+        for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "Note: a\nso to: b"):
             with self.subTest(text):
                 got = self.ask(block("send", text=text))
                 sent = text.strip(" \t\n")
@@ -1788,9 +1846,9 @@ class TheCard(World):
             self.setUp()
 
     def test_the_text_is_the_last_field_and_all_after_it_is_text(self):
-        text = "Agenda:\nto: all of you\nwhy: we are late\n\ndo: come"
+        text = "Agenda:\nNote: all of you\nwe are late, why: not\n\nCome"
         self.ask(block("send", text=text))
-        self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> to: all of you", "> why: we are late", "> "])
+        self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> Note: all of you", "> we are late, why: not", "> "])
         self.yes()
         self.passes()
         self.assertEqual(self.done[0][2], {"body": text, "plain": True})

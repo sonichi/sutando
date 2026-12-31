@@ -337,7 +337,7 @@ def read_regular(path: Path, cap: int, what: str = "file") -> bytes:
     writer-less FIFO would hang a plain open) and checked before the read, so no special file
     blocks or gets past the cap. ValueError names what went wrong."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except OSError as exc:
         raise ValueError(f"cannot read the {what} {path}: {exc.strerror or exc}") from None
     if not stat.S_ISREG(os.fstat(fd).st_mode):

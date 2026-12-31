@@ -20,7 +20,6 @@ bounded). Advisory only: a miss changes nothing, the skill still decides. Always
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -29,6 +28,12 @@ import secrets
 import sys
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: src/file_lock.py's FLOCK answers the flock calls
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 # The skill's own folder (for precheck_apps.json), not the workspace.
 SKILL_DIR = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
@@ -42,8 +47,20 @@ MAX_SESSIONS = 50
 MAX_TEXT = 2000
 MAX_CONNECTED = 15
 TASK_ID = r"task-(?!cron-|bench-|workstream-|project-grouping-)[A-Za-z0-9][\w~-]*"
-# An optional absolute prefix, then tasks/<id>.txt; tasks/archive/… never matches.
-TASK_FILE = re.compile(rf"((?:/[^\s\"'`]*?/)?tasks/({TASK_ID})\.txt)\b")
+
+
+def task_file_pattern(os_name: str = os.name) -> "re.Pattern[str]":
+    """An optional absolute prefix, then tasks/<id>.txt; tasks/archive/… never matches.
+    On Windows only, a prefix may start with a drive, a separator may be `\\` (two in JSON text), and a path
+    after a drive may hold blanks; the end of a longer path is never taken for a bare tasks/<id>.txt."""
+    if os_name == "nt":
+        sep = r"(?:/|\\{1,2})"
+        drive, rooted = rf"[A-Za-z]:{sep}(?:[^\r\n\"'`:]*?{sep})?", rf"(?<![\w.~\\-])/(?:[^\s\"'`]*?{sep})?"
+        return re.compile(rf"((?:{drive}|{rooted}|(?<![\\/]))tasks{sep}({TASK_ID})\.txt)\b")
+    return re.compile(rf"((?:/[^\s\"'`]*?/)?tasks/({TASK_ID})\.txt)\b")
+
+
+TASK_FILE = task_file_pattern()
 HEADER_LINE = re.compile(r"^([A-Za-z_]+): ?(.*)$")
 BELOW_TASK_FIELD = re.compile(r"^[a-z_]+: ")
 EVENTS = ("PreToolUse", "PostToolUse")
@@ -242,9 +259,20 @@ def context_line(hits: list[dict], connected: set[str] | None, fields: dict, tid
     return "connect-apps precheck: " + "; ".join(parts)
 
 
+def windows_workspace(path_as_written: str) -> "str | None":
+    """The workspace a Windows spelling names (`C:/ws/tasks/…`, `C:\\ws\\tasks\\…`, Git Bash's `/c/ws/tasks/…`),
+    or None when it names no drive."""
+    path = re.sub(r"^/([A-Za-z])/", r"\1:/", re.sub(r"\\+", "/", path_as_written))
+    return path.rsplit("/", 2)[0] + "/" if re.match(r"[A-Za-z]:/", path) else None
+
+
 def workspace_for(path_as_written: str) -> Path | None:
     """The workspace from an absolute tasks/… path; else the configured one, resolved lazily."""
-    if path_as_written.startswith("/"):
+    if os.name == "nt":
+        named = windows_workspace(path_as_written)
+        if named:
+            return Path(named)
+    elif path_as_written.startswith("/"):
         return Path(path_as_written).parent.parent
     try:
         sys.path.insert(0, str(SKILL_DIR.parents[1] / "src"))

@@ -13,8 +13,17 @@ is a commitment. Record it in the same turn, from the task that carried it:
 python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
   --quote "<his exact words>" --link <message permalink> --holder <agent id that will do it> \
   --trigger <spec> --do "<the action>" --from <task id> [--deadline <ISO with offset>] \
-  --summary "<one line the agents room and the owner may read>"
+  --summary "<one line the agents room and the owner may read>" [--waits-on "<what the date waits for>"]
 ```
+
+Time what only agents do (a read, a review, a small fix) in minutes from now. A time more than two hours
+away names what it waits for: `add` refuses a `--deadline` (or a `time:` trigger without one) past
+`COMMITMENTS_FAR_DEADLINE_MIN` (120; 0 turns the check off) unless `--waits-on` says what it waits for
+(a person, a version cut-off, a freeze, a running check); reminders show it. One date per chain, set from
+the outcome backward. The reason is shown in `list` on this computer, and in a reminder or notice only for a row that has a `--summary`; a row without one shows none of it. The tool does not check the reason's words, so with a `--summary` they reach the room: keep private words out of it. A time the owner named ("on Thursday at 9")
+is a valid reason and is never moved: pass `--waits-on "the owner's own time"`. Only the recording
+computer keeps the reason; the shared table has no column for it, so another agent's view of a row shows
+the date without it.
 
 `--summary` is required when another agent holds the row: its reminders and overdue notices have no
 other words to show, and an overdue row without one is never put to the owner as a card; its holder's lead
@@ -55,7 +64,13 @@ python3 skills/commitments/scripts/commitments.py due
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
 commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
 `config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
-and prints each due row. A row still open `COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) after its
+and prints each due row. That mention is one plain sentence with what was promised and by when; the text
+with the id and commands is for agents and is never posted. A holder on this computer finds the row's id with
+`commitments.py list --holder <its id>`, to close it. When the commitments room is the owner's own DM
+nothing is posted there at all: `due` prints the whole reminder once, as a line starting `PASS ON to <holder>`,
+and the row's own line says on every pass that its reminder was not posted.
+Give it to that agent in a room or DM you share, never in the owner's DM. With no owner DM on record, no room can be
+told from it, and the same happens. A row still open `COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) after its
 deadline, or after its reminder when that came later, needs a proposal (next section). The owner is asked
 about it only then.
 

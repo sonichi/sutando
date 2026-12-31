@@ -397,7 +397,7 @@ exit 0
                 return
             time.sleep(0.01)
         self.fail(f"heartbeat stub pid {pid} did not exit")
-    def _notifier_version(self, handler="", stop="", mode="-mtype"):
+    def _notifier_version(self, handler="", stop="", mode="-mtype", folder=None):
         first = subprocess.check_output([
             "cksum",
             str(self.root / "src/agent/codex/cli/task-notifier-supervisor.sh"),
@@ -415,7 +415,9 @@ exit 0
             check=True, text=False).stdout.decode().split()[0]
         stop_cksum = subprocess.run(["cksum"], input=stop.encode(), capture_output=True,
                                     check=True, text=False).stdout.decode().split()[0]
-        return f"{checksum[0]}-{checksum[1]}-h{handler_cksum}-s{stop_cksum}{mode}"
+        folder_cksum = subprocess.run(["cksum"], input=os.path.realpath(folder or self.root).encode(),
+                                      capture_output=True, check=True).stdout.decode().split()[0]
+        return f"{checksum[0]}-{checksum[1]}-h{handler_cksum}-s{stop_cksum}{mode}-w{folder_cksum}"
 
     def run_launcher(self, *args, env_extra=None, launcher="src/agent/start-cli.sh"):
         env = dict(os.environ)
@@ -1312,6 +1314,19 @@ if [ "${1:-}" = print ]; then [ -f "$LAUNCHCTL_STATE" ]; else exit 0; fi
                 self.assertEqual(result.returncode, 0, result.stderr)
                 replaced = "kill-session -t =sutando-core-watcher" in self._tmux_calls()
                 self.assertEqual(replaced, running != wanted, "activation and rollback both take effect")
+
+    def test_the_watcher_learns_codexs_folder_and_a_changed_one_replaces_it(self):
+        folder = Path(os.path.realpath(self.tmp.name)) / "work folder"
+        for running, replaced in ((None, True), (folder, False)):
+            with self.subTest(running=running):
+                self.log.unlink(missing_ok=True)
+                result = self.run_launcher(env_extra={
+                    "TMUX_ACTIVE_RUNTIME": "codex", "TMUX_WATCHER_EXISTS": "1", "SUTANDO_CODEX_WORKING_DIR": str(folder),
+                    "TMUX_ACTIVE_NOTIFIER_VERSION": self._notifier_version(folder=running)})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self._tmux_calls()
+                self.assertEqual("kill-session -t =sutando-core-watcher" in calls, replaced)
+                self.assertEqual(f"-e SUTANDO_CODEX_CWD={folder}" in calls, replaced)
 
     def test_nested_tmux_invocation_never_attaches(self):
         result = self.run_launcher_with_tty(env_extra={
@@ -2614,7 +2629,7 @@ exit 0
         "\\033[1m\\302\\273\\033[0m {composer}\\n\\n"
         "  gpt-5.5 high \\302\\267 100%% context left \\302\\267 ~/sutando\\n")
 
-    def _run_notifier_against_leftover(self, composer):
+    def _run_notifier_against_leftover(self, composer, then=None, env_more=None, held=None):
         """One queued task; the pane shows `composer` after a rejected /startup until the
         notifier sends C-k, then an empty composer. C-m completes the task."""
         workspace = self.root / "workspace"
@@ -2630,7 +2645,18 @@ exit 0
         watcher.chmod(0o755)
         cleared = Path(self.tmp.name) / "composer-cleared"
         cleared.unlink(missing_ok=True)
-        held = self._REJECTED_STARTUP.format(composer=composer)
+        held = held or self._REJECTED_STARTUP.format(composer=composer)
+        # `then`: what the box holds once the leftover has been read, while its verdict is worked out.
+        later = self._REJECTED_STARTUP.format(composer=then) if then else held
+        read = Path(self.tmp.name) / "leftover-read"
+        read.unlink(missing_ok=True)
+        if then:
+            gate = self.root / "src/delivery/pane_gate.py"
+            real = gate.with_name("pane_gate_real.py")
+            if not real.exists():
+                real.write_text(gate.read_text())
+            gate.write_text(f"import pathlib, runpy, sys\nif 'leftover' in sys.argv: pathlib.Path({str(read)!r}).touch()\n"
+                            f"runpy.run_path({str(real)!r}, run_name='__main__')\n")
         empty = self._REJECTED_STARTUP.format(
             composer="\\033[2mAsk Codex to do anything\\033[0m")
         self._write_exe("tmux", f'''#!/bin/bash
@@ -2638,7 +2664,7 @@ printf '%s\\n' "$*" >> "$TMUX_LOG"
 [ "${{1:-}}" = -S ] && shift 2
 if [ "${{1:-}}" = has-session ]; then exit 0; fi
 if [ "${{1:-}}" = capture-pane ]; then
-  if [ -f "$CLEARED" ]; then printf '{empty}'; else printf '{held}'; fi
+  if [ -f "$CLEARED" ]; then printf '{empty}'; elif [ -f "{read}" ]; then printf '{later}'; else printf '{held}'; fi
   exit 0
 fi
 if [ "${{1:-}}" = send-keys ]; then
@@ -2652,11 +2678,31 @@ exit 0
             SUTANDO_TMUX_SOCKET=str(Path(self.tmp.name) / "test.sock"), SUTANDO_TMUX_SESSION="sutando-core",
             SUTANDO_TASKS_DIR=str(tasks), SUTANDO_RESULTS_DIR=str(results),
             SUTANDO_NOTIFIER_POLL_INTERVAL="0.02", SUTANDO_NOTIFIER_CORE_READY_TIMEOUT="2",
-            SUTANDO_NOTIFIER_COMPLETION_TIMEOUT="2",
+            SUTANDO_NOTIFIER_COMPLETION_TIMEOUT="2", **(env_more or {}),
         )
         script = self.root / "src/agent/codex/cli/task-notifier.sh"
         result = subprocess.run(["/bin/bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
         return result, self._tmux_calls(), results / "task-owner.txt"
+
+    def test_text_typed_while_the_leftover_was_being_read_is_not_cleared(self):
+        result, calls, done = self._run_notifier_against_leftover("/startup", then="/startup and keep this")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreater(calls.count("capture-pane"), 1)
+        self.assertNotIn("send-keys", calls)
+        self.assertFalse(done.exists())
+
+    def test_the_leftover_over_a_footer_wrapped_in_codexs_folder_is_cleared(self):
+        rule = "─" * 80
+        held = (f"• Done.\\n\\n{rule}\\n› /startup\\n{rule}\\n  \\033[38;5;151mgpt-5.6-codex high · /srv/Application\\033[39m\\n"
+                f"  \\033[38;5;151mSupport/{'d' * 60}/sutando\\033[39m\\n")
+        folder = f"/srv/Application Support/{'d' * 60}/sutando"
+        for cwd, cleared in ((folder, True), ("", False)):
+            with self.subTest(cwd=cwd):
+                self.log.unlink(missing_ok=True)
+                (self.root / "workspace/results/task-owner.txt").unlink(missing_ok=True)
+                result, calls, _done = self._run_notifier_against_leftover("", held=held, env_more={"SUTANDO_CODEX_CWD": cwd})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (self.assertIn if cleared else self.assertNotIn)("send-keys -t =sutando-core:0 C-a C-k", calls)
 
     def test_managed_notifier_clears_a_rejected_startup_and_submits_the_queued_task(self):
         result, calls, done = self._run_notifier_against_leftover("/startup")

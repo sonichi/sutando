@@ -192,6 +192,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'notify-ps1-dm-delegation.test.py failed' }
           python tests/private-file.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'private-file.test.py failed' }
+          python tests/screenshot-real-pixels.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'screenshot-real-pixels.test.py failed' }
           python tests/image-resize.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'image-resize.test.py failed' }
           python tests/find-pids.test.py
@@ -246,8 +248,30 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'ack-claim-lock-cleanup.test.py failed' }
           python tests/task-delegation-process.test.py DelegationProcessTests.test_two_processes_acquiring_one_marker_have_one_winner
           if ($LASTEXITCODE -ne 0) { $failures += 'task-delegation-process.test.py failed' }
+          python tests/ag2-sparrow-sync-bytes.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'ag2-sparrow-sync-bytes.test.py failed' }
+          python tests/core-status-atomic-write.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-atomic-write.test.py failed' }
+          python tests/core-status-readers.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-readers.test.py failed' }
+          python tests/core-status-windows-held-file.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-windows-held-file.test.py failed' }
+          python tests/correlation-append.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'correlation-append.test.py failed' }
+          python tests/windows-bridge-status.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-bridge-status.test.py failed' }
+          python tests/bridge-engine-match.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'bridge-engine-match.test.py failed' }
           python tests/holder-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
+          python tests/long-claim-names.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'long-claim-names.test.py failed' }
+          python tests/watcher-pid-checks.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'watcher-pid-checks.test.py failed' }
+          python tests/health-check-claude-task-notifier.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'health-check-claude-task-notifier.test.py failed' }
+          python tests/gateway-disposal-delegation.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'gateway-disposal-delegation.test.py failed' }
           python tests/outbox-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'outbox-windows.test.py failed' }
           python tests/proactive-recovery-process-probe.test.py
@@ -256,6 +280,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-proactive-explicit-room-without-default.test.py failed' }
           python tests/gateway-destined-proactive-not-claimed.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-destined-proactive-not-claimed.test.py failed' }
+          python tests/hatch-hold-unavailable.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'hatch-hold-unavailable.test.py failed' }
           python tests/bridge-loads-on-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'bridge-loads-on-windows.test.py failed' }
           python tests/gateway-untaken-rejection.test.py
@@ -304,8 +330,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'agent-availability.test.py failed' }
           python tests/core-input-watch-chat-escalation.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'core-input-watch-chat-escalation.test.py failed' }
+          python tests/macos-tools-owner-asked.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'macos-tools-owner-asked.test.py failed' }
+          python tests/skill-scripts-windows.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'skill-scripts-windows.test.py failed' }
+          python tests/connect-apps-precheck-windows.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'connect-apps-precheck-windows.test.py failed' }
+          python tests/macos-tools-windows.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'macos-tools-windows.test.py failed' }
           python tests/current-track-rotate.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'current-track-rotate.test.py failed' }
+          python tests/hermetic-env-structural.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'hermetic-env-structural.test.py failed' }
+          python tests/telemetry-test-optout-guard.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'telemetry-test-optout-guard.test.py failed' }
+          python tests/workspace-layout-junction.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'workspace-layout-junction.test.py failed' }
+          python tests/sutando-config-python-root.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'sutando-config-python-root.test.py failed' }
           python tests/workspace-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'workspace-lock.test.py failed' }
           python tests/runtime-api-dispatcher.test.py
@@ -338,6 +380,8 @@ jobs:
         run: |
           .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\task-bridge-result-scan-error.test.ts
           if ($LASTEXITCODE -ne 0) { throw 'task-bridge-result-scan-error.test.ts failed' }
+          .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\windows-clipboard-failures.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'windows-clipboard-failures.test.ts failed' }
           .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\voice-agent-crash-only.test.ts
           if ($LASTEXITCODE -ne 0) { throw 'voice-agent-crash-only.test.ts failed' }
 

@@ -243,7 +243,7 @@ describe('a dropped context', () => {
 		});
 		assert.equal(handed.length, 1);
 		assert.ok(handed[0].startsWith('see this\nvault set KEY [vault: not stored here'), handed[0]);
-		assert.ok(printed.includes('Context drop detected: see this') && !(printed + handed[0]).includes('zq'), printed);
+		assert.ok(/Context drop detected: \d+ characters in 2 lines/.test(printed) && !printed.includes('see this') && !(printed + handed[0]).includes('zq'), printed);
 		assert.ok(!KEPT_VALUE.test(everything(TMP)));
 	});
 });
@@ -252,7 +252,7 @@ describe('the live transcripts', () => {
 	it('keep only the cleaned words', () => {
 		const voice = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
 		const phone = readFileSync(new URL('../skills/phone-conversation/scripts/conversation-server.ts', import.meta.url), 'utf8');
-		for (const kept of ['const cleaned = cleanVaultTurns(items).texts;', 'const said = cleaned[n];', 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
+		for (const kept of ['const cleaned = cleanVaultTurns(items).texts;', 'const said = cleaned[n];', 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${textSize(said)}']) {
 			assert.ok(voice.includes(kept), kept);
 		}
 		for (const kept of ['const cleaned = cleanVaultTurns(items).texts;', 'const said = cleaned[n];', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",

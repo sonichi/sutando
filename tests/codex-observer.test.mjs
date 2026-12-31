@@ -583,6 +583,49 @@ const startupContext = () => item('message', '2026-10-06T02:57:50.100Z', {role: 
   {type: 'input_text', text: '<environment_context>\n<cwd>synthetic-project</cwd>\n</environment_context>'},
 ]});
 
+// What Codex 0.179 adds to every user message: who wrote each part.
+const labelled = (line, ...kinds) => ({...line, payload: {...line.payload,
+  internal_chat_message_metadata_passthrough: {content_item_kinds: kinds, turn_id: 'turn-a'}}});
+const ENVIRONMENT = 'environments.environment_context', RULES = 'agents_md.instructions';
+const environmentOnly = () => ({...startupContext(), payload: {...startupContext().payload, content: startupContext().payload.content.slice(1)}});
+
+test('a labelled startup message is skipped on either side of the context, and typed text never is', () => {
+  const [started, context] = receiptStart();
+  const sha256 = (text) => crypto.createHash('sha256').update(text).digest('hex');
+  const overloaded = ev('task_complete', {turn_id: 'turn-a', error: {codex_error_info: 'server_overloaded'}}, '2026-10-06T02:57:53.000Z');
+  const typed = labelled(userInput('the prompt'), 'user.text');
+  const both = labelled(startupContext(), RULES, ENVIRONMENT), environment = labelled(environmentOnly(), ENVIRONMENT);
+  for (const own of [both, environment]) {
+    for (const order of [[started, own, context, typed], [started, context, own, typed]]) {
+      assert.equal(receiptRecord(run([...order, ...receiptEnd()])).completed_task.prompt_sha256, sha256('the prompt'));
+      const failed = receiptRecord(run([...order, overloaded])).failed_task;
+      assert.deepEqual([failed.prompt_sha256, failed.error_kind], [sha256('the prompt'), 'server-overloaded']);
+    }
+  }
+  // Typed text that looks like it is the prompt, and a second message still ends the receipt.
+  const lookalike = labelled(environmentOnly(), 'user.text');
+  assert.equal(receiptRecord(run([started, context, lookalike, overloaded])).failed_task.prompt_sha256,
+    sha256(lookalike.payload.content[0].text));
+  for (const order of [
+    [started, context, lookalike, typed],
+    [started, lookalike, context, typed],
+    [started, context, labelled(startupContext(), 'user.text', 'user.text'), typed],
+    [started, context, environment, environment, typed],
+    [started, environment, context, both, typed],
+    [started, context, typed, environment],
+    [started, context, environment],
+    [started, context, environment, environment],
+    [started, environment, context, environment],
+    [started, context, {...environment, timestamp: '2026-10-06T02:57:40.000Z'}, typed],
+    [started, context, labelled(environmentOnly(), 'unknown'), typed],
+    [started, context, environmentOnly(), typed],
+  ]) {
+    const state = run([...order, overloaded]);
+    assert.equal(receiptRecord(state).failed_task, undefined);
+    assert.equal(receiptRecord(run([...order, ...receiptEnd()])).completed_task, undefined);
+  }
+});
+
 test('real CLI first-turn metadata before context never replaces the authoritative prompt', () => {
   const prompt = execFileSync(PY, [REPO + 'src/delivery/codex_recovery.py', 'prompt']).toString().replace(/\n$/, '');
   const first = [receiptStart()[0], startupContext(), receiptStart()[1], userInput(prompt)];

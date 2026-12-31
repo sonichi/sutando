@@ -31,9 +31,15 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
+import os
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows
+    fcntl = None
+    import msvcrt
 
 LOCK_SUFFIX = ".lock"
 RUN_LOCK_SUFFIX = ".runlock"
@@ -76,7 +82,7 @@ def claim_lock(log: Path, timeout: float = DEFAULT_TIMEOUT_S, blocking: bool = F
         deadline = time.monotonic() + (timeout if blocking else 0.0)
         while True:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _try_lock(fh.fileno())
                 acquired = True
                 break
             except OSError as exc:
@@ -90,9 +96,27 @@ def claim_lock(log: Path, timeout: float = DEFAULT_TIMEOUT_S, blocking: bool = F
         if fh is not None:
             if acquired:
                 with contextlib.suppress(OSError):
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    _unlock(fh.fileno())
             with contextlib.suppress(OSError):
                 fh.close()
+
+
+# src/file_lock.py's lock, repeated because a standalone install of this skill has no core tree.
+def _try_lock(fd: int) -> None:
+    """Exclusive, non-blocking; a busy lock raises OSError with EACCES or EAGAIN."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    os.lseek(fd, 1 << 20, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+
+def _unlock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    os.lseek(fd, 1 << 20, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 def run_lock_path(log: Path) -> Path:
@@ -145,7 +169,7 @@ def reporter_run_lock(log: Path):
             yield False
             return
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _try_lock(fh.fileno())
             acquired = True
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EAGAIN):
@@ -155,6 +179,6 @@ def reporter_run_lock(log: Path):
         if fh is not None:
             if acquired:
                 with contextlib.suppress(OSError):
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    _unlock(fh.fileno())
             with contextlib.suppress(OSError):
                 fh.close()

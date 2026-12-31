@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,7 +21,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
 from ag2_sparrow import (bounded_file_read, connect_common as cm, deleted_binding, delivery_destination,  # noqa: E402
-                         gateway_instance, task_hold, team_result_guard)
+                         gateway_instance, task_attempts, task_hold, team_result_guard)
 from ag2_sparrow.delivery_core.contract import Defer  # noqa: E402
 
 # The core loads its own copy of these two files from src/.
@@ -118,11 +119,36 @@ class Loads(Base):
                   "class Child:\n    wait = staticmethod(lambda: 0)\n"
                   "assert cm.run_launchd([], popen=lambda argv: Child()) == cm.launchd_exit(0)\nprint('loaded')")
 
-    def test_as_the_file_the_core_starts(self):
+    def load_core(self, check):
         self.load("import importlib.util\n"
                   f"spec = importlib.util.spec_from_file_location('bridge', {str(REPO / 'src' / 'remote-gateway-bridge.py')!r})\n"
                   "b = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(b)\n"
-                  "assert callable(b.main)\nprint('loaded')")
+                  + check + "\nprint('loaded')")
+
+    def test_as_the_file_the_core_starts(self):
+        self.load_core("assert callable(b.main)")
+
+    def test_worker_holder_reads_delivery_sentinels_without_posix_locks(self):
+        self.load_core("""
+from ack_overlap import overlap_veto
+from unittest.mock import patch
+
+ws = b.WS
+tid = 'task-1761300000000'
+holder = b._ag2space_worker_holder
+assert holder(ws, tid) is None
+assert overlap_veto(ws, tid, holder) is None
+folder = ws / 'deliveries' / 'worker1'
+folder.mkdir(parents=True)
+for suffix in ('.txt', '.accepted', '.claimed'):
+    sentinel = folder / (tid + suffix)
+    sentinel.touch()
+    assert holder(ws, tid) == 'worker1', suffix
+    assert 'worker1' in overlap_veto(ws, tid, holder), suffix
+    sentinel.unlink()
+with patch('worker_delivery._sentinel_present', side_effect=PermissionError):
+    assert 'PermissionError' in overlap_veto(ws, tid, holder)
+""")
 
 
 class HoldsRefuse(Base):
@@ -153,6 +179,25 @@ class HoldsRefuse(Base):
         (self.dir / task_hold.HOLD_DIR).mkdir()
         for ts in (0, *task_hold.STILL_OPEN):
             self.assertIsInstance(task_hold.line_veto(self.dir, TID, ts), Defer)
+
+
+class SavedServe(Base):
+    def test_a_copy_already_saved_is_flushed_on_a_handle_each_system_accepts(self):
+        saved = self.dir / "serve.json"
+        saved.write_bytes(b"{}\r\n")
+        task_attempts.make_durable(saved)
+        self.assertEqual(saved.read_bytes(), b"{}\r\n")
+        for system, mode in (("nt", "r+b"), ("posix", "rb")):
+            fake = types.SimpleNamespace(**{**vars(os), "name": system, "fsync": mock.Mock()})
+            with self.subTest(system), mock.patch.object(task_attempts, "os", fake), \
+                    mock.patch.object(task_attempts, "open", side_effect=open, create=True) as opened:
+                task_attempts.make_durable(saved)
+            opened.assert_called_once_with(saved, mode)
+            fake.fsync.assert_called_once()
+        saved.unlink()
+        with self.assertRaises(FileNotFoundError):
+            task_attempts.make_durable(saved)
+        self.assertEqual(os.listdir(self.dir), [])
 
 
 class ReadsWithoutNofollow(Base):

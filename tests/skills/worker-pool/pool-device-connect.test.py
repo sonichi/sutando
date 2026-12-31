@@ -410,6 +410,19 @@ class Notes(unittest.TestCase):
         self.assertTrue(done.startswith("[dm-only]\n**Done: Pylon-the-ops has its own agent**\n\n"))
         rotated = dc.done_note("Pylon-the-ops", "pylon", NEW_AGENT, rotated=True)
         self.assertTrue(rotated.startswith("[dm-only]\n**Done: Pylon-the-ops's agent has a new token**\n\n"))
+        self.assertIn(f"\n\nAgent \"pylon\" (`{NEW_AGENT}`) is ready. ", done)
+        self.assertIn(f"\n\nAgent \"pylon\" (`{NEW_AGENT}`) now uses it, ", rotated)
+
+    def test_a_done_note_names_a_worker_and_agent_of_one_name_once(self):
+        for worker_label in ("Pylon", "pylon"):
+            for rotated, head, line in ((False, "has its own agent", "is ready. "),
+                                        (True, "'s agent has a new token", "now uses it, ")):
+                with self.subTest(worker_label=worker_label, rotated=rotated):
+                    note = dc.done_note(worker_label, "pylon", NEW_AGENT, rotated=rotated)
+                    head = head if rotated else f" {head}"
+                    self.assertTrue(note.startswith(f"[dm-only]\n**Done: {worker_label}{head}**\n\n"
+                                                    f"Its agent (`{NEW_AGENT}`) {line}"), note)
+                    self.assertEqual(note.casefold().count("pylon"), 1)
 
 
 class Rotate(Base):
@@ -934,6 +947,24 @@ class Cards(CardsBase):
             raise dc.pp.TransportError("TimeoutError")
         self.connect(fake, cards=dc.CardSink(silent, DM))
         self.assertTrue(self.sent[0].startswith("[dm-only]\nYou may have this already.\n\n**Approve"), self.sent[0])
+
+    def test_a_done_card_names_a_worker_and_agent_of_one_name_once(self):
+        room, stops = " Mention it in a room to give it work there.", " The old token no longer works."
+        for worker_label, rotated, text, body in (
+                ("pylon", False, "pylon now has its own agent." + room,
+                 f"Done: pylon now has its own agent ({NEW_AGENT})."),
+                ("Pylon", False, "Pylon now has its own agent." + room,
+                 f"Done: Pylon now has its own agent ({NEW_AGENT})."),
+                ("Pylon", True, "Pylon has a new token." + stops, f"Done: agent \"pylon\" ({NEW_AGENT}) has a new token."),
+                ("Ops", False, "pylon is Ops's own agent now." + room,
+                 f"Done: agent \"pylon\" ({NEW_AGENT}) is Ops's own agent."),
+                ("Ops", True, "pylon has a new token, and Ops uses it." + stops,
+                 f"Done: agent \"pylon\" ({NEW_AGENT}) has a new token.")):
+            with self.subTest(worker_label=worker_label, rotated=rotated):
+                said, card = dc.done_card(W, worker_label, "pylon", NEW_AGENT, server="alpha-fixture.net",
+                                          subtitle="x", rotated=rotated)
+                self.assertIn(text, json.dumps(card, ensure_ascii=False))
+                self.assertEqual(said, dc.ac.body_line(body))
 
     def test_a_rotate_done_card_offers_only_the_dm(self):
         self.connect(ConnectFake(self.backend))

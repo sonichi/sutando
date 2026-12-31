@@ -108,7 +108,7 @@ TURN_SHORT = re.compile(r"[01]s")
 # A turn the CLI refuses outright is a FINISHED turn: the reason is its `⎿` result and the
 # pane returns to the idle footer, so no gate is on screen. Explicit list, extended by hand.
 LIMIT_REFUSAL = re.compile(
-    rf"out of usage credits|/usage-credits|{HIT_LIMIT}"
+    rf"out of usage credits|/usage-credits|{HIT_LIMIT}|hit your monthly spend limit"
     # The CLI's own line: "You've used your weekly limit · resets …" opening its row and ending its clause.
     r"|(?:\A|(?<=\n)|(?<=⎿))[ \t⎿⚠]*You(?:'ve| have) (?:reached|used|exceeded) (?:all of )?your"
     rf" {_LIMIT_NOUN}(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
@@ -499,8 +499,31 @@ def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeA
     return "unlisted" if menu_gates else None
 
 
+# The model and its settings as the footer shows them before the folder. A setting not listed here only
+# leaves the text in the box.
+_FOOTER_MODEL = re.compile(
+    r"\s*(?:gpt-|codex|o[1-9])[\w.-]*(?: (?:default|none|minimal|low|medium|high|xhigh|max|ultra))?(?: fast)?\s*", re.I)
+
+
+def _is_wrapped_footer(rows: List[str], folder: Optional[str]) -> bool:
+    """Whether `rows` (no colour), joined, are the model, "·" and `folder` (in full or under `~`), and
+    nothing else. Blanks are left out: a wrap at one drops it."""
+    if not folder or not os.path.isabs(folder):
+        return False
+    model, dot, _rest = rows[0].partition("·")
+    if not dot or not _FOOTER_MODEL.fullmatch(model):
+        return False
+    folder, home = os.path.normpath(folder), os.path.normpath(os.path.expanduser("~"))
+    names = [folder] + (["~" + folder[len(home):]] if folder == home or folder.startswith(home + os.sep) else [])
+
+    def bare(text: str) -> str:
+        return "".join(text.split()).replace(os.sep, "/")
+    return any(bare("".join(rows)) == bare(f"{model}·{name}") for name in names)
+
+
 def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspace=None,
-                        socket=None, session=None, verdict: Optional[Verdict] = None) -> Optional[str]:
+                        socket=None, session=None, verdict: Optional[Verdict] = None,
+                        cwd: Optional[str] = None) -> Optional[str]:
     """The composer's text when it is EXACTLY one of the runtime's automation leftovers and
     nothing else, else None. Both parsers must agree: the prompt row alone misses a
     multi-line draft whose first row happens to read the same, and the composer's frame must
@@ -510,8 +533,20 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     v = verdict or classify_pane(capture, adapter, workspace, socket, session)
     if v.state != "pending" or v.pending not in adapter.automation_leftovers:
         return None
-    if not composer_frame_visible(capture, adapter):
-        return None  # the box runs off the screen bottom: more text may sit below
+    if dialog_below(capture, adapter):
+        return None
+    if composer_boxed(capture, adapter):
+        # A wrapped footer looks like any short question, unless the rows are wholly the model and the CLI's own folder.
+        below = [row for row in after_prompt(capture, adapter).splitlines() if row and not BORDER_LINE.match(row)]
+        if len(below) > 1 and not pane_composer.box_hint_row(below[1]) and not _is_wrapped_footer(below, cwd):
+            return None
+    else:
+        rows = capture.split("\n")
+        at = pane_composer.prompt_index(rows, adapter)
+        if at and BORDER_LINE.match(_SGR.sub("", rows[at - 1])):
+            return None  # a box whose lower rule is not on the screen
+        if not composer_frame_visible(capture, adapter):
+            return None  # the box runs off the screen bottom: more text may sit below
     return v.pending if composer_text(capture, adapter) == v.pending else None
 
 
@@ -540,16 +575,46 @@ def accepts_input(verdict: Verdict) -> bool:
     return verdict.state == "busy" and verdict.reason == "working"
 
 
+_TOOL_CALL = re.compile(r"^\s*[●⏺]\s*(?:[\w.:-]+(?: - [\w.:-]+)*(?: \(MCP\))?|[A-Z]\w*(?: [A-Z]\w*){1,3})\(")
+_YOU = re.compile(r"^You(?:'ve| have|'re) (?=hit |out of )", re.I)
+_SAID = re.compile(r"^\s*(?:[●⏺■]|⎿)[\s\xa0]*")
+
+
+def _refusal_rows(rows: List[str]) -> List[bool]:
+    """Which plain rows are the CLI refusing the turn. A row that quotes a refusal is none: one in a
+    prompt, in the middle of a reply, or in a tool's output (the first `⎿` under its call, what follows, and
+    any row further in: the CLI's own stand no deeper than that first one)."""
+    out, call, edge = [], False, None
+    for ln in rows:
+        said = _SAID.match(ln)
+        text = ln[said.end():] if said else ""
+        result = bool(said) and "⎿" in said.group(0)
+        at = len(ln) - len(ln.lstrip())
+        inside = edge is not None and at > edge
+        logged = (result and call) or inside
+        refused = refusal_line(("⎿ " if result else "") + text) and not logged
+        opens = bool(REFUSAL.match(_YOU.sub("", text)) or REFUSAL.match(text) or needs_login_line(text))
+        out.append(refused and (result or opens))
+        if inside or not ln.strip():
+            continue
+        if result:
+            edge, call = (at if call else edge), False
+        else:
+            edge = None if said or ln.lstrip().startswith("❯") else edge
+            call = bool(_TOOL_CALL.match(ln)) or (call and not said and not ln.lstrip().startswith("❯"))
+    return out
+
+
 def _turns(capture: str) -> List[Tuple[str, bool]]:
     """(key, ran) per completed turn on screen, oldest first. `ran`: longer than 1s and no
     refusal line in its output. Keyed by `✻ … done <time>` so a changing suffix is one turn."""
     turns, refused = [], False
-    for ln in (capture or "").splitlines():
-        plain = _SGR.sub("", ln)
+    rows = [_SGR.sub("", ln) for ln in (capture or "").splitlines()]
+    for plain, refusal in zip(rows, _refusal_rows(rows)):
         m = TURN_DONE.match(plain)
         if not m:
             # A prompt row starts the next turn; a refusal above it was the last one's.
-            refused = (refused and not plain.lstrip().startswith("❯")) or refusal_line(plain.strip())
+            refused = (refused and not plain.lstrip().startswith("❯")) or refusal
             continue
         ran = bool(m.group("dur")) and not TURN_SHORT.fullmatch(m.group("dur")) and not refused
         turns.append((re.sub(r"(\bdone\s+\S+(?:\s*[AP]M)?).*", r"\1", m.group(0).strip()), ran))
@@ -722,11 +787,11 @@ def _rows_below_refusal(capture: str) -> Optional[List[str]]:
     """The rows under a refusal below the last completed turn, None without one: the turn
     that hit it shows no finished row."""
     below = None
-    for ln in capture.splitlines()[:-len(_below_composer(capture)) or None]:
-        plain = _SGR.sub("", ln)
+    rows = [_SGR.sub("", ln) for ln in capture.splitlines()[:-len(_below_composer(capture)) or None]]
+    for plain, refusal in zip(rows, _refusal_rows(rows)):
         if TURN_DONE.match(plain):
             below = None
-        elif refusal_line(plain.strip()):
+        elif refusal:
             below = []
         elif below is not None:
             below.append(plain)
@@ -1146,6 +1211,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
     lo.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
     lo.add_argument("--session", default=None, help="the seat the record must vouch for")
+    lo.add_argument("--cwd", default=None, help="the folder the CLI runs in, which a wrapped footer ends in")
     pr = sub.add_parser("prompt-row")
     pr.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     ct = sub.add_parser("composer-text")
@@ -1237,7 +1303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "leftover":
         # Exit 0 + the text only when the composer holds an automation leftover and nothing
         # else; any other content, or no prompt, exits 1 and must be left alone.
-        text = automation_leftover(_read_stdin(), adapter, a.workspace, a.socket, a.session)
+        text = automation_leftover(_read_stdin(), adapter, a.workspace, a.socket, a.session, cwd=a.cwd)
         if text is None:
             return 1
         print(text)

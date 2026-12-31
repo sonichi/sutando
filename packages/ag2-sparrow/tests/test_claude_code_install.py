@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1585,8 +1586,78 @@ class LockHelpers(unittest.TestCase):
                 task_io.acquire_lock("/nonexistent-root", "x", retry_s=0.3)
             self.assertEqual(len(calls) > 1, retried, (prior, len(calls)))
 
+    def _late_publisher(self, old_record):
+        """(root, process): the process holds the root's lock (with `old_record` in the folder if given) and
+        publishes as `first` on a line from its stdin."""
+        code = ("import sys, json; sys.path.insert(0, %r); from ag2_sparrow import holder_lock\n"
+                "r = holder_lock.acquire(%r, install_id=holder_lock.install_id())\n"
+                "old = json.loads(sys.argv[1])\n"
+                "if old: old['lock'] = {'dev': r.owner.lock_id[0], 'ino': r.owner.lock_id[1]}; "
+                "holder_lock._write_record(r.owner, old)\n"
+                "print('locked', flush=True); sys.stdin.readline()\n"
+                "holder_lock.publish(r.owner, 'first'); print('published', flush=True); sys.stdin.read()")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve() / "work"
+        root.mkdir()
+        p = subprocess.Popen([sys.executable, "-c", code % (str(PKG), str(root)), json.dumps(old_record)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline().strip(), "locked")
+        publisher = threading.Timer(0.3, lambda: (p.stdin.write("go\n"), p.stdin.flush()))
+        publisher.start()
+        self.addCleanup(publisher.cancel)
+        return root, p
+
+    def test_a_taker_meeting_a_holder_between_its_lock_and_its_record_refuses_by_the_published_record(self):
+        """Locked, not yet published: no retry_s is needed to wait for the record, so the refusal names the
+        holder, never 'record is unreadable'."""
+        root, p = self._late_publisher({})
+        with self.assertRaises(task_io.LockRefused) as got:
+            task_io.acquire_lock(str(root), "second")
+        self.assertEqual(p.stdout.readline().strip(), "published")
+        self.assertIn("is held by first pid %d" % p.pid, got.exception.line)
+
+    def test_a_dead_programs_old_record_is_waited_past_for_the_new_holders_record(self):
+        """A crashed holder's record still in the folder names nobody alive: the refusal names the program
+        that is starting, not the dead one."""
+        dead = subprocess.Popen(["sleep", "30"])
+        dead_start = task_io.start_time(dead.pid)
+        dead.kill()
+        dead.wait()
+        old = {"schema": 2, "adapter": "crashed", "pid": dead.pid, "start": dead_start, "host": holder_lock._host(),
+               "install_id": "i", "lock": {"dev": 1, "ino": 2}, "acquired_at": 1.0, "owner_pid": dead.pid,
+               "owner_start": dead_start, "consumer": None, "tombstone": None}
+        root, p = self._late_publisher(old)
+        self.assertIsInstance(holder_lock.read_holder(str(root)), holder_lock.Valid)
+        with self.assertRaises(task_io.LockRefused) as got:
+            task_io.acquire_lock(str(root), "second")
+        self.assertEqual(p.stdout.readline().strip(), "published")
+        self.assertIn("is held by first pid %d" % p.pid, got.exception.line)
+
+    def test_a_locked_root_that_never_gets_a_record_is_refused_after_the_grace(self):
+        with mock.patch.object(task_io, "UNPUBLISHED_GRACE_S", 0.2), \
+                mock.patch.object(holder_lock, "acquire", lambda *a, **k: holder_lock.Contended(holder_lock.Missing())):
+            t0 = time.monotonic()
+            with self.assertRaises(task_io.LockRefused) as got:
+                task_io.acquire_lock("/nonexistent-root", "x")
+        self.assertEqual(got.exception.code, 3)
+        self.assertTrue(0.2 <= time.monotonic() - t0 < 5)
+
+    def _own_lock_home(self):
+        """A lock folder only this test uses, here and in its holders: a holder of a deleted root whose
+        (dev, ino) key was given out again, in a parallel lane, cannot make a new root read held."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = tmp.name
+        patch = mock.patch.object(holder_lock, "_home", lambda: home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return home
+
     def test_lock_held_lock_holder_lock_path_and_lock_holder_pid(self):
         from ag2_sparrow import task_io
+        lock_home = self._own_lock_home()
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve() / "work"
             self.assertEqual(task_io.lock_held(str(root)), "free", "no root")
@@ -1594,7 +1665,7 @@ class LockHelpers(unittest.TestCase):
             self.assertEqual(task_io.lock_holder(str(root)), {})
             root.mkdir()
             self.assertEqual(task_io.lock_held(str(root)), "free", "no lock file yet")
-            holder = hold(str(root), "claude-local")
+            holder = hold(str(root), "claude-local", lock_home=lock_home)
             try:
                 self.assertEqual(task_io.lock_held(str(root)), "held")
                 rec = task_io.lock_holder(str(root))
@@ -1617,10 +1688,11 @@ class LockHelpers(unittest.TestCase):
 
     def test_a_stale_record_under_a_free_lock_reads_free(self):
         from ag2_sparrow import task_io
+        lock_home = self._own_lock_home()
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve() / "work"
             root.mkdir()
-            holder = hold(str(root))
+            holder = hold(str(root), lock_home=lock_home)
             os.kill(holder.pid, signal.SIGKILL)
             holder.wait(timeout=30)
             holder.stdin.close()

@@ -45,9 +45,9 @@ V12_NEW = "!Synth3tic_v12-Another0123456789abcdefABCDEF"
 ELSE = "@else:example.org"
 
 
-def refused(words):
-    err = urllib.error.HTTPError("https://gw.invalid/v1/room", 403, "Forbidden", {}, None)
-    err.sparrow_body = io.BytesIO(json.dumps({"error": words}).encode())
+def refused(words, status=403):
+    err = urllib.error.HTTPError("https://gw.invalid/v1/room", status, "Forbidden", {}, None)
+    err.sparrow_body = io.BytesIO(words if isinstance(words, bytes) else json.dumps({"error": words}).encode())
     return err
 
 
@@ -59,6 +59,7 @@ class Gateway(base.Gateway):
     def __init__(self, room, created=base.CREATED):
         super().__init__(room)
         self.members[room] = [AGENT, OWNER]
+        self.members[created] = [AGENT]
         self.created, self.creates, self.down = created, 0, False
         self.lists, self.reads, self.lose_next_answer = [], 0, False
 
@@ -151,13 +152,13 @@ class OwnerDmNamingItsServer(unittest.TestCase):
         self.assertEqual(mod._known_review_dm(OWNER), created, "which is remembered")
         self.assertEqual((mod._owner_review_dm(OWNER), gw.creates), (created, 1), "so no further room is made")
 
-    def review(self):
+    def review(self, says="routed output"):
         """A DM that is the remembered review room, and one pass over a result that is withheld for its owner."""
         ws, gw, mod = self.start(self.room, self.created)
         (ws / "tasks").mkdir()
         (ws / "tasks" / "task-1.txt").write_text("id: task-1\nsource: ag2space\nchannel_id: !shared:example.org\n"
                                                  "task: hello\naccess_tier: team\n")
-        body = "[channel: !elsewhere:example.org]\nrouted output\n"
+        body = f"[channel: !elsewhere:example.org]\n{says}\n"
         mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
         mod._cache_review_room(OWNER, self.room, {})
 
@@ -190,7 +191,8 @@ class OwnerDmNamingItsServer(unittest.TestCase):
         whole, third = listing(AGENT, OWNER), listing(AGENT, OWNER, ELSE)
         for name, unclear in {
                 "someone may be on the next page": {**whole, "next_batch": "p2"}, "a total above its rows": {**whole, "total": 3},
-                "no read works": OSError("gateway unreachable"), "an error answer": {"error": "not supported"}}.items():
+                "no read works": OSError("gateway unreachable"), "an error answer": {"error": "not supported"},
+                "an empty list": listing(), "a list of only the owner": listing(OWNER)}.items():
             for tried in (False, True):
                 for then, answer in (("only the two", whole), ("someone else", third)):
                     with self.subTest(name, tried=tried, then=then):
@@ -237,13 +239,57 @@ class OwnerDmNamingItsServer(unittest.TestCase):
     def test_another_refusal_of_the_members_read_only_waits(self):
         gw, mod, scan, _record = self.review()
         clock = [1000.0]
-        for words in ("Invalid access token", "members read failed (HTTP 502)"):
-            gw.lists = [refused(words)]
+        for answer in (refused("Invalid access token"), refused("members read failed (HTTP 502)"),
+                       refused("members read failed (HTTP 403)", 502), refused(b"<html>edge</html>")):
+            gw.lists = [answer]
             with mock.patch.object(mod.time, "monotonic", lambda: clock[0]):
                 for _ in range(8):
                     self.assertIsNone(scan())
                     clock[0] += 60
+            self.assertFalse(mod._agent_not_in_room(answer))
         self.assertEqual((gw.posts, gw.creates), ([], 0))
+
+    def test_every_part_of_a_long_review_is_sent_only_while_its_room_is_private(self):
+        """Two parts that hold the result, between a heading and the question; each part is checked for itself."""
+        whole = listing(AGENT, OWNER)
+        long = "a" * 12000 + "SECOND"
+        for name, answer, then in (("someone joined", listing(AGENT, OWNER, ELSE), whole),
+                                   ("nobody can say", OSError("gateway unreachable"), whole),
+                                   ("the agent left", refused("members read failed (HTTP 403)"), whole)):
+            with self.subTest(name):
+                gw, mod, scan, record = self.review(long)
+                gw.lists = [whole, whole, answer]
+                got = scan()
+                self.assertEqual((len(gw.posts), "SECOND" in str(gw.posts)), (2, False))
+                self.assertEqual(self.went_to(gw), [self.room])
+                gw.lists = [then]
+                if name == "someone joined":
+                    self.assertEqual((got, gw.creates, record()["dm_unconfirmed"]), ("[no-send]", 0, True))
+                    scan()
+                    self.assertEqual(len(gw.posts), 2, "settled: nothing more is sent")
+                elif name == "nobody can say":
+                    self.assertIsNone(got)
+                    self.assertEqual(scan(), "[no-send]")
+                    self.assertIn("SECOND", str(gw.posts))
+                    self.assertEqual((self.went_to(gw), gw.creates), ([self.room], 0))
+                else:
+                    gw.lists, clock = [answer], [mod.time.monotonic()]
+                    with mock.patch.object(mod.time, "monotonic", lambda: clock[0]):
+                        for _ in range(8):
+                            clock[0] += 60
+                            got = got or scan()
+                    self.assertEqual((got, record()["dm_unconfirmed"]), ("[no-send]", True))
+                    self.assertEqual((self.went_to(gw), "SECOND" in str(gw.posts)), ([self.room], False))
+
+    def test_a_review_never_waits_for_another_room_while_the_dm_is_private(self):
+        """So a wait means that the DM can't be checked either, and a note about it could not be sent."""
+        gw, mod, scan, _record = self.review()
+        mod._cache_review_room(OWNER, self.created, {})
+        read = mod._dm_members
+        with mock.patch.object(mod, "_dm_members", lambda room, *a: (
+                read(room, *a) if room == self.room else (mod.NOT_READ, "gateway unreachable"))):
+            self.assertEqual(scan(), "[no-send]")
+        self.assertEqual((self.went_to(gw), gw.creates), ([self.room], 0))
 
     def test_a_review_room_whose_owner_has_not_joined_yet_is_still_used(self):
         gw, _mod, scan, _record = self.review()

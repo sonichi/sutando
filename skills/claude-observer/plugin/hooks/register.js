@@ -96,6 +96,8 @@ async function flush($) {
   try {
     python ||= await resolvePython($);
     if (!python) return;
+    // Claude can move a running session into a copy with an id of its own.
+    try { claudeSessionId = (await $.session.id()) || claudeSessionId; } catch { /* the last known id stays */ }
     const record = buildRecord({observerId, startedAt, seat: seat.seat, session: seat.session, claudeSessionId, seq: recSeq,
       changedAt, conditionSince, lastSuccessAt, heartbeatAt: (await $.clock.now()) / 1000, phase, motion, condition, reason});
     const argv = [python, engineDir + '/src/runtime_observation.py', 'write'];

@@ -179,6 +179,7 @@ def main() -> int:
     ws = workspace(); gw = Gateway(DM); gw.unreadable.add(DM); mod = load(ws, gw)
     mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
     mod._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": "!kept:example.org", "private": True}))
+    gw.members["!kept:example.org"] = [AGENT, OWNER]
     mod._gateway_owner()
     check(mod._owner_review_dm(OWNER) == "!kept:example.org", "i) a cache marked private is reused")
 

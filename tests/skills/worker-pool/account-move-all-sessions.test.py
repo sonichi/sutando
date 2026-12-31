@@ -33,6 +33,7 @@ import contextlib
 import importlib.util as u
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -66,7 +67,7 @@ import core_limit_hold as clh  # noqa: E402
 import worker_claude_folder  # noqa: E402
 
 from hitl.cards import manager_for  # noqa: E402
-from hitl.projector import WIRE_FIELD, project_pass  # noqa: E402
+from hitl.projector import WIRE_FIELD, pending_ids, project_pass  # noqa: E402
 
 from hitl.schema import ActionReply  # noqa: E402
 
@@ -317,7 +318,7 @@ class Pool(unittest.TestCase):
     def press(self, action_id):
         req = self.card()
         self.manager.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision,
-                                              action_id=action_id, guard=req.guard))
+                                              action_id=action_id, guard=req.guard), now=self.now)
 
 
 class Moves(Pool):
@@ -842,6 +843,15 @@ class Edges(Pool):
         self.assertTrue(self.manager.get(live.id).terminal)
         self.assertIn("I stopped tracking this", self.manager.get(live.id).message)
 
+    def test_the_card_carries_its_give_up_time_as_its_deadline(self):
+        self.panes[self.session(W1)] = WORKING
+        self.sign_in("B")
+        self.cycle()
+        card = self.card()
+        self.assertEqual(card.expires_at, float(math.ceil(
+            card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S)))
+        self.assertEqual(card.to_wire()["expires_at"], int(card.expires_at))
+
     def test_follow_and_the_command_line(self):
         clock = [0.0]
 
@@ -1303,6 +1313,132 @@ class AdoptionEdges(Pool):
         self.panes[self.session(W1)] = IDLE
         self.cycle()
         self.assertEqual((self.row(W1), self.card().terminal), ("Mars: on the new account ✓", True))
+
+    def test_the_adoption_card_carries_its_give_up_time_as_its_deadline(self):
+        self.carded(self.session(W1))
+        card = self.card()
+        self.assertEqual(card.expires_at, float(math.ceil(
+            card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S)))
+
+    def swept(self):
+        """The bridge's drive got to the deadline before this script's pass: expired, shown, archived."""
+        card = self.card()
+        self.now = card.expires_at
+        for _ in range(2):
+            if pending_ids(self.manager, clock=lambda: self.now):
+                self.project()
+        self.assertEqual(self.manager.get(card.id).status, "expired")
+        return card
+
+    def test_a_card_its_deadline_closed_first_is_not_raised_again(self):
+        self.carded(self.session(W1))
+        card = self.swept()
+        self.panes[self.session(W1)] = BANNER     # stuck again, where a card would be raised
+        self.assertEqual(self.cycle()["result"], "settled")
+        self.assertEqual(self.cycle()["result"], "settled")
+        self.assertEqual([r.id for r in self.manager.store.all()], [], "no second card")
+        self.assertEqual(self.manager.get(card.id).status, "expired")
+
+    def stuck(self):
+        """Mars on the limit banner with its continue refused: the state a card is raised for."""
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = IDLE
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+
+    def open_card_for(self, which):
+        """The one open card, which is for the account the folder holds now."""
+        card, = [r for r in self.manager.active() if (r.subject or {}).get("source") == pam.SOURCE] or [None]
+        self.assertIsNotNone(card, f"no open card for {which}")
+        self.assertEqual(card.subject["to"], self.digest(), which)
+        return card
+
+    def shown(self):
+        """What the room was sent: ({card id: how often it was posted as a new message}, {card id: its last wire})."""
+        posts, last = {}, {}
+        for p in self.sent:
+            wire = p["extra_content"].get(WIRE_FIELD)
+            if wire:
+                posts[wire["id"]] = posts.get(wire["id"], 0) + (p["op"] != "edit")
+                last[wire["id"]] = wire
+        return posts, last
+
+    def one_card_is_shown(self, new, *old):
+        """In the room: `new` is the one open card, posted once; each of `old` was edited to a closed one."""
+        posts, last = self.shown()
+        self.assertEqual(posts, {r.id: 1 for r in (new, *old)}, "each card is one message")
+        self.assertEqual([i for i, w in last.items() if w["status"] in ("pending", "in_progress")], [new.id])
+        stored = self.manager.get(new.id)
+        self.assertEqual((last[new.id]["revision"], last[new.id]["message"]), (stored.revision, stored.message),
+                         "shown as it is stored")
+        for r in old:
+            self.assertEqual((last[r.id]["status"], self.manager.get(r.id).terminal), (self.manager.get(r.id).status, True))
+
+    def restarted(self):
+        """The card drive and the script after a restart: a manager read from the disk anew."""
+        self.manager = type(self.manager)(type(self.manager.store)(self.manager.store.root))
+        for _ in range(2):
+            if pending_ids(self.manager, clock=lambda: self.now):
+                self.project()
+            self.cycle()
+
+    def test_a_sign_in_that_changes_as_a_pass_starts_still_gets_its_card(self):
+        self.stuck()
+        self.sign_in("B")
+        real, calls = clh.observe_switch, []
+
+        def changes_first(*a, **kw):
+            if not calls:
+                self.sign_in("C")  # after the pass read the account, before the switch is recorded
+            calls.append(1)
+            return real(*a, **kw)
+        with patch.object(clh, "observe_switch", side_effect=changes_first):
+            first = self.cycle()
+        self.assertEqual(first["result"], "carded")
+        early = self.manager.get(first["hitl_id"])
+        self.assertNotEqual(early.subject["to"], self.digest(), "raised for the account read before the change")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(self.manager.get(early.id).status, "cancelled")
+        new = self.open_card_for("the account the folder holds")
+        self.assertNotEqual(new.id, early.id)
+        self.one_card_is_shown(new, early)
+        self.restarted()
+        self.assertEqual(self.open_card_for("the same card after a restart").id, new.id)
+        self.one_card_is_shown(new, early)
+
+    def test_a_switch_history_written_anew_still_gets_its_card(self):
+        self.stuck()
+        seen = []
+        for which in ("B", "C"):  # two switches, each card closed after its day
+            self.sign_in(which)
+            self.cycle()
+            self.cycle(advance=pam.CARD_GIVE_UP_S + 1)
+            seen.append(self.card().id)
+            self.assertTrue(self.card().terminal, which)
+        closed = set(seen)
+        clh.status_read_path(clh.SWITCH_FILE, self.ws).write_text("{broken")
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        new = self.open_card_for("the switch after the history was lost")
+        self.assertNotIn(new.id, closed)
+        old = [self.manager.get(i) for i in seen]
+        self.one_card_is_shown(new, *old)
+        self.restarted()
+        self.assertEqual(self.open_card_for("the same card after a restart").id, new.id)
+        self.one_card_is_shown(new, *old)
+
+    def test_inside_the_grace_this_scripts_pass_closes_the_card_not_its_deadline(self):
+        self.carded(self.session(W1))
+        card = self.card()
+        self.now = card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S - 1
+        self.assertEqual(pending_ids(self.manager, clock=lambda: self.now), [])
+        self.assertEqual(self.manager.get(card.id).status, "pending", "the drive leaves it inside the grace")
+        self.cycle(advance=0)
+        closed = self.manager.get(card.id)
+        self.assertEqual(closed.status, "resolved")
+        self.assertIn("I stopped tracking this", closed.message)
 
     def test_after_a_day_it_says_that_it_stopped_tracking(self):
         self.carded(self.session(W1))

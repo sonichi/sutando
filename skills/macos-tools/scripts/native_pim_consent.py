@@ -140,6 +140,11 @@ def no_consent_message(app: str, *, cli: bool = True) -> str:
     )
 
 
+def needs_mac_message(app: str) -> str:
+    return (f"{app}: not available — the local {app} app exists only on a Mac, and this is Windows. "
+            f"Use a connected app (such as Google) instead, or ask the owner.")
+
+
 def not_owner_task_message(app: str) -> str:
     return (
         f"{app}: not read — the task bound to this session is not the owner's, and the local "
@@ -152,6 +157,9 @@ def require_consent(app: str, argv: list[str] | None = None,
                     state: Path | None = None) -> list[str]:
     """Exit ``EXIT_NO_CONSENT`` unless the owner asked on their own task; else argv without the flag."""
     argv = list(sys.argv if argv is None else argv)
+    if sys.platform == "win32":
+        print(needs_mac_message(app), file=sys.stderr)
+        sys.exit(EXIT_NO_CONSENT)
     if not owner_asked(argv, state):
         print(no_consent_message(app), file=sys.stderr)
         sys.exit(EXIT_NO_CONSENT)

@@ -2297,6 +2297,48 @@ class TestStaleLimitBanner(unittest.TestCase):
             pane = above + refusal + quoted + self._TAIL
             self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, pane])[-1], blocked, quoted)
 
+    def test_quoted_limit_words_under_the_finished_turn_are_no_refusal(self):
+        said = "You've hit your usage limit"
+        above, blocked, ready = _EARLIER_TURN + _LATER_TURN, ("blocked-human", "usage-limit"), ("idle-ready", None)
+        call = "❯ look at the log\n⏺ Bash(grep limit pane.log)\n"
+        for below, want in (
+                (f'❯ why did it say "{said}"?\n', ready),
+                (f"❯ {said}\n", ready),
+                (f"❯ this came:\n  {said} · resets 3am\n", ready),
+                (f'❯ why?\n⏺ "{said}" is what the CLI prints when it refuses.\n', ready),
+                (f"{call}  ⎿  {said} · resets 3am\n", ready),
+                (f"{call}  ⎿  two rows\n     {said}\n", ready),
+                (f"❯ look\n⏺ Bash(grep limit pane.log |\n      tail -1)\n  ⎿  {said}\n", ready),
+                (f"❯ look\n⏺ plugin:logs - read (MCP)(limit)\n  ⎿  {said}\n", ready),
+                (f"❯ look\n⏺ Web Search(limit)\n  ⎿  {said}\n", ready),
+                # A screen that a tool printed: its own rows stand further in than the tool's.
+                (f"{call}  ⎿  ❯ go\n       ⎿  {said}\n", ready),
+                (f"{call}  ⎿  two rows\n     ❯ go\n     ⏺ {said}\n       ⎿  {said}\n     ⏺ Bash(ls)\n", ready),
+                (f"{call}  ⎿  two rows\n     ⏺ Bash(ls)\n  ⎿  {said}\n", blocked),
+                (f"{call}  ⎿  two rows\n       ⎿  one\n       ⎿  {said}\n", ready),
+                (f"❯ go\n  ⎿  {said}\n", blocked),
+                ("❯ go\n  ⎿  You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage\n", blocked),
+                (f"❯ look\n⏺ Bash(grep limit pane.log)\n❯ go\n  ⎿  {said}\n", blocked),
+                (f"{call}  ⎿  two rows\n       ⎿  {said}\n  ⎿  {said} · resets 3am\n", blocked),
+                (f"{call}  ⎿  two rows\n❯ go\n     ⎿  {said}\n", blocked),
+                (f"❯ go\n⏺ Half Done (see below)\n  ⎿  {said}\n", blocked),
+                (f"❯ go\n⏺ {said} · resets 3am\n", blocked),
+                # The limit hit in the middle of a turn: its row comes after the tool's own output.
+                (f"{call}  ⎿  two rows\n  ⎿  {said} · resets 3am\n", blocked),
+                (f"{call}  ⎿  {said}\n\n  ⎿  {said} · resets 3am\n", blocked),
+                (f"❯ go\n⏺ Half of it is done.\n  ⎿  {said}\n", blocked)):
+            with self.subTest(below):
+                self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, above + below + self._TAIL])[-1], want)
+
+    def test_a_finished_turn_that_quoted_limit_words_ran(self):
+        gate = sys.modules[_mod.limit_step.__module__]
+        done = "✻ Cooked for 22s · done 2:05 PM\n"
+        call = "❯ look\n⏺ Bash(grep limit pane.log)\n"
+        for turn, ran in ((call + "  ⎿  You've hit your usage limit\n", True),
+                          ('❯ why "You\'ve hit your usage limit"?\n⏺ The plan ran out.\n', True),
+                          (call + "  ⎿  two rows\n  ⎿  You've hit your usage limit\n", False)):
+            self.assertEqual([r for _, r in gate._turns(turn + done)], [ran], turn)
+
     def test_a_refusal_that_stood_when_the_banner_showed_yields_to_an_accepted_record(self):
         pane = _EARLIER_TURN + "❯ task-b\n  ⎿  You've hit your usage limit\n" + self._TAIL
         gate = sys.modules[_mod.limit_step.__module__]

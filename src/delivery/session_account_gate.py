@@ -29,7 +29,7 @@ import json
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
@@ -66,6 +66,7 @@ FIRST_ANSWERED = "first-answered"
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
 UNVERIFIED, UNCONFIRMED = "unverified", "unconfirmed"
 MOVE_KEYS = ("Up", "Down")
+DRAWN = ("cursor_y", "cursor_x", "history_size", "pane_height", "pane_width")  # what Pane.drawn holds, in tmux's names
 SELECT_POLLS = 6
 SETTLE_S = 0.4
 WAIT_S = 6.0
@@ -77,6 +78,8 @@ class Pane:
     pane_id: str
     pid: int
     command: str
+    # What DRAWN names, at the capture: never part of who the pane is.
+    drawn: Optional[Tuple[int, ...]] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -182,10 +185,23 @@ def account_rows(shown: str, started: str = "") -> Tuple[Tuple[str, ...], ...]:
     return (base, base + (dont_ask_label(started, shown),)) if started else (base,)
 
 
+def _unwrapped(rows: list, drawn: list, label: str) -> Tuple[list, list]:
+    """`rows` and `drawn` with `label` ("don't ask again", which names both accounts) joined to one row where a
+    narrow screen wraps it: only its exact words, over unselected lines. Drawn as "", it can't be chosen."""
+    for n, (i, selected, text) in enumerate(rows):
+        end = n + 1
+        while end < len(rows) and not rows[end][1] and text and label.startswith(text + " "):
+            text = f"{text} {rows[end][2]}"
+            end += 1
+            if text == label:
+                return rows[:n] + [(i, selected, text)] + rows[end:], drawn[:n] + [""] + drawn[end:]
+    return rows, drawn
+
+
 def parse(text: Optional[str]) -> Optional[Dialog]:
     """The live dialog of KIND on `text`, else None: its last title, an email, its rows up to the key
-    hint under them (exactly the screen's known rows), at most one selected. Anything else (a wrapped
-    row, an unknown or extra row, another question or an input box further down) is None, so a reworded, cut
+    hint under them (exactly the screen's known rows), at most one selected, nothing drawn below the hint.
+    Anything else (another wrapped row, an unknown or extra row, any text further down) is None, so a reworded, cut
     or old screen is never answered."""
     lines = [_SGR.sub("", ln).rstrip() for ln in (text or "").splitlines()]
     titles = [i for i, ln in enumerate(lines)
@@ -194,8 +210,8 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
         return None
     top = titles[-1]
     hint = next((j for j in range(top + 1, len(lines)) if _HINT.search(lines[j])), None)
-    if hint is None or any(_HINT.search(ln) or _clean(ln).startswith(_MARKS) for ln in lines[hint + 1:]):
-        return None  # a key hint or a selected row further down is the live screen's: this one is an old copy
+    if hint is None or any(_clean(ln) for ln in lines[hint + 1:]):
+        return None  # the live question is the last thing drawn: under its key hint only blanks and its frame's edge
     copy = _COPY_TITLE.search(lines[top]) or _CONTINUE_TITLE.search(lines[top])
     account = started = started_line = ""
     if copy:
@@ -224,13 +240,16 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
         rows = rows[-len(COPY_ROWS):]
         if sorted(r[2] for r in rows) != sorted(COPY_ROWS):
             return None
-    elif sorted(r[2] for r in rows) not in [sorted(known) for known in account_rows(shown_as, started)]:
-        return None
     if any(b[0] - a[0] != 1 for a, b in zip(rows, rows[1:])):
         return None
+    drawn = [body[r[0]] for r in rows]
+    if stage == ACCOUNT:
+        rows, drawn = _unwrapped(rows, drawn, dont_ask_label(started, shown_as) if started else "")
+        if sorted(r[2] for r in rows) not in [sorted(known) for known in account_rows(shown_as, started)]:
+            return None
     marked = [n for n, r in enumerate(rows) if r[1]]
     return Dialog(stage, email, tuple(r[2] for r in rows), marked[0] if len(marked) == 1 else None,
-                  tuple(body[r[0]] for r in rows), lines[top], account, shown_as, started, started_line)
+                  tuple(drawn), lines[top], account, shown_as, started, started_line)
 
 
 def shown(text: Optional[str]) -> bool:
@@ -324,10 +343,18 @@ def screen_fence(pane: Pane, d: Dialog) -> Optional[str]:
                 + ["#{!=:%s,0}" % r if r else None for r in drawn])
 
 
+def nothing_drawn_since(pane: Pane) -> Optional[str]:
+    """tmux cannot ask what stands under a row, so Enter requires the cursor, the scrolled-off lines and the
+    size the capture had. None (no key) when the capture did not carry them."""
+    if pane.drawn is None:
+        return None
+    return _all(["#{==:#{%s},%d}" % (name, int(v)) for name, v in zip(DRAWN, pane.drawn)])
+
+
 def enter_fence(pane: Pane, d: Dialog, t: int) -> Optional[str]:
-    """screen_fence, and the selected row exactly as drawn."""
+    """screen_fence, the selected row exactly as drawn, and nothing drawn since `pane` was captured."""
     row = exact_row(d.lines[t])
-    return _all([screen_fence(pane, d), "#{!=:%s,0}" % row if row else None])
+    return _all([screen_fence(pane, d), "#{!=:%s,0}" % row if row else None, nothing_drawn_since(pane)])
 
 
 DIALOG, GONE, UNREAD = "dialog", "gone", "unread"
@@ -414,7 +441,7 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
                 or now.started_line != d.started_line or not matches(now, account) or now.caret != t:
             why("screen-differs-after-moves:" + ("selection" if now.caret != t else "rows-or-account"))
             return UNVERIFIED
-        fence = enter_fence(origin, now, t)
+        fence = enter_fence(pane, now, t)
         if fence is None:
             why("no-exact-row-for-enter")
             return UNVERIFIED

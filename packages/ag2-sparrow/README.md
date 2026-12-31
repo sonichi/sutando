@@ -237,7 +237,19 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+Without that command, a local connector (Claude Code, Codex, Antigravity) says itself why its agent
+cannot answer: `connector-stop.json` in the bridge's state dir holds the reason (`quota-limit`,
+`out-of-credits`, `needs-login`, or none), since when, and when the limit resets if the runtime said.
+Sparrow sends it as the health row while the connector keeps it fresh (`stop_report.py`).
+No reason is told as healthy only after an answered turn or a limit's passed reset time; when the
+connector knows neither that nor a stop, there is no row.
+
 ## Result latency and compatibility
+
+On Windows the result library can archive a sent reply and recover interrupted
+moves even when the claim path exceeds 260 characters. A name too long for
+one component uses a compact Windows format. Older versions cannot recover
+these compact claims. Running the full gateway on Windows needs separate work.
 
 The bridge listens for result files using kqueue on macOS and inotify on Linux.
 A notification wakes the existing outbound worker. Periodic scans still recover
@@ -621,6 +633,21 @@ heartbeat and `verify` read, picks which tasks the hook wakes for (a named
 instance's are `task-<instance>~<id>`), and the outbox `reply` waits on
 (`.outbox.<instance>`), both read through the bridge's own `gateway_instance` rules. `--activity-file` moves the marker.
 
+`ag2-sparrow-hatch setup --mxid @my-agent:ag2.space` is a first setup in one command, safe to
+repeat, with the options of `install` (and `--instance NAME`, which leaves every file, hook,
+scheduled task, token and listener of another install alone). It checks that the token file
+(`set-token` writes it) exists as a regular file, mode 600, holding a relay token and naming no
+other agent, and refuses with nothing changed otherwise; it makes the result dir, runs `install`
+and starts the listener. It prints facts, never the token: what it did, the listener's state, and
+the hook definition and the scheduled task (name, interval, exact command) in full, since only the
+agent's own tools can register them; each reads "already registered" or "has run" once it is.
+`verify --wait N` checks again every 5 seconds, while only the hook's checks fail, for up to `N`
+seconds, then prints `ready: every check passed` or `not ready ...: missing: <check names>`; without
+`--wait` it is as before. Without the hook, nothing wakes a worker to answer: Sparrow still
+receives and keeps each message, and the keepawake run (every 15 minutes, if the agent
+registered it) restarts a down listener and says one line in a room about a message still open
+after 20 minutes, until it is 2 hours old.
+
 `ag2-sparrow-hatch verify` prints one `PASS` or `FAIL` line each for the hook
 script, the hook definition, the config, the task dir, Sparrow itself, the
 hook run (`FAIL` while the hook has never run, has not run in the last 2
@@ -737,8 +764,12 @@ token is the bare `<relay_url>|<secret>` or its `REMOTE_TASK_TOKEN=` line, as
 through a temp file and a rename; it prints only that the token was saved.
 With `--agent <mxid>` it refuses, before reading the token, when the install
 config or the file names a different agent, so another agent's listener keeps
-its token; `--replace` writes anyway. Sparrow reads the token at startup, so
-restart it afterwards (`systemctl --user restart ag2-sparrow`).
+its token; `--replace` writes anyway. A running Sparrow takes the new token
+over by itself, within about 30 seconds after the server refuses the old one
+(`REMOTE_AUTH_RECHECK_INTERVAL`), so no restart is needed. Only when the new
+token names another gateway address does it refuse the token and log "restart
+the bridge to move gateways"; then restart it (`systemctl --user restart
+ag2-sparrow`).
 
 Then `install` runs `systemctl --user daemon-reload` (only when the unit
 changed), `systemctl --user enable --now ag2-sparrow.service`, and
@@ -810,7 +841,8 @@ when Sparrow is not running and 11 when it is running but not connected. The
 - Running but not connected: the hook logs `ag2-sparrow-hatch sparrow not
   connected`, and the wake carries `sparrow_not_connected` with Sparrow's error
   and tells the worker to report it to you rather than restart. A rejected
-  token needs a new relay token in `REMOTE_TASK_TOKEN`, then a restart.
+  token needs a new relay token in the token file (`set-token`); a running
+  Sparrow takes it over without a restart, unless it names another gateway.
   Before anything else Sparrow asks the server why it refused the key (the MCP
   access-token mint's 401 code). A key the server retired, because a newer one
   was issued or the sign-in that issued it was revoked, is written to the
@@ -1367,7 +1399,7 @@ acts on it while no `ag2-sparrow-hatch.NAME` install exists.
 
 Hatch reaps every process a tool run started some minutes after the run ends, the Sparrow the
 keepawake starts included, so between keepawake runs no listener is up and a message waits up to
-15 minutes. `ag2-sparrow-hatch install --hook-fetch` writes `HOOK_FETCH=1` to the install config
+15 minutes. `ag2-sparrow-hatch setup --hook-fetch` (or `install --hook-fetch`) writes `HOOK_FETCH=1` to the install config
 (`--no-hook-fetch` writes `0`; without either, install keeps what the config says). Then each hook
 run, before it lists the task dir, starts one bounded Sparrow pass when no Sparrow is serving:
 `ag2-sparrow` with `REMOTE_TASK_ONCE_S=5` and the keepawake's own environment polls the relay once,

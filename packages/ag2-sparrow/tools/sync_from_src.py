@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 66 of them, including outbox.py and its
+canonical for those modules — currently 68 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -49,6 +49,7 @@ MAP = {
     "src/delivery/disposal.py": "result_disposal.py",
     "src/dedup_recovery.py": "dedup_recovery.py",
     "src/file_lock.py": "file_lock.py",
+    "src/at_fd.py": "at_fd.py",
     # one-process exclusion per work root (flock + holder record); builds on file_lock
     "src/holder_lock.py": "holder_lock.py",
     # where the gateway credentials come from and which source wins; parsing and masking are
@@ -156,22 +157,24 @@ def main() -> int:
         if not src.exists():
             print(f"MISSING canonical source: {src}", file=sys.stderr)
             return 1
-        want = src.read_text(encoding="utf-8")
-        have = pkg.read_text(encoding="utf-8") if pkg.exists() else None
+        # Bytes: on Windows text mode hides CRLF drift on read and adds it on write.
+        want = src.read_bytes()
+        want.decode("utf-8")
+        have = pkg.read_bytes() if pkg.exists() else None
         if check:
             if have != want:
                 drift.append(pkg_name)
         else:
             pkg.parent.mkdir(parents=True, exist_ok=True)
-            pkg.write_text(want, encoding="utf-8")
+            pkg.write_bytes(want)
     if check:
         if drift:
             print("DRIFT — package out of sync with src/: " + ", ".join(drift), file=sys.stderr)
             print("Run: python tools/sync_from_src.py", file=sys.stderr)
             return 1
-        print("in sync with src/ ✓")
+        print("in sync with src/")
     else:
-        print(f"synced {len(MAP)} modules from {REPO_ROOT}")
+        print(f"synced {len(MAP)} modules")
     return 0
 
 

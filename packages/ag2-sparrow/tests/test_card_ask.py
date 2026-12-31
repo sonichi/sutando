@@ -390,6 +390,18 @@ class Desk(unittest.TestCase):
                                      card_desk.ASK_OWNER_ZH if card_words.is_zh(said) else card_desk.ASK_OWNER)
         self.assertEqual((self.offers(), self.by_card), ((0, [0, 0]), []))
 
+    def test_a_question_about_several_accounts_is_the_model_s(self):
+        for said in ("what are your three accounts?", "which accounts did you use?", "你有几个账号？",
+                     "your test accounts, and which email are you signed in with?"):
+            with self.subTest(said=said):
+                self.written.clear()
+                self.assertFalse(self.task(said, tier="team", kind="room"))
+                self.assertEqual(self.written, [])
+        for said in ("which accounts are you signed in with?",
+                     "which accounts did you use, and which email are you signed in with?"):
+            with self.subTest(said=said):
+                self.assertEqual(self.answered(said, "team"), card_desk.ACCOUNT_OWNER_ONLY)
+
     def test_a_line_that_cannot_be_written_is_not_done_and_never_the_model_s(self):
         # Review on #6877: the connector must not mark it done; Undelivered makes it serve the task again.
         fails = [OSError("disk full")] * card_desk.SAY_TRIES
