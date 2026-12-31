@@ -182,6 +182,13 @@ describe('meeting dictation', () => {
 		assert.ok(readFileSync(note, 'utf-8').endsWith(`] ${noted}\n`));
 	});
 
+	it('a sentence with words from before the end of the confirmation is kept, also when more speech follows', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say('Meeting mode on. Let us begin.');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] Meeting mode on\. Let us begin\.\n$/);
+	});
+
 	it('the end of an echo with a full stop is cut from the speech after it', async () => {
 		const t = setup();
 		await t.md.enter(MEETING_ENTRY_SAY);
