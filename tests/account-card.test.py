@@ -146,6 +146,26 @@ class Fake:
         return [c[1]["extra_content"][ac.CARD_KEY] for c in self.calls]
 
 
+class Bridge:
+    """The gateway's room endpoint: an edit with a `dedupe_key` seen before is the same send, and edits nothing more."""
+
+    def __init__(self):
+        self.asked, self.applied, self.answers = [], {}, []
+
+    def __call__(self, payload):
+        """`answers`: what the next calls meet: an (http status, body), an exception, or "lost" (done, no answer)."""
+        self.asked.append(payload)
+        way = self.answers.pop(0) if self.answers else None
+        if isinstance(way, tuple):
+            return way
+        if isinstance(way, Exception):
+            raise way
+        self.applied.setdefault(payload["dedupe_key"], payload)
+        if way == "lost":
+            raise TimeoutError("no answer")
+        return 200, {"ok": True, "event_id": "$edit"}
+
+
 class Launch:
     def __init__(self):
         self.calls = []
@@ -336,7 +356,8 @@ class Base(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = acc.main(["--workspace", str(self.ws)] + argv, core=CORE, popen=self.launch, run=self.claude_run,
                           execute=lambda *a, **k: self.fake.execute(*a, **k), codex_read=codex_read_from(self),
-                          restart=self.restart, sleep=lambda s: None, ready=self.ready, live=self.live_account)
+                          restart=self.restart, sleep=lambda s: None, ready=self.ready, live=self.live_account,
+                          room_op=getattr(self, "bridge", None))
         self.outputs.append(out.getvalue())
         return rc, json.loads(out.getvalue())
 
@@ -3314,6 +3335,21 @@ class WorkerAccountCard(WorkerBase):
             self.assertEqual(acc._execute(self.ws, WROW["instance"]), "the worker's")
         self.assertEqual(seen, [WROW])
 
+    def test_the_closing_edit_is_sent_with_the_cores_own_gateway_sign_in(self):
+        import pool_provision as pp
+        asked = []
+
+        def request(method, url, **kw):
+            asked.append((method, url, kw))
+            return 200, {}, {"ok": True, "event_id": "$e"}
+        acts = pp.Actions("https://gw.example/", "secret", request, [])
+        with mock.patch.object(pp, "core_actions", lambda ws, lane: (acts, CORE)):
+            room, _, room_op = acc._editor(self.ws, CORE)
+            self.assertEqual(acc._edit_over((room, None, room_op), "$c", "b", {"x": 1}), (acc.DONE, ""))
+        (method, url, kw), = asked
+        self.assertEqual((method, url, kw["bearer"]), ("POST", "https://gw.example/v1/room", "secret"))
+        self.assertEqual((kw["payload"]["op"], kw["payload"]["room_id"], kw["payload"]["event_id"]), ("edit", room, "$c"))
+
     def test_the_cores_own_card_is_unchanged(self):
         rc, out = self.run_(["post", "--room", DM])
         self.assertEqual(self.fake.cards()[-1]["id"], acc.CARD_ID)
@@ -4320,7 +4356,9 @@ class LimitOver(Base):
             return real(action, arguments, **kw)
         self.fake.execute = execute
         rc, done = self.run_(["settle", "--event", out["event_id"]])
-        self.assertEqual((rc, self.fake.calls[-1][1]), (0, {"event_id": out["event_id"], "body": f"Account: {acc.LIMIT_OVER}"}))
+        self.assertEqual(self.fake.calls[-1][1], {"event_id": out["event_id"], "body": f"Account: {acc.LIMIT_OVER}"})
+        self.assertEqual((rc, done["status"]), (3, "unknown"))      # the apps still list it: not closed yet
+        self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
         self.assertEqual(len(set(asked)), 2)            # each its own send
 
     def test_an_edit_the_platform_refuses_changes_nothing_and_says_so(self):
@@ -4557,7 +4595,8 @@ class OneStop(LimitOver):
             self.edits.append(payload)
             return {"ok": True, "event_id": payload.get("event_id") or "$new"}
         projector.project_pass(self.manager(), send, DM)
-        return Room(self.fake.calls, self.edits, getattr(self.fake, "given", None))
+        bridged = list(self.bridge.applied.values()) if getattr(self, "bridge", None) else []
+        return Room(self.fake.calls, self.edits + bridged, getattr(self.fake, "given", None))
 
     def stop(self, signed_out, cards):
         import core_quota_notice as cqn
@@ -4922,6 +4961,76 @@ class OneStop(LimitOver):
                 self.assertEqual(sorted(edited), sorted(sent[1:]))      # the first one's edit is the item's own
                 self.assertEqual((room.rows(), len(self.edits)), ((0, 0), 1))
 
+    def bridged(self, signed_out, cards=3, answers=()):
+        """A stop's cards, on a computer whose bridge edits: the events the bridge is asked to close."""
+        self.bridge = Bridge()
+        self.addCleanup(self.__dict__.pop, "bridge", None)
+        self.stop(signed_out, cards)
+        self.bridge.answers = list(answers)
+        return [f"$card{n + 1}" for n in range(cards)]
+
+    def actions(self):
+        return [c[1] for c in self.fake.calls if c[0] == "room.message.edit"]
+
+    def again(self, times=6):
+        for _ in range(times):
+            self.clock[0] += 3600
+            self.monitor().cleared()
+
+    def test_a_closing_edit_goes_through_the_bridge_with_its_panel(self):
+        for signed_out in self.each_kind():
+            sent = self.bridged(signed_out)
+            self.monitor().cleared()
+            self.assertEqual((self.waiting(sent), self.actions()), ([], []))
+            self.assertEqual([p["event_id"] for p in self.bridge.asked], sent[1:])      # the first is the item's own
+            for p in self.bridge.asked:
+                self.assertEqual((p["op"], p["room_id"], set(p["extra_content"])), ("edit", DM, {ac.CARD_KEY}))
+                self.assert_done_panel(p["extra_content"][ac.CARD_KEY], acc.SIGNED_IN_AGAIN if signed_out else acc.LIMIT_OVER)
+            self.again()
+            self.assertEqual(len(self.bridge.asked), 2)
+
+    def test_where_the_bridge_refuses_the_action_edits_once(self):
+        for signed_out in self.each_kind():
+            for refusal in ((400, {"error": "unsupported op"}), (404, {}), (401, {}), (200, {"ok": False, "error": "no"})):
+                self.setUp()
+                sent = self.bridged(signed_out, answers=[refusal, refusal])
+                self.monitor().cleared()
+                self.assertEqual(self.waiting(sent), [])
+                self.assertEqual([a["event_id"] for a in self.actions()], sent[1:])
+                self.again()
+                self.assertEqual((len(self.bridge.asked), len(self.actions())), (2, 2))
+
+    def test_an_edit_whose_answer_was_lost_is_asked_again_and_edits_once(self):
+        for signed_out in self.each_kind():
+            for way in ("lost", OSError("reset"), (502, {"error": "edit failed (HTTP 502)"}), (504, {}), (429, {}),
+                        (200, {}), (200, {"error": "edit failed (HTTP 503)"}), (409, {"error": "outcome unknown: x"})):
+                self.setUp()
+                sent = self.bridged(signed_out, answers=[way])
+                self.monitor().cleared()
+                self.assertEqual(self.actions(), [], "no second way while the first may have been done")
+                self.again()
+                self.assertEqual((self.waiting(sent), self.actions()), ([], []))
+                self.assertEqual(sorted(p["event_id"] for p in self.bridge.applied.values()), sent[1:])
+                self.assertEqual(len(self.bridge.asked), 3)
+
+    def test_a_card_whose_words_alone_changed_is_asked_again_until_its_panel_is_done(self):
+        for signed_out in self.each_kind():
+            no = (404, {"error": "unknown op"})
+            sent = self.bridged(signed_out, answers=[no] * 4)
+            real = self.fake.execute
+            self.fake.execute = lambda action, arguments, **kw: {"is_error": True, "code": "INVALID_INPUT"} \
+                if action == "room.message.edit" and "extra_content" in arguments else real(action, arguments, **kw)
+            self.fake.replay = True
+            self.monitor().cleared()
+            self.assertEqual([a["event_id"] for a in self.actions()], sent[1:], "the words show meanwhile, on each")
+            self.assertTrue(self.monitor()._owed(), "not closed")
+            self.again(1)
+            self.assertEqual(self.bridge.applied, {})
+            self.assertEqual(len({c[2] for c in self.fake.calls if c[0] == "room.message.edit"}), 2)   # the same sends
+            self.again()                                # the bridge takes it now
+            self.assertEqual(sorted(p["event_id"] for p in self.bridge.applied.values()), sent[1:])
+            self.assertFalse(self.monitor()._owed())
+
     def test_further_cards_that_could_not_be_closed_are_asked_again_after_a_restart(self):
         for signed_out in self.each_kind():
             self.stop(signed_out, 3)
@@ -5004,7 +5113,7 @@ class OneStop(LimitOver):
                     return {"is_error": True, "code": "UNAVAILABLE"} if len(edits) == 2 else real(action, arguments, **kw)
                 self.fake.execute = execute
                 self.monitor().cleared()
-                self.assertEqual(len(self.waiting(["$card1", "$card2", "$card3"])), 2)
+                self.assertEqual(len(self.waiting(["$card1", "$card2", "$card3"])), 1)     # the others do not wait for it
                 self.clock[0] += 3600
                 self.monitor().cleared()
                 self.assertEqual(self.waiting(["$card1", "$card2", "$card3"]), [])
