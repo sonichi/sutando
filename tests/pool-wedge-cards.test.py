@@ -541,6 +541,17 @@ class AWorkerWithNoSessionLeft(unittest.TestCase):
         (self.ws / "deliveries" / WID).write_text("not a folder")
         self.assertEqual(self.sweep(), [])
 
+    def test_a_folder_record_that_can_not_be_read_closes_nothing(self):
+        import connections
+        self.pool_card()
+        self.end_run()
+        with unittest.mock.patch.object(connections, "worker_target_dirs", side_effect=connections.ConnectionsError("unread")):
+            self.assertEqual(self.sweep(), [])
+
+    def test_a_worker_id_that_names_no_folder_closes_nothing(self):
+        self.monitor_card("sutando-worker-../elsewhere")
+        self.assertEqual(self.sweep(), [])
+
     def test_a_pressed_card_and_another_sessions_card_stay(self):
         pressed = self.pool_card("frozen", FROZEN)
         press(self.ws, pressed, wc.ESCAPE_ACTION)

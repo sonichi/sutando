@@ -481,7 +481,7 @@ def nothing_left(workspace, req, runner=None) -> bool:
         kw = {"runner": runner} if runner else {}
         return (bool(socket) and _sibling("spawn_worker").session_state(name, socket, **kw) == "absent"
                 and sup.work_outstanding(workspace, w) is False)
-    except (OSError, ValueError, sup.wi.IdentityError):
+    except Exception:  # noqa: BLE001 - whatever could not be read proves nothing
         return False
 
 
