@@ -196,8 +196,13 @@ def recovery_report_content(rec: dict) -> tuple[str, dict]:
     return "\n".join(lines), recovery
 
 
+def report_text(title: str, body: str, versions: dict) -> dict:
+    """The title and body every report is posted with, cleaned the way the log excerpt is."""
+    return {"title": _redact(title), "body": _redact(body_with_versions(body, versions))}
+
+
 def _redact(text: str) -> str:
-    """Best-effort scrub of secrets/PII before a log excerpt leaves the machine.
+    """Best-effort scrub of secrets/PII before report text or a log excerpt leaves the machine.
 
     A backstop, not a guarantee: the /api/feedback mirror is a private Slack
     channel today, but /api/feedback can also open GitHub issues, so we mask the
@@ -788,7 +793,7 @@ def decide(ws: Path, prefs: dict, draft_id: str, choice: str, *, owner_approved:
             ctx["logs_omitted"] = why_no_logs(ws)
     else:
         ctx["logs_opted_out"] = True
-    payload = {"kind": d["kind"], "severity": d["severity"], "title": d["title"], "body": body_with_versions(body, ctx["versions"]), "context": ctx}
+    payload = {"kind": d["kind"], "severity": d["severity"], **report_text(d["title"], body, ctx["versions"]), "context": ctx}
     mark_posting(ws, draft_id)
     receipt: dict = {}
     try:
@@ -935,12 +940,11 @@ def _main() -> None:
     payload = {
         "kind": a.kind,
         "severity": a.severity,
-        "title": a.title.strip(),
-        # Always a string — the /api/feedback schema types `body` as string and
+        # `body` is always a string — the /api/feedback schema types `body` as string and
         # rejects null (400 invalid_payload). Mirror the desktop form, which
         # sends the trimmed body (possibly ""). Fall back to the title so an
         # empty-body report still carries context.
-        "body": body_with_versions(a.body.strip() or a.title.strip(), ctx["versions"]),
+        **report_text(a.title.strip(), a.body.strip() or a.title.strip(), ctx["versions"]),
         "context": ctx,
     }
     receipt: dict = {}
