@@ -546,6 +546,15 @@ def pending_clicks(ws: Path) -> int:
         return 0
 
 
+def release_due(ws: Path) -> bool:
+    """Whether a held automatic report can go out now: its hold is over and no card is asking about it."""
+    due = [r for r in list_drafts(ws) if r["payload"].get("recovery") and recovery_ready(r)]
+    if not due:
+        return False
+    manager = hitl_manager(ws)
+    return any(requirement_for_draft(manager, r["id"]) is None for r in due)
+
+
 def save_draft(ws: Path, rec: dict) -> None:
     path = _draft_path(ws, rec["id"])
     tmp = path.with_suffix(".tmp")
