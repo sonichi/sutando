@@ -123,10 +123,22 @@ python3 skills/report-feedback/report-feedback.py --recovery fb_0123456789 faile
   are archived and do not return when the switch is re-enabled. Logs are collected
   only at filing, using current `sendLogs` and the queued `--no-logs` choice.
 
-### Deadline worker (deployment)
+### Release when the hold is over
 
-The Stop hook applies owner clicks without waiting behind a worker; automatic
-releases run in the worker or explicit CLI. **Install the periodic worker when deploying this change on macOS:**
+Nothing has to be installed. When an agent's turn ends and a held report is due, the Stop hook
+starts `--apply` as a separate process, at most once in ten minutes, and the turn doesn't wait for
+it. Its output goes to `logs/feedback-recovery.log`. A report that can't go out yet (signed out,
+daily cap) stays and is tried again.
+
+**A report whose hold ended more than three days ago isn't sent by itself**, by the hook, the
+worker or a `--recovery` update: what it describes may be fixed by now. When the core's session starts, it is told which ones
+are waiting. Look at each one once (`--drafts` shows the text):
+
+- No longer true, or fixed: `--decide <id> skip`.
+- Still true: leave it, and when you have been through all of them run `--apply`. It sends what is
+  left, and each report says how long it was held.
+
+On a Mac where no agent takes a turn for hours, the optional worker sends it on time:
 
 ```bash
 python3 skills/report-feedback/install-worker.py
@@ -136,14 +148,15 @@ python3 skills/report-feedback/install-worker.py --render
 python3 skills/report-feedback/install-worker.py --uninstall
 ```
 
-It runs `report-feedback.py --apply` every 60 seconds via launchd and at login,
+It runs `report-feedback.py --apply --recent` every 60 seconds via launchd and at login,
 independent of the core. Deadlines persist across restarts and are evaluated on the
 next tick after wake/login; an offline/asleep machine cannot submit at an exact
 wall-clock deadline. Use a persistent checkout and Python installation; reinstall
-if either path changes. Inspect `logs/feedback-recovery.log` for worker errors.
-On other platforms, configure the OS scheduler to run the same `--apply` command
-once per minute. Without a periodic worker, deadlines are checked only on an explicit `--apply`
-or recovery update; installing the code alone does not activate the timer.
+if either path changes, or if the worker was installed before `--recent` existed (it would
+still send old reports). Inspect `logs/feedback-recovery.log` for worker errors.
+On other platforms, configure the OS scheduler to run the same `--apply --recent` command
+once per minute. Without a periodic worker, deadlines are checked when an agent's turn ends, on an
+explicit `--apply` and on a recovery update.
 
 Posts use the existing draft `.posting`/`.filed` receipts: uncertain network outcomes
 are held for the existing owner decision card, never automatically reposted. CLI,

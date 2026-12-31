@@ -42,7 +42,7 @@ class WorkerTests(unittest.TestCase):
     def test_install_writes_job_for_persistent_script_and_current_interpreter(self):
         self.cli()
         config = plistlib.loads(self.destination.read_bytes())
-        self.assertEqual(config['ProgramArguments'], [sys.executable, str(worker.SCRIPT), '--apply'])
+        self.assertEqual(config['ProgramArguments'], [sys.executable, str(worker.SCRIPT), '--apply', '--recent'])
         self.assertEqual(config['StartInterval'], 60)
         self.assertEqual(config['WorkingDirectory'], str(ROOT))
         self.assertEqual(config['StandardOutPath'], str(self.ws / 'logs/feedback-recovery.log'))
