@@ -119,11 +119,11 @@ export function appendTranscriptHeader(notePath: string, at: Date = new Date()):
 }
 
 /**
- * Defers entering dictation until the turn after the one carrying switch_mode
- * (the spoken confirmation) completes, with a fallback for models that never send one.
+ * Defers entering dictation until the turn with the spoken confirmation completes: the one carrying
+ * switch_mode or the next, depending on the model. A fallback covers models that never confirm.
  */
 export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () => void }) {
-	let pending: { turns: number; timer: ReturnType<typeof setTimeout> } | null = null;
+	let pending: { turns: number; confirmed: boolean; timer: ReturnType<typeof setTimeout> } | null = null;
 	const cancel = () => {
 		if (pending) clearTimeout(pending.timer);
 		pending = null;
@@ -136,15 +136,28 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	return {
 		schedule() {
 			cancel();
-			pending = { turns: 0, timer: setTimeout(fire, opts.fallbackMs) };
+			pending = { turns: 0, confirmed: false, timer: setTimeout(fire, opts.fallbackMs) };
 		},
 		cancel,
+		/** The model speaks: after the switch, that is the confirmation. */
+		noteModelAudio() {
+			if (pending) pending.confirmed = true;
+		},
 		noteTurnCompleted() {
-			if (pending && ++pending.turns >= 2) fire();
+			if (pending && (++pending.turns >= 2 || pending.confirmed)) fire();
 		},
 		get pending() {
 			return pending !== null;
 		},
+	};
+}
+
+/** Tells the gate about every chunk of model speech; bodhi's first-audio event would miss speech after a word before the switch. */
+export function noteAudioForEntry(session: { handleAudioOutput: (data: string) => void }, gate: { noteModelAudio(): void }): void {
+	const play = session.handleAudioOutput.bind(session);
+	session.handleAudioOutput = (data) => {
+		gate.noteModelAudio();
+		play(data);
 	};
 }
 

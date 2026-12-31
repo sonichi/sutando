@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { MEETING_NOT_STARTED_SAY, MEETING_STOPPED_SAY, MEETING_STOPPED_UNSAVED_SAY } from '../src/meeting-dictation.js';
-import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
-import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
+import { VoiceSession, type DictationTranscriptEvent } from 'bodhi-realtime-agent';
+import { z } from 'zod';
+import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, noteAudioForEntry, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
@@ -626,6 +627,20 @@ describe('meeting entry gate', () => {
 		assert.equal(fired, 1, 'fires once');
 	});
 
+	it('enters when the tool-call turn itself carried the spoken confirmation', () => {
+		let fired = 0;
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, onFire: () => fired++ });
+		g.noteModelAudio(); // speech before the switch is not the confirmation
+		g.schedule();
+		g.noteModelAudio();
+		assert.equal(fired, 0, 'not while the confirmation is still being spoken');
+		g.noteTurnCompleted();
+		assert.equal(fired, 1);
+		g.noteTurnCompleted();
+		assert.equal(fired, 1, 'fires once');
+		g.cancel();
+	});
+
 	it('falls back when no confirmation turn arrives', async () => {
 		let fired = 0;
 		const g = createMeetingEntryGate({ fallbackMs: 10, onFire: () => fired++ });
@@ -645,6 +660,91 @@ describe('meeting entry gate', () => {
 		await tick(20);
 		assert.equal(fired, 0);
 		assert.equal(g.pending, false);
+	});
+});
+
+describe('meeting entry on a real voice session', () => {
+	const audio = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(480).toString('base64'), mimeType: 'audio/pcm' } }] } } };
+	const turnComplete = { serverContent: { turnComplete: true } };
+	const interrupted = { serverContent: { interrupted: true } };
+	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
+
+	function voice(fallbackMs = 10_000) {
+		const t = { fired: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
+		t.gate = createMeetingEntryGate({ fallbackMs, onFire: () => { t.fired++; } });
+		const switchMode = {
+			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
+			execute: async () => { t.gate.schedule(); return { status: 'meeting_mode' }; },
+		};
+		const session = new VoiceSession({
+			sessionId: 'entry', userId: 'user', apiKey: 'test-key', port: 0, host: '127.0.0.1', initialAgent: 'main',
+			agents: [{ name: 'main', instructions: '', tools: [switchMode], onTurnCompleted: async () => t.gate.noteTurnCompleted() }],
+		} as never);
+		noteAudioForEntry(session as never, t.gate);
+		session.sessionManager.transitionTo('CONNECTING');
+		session.sessionManager.transitionTo('ACTIVE');
+		const { transport } = session as unknown as { transport: { handleMessage(m: unknown): void } };
+		t.send = (m) => transport.handleMessage(m);
+		return t;
+	}
+	async function switched(t: ReturnType<typeof voice>) {
+		t.send(toolCall);
+		for (let i = 0; i < 100 && !t.gate.pending; i++) await tick(5);
+		assert.ok(t.gate.pending, 'the switch ran');
+	}
+
+	it('switch and confirmation in one turn: enters as that turn ends', async () => {
+		const t = voice();
+		t.send(audio); // a word before the tool call
+		await switched(t);
+		t.send(audio);
+		assert.equal(t.fired, 0);
+		t.send(turnComplete);
+		assert.equal(t.fired, 1);
+	});
+
+	it('switch in one turn, confirmation in the next: enters as the second ends', async () => {
+		const t = voice();
+		t.send(audio); // a word before the tool call
+		await switched(t);
+		t.send(turnComplete);
+		assert.equal(t.fired, 0, 'the confirmation is still to come');
+		t.send(audio);
+		assert.equal(t.fired, 0);
+		t.send(turnComplete);
+		assert.equal(t.fired, 1);
+	});
+
+	it('a confirmation the user talks over: enters as it is cut off', async () => {
+		const t = voice();
+		await switched(t);
+		t.send(audio);
+		t.send(interrupted);
+		assert.equal(t.fired, 1);
+	});
+
+	it('no spoken confirmation: enters by the time limit', async () => {
+		const t = voice(60);
+		await switched(t);
+		t.send(turnComplete);
+		assert.equal(t.fired, 0);
+		await tick(90);
+		assert.equal(t.fired, 1);
+	});
+
+	it('a cancelled switch never enters', async () => {
+		const t = voice(30);
+		await switched(t);
+		t.send(audio);
+		t.gate.cancel();
+		t.send(turnComplete);
+		await tick(60);
+		assert.equal(t.fired, 0);
+	});
+
+	it('voice-agent feeds the gate', () => {
+		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src/voice-agent.ts'), 'utf-8');
+		assert.match(src, /noteAudioForEntry\(session as any, meetingEntry\);/);
 	});
 });
 
