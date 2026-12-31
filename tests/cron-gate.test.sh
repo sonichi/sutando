@@ -303,6 +303,11 @@ printf 'id: %s\naccess_tier: owner\ntask: real owner work\n' "$OWNER" > "$TMPDIR
 expect_deferred unanswered-owner-beside-answered
 ok "an unanswered owner task still defers beside an answered one"
 
+mv "$TMPDIR/tasks/$OWNER.txt" "$TMPDIR/tasks/$OWNER.claimed-core-1.txt"
+expect_deferred unanswered-claimed
+mv "$TMPDIR/tasks/$OWNER.claimed-core-1.txt" "$TMPDIR/tasks/$OWNER.txt"
+ok "a claimed owner task without an answer still defers"
+
 printf ' \n' > "$TMPDIR/results/$OWNER.txt"
 expect_deferred empty-result
 printf 'done\n' > "$TMPDIR/results/$OWNER.txt"
