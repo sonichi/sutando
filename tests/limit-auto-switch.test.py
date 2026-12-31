@@ -2051,7 +2051,7 @@ class Monitor(Base):
         self.assertTrue(cards[0].message.startswith("I tried Opus.\n\n"), cards[0].message)
         auto = mock.Mock(step=lambda *a, **k: (False, "No other account."))
         settled = ("blocked-human", "usage-limit", "You've hit your usage limit · resets 3am")
-        with mock.patch.object(M, "quota_step", lambda *a, note="": notes.append(note)), \
+        with mock.patch.object(M, "quota_step", lambda *a, note="", **k: notes.append(note)), \
                 mock.patch("recovery_actions.current_model", lambda *a, **k: "fable"), \
                 mock.patch.object(M.core_limit_hold, "hold_while_wedged", lambda *a, **k: None):
             for account in (auto, None):
