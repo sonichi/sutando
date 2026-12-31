@@ -82,7 +82,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import functools
 import json
 import math
@@ -101,6 +104,8 @@ from typing import Any, Callable
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 import cloud_auth  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
 

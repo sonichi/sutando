@@ -17,10 +17,13 @@ Run: python3 tests/friction-unchecked-probes.test.py
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("fd", REPO / "src" / "friction-detector.py")
@@ -154,6 +157,12 @@ ok("reminders probe: no-consent exit (2) means the probe is off, not COULD NOT C
    rem_optin == [], f"got {rem_optin!r}")
 ok("reminders probe never self-attests consent (--owner-asked is not passed)",
    "--owner-asked" not in _seen_cmd["cmd"], f"got {_seen_cmd['cmd']!r}")
+
+with patch.object(_mod.sys, "platform", "win32"), contextlib.redirect_stderr(io.StringIO()) as _err:
+    rem_windows = _with_script_present(_mod.check_overdue_reminders, _rc2)
+ok("reminders probe on Windows: off, and the log says it needs a Mac, not a permission",
+   rem_windows == [] and "only on a Mac" in _err.getvalue() and "grant" not in _err.getvalue(),
+   f"got {rem_windows!r}, {_err.getvalue()!r}")
 
 rem_hit = _with_script_present(_mod.check_overdue_reminders,
                                lambda *a, **k: _Result(0, "Overdue: call the dentist\n"))

@@ -6,6 +6,9 @@ import sys
 def escape(s): return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 def send(to, subject, body, cc=None, draft=False):
+    if sys.platform == "win32":
+        print("Error: Mail.app exists only on a Mac, and this is Windows. Use a connected mail app instead.", file=sys.stderr)
+        sys.exit(1)
     action = "save m" if draft else "send m"
     visible = "true" if draft else "false"
     cc_block = ""

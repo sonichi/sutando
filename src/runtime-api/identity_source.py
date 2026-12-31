@@ -7,7 +7,6 @@ sources.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -30,16 +29,14 @@ def channels_dir() -> str | None:
 
 def host_label() -> str | None:
     """This host's per-host label (matches the cores heartbeat basename).
-    SUTANDO_HOST_LABEL wins, else the canonical resolver script; best-effort."""
+    SUTANDO_HOST_LABEL wins, else the canonical resolver (util_paths); best-effort."""
     env = os.environ.get("SUTANDO_HOST_LABEL")
     if env:
         return env
     try:
-        out = subprocess.run(
-            ["bash", str(_HERE.parent.parent / "scripts" / "sutando-config.sh"),
-             "host-label"],
-            capture_output=True, text=True, timeout=10)
-        return out.stdout.strip() or None
+        sys.path.insert(0, str(_HERE.parent))
+        from util_paths import host_label as resolve  # noqa: PLC0415
+        return resolve() or None
     except Exception:  # noqa: BLE001
         return None
 
