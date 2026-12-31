@@ -30,6 +30,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="ccd-voicepin-")
@@ -43,7 +44,8 @@ hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
 
 LSTART = "Sat Aug 23 12:24:57 2026"
-FUTURE = "2026-12-31T00:00:00Z"
+# Relative to now: an expired pin takes a different path.
+FUTURE = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 PAST = "2020-01-01T00:00:00Z"
 EXAMINED = "voice-agent.log not found"
 
