@@ -629,10 +629,10 @@ describe('meeting entry gate', () => {
 
 	it('enters when the tool-call turn itself carried the spoken confirmation', () => {
 		let fired = 0;
-		const g = createMeetingEntryGate({ fallbackMs: 10_000, onFire: () => fired++ });
-		g.noteModelAudio(); // speech before the switch is not the confirmation
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 0, onFire: () => fired++ });
+		g.noteModelAudio(5_000); // speech before the switch is not the confirmation
 		g.schedule();
-		g.noteModelAudio();
+		g.noteModelAudio(0);
 		assert.equal(fired, 0, 'not while the confirmation is still being spoken');
 		g.noteTurnCompleted();
 		assert.equal(fired, 1);
@@ -664,14 +664,15 @@ describe('meeting entry gate', () => {
 });
 
 describe('meeting entry on a real voice session', () => {
-	const audio = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(480).toString('base64'), mimeType: 'audio/pcm' } }] } } };
+	const audio = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(48).toString('base64'), mimeType: 'audio/pcm' } }] } } };
+	const speech = (ms: number) => ({ serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(48 * ms).toString('base64'), mimeType: 'audio/pcm' } }] } } });
 	const turnComplete = { serverContent: { turnComplete: true } };
 	const interrupted = { serverContent: { interrupted: true } };
 	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
 
-	function voice(fallbackMs = 10_000) {
+	function voice(fallbackMs = 10_000, tailMs = 0) {
 		const t = { fired: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
-		t.gate = createMeetingEntryGate({ fallbackMs, onFire: () => { t.fired++; } });
+		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, onFire: () => { t.fired++; } });
 		const switchMode = {
 			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
 			execute: async () => { t.gate.schedule(); return { status: 'meeting_mode' }; },
@@ -700,6 +701,7 @@ describe('meeting entry on a real voice session', () => {
 		t.send(audio);
 		assert.equal(t.fired, 0);
 		t.send(turnComplete);
+		await tick(20);
 		assert.equal(t.fired, 1);
 	});
 
@@ -712,15 +714,53 @@ describe('meeting entry on a real voice session', () => {
 		t.send(audio);
 		assert.equal(t.fired, 0);
 		t.send(turnComplete);
+		await tick(20);
+		assert.equal(t.fired, 1);
+	});
+
+	it('a turn that ends before its speech is played: enters after the speech and its tail', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		t.send(speech(100));
+		t.send(speech(100));
+		t.send(turnComplete);
+		await tick(210);
+		assert.equal(t.fired, 0, 'the end of the confirmation can still be heard');
+		await tick(120);
 		assert.equal(t.fired, 1);
 	});
 
 	it('a confirmation the user talks over: enters as it is cut off', async () => {
-		const t = voice();
+		const t = voice(10_000, 60);
 		await switched(t);
-		t.send(audio);
+		t.send(speech(5_000));
 		t.send(interrupted);
 		assert.equal(t.fired, 1);
+	});
+
+	it('a cancelled switch never enters while the confirmation still plays', async () => {
+		const t = voice();
+		await switched(t);
+		t.send(speech(40));
+		t.send(turnComplete);
+		t.gate.cancel();
+		await tick(80);
+		assert.equal(t.fired, 0);
+	});
+
+	it('every chunk of speech is still played, once and in order', async () => {
+		const played: string[] = [];
+		const session = {
+			handleAudioOutput(this: unknown, data: string) { assert.equal(this, session); played.push(data); },
+			transport: { audioFormat: { outputSampleRate: 24_000 } },
+			eventBus: { subscribe: () => {} },
+		};
+		const heard: number[] = [];
+		noteAudioForEntry(session, { noteModelAudio: (ms) => heard.push(ms), noteInterrupted: () => {} });
+		const chunks = [10, 20, 30].map((ms) => Buffer.alloc(48 * ms, ms).toString('base64'));
+		for (const c of chunks) session.handleAudioOutput(c);
+		assert.deepEqual(played, chunks);
+		assert.deepEqual(heard, [10, 20, 30]);
 	});
 
 	it('no spoken confirmation: enters by the time limit', async () => {

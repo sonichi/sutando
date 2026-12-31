@@ -118,14 +118,20 @@ export function appendTranscriptHeader(notePath: string, at: Date = new Date()):
 	appendFileSync(notePath, `\n## Transcript (from ${hhmmss(at)})\n`);
 }
 
+/** How long after its computed end speech can still sound: the client's buffer and the room. */
+const PLAYBACK_TAIL_MS = 300;
+
 /**
- * Defers entering dictation until the turn with the spoken confirmation completes: the one carrying
+ * Defers entering dictation until the spoken confirmation has been played: it comes in the turn carrying
  * switch_mode or the next, depending on the model. A fallback covers models that never confirm.
  */
-export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () => void }) {
-	let pending: { turns: number; confirmed: boolean; timer: ReturnType<typeof setTimeout> } | null = null;
+export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () => void; tailMs?: number }) {
+	const tailMs = opts.tailMs ?? PLAYBACK_TAIL_MS;
+	type Timer = ReturnType<typeof setTimeout>;
+	let pending: { turns: number; playedAt: number | null; timer: Timer; playing?: Timer } | null = null;
 	const cancel = () => {
-		if (pending) clearTimeout(pending.timer);
+		clearTimeout(pending?.timer);
+		clearTimeout(pending?.playing);
 		pending = null;
 	};
 	const fire = () => {
@@ -136,15 +142,23 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	return {
 		schedule() {
 			cancel();
-			pending = { turns: 0, confirmed: false, timer: setTimeout(fire, opts.fallbackMs) };
+			pending = { turns: 0, playedAt: null, timer: setTimeout(fire, opts.fallbackMs) };
 		},
 		cancel,
-		/** The model speaks: after the switch, that is the confirmation. */
-		noteModelAudio() {
-			if (pending) pending.confirmed = true;
+		/** The model speaks for `ms`, sent faster than it plays: after the switch, that is the confirmation. */
+		noteModelAudio(ms: number) {
+			if (pending && !pending.playing) pending.playedAt = Math.max(pending.playedAt ?? 0, Date.now()) + ms;
+		},
+		/** Playback was cut off: nothing of the confirmation is left to play. */
+		noteInterrupted() {
+			if (pending?.playing) fire();
+			else if (pending?.playedAt) pending.playedAt = Date.now() - tailMs;
 		},
 		noteTurnCompleted() {
-			if (pending && (++pending.turns >= 2 || pending.confirmed)) fire();
+			if (!pending || pending.playing || (++pending.turns < 2 && pending.playedAt === null)) return;
+			const left = (pending.playedAt ?? 0) + tailMs - Date.now();
+			if (left <= 0) fire();
+			else pending.playing = setTimeout(fire, left);
 		},
 		get pending() {
 			return pending !== null;
@@ -152,13 +166,21 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	};
 }
 
-/** Tells the gate about every chunk of model speech; bodhi's first-audio event would miss speech after a word before the switch. */
-export function noteAudioForEntry(session: { handleAudioOutput: (data: string) => void }, gate: { noteModelAudio(): void }): void {
+/** What the gate needs of a voice session. */
+export interface MeetingEntrySession {
+	handleAudioOutput: (data: string) => void;
+	transport: { audioFormat: { outputSampleRate: number } };
+	eventBus: { subscribe(event: 'turn.interrupted', handler: () => void): unknown };
+}
+
+/** Tells the gate about every chunk of 16-bit model speech; bodhi's first-audio event would miss speech after a word before the switch. */
+export function noteAudioForEntry(session: MeetingEntrySession, gate: { noteModelAudio(ms: number): void; noteInterrupted(): void }): void {
 	const play = session.handleAudioOutput.bind(session);
 	session.handleAudioOutput = (data) => {
-		gate.noteModelAudio();
+		gate.noteModelAudio(Buffer.byteLength(data, 'base64') / 2 / session.transport.audioFormat.outputSampleRate * 1000);
 		play(data);
 	};
+	session.eventBus.subscribe('turn.interrupted', () => gate.noteInterrupted());
 }
 
 export interface MeetingDictationSession {
