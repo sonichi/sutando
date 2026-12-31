@@ -89,9 +89,15 @@ def start(base: str, label: str, display_name: str, *, server: str = "", welcome
         body["display_name"] = display_name[:64]
     if welcome_core:
         body.update(welcome="worker", welcome_core=welcome_core)
-    status, _, out = request("POST", base + START_PATH, payload=body)
+    unsure = "it is not certain whether the server started a device connect; starting again gives a new link"
+    try:
+        status, _, out = request("POST", base + START_PATH, payload=body)
+    except pp.TransportError as e:
+        raise DeviceConnectError(f"no answer ({e}): {unsure}") from None
     code, url = out.get("device_code"), out.get("verify_url")
     if status != 200 or not isinstance(code, str) or not code or not isinstance(url, str):
+        if not pp.error_code(out) or not 400 <= status < 500:
+            raise DeviceConnectError(f"no clear answer (HTTP {status}): {unsure}")
         raise DeviceConnectError(f"the server did not start a device connect (HTTP {status}"
                                  f"{', ' + pp.error_code(out) if pp.error_code(out) else ''})")
     url = urllib.parse.urljoin(base + "/", url)
@@ -131,7 +137,8 @@ def collect(base: str, pending: dict, *, request=pp.http_json, sleep=time.sleep,
                                      "nothing was saved, so start again for a new link", status="expired")
         if reason in KEEP_POLLING:
             continue
-        if status not in (0, 200, 202, 429, 503) and status < 500:
+        # A redirect says nothing about the code: the owner's link still works.
+        if 400 <= status < 500 and status not in (408, 425, 429):
             raise DeviceConnectError(pp.scrub(f"the server refused the device connect (HTTP {status}"
                                               f"{', ' + pp.error_code(out) if pp.error_code(out) else ''})", known))
 
@@ -181,13 +188,23 @@ def expiry_note(worker_label: str, label: str, expires_at: float, *, now: float)
             "you are ready.")
 
 
+def _one_name(worker_label: str, label: str) -> bool:
+    """An agent label is lowercase only, so worker "Pylon" and its agent "pylon" are one name to a reader."""
+    return worker_label.casefold() == label.casefold()
+
+
 def done_note(worker_label: str, label: str, agent_id: str, *, rotated: bool = False) -> str:
     """The owner's DM once the approval is saved: which agent it is and where to find it."""
+    same = _one_name(worker_label, label)
     worker_label, label = _md(worker_label), _md(label)
+    if same:
+        agent = f"Its agent (`{agent_id}`)"
+    else:
+        agent = f"Agent \"{label}\" (`{agent_id}`)"
     if rotated:
-        return (f"[dm-only]\n**Done: {worker_label}'s agent has a new token**\n\nAgent \"{label}\" "
-                f"(`{agent_id}`) now uses it, and the old token no longer works.")
-    return (f"[dm-only]\n**Done: {worker_label} has its own agent**\n\nAgent \"{label}\" (`{agent_id}`) "
+        return (f"[dm-only]\n**Done: {worker_label}'s agent has a new token**\n\n{agent} "
+                "now uses it, and the old token no longer works.")
+    return (f"[dm-only]\n**Done: {worker_label} has its own agent**\n\n{agent} "
             "is ready. Find it in your agents list or your DMs, and mention it in a room to give it work there.")
 
 
@@ -246,8 +263,16 @@ def approval_card(worker: str, worker_label: str, label: str, verify_url: str, e
 def done_card(worker: str, worker_label: str, label: str, agent_id: str, *, server: str, subtitle: str,
               rotated: bool = False) -> tuple:
     """(body, card) once the approval is saved: the agent, a DM with it, and a way to give it a room."""
-    text = (f"{label} has a new token, and {worker_label} uses it. The old token no longer works." if rotated
-            else f"{label} is {worker_label}'s own agent now. Mention it in a room to give it work there.")
+    same = _one_name(worker_label, label)
+    if rotated:
+        text = (f"{worker_label} has a new token." if same else f"{label} has a new token, and {worker_label} uses it.")
+        text += " The old token no longer works."
+        said = f"Done: agent \"{label}\" ({agent_id}) has a new token."
+    else:
+        text = f"{worker_label} now has its own agent." if same else f"{label} is {worker_label}'s own agent now."
+        text += " Mention it in a room to give it work there."
+        said = (f"Done: {worker_label} now has its own agent ({agent_id})." if same
+                else f"Done: agent \"{label}\" ({agent_id}) is {worker_label}'s own agent.")
     buttons = [ac.button(f"Message {label}", "open_dm", style="primary", user_id=agent_id, disabled=False)]
     if not rotated:
         buttons.append(ac.button(f"Add {label} to a room", "reply", style="secondary",
@@ -255,8 +280,7 @@ def done_card(worker: str, worker_label: str, label: str, agent_id: str, *, serv
     return ac.build(card_id(worker, server), "done", title=worker_label, subtitle=subtitle,
                     avatar_=ac.avatar(mxid=agent_id), status="Approved", text=text,
                     fields=[{"label": "Agent", "value": agent_id}], buttons=buttons,
-                    body=ac.body_line(f"Done: agent \"{label}\" ({agent_id}) "
-                                      + ("has a new token." if rotated else f"is {worker_label}'s own agent.")))
+                    body=ac.body_line(said))
 
 
 def resend_text(worker_label: str) -> str:
@@ -303,17 +327,29 @@ class CardSink:
     room: str
     workspace: Optional[Path] = None
     lane: str = ""
+    sent: Callable[[], bool] = lambda: True     # whether the last call may have reached the server
+    unsure: bool = False                        # whether the last card may be in the DM all the same
 
     def show(self, body: str, card: dict, operation_id: str, previous: str = "") -> str:
-        """The event now showing `card`; "" when it could not be posted (the caller sends the text)."""
-        try:
-            if previous:
-                eid = ac.update_card(self.execute, self.room, previous, body, card, operation_id=operation_id,
-                                     owner_dm=self.room)
-            else:
-                eid = ac.send_card(self.execute, self.room, body, card, operation_id=operation_id, owner_dm=self.room)
-        except (ac.CardError, pp.ProvisionError, pp.TransportError):
-            return ""
+        """The event now showing `card`; "" when it could not be posted (the caller sends the text). One that got no
+        clear answer is asked for once more under the same operation id, which posts it only once."""
+        self.unsure = False
+        for again in (True, False):
+            try:
+                if previous:
+                    eid = ac.update_card(self.execute, self.room, previous, body, card, operation_id=operation_id,
+                                         owner_dm=self.room)
+                else:
+                    eid = ac.send_card(self.execute, self.room, body, card, operation_id=operation_id,
+                                       owner_dm=self.room)
+                self.unsure = False
+                break
+            except ac.CardError:
+                return ""
+            except pp.ProvisionError:
+                self.unsure = self.unsure or self.sent()
+                if not (again and self.unsure):
+                    return ""
         if self.workspace is not None:
             try:
                 issued_cards.record(self.workspace, eid, card, room=self.room, lane=self.lane, handler=CARD_HANDLER)
@@ -331,7 +367,8 @@ def default_cards(workspace: Optional[Path], core: dict, vault=None, request=Non
         actions, _ = pp.core_actions(workspace, str(core.get("instance") or ""), vault=vault, request=request)
     except (pp.ProvisionError, connections.ConnectionsError):
         return None
-    return CardSink(actions.execute, room, connections._workspace(workspace), str(core.get("instance") or ""))
+    return CardSink(actions.execute, room, connections._workspace(workspace), str(core.get("instance") or ""),
+                    sent=lambda: actions.sent)
 
 
 def record_path(workspace: Optional[Path], worker: str) -> Path:
@@ -589,13 +626,19 @@ def connect(worker: str, *, label: str, display_name: str = "", worker_label: st
               "lane": core.get("instance"), "server": server, "expires_at": pending["expires_at"],
               "state": "pending", **({} if rotate else {"own_dirs": bool(own_dirs)})}
     shown = ""
+
+    def text(note: str) -> None:
+        """The note in the card's place; it says so when the card may be there as well."""
+        if getattr(cards, "unsure", False):
+            note = note.replace("[dm-only]\n", "[dm-only]\nYou may have this already.\n\n", 1)
+        send(note)
     if cards is not None:
         shown = cards.show(*approval_card(worker, who, label, pending["verify_url"], pending["expires_at"],
                                           server=server, subtitle=subtitle, rotate=rotate, now=clock()), f"{op}:pending")
     if shown:
         record.update(room=cards.room, event_id=shown)
     else:
-        send(approval_note(who, label, pending["verify_url"], pending["expires_at"], now=clock(),
+        text(approval_note(who, label, pending["verify_url"], pending["expires_at"], now=clock(),
                            display_name=display_name, rotated=rotate))
     _keep(workspace, worker, record)
     say(f"approval link sent to the owner; it works until {_until(pending['expires_at'])}")
@@ -604,7 +647,7 @@ def connect(worker: str, *, label: str, display_name: str = "", worker_label: st
         nonlocal shown
         moved = cards.show(*card, f"{op}:{state}", previous=shown) if shown else ""
         if not moved:
-            send(note)
+            text(note)
         shown = moved or shown
         _keep(workspace, worker, {**record, "state": state, **({"event_id": moved} if moved else {})})
 

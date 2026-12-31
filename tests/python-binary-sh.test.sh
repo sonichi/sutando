@@ -264,7 +264,7 @@ else
 fi
 
 # And it must not have claimed ANY service started.
-if printf '%s' "$startup_out" | grep -q '✓'; then
+if grep -q '✓' <<<"$startup_out"; then
   bad "startup claims no service started" "printed: $(printf '%s' "$startup_out" | grep '✓' | tr '\n' ' ')"
 else
   ok "startup claims no service started"
@@ -339,12 +339,12 @@ else
     bash -c 'PY=""; REPO="'"$REPO"'"; LOGS_DIR="$(mktemp -d)"
 '"$gw_block"'' 2>&1)
   # It must NOT claim a start, and it MUST name the instance it skipped.
-  if printf '%s' "$gw_out" | grep -q '✓ gateway bridge (dev'; then
+  if grep -q '✓ gateway bridge (dev' <<<"$gw_out"; then
     bad "named gateway does not print ✓ when \$PY is empty" "printed: $gw_out"
   else
     ok "named gateway does not print ✓ when \$PY is empty"
   fi
-  if printf '%s' "$gw_out" | grep -q '⊘ gateway bridge (dev'; then
+  if grep -q '⊘ gateway bridge (dev' <<<"$gw_out"; then
     ok "named gateway names the instance it skipped"
   else
     bad "named gateway names the instance it skipped" "got: ${gw_out:-<no output>}"
@@ -450,7 +450,7 @@ case "$env_swallow" in
   *) bad "control: the env-swallow shape" "expected A=unset, got: $env_swallow" ;;
 esac
 if grep -qE '^\s+REMOTE_PROACTIVE_ROOM= \\$' "$REPO/src/startup.sh" \
-   && grep -A1 'REMOTE_PROACTIVE_ROOM= \\' "$REPO/src/startup.sh" | grep -qE '^\s+\[ -n'; then
+   && grep -qE '^\s+\[ -n' <<<"$(grep -A1 'REMOTE_PROACTIVE_ROOM= \\' "$REPO/src/startup.sh")"; then
   bad "named gateway keeps its per-instance credentials" "guard is inside the assignment list"
 else
   ok "named gateway keeps its per-instance credentials"
@@ -477,7 +477,7 @@ while IFS= read -r ln; do
   # The substitution must appear before the loop body does anything with $_p.
   # Window is generous (14 lines) because a rationale comment legitimately sits
   # between; the binding check below is what makes that safe.
-  if ! sed -n "$((n+1)),$((n+14))p" "$REPO/src/startup.sh" | grep -q '_p="\$PY"'; then
+  if ! grep -q '_p="\$PY"' <<<"$(sed -n "$((n+1)),$((n+14))p" "$REPO/src/startup.sh")"; then
     unguarded=$((unguarded+1))
     bad "probe loop neutralises its bare python3 candidate (line $n)" "no _p=\"\$PY\" substitution"
   fi

@@ -1,0 +1,13 @@
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+
+    1. Default (recommended)  Sonnet 5.5 · Most efficient for simpler tasks
+    2. Sonnet                 Sonnet 5.5 · Most efficient for simpler tasks
+    3. Fable                  Fable 5.2 · For your toughest challenges
+    4. Opus                   Opus 5.5 · For complex work and everyday tasks
+    5. Haiku                  Haiku 5.5 · Fastest for quick answers
+  ❯ 6. claude-opus-5-6 ✔      Custom model
+
+  ● High effort (default) ←/→ to adjust
+
+  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel

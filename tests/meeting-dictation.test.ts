@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { MEETING_NOT_STARTED_SAY, MEETING_STOPPED_SAY, MEETING_STOPPED_UNSAVED_SAY } from '../src/meeting-dictation.js';
 import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
 
@@ -98,7 +99,7 @@ describe('meeting dictation', () => {
 				return () => { listeners.splice(listeners.indexOf(l), 1); };
 			},
 		};
-		const md = attachMeetingDictation({
+		const md = attachMeetingDictation({ lastWordsMs: 0, 
 			session, notePathFor: opts.notePathFor ?? ((d) => join(dir, `notes/meeting-${d}.md`)),
 			onExitByVoice: () => { exitedByVoice++; }, log: opts.log ?? (() => {}),
 		});
@@ -253,6 +254,19 @@ describe('meeting dictation', () => {
 		assert.match(t.injected[0], /lost point/, 'the agent still gets what was said');
 	});
 
+	it('the transcriber gave up: the agent still gets what was said, also lines the note could not take', async () => {
+		let dir = '';
+		const t = setup({ notePathFor: (d) => join(dir = mkdtempSync(join(tmpdir(), 'meet-full-')), `notes/${d}.md`) });
+		await t.md.enter();
+		t.provider.say('We ship on Friday.');
+		rmSync(join(dir, 'notes'), { recursive: true });
+		t.provider.say('Ann takes the release notes.');
+		await t.md.transcriberGaveUp();
+		assert.equal(t.injected.length, 1);
+		assert.ok(t.injected[0].includes(`"${MEETING_STOPPED_UNSAVED_SAY}"`));
+		assert.match(t.injected[0], /<MEETING_TRANSCRIPT_START>\nWe ship on Friday\.\nAnn takes the release notes\.\n<MEETING_TRANSCRIPT_END>$/);
+	});
+
 	it('exit() from the menu returns to agent mode without the voice callback', async () => {
 		const t = setup();
 		await t.md.enter();
@@ -402,6 +416,193 @@ describe('wiring to the session: bodhi\'s event order at a fresh connection', ()
 		t.emit('turn.end', { turnId: 'turn_2' });
 		await t.freshConnection();
 		assert.equal(t.injected.length, 1, 'the model stays quiet in the meeting');
+	});
+});
+
+describe('a meeting that ends by itself is said out loud', () => {
+	function session() {
+		const handlers: Record<string, Array<(e: unknown) => void>> = {};
+		const emit = async (ev: string, e: unknown = {}) => { for (const h of handlers[ev] ?? []) h(e); await tick(5); };
+		const state = { mode: 'agent' as 'agent' | 'transcription', connected: true, client: true, left: 0 };
+		const said: string[] = [];
+		const md = attachMeetingDictation({
+			session: {
+				setTranscriptionMode: async (m) => { state.mode = m; },
+				getTranscriptionMode: () => state.mode,
+				clearDictationBuffer: () => {},
+				injectText: async (text) => { if (state.connected && state.mode === 'agent') said.push(text); return state.connected && state.mode === 'agent'; },
+				onDictationTranscript: () => () => {},
+			},
+			notePathFor: (d) => join(mkdtempSync(join(tmpdir(), 'meet-end-')), `meeting-${d}.md`),
+			onExitByVoice: () => { state.left++; }, log: () => {}, clientConnected: () => state.client, lastWordsMs: 20,
+		});
+		restoreAfterFreshConnection({ subscribe: (ev, h) => { (handlers[ev] ??= []).push(h); } }, md, 0);
+		return { md, emit, said, state };
+	}
+
+	it('the transcriber gave up: agent mode again, and one sentence instead of "the notes are saved"', async () => {
+		const t = session();
+		await t.md.enter();
+		await t.md.transcriberGaveUp();
+		assert.equal(t.state.mode, 'agent');
+		assert.equal(t.state.left, 1);
+		assert.equal(t.said.length, 1);
+		assert.ok(t.said[0].includes(`"${MEETING_STOPPED_SAY}"`));
+		await t.md.transcriberGaveUp();
+		assert.equal(t.said.length, 1, 'said once');
+	});
+
+	for (const fresh of [false, true]) {
+		it(`not connected at that moment: said once on the ${fresh ? 'fresh' : 'resumed'} connection`, async () => {
+			const t = session();
+			await t.md.enter();
+			t.state.connected = false;
+			await t.md.transcriberGaveUp();
+			assert.deepEqual(t.said, []);
+			t.state.connected = true;
+			if (fresh) await t.emit('session.reconnectBoundary');
+			await t.emit('session.stateChange', { toState: 'ACTIVE' });
+			assert.equal(t.said.length, 1);
+			assert.ok(t.said[0].includes(MEETING_STOPPED_SAY));
+			await t.emit('turn.end', { turnId: 'turn_1' });
+			await t.emit('session.stateChange', { toState: 'ACTIVE' });
+			assert.equal(t.said.length, 1);
+		});
+	}
+
+	it('the fresh connection drops too: said on the one after it', async () => {
+		const t = session();
+		await t.md.enter();
+		t.state.connected = false;
+		await t.md.transcriberGaveUp();
+		await t.emit('session.reconnectBoundary');
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.deepEqual(t.said, []);
+		t.state.connected = true;
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.length, 1);
+		assert.ok(t.said[0].includes(MEETING_STOPPED_SAY));
+	});
+
+	it('counts as said only after the model finished the turn that says it, also on a retry', async () => {
+		const t = session();
+		let heard = 0;
+		t.state.connected = false;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 0, 'no connection took it');
+		t.state.connected = true;
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.length, 1);
+		assert.equal(heard, 0, 'not finished yet');
+		await t.emit('turn.end', { turnId: 'turn_2' });
+		await t.emit('turn.end', { turnId: 'turn_3' });
+		assert.equal(t.said.length, 1);
+		assert.equal(heard, 1);
+	});
+
+	it('talked over: not said again, not even on a fresh connection', async () => {
+		const t = session();
+		let heard = 0;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		await t.emit('turn.interrupted', { turnId: 'turn_1' });
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 1);
+		await t.emit('turn.end', { turnId: 'turn_2' });
+		await t.emit('session.reconnectBoundary');
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.filter((s) => s.includes(MEETING_NOT_STARTED_SAY)).length, 1);
+		assert.equal(heard, 1);
+	});
+
+	for (const fresh of [false, true]) it(`cut off by a lost connection (${fresh ? 'host redial' : 'fresh session'}): said again`, async () => {
+		const t = session();
+		let heard = 0;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		// bodhi's order at a replaced connection, all in one step.
+		void t.emit('turn.interrupted', { turnId: 'turn_1' });
+		void t.emit('turn.end', { turnId: 'turn_1' });
+		void t.emit('session.stateChange', { toState: 'RECONNECTING' });
+		if (fresh) void t.emit('session.reconnectBoundary');
+		await tick(5);
+		assert.equal(heard, 0);
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.length, 2);
+		await t.emit('turn.end', { turnId: 'turn_2' });
+		assert.equal(heard, 1);
+	});
+
+	it('an interrupted earlier turn does not count for a sentence that starts right after it', async () => {
+		const t = session();
+		let heard = 0;
+		void t.emit('turn.interrupted', { turnId: 'greeting' });
+		void t.emit('turn.end', { turnId: 'greeting' });
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		await tick(5);
+		assert.equal(heard, 0);
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 1);
+	});
+
+	it('a second sentence keeps the callback of the first one', async () => {
+		const t = session();
+		const heard: string[] = [];
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard.push('first'); });
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard.push('second'); });
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.deepEqual(heard, ['first', 'second']);
+	});
+
+	it('a late failure of an earlier meeting does not end a newer one', async () => {
+		const t = session();
+		await t.md.enter();
+		const late = t.md.transcriberGaveUp();
+		await t.md.exit();
+		await t.md.enter();
+		await late;
+		assert.equal(t.state.mode, 'transcription');
+		assert.equal(t.state.left, 0);
+		assert.ok(!t.said.some((s) => s.includes(MEETING_STOPPED_SAY)));
+	});
+
+	it('the client leaves before the sentence is over: said again once it is back', async () => {
+		const t = session();
+		let heard = 0;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		t.state.client = false;
+		t.md.sayingCutOff();
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 0, 'nobody listened');
+		assert.equal(t.said.length, 1);
+		t.state.client = true;
+		await t.emit('turn.end', { turnId: 'greeting' });
+		assert.equal(t.said.length, 2);
+		await t.md.sayUnsaid();
+		assert.equal(t.said.length, 2, 'the fallback after a connect does not repeat it');
+		await t.emit('turn.end', { turnId: 'turn_3' });
+		assert.equal(heard, 1);
+	});
+
+	it('no client at all: nothing is sent until one is there', async () => {
+		const t = session();
+		t.state.client = false;
+		await t.md.tell(MEETING_NOT_STARTED_SAY);
+		assert.deepEqual(t.said, []);
+		t.state.client = true;
+		await t.md.sayUnsaid();
+		assert.equal(t.said.length, 1);
+	});
+
+	it('a new meeting drops a sentence about the last one that was never said', async () => {
+		const t = session();
+		t.state.connected = false;
+		await t.md.tell(MEETING_NOT_STARTED_SAY);
+		t.state.connected = true;
+		await t.md.enter();
+		await t.md.exit();
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.ok(!t.said.some((s) => s.includes(MEETING_NOT_STARTED_SAY)));
 	});
 });
 

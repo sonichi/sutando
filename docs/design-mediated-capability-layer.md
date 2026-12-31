@@ -41,7 +41,7 @@ symptom of the same missing layer.
    PR. The correct non-owner path *already* mediates exactly the way this RFC
    proposes: the team-tier in-band block routes a PR-review request to
    `review-pr.sh`, which fetches the diff **outside** the sandbox
-   (`skills/claude-codex/scripts/review-pr.sh` — `gh pr diff "$PR"` runs
+   (`src/sandbox/review-pr.sh` — `gh pr diff "$PR"` runs
    unsandboxed) and then inlines that text into `codex exec --sandbox read-only`
    (same file). That *is* scoped `github:read` granted while `github:write` stays
    denied — the mediation is real and shipped. The failure was that **the agent

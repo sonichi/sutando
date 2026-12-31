@@ -425,8 +425,12 @@ class Reconcile(unittest.TestCase):
         sup.sync([])
         self.assertEqual(sup.status()["draining"], ["s"], "removed, not yet exited: still listed as owned")
         self.assertTrue(wait_for(lambda: not alive(pid), 5))
-        sup.sync([])
-        self.assertEqual(sup.status()["draining"], [], "exited: released")
+
+        def released():
+            sup.sync([])
+            return sup.status()["draining"] == []
+        # The pid is gone an instant before the supervisor's own thread, inside waitpid, records the exit.
+        self.assertTrue(wait_for(released), "exited: released")
 
 
 AGENT = "@probe.agent:ag2.space"

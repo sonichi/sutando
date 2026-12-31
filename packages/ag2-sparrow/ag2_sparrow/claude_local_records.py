@@ -21,6 +21,7 @@ from pathlib import Path
 
 SUPERVISOR_NAME = "claude-local-supervisor.json"
 PLUGIN_NAME = "claude-local-plugin.json"
+ANSWERED_NAME = "claude-local-answered.json"
 PROGRESS_LOCK = "progress.lock"
 CLAIMS_LOCK = "claims.lock"
 SUPERVISOR_SCHEMA = 1
@@ -205,6 +206,29 @@ def write_progress(root, mutate) -> dict:
         raise
     except Exception as e:
         raise RecordError("%s: %s: %s" % (progress_lock_path(root), type(e).__name__, getattr(e, "strerror", None) or e))
+
+
+# ── the last answer: when the session itself last answered a task ──────────
+
+def turn_times(root) -> "tuple[float, float]":
+    """When the session last answered a task, and when a turn of it last ended without an answer, as epoch
+    seconds; 0.0 for one that is not known."""
+    try:
+        rec = json.loads((state_dir(root) / ANSWERED_NAME).read_text(encoding="utf-8"))
+        times = rec.get("at"), rec.get("failed")
+    except (OSError, ValueError, AttributeError):
+        return 0.0, 0.0
+    return tuple(float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0.0 for t in times)
+
+
+def note_turn(root, answered: bool) -> None:
+    """A turn of the session ended now, answered or not. Advisory: a note that cannot be kept stops nothing."""
+    at, failed = turn_times(root)
+    at, failed = (time.time(), failed) if answered else (at, time.time())
+    try:
+        write_durable(state_dir(root) / ANSWERED_NAME, json.dumps({"at": at, "failed": failed}).encode("utf-8"))
+    except (RecordError, OSError):
+        pass
 
 
 # ── the progress alarm: the CLI's word that the record could not be written ───

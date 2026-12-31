@@ -55,6 +55,8 @@ import re
 import sys
 from pathlib import Path
 
+from _helpers.repo_files import repo_files
+
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 
@@ -142,6 +144,8 @@ ALLOWLIST = {
     # holder_lock's only "state/" token is a legacy pidfile under a caller-given
     # work root; the module is vendored where src/ (the resolver) is not importable.
     "src/holder_lock.py",
+    # room_action_cli's "state" is the room-ops reply's outcome field; it reads no file.
+    "src/room_action_cli.py",
     # cloud_auth never resolves the workspace — read_cloud_auth(ws) takes the
     # dir from its caller (report-feedback / marketplace resolve it).
     "src/cloud_auth.py",
@@ -150,9 +154,17 @@ ALLOWLIST = {
     "src/core_lineage.py",
     # roster_membership's "state" is a roster row's field name, not a path; it reads no file.
     "src/roster_membership.py",
+    # work-request-rules' "notes" is a word in a spoken-request word list, not a path.
+    "src/work-request-rules.ts",
     # the seat's host declaration: "results" and "state" are its JSON keys, and every
     # directory is the absolute path the launcher wrote there; it resolves no workspace.
     "src/agent/codex/app-server/supervised_host.py",
+    # proactive_routing never resolves the workspace: tasks/ is beside the state folder of the
+    # activity file its caller names; vendored where src/ (the resolver) is not importable.
+    "src/proactive_routing.py",
+    # watched_tasks never resolves the workspace: its folders are the caller's, or those around the
+    # task file its caller names; vendored where src/ (the resolver) is not importable.
+    "src/watched_tasks.py",
     # task_lookup never resolves the workspace: it takes it from its caller and the
     # folders from connections.task_home ("tasks"/"results" are that dict's keys).
     "src/task_lookup.py",
@@ -175,9 +187,15 @@ ALLOWLIST = {
     # agent_card: flagged tokens are card/row "state" schema fields; the module
     # does no file I/O and names no workspace path.
     "src/agent_card.py",
+    # The Mod's own tests resolve nothing: they spell out made-up workspaces for a stand-in host.
+    "src/agent/claude/task-watch-mod/tests/task-watch.test.ts",
+    # The workspace is its caller's, given as --workspace; it resolves none itself.
+    "src/task_watch_owner.py",
     # issued_cards never resolves the workspace: its ledger path is composed FROM the
     # caller's workspace, task_archive.py's caller-supplies-the-path rationale.
     "src/issued_cards.py",
+    # agents_room_notice, likewise: the monitor passes the workspace it writes its own signal under.
+    "src/agents_room_notice.py",
     # card_tap_outcome, likewise: its records sit under the workspace its caller passes.
     "src/card_tap_outcome.py",
     # task_dispatch never resolves the workspace: worker_committed(workspace, …) reads the
@@ -303,16 +321,11 @@ def _check_file(path: Path) -> list[str]:
 
 def test_no_unauthorized_runtime_state_references():
     failures = []
-    seen: set[str] = set()
     # Per @qingyun-wu obs #4: scan .py + .ts + .tsx.
-    for pat in ("*.py", "*.ts", "*.tsx"):
-        for path in sorted(SRC.rglob(pat)):
-            if "/__pycache__/" in str(path) or "/node_modules/" in str(path):
-                continue
-            if str(path) in seen:
-                continue
-            seen.add(str(path))
-            failures.extend(_check_file(path))
+    sources = [p for p in repo_files(REPO, "src") if p.suffix in (".py", ".ts", ".tsx")]
+    assert sources, "no source files found to scan"
+    for path in sources:
+        failures.extend(_check_file(path))
     if failures:
         msg = "state-paths adoption violations:\n" + "\n".join(f"  - {f}" for f in failures)
         raise AssertionError(msg)

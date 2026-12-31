@@ -22,7 +22,6 @@ import subprocess
 import sys
 import threading
 import unittest
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +42,8 @@ ALPHA, BETA = "@alpha.agent:ag2.space", "@beta.agent:ag2.space"
 SEGMENTS = {ALPHA: "alpha.agent_ag2.space", BETA: "beta.agent_ag2.space"}
 STARTS = ("restart", "start", "bootstrap", "kickstart")
 LIFECYCLE = (*STARTS, "stop", "bootout", "enable", "disable")
+# How long an install waits for its launcher: the product's own limit for one that comes, however slow the computer is.
+COMES_S, NEVER_COMES_S = 30.0, 0.3
 
 
 def job(adapter: str, agent: str) -> cm.Shape:
@@ -74,6 +75,8 @@ class Host:
                 return bridge(cmd)
         for name, launcher in self.launchers.items():
             if names(cmd, launcher.shape):
+                if bx.verb_of(cmd) in STARTS:
+                    cm.CONFIRM_TIMEOUT_S = COMES_S if launcher.root else NEVER_COMES_S
                 return launcher(cmd, timeout)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -100,6 +103,13 @@ class MultiBase(fx.AgentRootBase):
         mac = mock.patch.object(cm, "is_macos", side_effect=lambda: self.mac)
         mac.start()
         self.addCleanup(mac.stop)
+        # A stand-in job shows its process at once or never; the real limit is for a manager that is slow to.
+        seen = mock.patch.object(cm, "START_SEEN_S", 1.0)
+        seen.start()
+        self.addCleanup(seen.stop)
+        confirm = mock.patch.object(cm, "CONFIRM_TIMEOUT_S", COMES_S)       # Host changes it with each start
+        confirm.start()
+        self.addCleanup(confirm.stop)
         self.host = Host(self.runners)
         for adapter in CLIS:
             for agent in (ALPHA, BETA):
@@ -828,7 +838,7 @@ class Round5(MultiBase):
         backend = fx.Backend(answer={"relay_url": fx.RELAY, "bearer": fx.BEARER, "agent_id": ALPHA})
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sm, "_run", side_effect=self.host), \
-                mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 mock.patch.object(cm, "redeem_code", side_effect=functools.partial(cm.redeem_code, sleep=lambda s: None)), \
                 mock.patch.object(sys, "stdin", io.StringIO(fx.CODE + "\n")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

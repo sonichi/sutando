@@ -12,7 +12,7 @@ bad()  { echo "FAIL - $1"; fail=1; }
 # The pattern the lint uses (kept in sync with the script).
 PATTERN='(\$HOME|~|/Users/[^/]+|/home/[^/]+)/\.sutando/|home\(\)[[:space:]]*/[[:space:]]*["'\'']\.sutando'
 
-matches() { printf '%s\n' "$1" | grep -Eq "$PATTERN"; }
+matches() { grep -Eq "$PATTERN" <<<"$1"; }
 
 # 1. The current tree is clean in all-mode (every existing ~/.sutando use is a
 #    resolver-owner / intentional fallback in the ALLOWED list).

@@ -17,8 +17,10 @@ import time
 from typing import NamedTuple, Optional
 
 from . import holder_lock, local_task_protocol
+from .agent_triggers import read_only_message
 
-DONE_KEEP = 2000   # ids kept in state/done; older ones are gone from tasks/ long before
+UNPUBLISHED_GRACE_S = 1.0   # a locked root whose record is missing or names nobody alive is waited for this long
+DONE_KEEP = 2000  # ids kept in state/done; older ones are gone from tasks/ long before
 
 # Canonical non-owner policy; shell hooks read it via `python -m ag2_sparrow.task_io --non-owner-note`.
 NON_OWNER_NOTE = (
@@ -51,12 +53,12 @@ NOTICE_EVERY_S = 24 * 3600
 
 def refusal_body(headers, state_dir="", now=None):
     """What a refused task is answered with: NON_OWNER_REFUSED at most once a day for a sender in a room,
-    and never to another agent, nor for a message that replies to someone else or mentions only the owner.
+    and never to another agent, nor for a message that replies to someone else, mentions only the owner or is only to be read.
     A room that delivers every message would otherwise get the notice under each one. The notice belongs to
     the task that took it: answered again (its result write failed, or it is retried), it says the same."""
     who, room = (headers.get("user_id") or "").strip(), (headers.get("channel_id") or "").strip()
     to_other = (headers.get("addressed_to") or "").strip() or headers.get("owner_mentioned") == "true"
-    if who.split(":", 1)[0].endswith(".agent") or to_other:
+    if who.split(":", 1)[0].endswith(".agent") or to_other or read_only_message(headers):
         return REFUSED_QUIETLY
     if not state_dir or not who:
         return NON_OWNER_REFUSED
@@ -223,6 +225,9 @@ def user_home():
 
 
 def pid_alive(pid):
+    if os.name == "nt":
+        from .outbox import pid_alive as running
+        return running(pid) is not False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -314,14 +319,18 @@ def acquire_lock(work, adapter, retry_s=0.0):
     published at once. Returns the owner, or raises LockRefused with the exit code and line. A
     Contended with no record or no live holder is retried for `retry_s` first: a probe's momentary
     flock is not another session."""
-    deadline = time.monotonic() + retry_s
+    started = time.monotonic()
+    deadline = started + retry_s
     try:
         while True:
             got = holder_lock.acquire(work, install_id=holder_lock.install_id(), timeout=0)
-            if isinstance(got, holder_lock.Contended) and time.monotonic() < deadline \
-                    and holder_lock._occupant(got.holder)[0] != "held":
-                time.sleep(0.05)
-                continue
+            now = time.monotonic()
+            if isinstance(got, holder_lock.Contended):
+                # No record, or one naming nobody alive, is a holder between its lock and its publish.
+                seen = holder_lock._occupant(got.holder)[0]
+                if (now < deadline and seen != "held") or (now < started + UNPUBLISHED_GRACE_S and seen == "free"):
+                    time.sleep(0.05)
+                    continue
             break
         if isinstance(got, holder_lock.Acquired):
             try:

@@ -85,6 +85,10 @@ def recover(workspace, session, incarnation, socket, target, now=None):
         pane = capture(socket, target)
         if classify_pane(pane, CODEX, workspace, socket, session).state != "idle-ready":
             return False
+        # The paste is submitted only if it reads back, so a box that cannot be read is left alone.
+        if composer_text(pane, CODEX) != "":
+            print("codex recovery refused: composer not readable as empty", file=sys.stderr)
+            return False
         write_status("codex-recovery.json", {"incarnation": incarnation, "claimed_at": now,
                      "terminal_at": record["failed_task"]["completed_at"]}, workspace)
         if not same_incarnation(incarnation) or send_keys(socket, target, incarnation, "-l", "--", BOOTSTRAP_PROMPT) != 0:

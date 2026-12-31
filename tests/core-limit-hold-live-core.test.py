@@ -29,6 +29,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.launch_seat import seat_env  # noqa: E402
 
 isolate_os_environ()
 
@@ -519,6 +520,25 @@ class HoldFromTheScreen(_Base):
         self.assertIsNone(clh.release_pane_hold(self.ws, now + 1))
         self.assertIsNotNone(clh.active_hold(self.ws, now + 1))
 
+    def test_a_hold_that_replaces_the_screens_while_it_is_released_stays(self):
+        # The release clears only the screen's hold it read, never one written since.
+        from unittest import mock
+        now = time.time()
+        clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", now)
+        real, reads = clh.read_hold, []
+
+        def read_hold(ws, seat=None):
+            got = real(ws, seat)
+            if not reads:
+                clh._write_hold(self.ws, dict({k: v for k, v in got.items() if k != "source"},
+                                              started_at=now + 1, set_at=now + 1))
+            reads.append(got)
+            return got
+        with mock.patch.object(clh, "read_hold", read_hold):
+            clh.release_pane_hold(self.ws, now + 2)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold.get("source"), hold["set_at"]), ("held", None, now + 1))
+
     def test_paused_health_does_not_mask_a_live_limit_screen(self):
         state, _d, _p, kind = M.compose_state(OUT_OF_CREDITS, "paused", gateway_alive=True)
         self.assertEqual((state, kind), ("blocked-human", "turn-rejected"))
@@ -561,7 +581,7 @@ class ConfigNamesAnotherAccount(_Base):
         """A real sign-in folder for the core, and the next launch read from it."""
         cfg = Path(self.td.name) / "claude"
         cfg.mkdir()
-        for p in (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}),
+        for p in (mock.patch.dict(os.environ, seat_env(cfg, self.ws)),
                   mock.patch.object(clh, "launch_identity", lambda ws, config_dir=None: (
                       "claude-opus-5-5", clh.account_fingerprint(str(cfg))))):
             p.start()

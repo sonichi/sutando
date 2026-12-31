@@ -1,11 +1,13 @@
 """A card tap the task watcher ran in the core's place, recorded so it never runs twice.
 
-While the core cannot answer, the watcher acts on the owner's tap itself (switch_card_intercept.tap). It
+The watcher acts on the owner's tap on the account card itself (switch_card_intercept.tap), and a core that
+reaches the tap first acts under the same claim (`act`). The watcher
 claims the tap here before it runs the card's handler and records the handler's answer once it has it.
 Whoever reaches the same task later (a retry of the watcher, or the core once it is back) answers from
 this record and runs nothing: the recorded answer, or, for a claim whose outcome was never recorded (a
 handler that timed out, crashed or printed nothing it could read), that the outcome is unconfirmed. Only
-the claim's own run (its nonce in CLAIM_ENV) is let through by the handler.
+the claim's own run (its nonce in CLAIM_ENV) is let through by the handler; any other run waits, up to
+WAIT_S, for a live claim's answer.
 
 A claim whose owner can still finish (its process alive, or still inside the handler's time limit) is
 live: another watcher holds the task rather than answer it. The task's one result has one writer: whoever
@@ -17,20 +19,25 @@ be read counts as a claim with no outcome. Standard library plus local_record.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
 import secrets
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 DIR = ("state", "card-taps")
 CLAIM_ENV = "SUTANDO_CARD_TAP_CLAIM"
 KEEP_S = 14 * 86400
 STARTED, DONE = "started", "done"
+CORE = "core"
+RUN_S = 120.0      # how long a card's handler may take
 MARGIN_S = 30.0
 LEASE_S = 60.0
+WAIT_S = 60.0      # shorter than the time a core gives one command
 UNCONFIRMED = ("I started acting on that tap but couldn't confirm how it ended, so I won't run it again. "
                "Ask me for the account card to see where things stand now.")
 _TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_~-]{0,199}")
@@ -63,10 +70,10 @@ def answer(rec: dict) -> str:
     return line if isinstance(line, str) and line.strip() else UNCONFIRMED
 
 
-def claim(workspace, task: str, now: Optional[float] = None, limit_s: float = 0.0) -> Optional[str]:
+def claim(workspace, task: str, now: Optional[float] = None, limit_s: float = 0.0, by: str = "") -> Optional[str]:
     """Claim the tap before its handler runs: the claim's nonce, or None when it was not written (one
     already exists, or the write failed), so the handler must not run. `limit_s`: how long the handler
-    may run; the claim stays live that long past `now` even if this process is gone."""
+    may run; the claim stays live that long past `now` even if this process is gone. `by`: CORE for the core's."""
     from local_record import create_text_whole
     nonce = secrets.token_hex(16)
     now = time.time() if now is None else now
@@ -74,7 +81,7 @@ def claim(workspace, task: str, now: Optional[float] = None, limit_s: float = 0.
         path = _path(workspace, task)
         _prune(path.parent, now)
         create_text_whole(path, json.dumps({"state": STARTED, "claim": nonce, "at": now,
-                                            "until": now + limit_s + MARGIN_S, **_me()}))
+                                            "until": now + limit_s + MARGIN_S, "by": by, **_me()}))
     except (OSError, ValueError):
         return None
     return nonce
@@ -169,9 +176,10 @@ def finish(workspace, task: str, nonce: str, line: str) -> bool:
     from local_record import write_whole
     try:
         path = _path(workspace, task)
-        if read(workspace, task).get("claim") != nonce:
+        rec = read(workspace, task)
+        if rec.get("claim") != nonce:
             return False
-        write_whole(path, {"state": DONE, "claim": nonce, "line": line, "at": time.time()})
+        write_whole(path, {"state": DONE, "by": rec.get("by") or "", "claim": nonce, "line": line, "at": time.time()})
     except (OSError, ValueError):
         return False
     return True
@@ -190,10 +198,45 @@ def release(workspace, task: str, nonce: str) -> None:
 def owned_elsewhere(workspace, task: str) -> Optional[str]:
     """For a card's handler: the answer to give, without acting, when the watcher already claimed this
     tap and this run is not that claim's own; None when the handler may act."""
-    rec = read(workspace, task)
+    rec, waited = read(workspace, task), 0.0
+    while rec and os.environ.get(CLAIM_ENV) != rec.get("claim") and live(rec) and waited < WAIT_S:
+        time.sleep(0.5)
+        rec, waited = read(workspace, task), waited + 0.5
     if not rec or (rec.get("claim") and os.environ.get(CLAIM_ENV) == rec.get("claim")):
         return None
     return answer(rec)
+
+
+def answer_of(stdout) -> str:
+    """The line a card handler's last JSON line gives to say; "[no-send]" when it posted its own answer."""
+    try:
+        out = json.loads((stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return ""
+    if not isinstance(out, dict):
+        return ""
+    # A handler that posted its own answer already showed its line there: saying it too is a second copy.
+    if out.get("event_id") or out.get("status") in ("posted", "asked"):
+        return "[no-send]"
+    return str(out.get("say") or out.get("why") or "").strip()
+
+
+def act(workspace, task: str, run: Callable[[], int]) -> tuple:
+    """(exit code, "") of `run`, a card handler's action, run under this task's claim with what it printed kept as the
+    outcome; (None, the line to say) when it was not run: another run has the tap, or ("") it could not be claimed."""
+    if os.environ.get(CLAIM_ENV) and os.environ[CLAIM_ENV] == read(workspace, task).get("claim"):
+        return run(), ""        # the watcher's own run: it records the outcome
+    nonce = claim(workspace, task, limit_s=RUN_S, by=CORE)
+    if nonce is None:
+        return None, owned_elsewhere(workspace, task) or ""
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            code = run()
+    finally:
+        finish(workspace, task, nonce, answer_of(said.getvalue()))      # broken off with no answer: unconfirmed
+        print(said.getvalue(), end="")
+    return code, ""
 
 
 def _prune(folder: Path, now: float) -> None:

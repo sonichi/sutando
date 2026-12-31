@@ -38,6 +38,7 @@ import pool_remedy_timer as prt  # noqa: E402
 import pool_roster as pr  # noqa: E402
 
 import tmux_probe  # noqa: E402
+from terminal_session import TerminalSession, shell_line  # noqa: E402
 
 import worker_identity as wi  # noqa: E402
 
@@ -103,16 +104,12 @@ DEFAULT_SOCKET = "/tmp/sutando-tmux.sock"
 
 def attach_argv(socket, session_name) -> list[str]:
     """Attach to exactly this session, never a session sharing its prefix."""
-    return ["tmux", "-S", str(socket), "attach-session", "-t", f"={session_name}"]
+    return TerminalSession(socket, session_name).attach_argv()
 
 
 def attach_command(socket, session_name) -> str:
     """A copyable Bash/Zsh command targeting exactly this worker session."""
-    # shlex.quote leaves '=' bare, but Zsh expands a word starting with '='.
-    return " ".join(
-        "'" + str(arg).replace("'", "'\"'\"'") + "'"
-        for arg in attach_argv(socket, session_name)
-    )
+    return shell_line(attach_argv(socket, session_name))
 
 
 def default_socket() -> str:

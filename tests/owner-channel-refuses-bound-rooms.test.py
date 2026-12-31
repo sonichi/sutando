@@ -10,6 +10,11 @@ Run: python3 tests/owner-channel-refuses-bound-rooms.test.py
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+# The resolver this spawns reaches gateway credentials: no outer value survives.
+isolate_os_environ()
+
 import json
 import os
 import subprocess
@@ -93,11 +98,11 @@ except ValueError:
     check(True, "unreadable bindings raise (the caller stays silent)")
 
 print("the CLI the loop step calls")
-r = subprocess.run([sys.executable, str(ROOT / "src" / "owner_channel.py"), "--workspace", str(ws)],
-                   capture_output=True, text=True)
+r = subprocess.run([sys.executable, str(ROOT / "src" / "owner_channel.py"), "--workspace", str(ws),
+                    "--channel", ROOM], capture_output=True, text=True)
 check(r.returncode == 3 and r.stdout.startswith("refuse " + ROOM), f"live worker's room → exit 3 'refuse' ({r.stdout.strip()})")
-r = subprocess.run([sys.executable, str(ROOT / "src" / "owner_channel.py"), "--workspace", str(dead)],
-                   capture_output=True, text=True)
+r = subprocess.run([sys.executable, str(ROOT / "src" / "owner_channel.py"), "--workspace", str(dead),
+                    "--channel", ROOM], capture_output=True, text=True)
 check(r.returncode == 0 and r.stdout.startswith("allow " + ROOM), f"dead worker's room → exit 0 'allow' ({r.stdout.strip()})")
 
 print("the supervisor relay resolves its target through the same rule")
@@ -150,18 +155,11 @@ check(rc == 0 and out.startswith("allow"), "main(): unbound room -> rc 0 allow")
 rc, out = run_main(["--workspace", str(dead), "--channel", ROOM])
 check(rc == 0 and "DEAD" in out, "main(): dead worker's room -> rc 0 allow")
 
-# --channel omitted falls back to last-owner-activity.json, which ws_with writes
-rc, out = run_main(["--workspace", str(ws)])
-check(rc == 3 and ROOM in out, "main(): no --channel reads the owner's last-active channel")
-
-# unreadable or absent, it refuses rather than guessing a channel
-nochan = ws_with({ROOM: WID}, watcher_pid=os.getpid())
-(nochan / "state" / "last-owner-activity.json").write_text("{not json")
-rc, out = run_main(["--workspace", str(nochan)])
-check(rc == 3 and "no owner channel recorded" in out, "main(): malformed activity file -> refuse, no guess")
-(nochan / "state" / "last-owner-activity.json").unlink()
-rc, out = run_main(["--workspace", str(nochan)])
-check(rc == 3 and "no owner channel recorded" in out, "main(): absent activity file -> refuse, no guess")
+# --channel omitted: no room is chosen from last-owner-activity.json, which ws_with writes
+for label, where in (("a live worker's room", ws), ("a dead worker's room", dead), ("an unbound room", nofile)):
+    rc, out = run_main(["--workspace", str(where)])
+    check(rc == 3 and out.startswith("refuse - ") and ROOM not in out,
+          f"main(): no --channel, owner last active in {label} -> refuse, no room named ({out})")
 
 print(f"\n{'FAILED: ' + '; '.join(FAILED) if FAILED else 'all checks passed'}")
 sys.exit(1 if FAILED else 0)

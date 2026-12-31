@@ -126,7 +126,7 @@ class DoubleWrite(_Base):
         self._result("Replied in room ww — result was picked up and archived.")
         self._sweep()
         self.assertEqual(self.posted, [], "a duplicate must NEVER be re-delivered")
-        moved = list(gw.ARCHIVE_RESULTS_DIR.glob(f"{TID}-*-late-duplicate.txt"))
+        moved = list(gw.ARCHIVE_RESULTS_DIR.glob(f"*/{TID}-*-late-duplicate.txt"))
         self.assertEqual(len(moved), 1, "duplicate moved aside into archive")
         self.assertFalse((gw.RESULTS_DIR / f"{TID}.txt").exists())
 
@@ -289,7 +289,7 @@ class ArchiveConventions(_Base):
         self.assertEqual(self.posted, [],
                          "month-nested bare-name copy IS a delivered copy")
         self.assertEqual(len(list(gw.ARCHIVE_RESULTS_DIR.glob(
-            f"{TID}-*-late-duplicate.txt"))), 1)
+            f"*/{TID}-*-late-duplicate.txt"))), 1)
 
 
 class FlatBareConvention(_Base):
@@ -303,7 +303,7 @@ class FlatBareConvention(_Base):
         # The disposition, not the non-delivery, separates fixed from broken:
         # without the clause this fixture quarantines (also posting nothing).
         self.assertEqual(len(list(gw.ARCHIVE_RESULTS_DIR.glob(
-            f"{TID}-*-late-duplicate.txt"))), 1)
+            f"*/{TID}-*-late-duplicate.txt"))), 1)
 
 
 class WriteTaskSharedPredicate(_Base):
@@ -519,7 +519,7 @@ class GuardDelegation(_Base):
         would honour markers on unscanned non-owner output."""
         self._archived_task()
         self._result("the reply")
-        gw._guarded_result_body = lambda tid, body: (None, "guard unavailable")
+        gw._guarded_result_body = lambda tid, body, **_kw: (None, "guard unavailable")
         self._sweep()
         self.assertEqual(self.posted, [], "posted an unguarded orphan result")
         self.assertTrue((gw.RESULTS_DIR / f"{TID}.txt").exists(),
@@ -530,7 +530,7 @@ class GuardDelegation(_Base):
     def test_the_guarded_body_ships_not_the_raw_file(self):
         self._archived_task()
         self._result("RAW_SENDER_PROSE")
-        gw._guarded_result_body = lambda tid, body: ("guarded replacement", "tier=team")
+        gw._guarded_result_body = lambda tid, body, **_kw: ("guarded replacement", "tier=team")
         self._sweep()
         self.assertEqual(len(self.posted), 1)
         body = self.posted[0][2]["body"]
@@ -646,7 +646,7 @@ class ReplacementAtTheMove(_Base):
         gw.ARCHIVE_RESULTS_DIR.mkdir(parents=True)
         (gw.ARCHIVE_RESULTS_DIR / f"{TID}-1786940000.txt").write_text("the reply")
         self._race("BODY-A duplicate")
-        self.assertEqual(self._moved(gw.ARCHIVE_RESULTS_DIR, f"{TID}-*-late-duplicate*.txt"),
+        self.assertEqual(self._moved(gw.ARCHIVE_RESULTS_DIR, f"*/{TID}-*-late-duplicate*.txt"),
                          ["BODY-A duplicate"])
         self.assertEqual(self.posted, [])
 
@@ -663,7 +663,7 @@ class FallbackIsNotTheRequestedDisposition(ReplacementAtTheMove):
         real = gw.disposal._move_into_quarantine
 
         def move(src, dst, log):
-            if Path(dst).parent == gw.ARCHIVE_RESULTS_DIR:
+            if Path(dst).parent == gw._archive_dir():
                 tmp = canonical.with_name(".producer.tmp")
                 tmp.write_text("BODY-B")
                 os.replace(tmp, canonical)
@@ -673,7 +673,7 @@ class FallbackIsNotTheRequestedDisposition(ReplacementAtTheMove):
             self._sweep()
         self.assertEqual(canonical.read_text(), "BODY-B")
         self.assertEqual(self._moved(gw.UNDELIVERABLE_RESULTS_DIR, f"{TID}*.txt"), ["BODY-A duplicate"])
-        self.assertEqual(self._moved(gw.ARCHIVE_RESULTS_DIR, f"{TID}-*-late-duplicate*.txt"), [])
+        self.assertEqual(self._moved(gw.ARCHIVE_RESULTS_DIR, f"*/{TID}-*-late-duplicate*.txt"), [])
         self.assertFalse(any("moved aside" in l for l in self.logs), self.logs)
         said = [l for l in self.logs if "was not moved to archive/" in l]
         self.assertEqual(len(said), 1, self.logs)

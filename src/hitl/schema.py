@@ -7,11 +7,13 @@ State here is authority; every Matrix event is a projection of one revision.
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from . import held
 from .host import device_host
 
 WIRE_FIELD = "space.ag2.hitl"
@@ -22,6 +24,8 @@ NOTICE_FIELD = "space.ag2.hitl_notice"
 WIRE_SUBJECT_FIELDS = ("tool", "input", "options", "choices")
 # A recovery card also shows its tap's receipt outcome (hitl.recovery), so a client knows the answer.
 WIRE_RECEIPT_OUTCOMES = ("done", "refused", "stale", "failed")
+# subject key: the line a card closed by an agent's word shows as its result ("Answered in chat: Approve").
+CLOSED_NOTE = "closed_note"
 
 
 # Canonical JSON's integer range; a number outside it is refused like a float.
@@ -119,7 +123,7 @@ class HumanRequirement:
     # A payload beyond the chosen action (free text, multi-select labels): set by
     # apply_action from ActionReply.answer; None for pure button clicks.
     answer: Optional[Any] = None
-    # Absolute epoch after which the producer treats the requirement as expired.
+    # Epoch seconds after which a requirement nobody answered is expired (`overdue`).
     expires_at: Optional[float] = None
     # The applied click also reaches the core as a task, so an executor that runs
     # at the end of an agent turn (a Stop hook) runs now, not after an unrelated turn.
@@ -130,6 +134,8 @@ class HumanRequirement:
     room: str = ""
     # The revision the accepted tap answered: with `chosen_action`, which tap the card is on.
     accepted_revision: Optional[int] = None
+    # The event id of that tap; "" on a card accepted before this was kept, or by a caller that has none.
+    accepted_event: str = ""
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -138,6 +144,10 @@ class HumanRequirement:
     @property
     def terminal(self) -> bool:
         return self.status in TERMINAL_STATUSES
+
+    def overdue(self, now: float) -> bool:
+        """Still unanswered at or past its `expires_at`. An accepted click is never overdue."""
+        return self.status == STATUS_PENDING and self.expires_at is not None and now >= self.expires_at
 
     def transition(self, new_status: str, guard: Optional[str] = None) -> None:
         """Move to new_status, bumping revision. Raises on an illegal move."""
@@ -169,9 +179,19 @@ class HumanRequirement:
         self.status = STATUS_PENDING
         self.chosen_action = None
         self.accepted_revision = None
+        self.accepted_event = ""
         self.answer = None
         self.revision += 1
         self.updated_at = time.time()
+
+    def shown_message(self) -> str:
+        """The message a reader sees, with where a held-back tap stands (hitl.held)."""
+        return held.shown(self)
+
+    def closed_note(self) -> str:
+        """The note a closed card carries, else ""."""
+        note = (self.subject or {}).get(CLOSED_NOTE)
+        return " ".join(note.split()) if self.terminal and isinstance(note, str) else ""
 
     def wire_device(self) -> Optional[Dict[str, str]]:
         """The device as a reader sees it: the producer's dict plus `host` (this
@@ -196,7 +216,14 @@ class HumanRequirement:
         `failed` when a driver gave it up, with the driver's own words (`subject.driver_note`, never
         `answer`, which holds what the human submitted); `closed` when a driver sent the answer
         (`subject.driven_at`) and the card closed with no such evidence, which is never read as success.
-        None for a card nobody answered, and for a closed card no driver handled: its status says it."""
+        None for a card nobody answered, and for a closed card no driver handled: its status says it.
+        A card whose Yes was held back (hitl.held) says that it closed without one."""
+        unpressed = held.closed(self)
+        if unpressed:
+            return dict(state="closed", text=unpressed)
+        said = self.closed_note()
+        if said:
+            return dict(state="closed", text=held.fit(said))
         if not self.chosen_action or self.decided_by == "policy":
             return None
         subject = self.subject or {}
@@ -219,7 +246,7 @@ class HumanRequirement:
             "status": self.status,
             "revision": self.revision,
             "guard": self.guard,
-            "message": self.message,
+            "message": self.shown_message(),
         }
         if self.title:
             wire["title"] = self.title
@@ -238,13 +265,18 @@ class HumanRequirement:
                                      and 0 <= at <= WIRE_INT_MAX else {})}
         if (self.subject or {}).get("superseded") is True:
             subject["superseded"] = True  # closed for a fresh card: a done receipt here is not success
+        effects = held.effects(self)
+        if effects:
+            subject["effects"] = effects
         if subject:
             wire["subject"] = subject
         outcome = self.wire_outcome()
         if outcome:
             wire["outcome"] = outcome
         if self.expires_at is not None:
-            wire["expires_at"] = self.expires_at
+            # A whole second, rounded up: never earlier than the producer named.
+            whole = isinstance(self.expires_at, float) and abs(self.expires_at) <= WIRE_INT_MAX
+            wire["expires_at"] = math.ceil(self.expires_at) if whole else self.expires_at
         if self.turn_on_action:
             wire["turn_on_action"] = True
         # `answer` is inbound-only (what the human typed back); a card never
@@ -271,6 +303,8 @@ class ActionReply:
     # Where the reply came from and who sent it, as the transport attests them.
     room: str = ""
     sender: str = ""
+    # The tap's own event id, from the transport, never from the payload.
+    event_id: str = ""
 
     @classmethod
     def from_wire(cls, payload: Dict[str, Any]) -> "ActionReply":

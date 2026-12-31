@@ -87,6 +87,10 @@ shift
 # that worker's to answer, not the core's, so it does not hold this gate. A
 # worker session's own cron still yields to the tasks held by that worker. An
 # unreadable deliveries/ is undecidable, and undecidable yields.
+#
+# A task that already has its answer is not waiting, whatever its file still does
+# in tasks/. src/task_disposition.py decides that, asked once for the whole queue;
+# only its explicit `answered` skips a task, so a failed or unknown lookup yields.
 PYBIN="$(bash "$SCRIPT_PARENT/scripts/sutando-config.sh" python-bin 2>/dev/null)" || PYBIN=python3
 [ -n "$PYBIN" ] || PYBIN=python3
 
@@ -98,9 +102,14 @@ held_by_another_worker() {
 }
 
 owner_task_queued() {
-  local f tier
+  local f tier queued answered nl
+  nl="$(printf '\n.')"; nl="${nl%.}"
+  queued="$(find "$WORKSPACE/tasks" -maxdepth 1 -name 'task-*.txt' ! -name 'task-cron-*.txt' ! -name 'task-workstream-grouping-*.txt' ! -name 'task-project-grouping-*.txt' 2>/dev/null)"
+  [ -n "$queued" ] || return 1
+  answered="$nl$(printf '%s\n' "$queued" | "$PYBIN" "$SCRIPT_PARENT/src/task_disposition.py" --stdin --workspace "$WORKSPACE" 2>/dev/null | sed -n 's/^answered //p')$nl"
   while IFS= read -r f; do
     [ -n "$f" ] || continue
+    case "$answered" in *"$nl${f##*/}$nl"*) continue ;; esac   # answered -> not waiting
     tier="$(sed -n 's/^access_tier:[[:space:]]*//p' "$f" 2>/dev/null | head -1 | tr -d '[:space:]')"
     case "$tier" in
       team|other|guest|ambient) continue ;;   # explicitly not the owner -> ignore
@@ -108,7 +117,7 @@ owner_task_queued() {
     held_by_another_worker "$f" && continue   # a worker's task, not this session's
     return 0                                  # owner, or unstated -> yield
   done <<EOF
-$(find "$WORKSPACE/tasks" -maxdepth 1 -name 'task-*.txt' ! -name 'task-cron-*.txt' ! -name 'task-workstream-grouping-*.txt' ! -name 'task-project-grouping-*.txt' 2>/dev/null)
+$queued
 EOF
   return 1
 }

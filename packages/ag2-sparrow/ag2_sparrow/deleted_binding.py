@@ -16,12 +16,12 @@ endings are kept. Stdlib only.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
-import tempfile
 import time
 from typing import List, Optional
 
-from . import gateway_credential_sources
+from . import gateway_credential_sources, private_file
 
 RETIRED_SUFFIX = ".retired"
 
@@ -44,6 +44,8 @@ def _same(path: str, text: str, st: os.stat_result) -> bool:
 
 
 def _append_sidecar(path: str, lines: str) -> None:
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise OSError(errno.ENOTSUP, "this system cannot keep the retired lines to this user alone")
     fd = os.open(path + RETIRED_SUFFIX, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8", newline="") as fh:
         os.fchmod(fh.fileno(), 0o600)
@@ -66,7 +68,7 @@ def retire(path: str, *, secret: str, agent_id: str, now: "Optional[float]" = No
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))
     header = (f"# {stamp} retired: the server deleted {agent_id}; this credential no longer works. "
               f"To undo, copy the lines below back into {os.path.basename(path)}.\n")
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=f".{os.path.basename(path)}.")
+    fd, tmp = private_file.open_temp(path)
     try:
         os.fchmod(fd, st.st_mode & 0o777)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:

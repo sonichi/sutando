@@ -188,7 +188,7 @@ class Base(unittest.TestCase):
         self.state = self.tmp / "room.json"
         self.writes_log = self.tmp / "writes.jsonl"
         env = {k: v for k, v in os.environ.items()
-               if k not in access.IDENTITY_VARS and not k.startswith(("CRONS_TABLE_", "CRONS_FAKE_"))}
+               if k not in access.IDENTITY_VARS and not k.startswith(("SUTANDO_", "CRONS_TABLE_", "CRONS_FAKE_"))}
         env.update({"CRONS_FAKE_STATE": str(self.state), "CRONS_FAKE_WRITES": str(self.writes_log)})
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
@@ -261,6 +261,9 @@ class BuildRows(unittest.TestCase):
         self.assertEqual(rows["parked"]["status"], "Paused")
         self.assertEqual(rows["main-loop"]["status"], "Active")
         self.assertEqual(ct.status_of({"name": "x-DISABLED-2026"}), "Paused")
+        loop = {"name": "main-loop", "cron": "*/10 * * * *", "prompt_skill": "proactive-loop", "disabled": True}
+        self.assertEqual(ct.status_of(loop), "Active")
+        self.assertEqual(ct.status_of({**loop, "cron": "0 0 31 2 *"}), "Paused")
         self.assertEqual(rows["main-loop"]["defined_in"], "hosts/host-a/crons.json")
         self.assertTrue(all("last_ran" not in r and "last_result" not in r for r in rows.values()))
 
@@ -410,13 +413,13 @@ class TouchAndStatus(Base):
     def test_disabling_an_entry_reaches_its_existing_row_and_reenabling_clears_it(self):
         self.run_cli("sync")
         edited = [dict(e) for e in ENTRIES]
-        edited[0]["disabled"] = True
+        edited[1]["disabled"] = True
         self.write_crons(HOST, edited)
         self.run_cli("sync")
-        self.assertEqual(self.row("main-loop")["Status"], "Paused")
+        self.assertEqual(self.row("pr-practice")["Status"], "Paused")
         self.write_crons(HOST, ENTRIES)
         self.run_cli("sync")
-        self.assertEqual(self.row("main-loop")["Status"], "Active")
+        self.assertEqual(self.row("pr-practice")["Status"], "Active")
 
     def test_a_hand_set_status_survives_when_its_crons_json_status_did_not_move(self):
         self.run_cli("sync")

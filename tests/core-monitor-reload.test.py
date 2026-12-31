@@ -100,6 +100,7 @@ class FileListIsReadFromTheMonitor(unittest.TestCase):
                              cwd=tempfile.gettempdir())
         self.assertEqual(run.returncode, 0, run.stderr)
         loaded = {line.replace(os.sep, "/") for line in run.stdout.split("\n") if line}
+        loaded = {f for f in loaded if not f.startswith("tests/_helpers/")}     # this probe's own isolation
         self.assertGreater(len(loaded), 10, loaded)
         self.assertEqual(sorted(loaded - self.files), [])
 
@@ -334,6 +335,7 @@ class TheSmallParts(unittest.TestCase):
         (td / "state").mkdir()
         self.assertIsNone(cmr.busy(str(td / "state" / "core-supervisor.json")))
 
+    @unittest.skipIf(os.name == "nt", "no ps on Windows, and no monitor is replaced there")
     def test_ancestors_are_this_process_and_its_parents(self):
         self.assertEqual(cmr.ancestors(30, {30: 20, 20: 10, 10: 1}.get), {30, 20, 10})
         mine = cmr.ancestors()
@@ -342,8 +344,9 @@ class TheSmallParts(unittest.TestCase):
         with self.assertRaises(cmr.Indeterminate):
             cmr._parent(2 ** 30)
 
+    @unittest.skipIf(os.name == "nt", "watcher-pid-checks reads a real one there")
     def test_the_argv_of_a_real_process_is_read(self):
-        self.assertIn(sys.argv[0], cmr._argv(os.getpid()) or [sys.argv[0]])
+        self.assertIn(sys.argv[0], cmr._argv(os.getpid()) or [])
 
     def test_stop_reads_a_process_already_gone_as_stopped_and_a_refused_signal_as_not(self):
         def gone(pid, sig):
@@ -402,6 +405,7 @@ class ProbesFailClosed(unittest.TestCase):
         with mock.patch.object(subprocess, "run", **kw):
             return cmr._pgrep(SOCK)
 
+    @unittest.skipIf(os.name == "nt", "Windows has no pgrep: watcher-pid-checks covers its process table")
     def test_pgrep_exit_1_is_no_match_and_exit_0_is_its_pids(self):
         self.assertIsNone(self.pgrep(completed(1)))
         self.assertEqual(self.pgrep(completed(0, "100\n200\n")), [100, 200])
@@ -428,10 +432,12 @@ class ProbesFailClosed(unittest.TestCase):
                          wait_s=0.2, confirm_s=0.2, say=said.append)
         return got, events, said
 
+    @unittest.skipIf(os.name == "nt", "Windows has no pgrep: watcher-pid-checks covers its process table")
     def test_no_match_starts_one(self):
         got, events, said = self.ensure(lambda socket: self.pgrep(completed(1)))
         self.assertEqual((got, events, said), (900, ["spawn"], []))
 
+    @unittest.skipIf(os.name == "nt", "Windows has no pgrep: watcher-pid-checks covers its process table")
     def test_a_pgrep_that_could_not_check_stops_nothing_starts_nothing_and_says_why(self):
         for what, answer in self.PGREP_FAILURES.items():
             with self.subTest(what):
@@ -465,6 +471,7 @@ class ProbesFailClosed(unittest.TestCase):
         self.assertEqual(verdict, cmr.STAY, "an exit nobody confirmed must not lead to a second monitor")
         self.assertIn("did not stop", t.said[0])
 
+    @unittest.skipIf(os.name == "nt", "no ps on Windows, and no monitor is replaced there")
     def test_unreadable_ancestors_stop_nothing(self):
         from unittest import mock
         t = Table({100: monitor_argv("v1")})
