@@ -3279,6 +3279,15 @@ class WorkerAccountCard(WorkerBase):
         self.assertEqual((rc, out), (2, {"status": "refused", "say": acc.GONE}))
         self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
 
+    def test_a_workers_card_carries_no_inbox_item_even_when_asked_as_a_limit_card(self):
+        self.card()
+        rc, out = self.run_w(["post", "--room", WDM, "--retry", "--lead", "limit"])
+        self.assertEqual(rc, 0, out)
+        for call in self.fake.calls:
+            self.assertEqual(set(call[1]["extra_content"]), {ac.CARD_KEY})
+        from hitl.manager import HitlStore, default_store
+        self.assertEqual(HitlStore(default_store(self.ws)).all(), [])
+
     def test_whether_a_worker_shares_the_folder_is_the_pools_answer_and_unknown_when_it_has_none(self):
         import pool_account_move
         acc.WORKER = WID
@@ -4174,39 +4183,119 @@ class SelfRunCoreStore(unittest.TestCase):
             self.assertIsNone(acc.external_store_dir(None, self.data))
 
 
+HITL = "space.ag2.hitl"
+
+
 class LimitOver(Base):
-    """A quota or signed-out card waits on the owner until its own message changes: `settle` edits it."""
+    """A limit or signed-out card is one message carrying the card and its inbox item (`space.ag2.hitl`), which
+    every client lists while pending. Over: the item's next revision edits that message to resolved."""
     RUNTIME = "claude"
 
-    def test_the_cards_own_message_says_the_limit_is_over_and_its_buttons_act_no_more(self):
+    def manager(self):
+        from hitl.manager import HitlManager, HitlStore, default_store
+        return HitlManager(HitlStore(default_store(self.ws)))
+
+    def project(self):
+        """One pass of the bridge's projector over the store, with what it sent."""
+        from hitl import projector
+        sent = []
+
+        def send(payload):
+            sent.append(payload)
+            return {"ok": True, "event_id": payload.get("event_id") or "$new"}
+        projector.project_pass(self.manager(), send, DM)
+        return sent
+
+    def limit(self):
         rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "Sutando has reached its usage limit"])
         self.assertEqual((rc, out["status"]), (0, "posted"))
-        card = self.fake.cards()[0]
+        return out["event_id"]
+
+    def test_a_limit_posts_one_message_with_the_card_and_its_item(self):
+        event = self.limit()
+        self.assertEqual([c[0] for c in self.fake.calls], ["room.message.send"])
+        arguments = self.fake.calls[0][1]
+        card, item = arguments["extra_content"][ac.CARD_KEY], arguments["extra_content"][HITL]
         self.assertEqual((card["state"], card[acc.CONTROLS].get("limit")), ("pending", True))
-        self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
+        self.assertEqual({k: item.get(k) for k in ("kind", "runtime", "status", "revision", "scope")},
+                         {"kind": "billing", "runtime": "claude", "status": "pending", "revision": 1, "scope": None})
+        self.assertRegex(item["id"], r"^hitl_[0-9a-f]{12}$")
+        self.assertIsInstance(item["guard"], str)
+        self.assertNotIn("actions", item)
+        # A client draws the item only when the message's words hold its message.
+        self.assertIn(item["message"], " ".join(arguments["body"].split()))
+        self.assertIn("usage limit", item["message"])
+        self.assertEqual(self.project(), [])        # shown already: nothing is posted a second time
+        self.assertEqual([r.id for r in self.manager().active()], [item["id"]])
+        self.assertEqual(self.manager().projection_target(item["id"]), event)
+
+    def test_over_edits_that_message_to_resolved(self):
+        event = self.limit()
+        item = self.fake.calls[0][1]["extra_content"][HITL]
+        rc, done = self.run_(["settle", "--event", event])
+        self.assertEqual((rc, done), (0, {"status": "posted", "event_id": event, "resolved": item["id"]}))
+        self.assertEqual(len(self.fake.calls), 1)            # the edit is the projector's, with the item in it
+        self.assertEqual(self.manager().active(), [])
+        (edit,) = self.project()
+        self.assertEqual((edit["op"], edit["event_id"], edit["room_id"]), ("edit", event, DM))
+        after = edit["extra_content"][HITL]
+        self.assertEqual((after["id"], after["status"], after["revision"]), (item["id"], "resolved", 2))
+        self.assertTrue(edit["body"].endswith("✓ Resolved — Sutando has continued its work."))
+        self.assertIsNone(acc.issued_cards.live(self.ws, event))
+        self.assertEqual(self.project(), [])
+        rc, again = self.run_(["settle", "--event", event])  # a repeat finds no open item and no card that acts
+        self.assertEqual(len(self.project()), 0)
+
+    def test_a_signed_out_card_carries_an_auth_item_and_closes_as_signed_in(self):
+        rc, out = self.run_(["post", "--owner-dm", "--signed-out"])
+        item = self.fake.calls[0][1]["extra_content"][HITL]
+        self.assertEqual((self.fake.cards()[0]["state"], item["kind"], item["status"]), ("pending", "auth", "pending"))
+        rc, done = self.run_(["settle", "--event", out["event_id"], "--signed-out"])
+        self.assertEqual(rc, 0)
+        (edit,) = self.project()
+        self.assertEqual(edit["extra_content"][HITL]["status"], "resolved")
+        self.assertTrue(edit["body"].endswith("✓ Signed in — Sutando has continued its work."))
+
+    def test_a_limit_that_returns_is_a_new_message_with_a_new_pending_item(self):
+        first = self.limit()
+        self.run_(["settle", "--event", first])
+        self.project()
+        second = self.limit()
+        items = [c[1]["extra_content"][HITL] for c in self.fake.calls]
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(items[0]["id"], items[1]["id"])
+        self.assertEqual((items[1]["status"], items[1]["revision"]), ("pending", 1))
+        self.assertEqual([r.id for r in self.manager().active()], [items[1]["id"]])
+
+    def test_a_card_that_asks_nothing_carries_no_item(self):
+        self.run_(["post", "--room", DM])
+        self.assertEqual(set(self.fake.calls[0][1]["extra_content"]), {ac.CARD_KEY})
+        self.assertEqual(self.manager().active(), [])
+
+    def test_a_card_posted_without_its_item_is_closed_with_words(self):
+        rc, out = self.run_(["post", "--room", DM])
         rc, done = self.run_(["settle", "--event", out["event_id"]])
         self.assertEqual((rc, done), (0, {"status": "posted", "event_id": out["event_id"], "edited": True}))
         action, arguments, operation, room = self.fake.calls[-1]
-        # An edit with words alone: the card is gone from the message, which is what takes it out of the bar.
         self.assertEqual((action, room, arguments),
                          ("room.message.edit", DM, {"event_id": out["event_id"], "body": f"Account: {acc.LIMIT_OVER}"}))
         self.assertIsNone(acc.issued_cards.live(self.ws, out["event_id"]))
-        self.run_(["settle", "--event", out["event_id"]])
-        self.assertEqual(self.fake.calls[-1][2], operation)         # a retry is the same operation
-
-    def test_a_signed_out_card_says_it_is_signed_in_again(self):
-        rc, out = self.run_(["post", "--owner-dm", "--signed-out"])
-        self.assertEqual(self.fake.cards()[0]["state"], "pending")
         rc, done = self.run_(["settle", "--event", out["event_id"], "--signed-out"])
-        self.assertEqual((rc, self.fake.calls[-1][1]["body"]), (0, f"Account: {acc.SIGNED_IN_AGAIN}"))
+        self.assertEqual(self.fake.calls[-1][1]["body"], f"Account: {acc.SIGNED_IN_AGAIN}")
 
     def test_an_edit_the_platform_refuses_changes_nothing_and_says_so(self):
-        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit"])
+        rc, out = self.run_(["post", "--room", DM])
         self.fake.execute = lambda *a, **k: {"is_error": True, "code": "FORBIDDEN"}
         rc, done = self.run_(["settle", "--event", out["event_id"]])
         self.assertEqual((rc, done["status"]), (1, "failed"))
         self.assertIn("FORBIDDEN", done["why"])
         self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
+
+    def test_an_item_that_cannot_be_kept_still_posts_the_card(self):
+        with mock.patch.object(acc, "_keep_item", side_effect=OSError("full")):
+            event = self.limit()
+        rc, done = self.run_(["settle", "--event", event])
+        self.assertEqual((rc, done.get("edited")), (0, True))
 
 
 if __name__ == "__main__":

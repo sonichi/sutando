@@ -745,7 +745,23 @@ SIGNED_IN_AGAIN = "Sutando is signed in again and has continued its work."
 
 def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, execute=None) -> tuple:
     """(what `settle` prints, its exit code): the card at `event`, in the owner's checked DM, says the limit
-    (`signed_out`: the sign-out) is over in place of its buttons, and no button of it acts again."""
+    (`signed_out`: the sign-out) is over in place of its buttons, and no button of it acts again.
+    A card that carries its item is resolved: the item's next revision edits the message, as every
+    requirement's does. One posted without it is edited to words here."""
+    try:
+        manager, item = _item_at(ws, event)
+    except Exception:  # noqa: BLE001 - an unread store: the words below still close the card
+        manager, item = None, None
+    if item is not None:
+        try:
+            manager.resolve(item.id)
+        except Exception as e:  # noqa: BLE001 - not resolved: the card stays as it was
+            return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
+        try:
+            issued_cards.settle(ws, event)
+        except OSError:
+            pass
+        return {"status": "posted", "event_id": event, "resolved": item.id}, 0
     words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
     try:
         core = core if core is not None else _core(ws)
@@ -1094,20 +1110,59 @@ def _owner_dm(ws: Path, core: dict) -> str:
     return connections.owner_dm(core, ws)
 
 
+ITEM_SOURCE = "account-card"   # subject.source of the item a limit or signed-out card carries
+
+
+def waiting_item(body: str, signed_out: bool, room: str, operation_id: str):
+    """What a limit or signed-out card asks of the owner, as the item every client lists (`space.ag2.hitl`):
+    the card's opening line, pending until the limit or sign-out is over. Its only alert is the card."""
+    from hitl.schema import HumanRequirement
+    line = next((" ".join(s.split()) for s in body.splitlines() if s.strip()), "Account")
+    return HumanRequirement(kind="auth" if signed_out else "billing", runtime=runtime(), message=line, room=room,
+                            guard=f"{ITEM_SOURCE}:{operation_id}", subject={"source": ITEM_SOURCE, "remind": False})
+
+
+def _keep_item(ws: Path, item, event: str, room: str) -> None:
+    """Record `item` as shown at `event`, so its next revision edits that message."""
+    from hitl.manager import HitlStore, default_store
+    HitlStore(default_store(ws)).save(item, projection={"revision": item.revision, "event_id": event, "room_id": room})
+
+
+def _item_at(ws: Path, event: str):
+    """(the store's manager, the open item shown at `event`), or (None, None)."""
+    from hitl.manager import HitlManager, HitlStore, default_store
+    manager = HitlManager(HitlStore(default_store(ws)))
+    for req, ledger in manager.store.entries():
+        if ledger.get("event_id") == event and (req.subject or {}).get("source") == ITEM_SOURCE and not req.terminal:
+            return manager, req
+    return None, None
+
+
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None) -> dict:
-    """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
+          execute=None, item=None) -> dict:
+    """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps. With
+    `item` the same message carries it, and it is kept for the edit that closes it."""
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
         dm = _owner_dm(ws, core)
         execute = execute if execute is not None else _execute(ws, lane or None)
         issued = issued_cards.intend(ws, operation_id)  # unwritable ledger: no card, its buttons could not act
-        eid = ac.send_card(execute, room, body, card, operation_id=operation_id, reply_to=reply_to, owner_dm=dm)
+        beside = None
+        if item is not None:
+            from hitl.schema import WIRE_FIELD
+            beside = {WIRE_FIELD: item.to_wire()}
+        eid = ac.send_card(execute, room, body, card, operation_id=operation_id, reply_to=reply_to, owner_dm=dm,
+                           beside=beside)
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}
     except Exception as e:  # noqa: BLE001 - no core lane or no credential: named, nothing posted
         return {"status": "failed", "why": f"{type(e).__name__}: {e}"}
+    if item is not None:
+        try:
+            _keep_item(ws, item, eid, dm)
+        except Exception:  # noqa: BLE001 - posted; `settle` then closes it with words alone
+            pass
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
     except OSError as e:
@@ -1264,7 +1319,9 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
     op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
-    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
+    stuck = not WORKER and (args.signed_out or args.retry)
+    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
+                item=waiting_item(body, args.signed_out, room, op) if stuck else None)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.

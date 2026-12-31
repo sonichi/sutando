@@ -445,9 +445,11 @@ def send_key(room_id: str, answering: str, now: Callable[[], float]) -> str:
 
 
 def send_card(execute: Execute, room_id: str, body: str, card: dict, *, operation_id: str,
-              reply_to: str = "", thread_root: str = "", owner_dm: Optional[str] = None) -> str:
+              reply_to: str = "", thread_root: str = "", owner_dm: Optional[str] = None,
+              beside: Optional[Mapping] = None) -> str:
     """Post `card` in `room_id` with `room.message.send`; the new event's id. With `owner_dm` (the
-    owner's checked DM, "" when none is known) the card is private and any other room is refused."""
+    owner's checked DM, "" when none is known) the card is private and any other room is refused.
+    `beside`: other `space.ag2.*` content the same message carries (never the card's own key)."""
     if owner_dm is not None and (not owner_dm or room_id != owner_dm):
         raise CardPrivacyError("this card carries the owner's own data and goes only to their DM; "
                                "the room it was addressed to is not that DM")
@@ -456,7 +458,8 @@ def send_card(execute: Execute, room_id: str, body: str, card: dict, *, operatio
         raise CardError(f"the card would not render: {found}")
     if not operation_id:
         raise CardError("room.message.send needs an operation_id")
-    arguments = {"body": body, "extra_content": {CARD_KEY: card}}
+    arguments = {"body": body, "extra_content": {**{k: v for k, v in (beside or {}).items() if k != CARD_KEY},
+                                                 CARD_KEY: card}}
     if reply_to:
         arguments["reply_to"] = reply_to
     if thread_root:
