@@ -56,6 +56,7 @@ _spec = importlib.util.spec_from_file_location("ask_owner_cli_rq", REPO / "scrip
 ask_owner_cli = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ask_owner_cli)
 PLATFORM_READ = room_q.platform_read
+PLATFORM_EXECUTE = room_q.platform_execute
 
 ANSWERED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 HOST = "test-host"
@@ -77,6 +78,7 @@ class Platform:
         self.questions, self.operations, self.down, self.calls = {}, {}, False, []
         # The real server answers NOT_FOUND to operation.inspect for a question card.
         self.operations_known = True
+        self.tasks, self.page, self.sent, self.refuses = [], 200, [], None
 
     def post(self, call, qid, op=None, created_at=None):
         a = call["arguments"]
@@ -109,6 +111,12 @@ class Platform:
         self.calls.append((verb, room, name))
         if self.down:
             return {"ok": False, "state": "failed", "reason": "offline"}
+        if name == "room.task.list":
+            rows = [t for t in self.tasks if t["room_id"] == room and t["execution_phase"] in arguments["phases"]]
+            at = int(arguments.get("cursor") or 0)
+            more = at + self.page < len(rows)
+            return {"ok": True, "state": "done", "result": {
+                "tasks": rows[at:at + self.page], "next_cursor": str(at + self.page) if more else None}}
         if verb == "read":
             found = self.questions.get(arguments["question_id"])
             if found and found["room_id"] == room:
@@ -118,6 +126,17 @@ class Platform:
             return {"ok": True, "state": "done", "result": {"operation": {"operation_id": name,
                                                                           **self.operations[name]}}}
         return {"ok": False, "state": "refused", "code": "NOT_FOUND", "reason": "operation is not available"}
+
+
+    def ended(self, tid, phase="responded", reason=None, room=DM):
+        self.tasks.append({"task_id": tid, "room_id": room, "execution_phase": phase, "terminal": phase in (
+            "responded", "suppressed", "consolidated", "dead"), "terminal_reason": reason})
+
+    def execute(self, workspace, room, name, arguments, operation_id, **_):
+        self.sent.append((room, name, arguments, operation_id))
+        if self.refuses:
+            return {"ok": False, "state": "refused", "reason": self.refuses}
+        return {"ok": True, "state": "done", "result": self.close(arguments["question_id"], arguments["reason"])}
 
 
 class FakeDb:
@@ -175,7 +194,8 @@ class _Ws(unittest.TestCase):
         self.store = pqs.RoomDbStore(self.db, lock=self.ws / "state" / "pq-db.lock", link="https://db.example.test/pq")
         self.platform = Platform()
         for p in (mock.patch.object(room_db, "room_store", return_value=(self.store, "the fixture room")),
-                  mock.patch.object(room_q, "platform_read", self.platform)):
+                  mock.patch.object(room_q, "platform_read", self.platform),
+                  mock.patch.object(room_q, "platform_execute", self.platform.execute)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -1933,6 +1953,148 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.assertEqual((got["question_id"], got["closed"]), ("rq_1", True), got)
         self.assertEqual(got["receipt"]["option_id"], "approve")
         self.assertEqual(self.store.status_of(self.ask_id), "Answered")
+
+
+class TaskIsOver(_Ws):
+    """A question whose task is over is withdrawn, on the server's word about the task and on nothing else."""
+
+    def closed(self):
+        return self.row()["cells"].get("closed")
+
+    def card(self):
+        """A decision card asked by a task the server serves, and its id."""
+        text = task_text(rule=False)
+        out = self.ask(self.task(text))
+        self.assertTrue(out["card"], out)
+        return out
+
+    def live(self):
+        return [r.id for r in room_db.cards.manager_for(self.ws).active() if r.status == "pending"]
+
+    def test_the_question_and_its_row_close_when_the_server_says_the_task_ended(self):
+        for phase in ("responded", "suppressed", "dead"):
+            with self.subTest(phase):
+                self.setUp()
+                out = self.posted("rq_1")
+                self.platform.ended(TID, phase)
+                got = room_db.reconcile_pass(self.ws)
+                self.assertEqual(got["errors"], [])
+                self.assertEqual(self.platform.sent, [(DM, "room.question.close", {
+                    "question_id": "rq_1", "reason": "no_longer_needed"}, f"pqw-{out['ask_id']}-1")])
+                self.assertTrue(self.closed().startswith("Resolved"))
+                self.assertIn(f"{out['ask_id']}: withdrawn, its task is over", got["room_questions"])
+                room_db.reconcile_pass(self.ws)
+                self.assertEqual(len(self.platform.sent), 1, "nothing is sent twice")
+
+    def test_a_published_result_ends_nothing(self):
+        self.posted("rq_1")
+        (self.ws / "results" / "task-1.txt").write_text("[no-send] asked")
+        self.card()
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual((self.platform.sent, len(self.live())), ([], 1))
+
+    def test_a_task_not_known_to_be_over_keeps_its_question(self):
+        """Still waiting, handed to another task, another task's end, another room's, not terminal, or offline."""
+        for name, row in {"waiting": (TID, "waiting_input"), "consolidated": (TID, "consolidated"),
+                          "another": ("task-other", "responded"), "room": (TID, "responded", None, "!other:x"),
+                          "none": None}.items():
+            with self.subTest(name):
+                self.setUp()
+                self.posted("rq_1")
+                if row:
+                    self.platform.ended(*row)
+                room_db.reconcile_pass(self.ws)
+                self.assertEqual((self.platform.sent, self.closed()), ([], None))
+        self.platform.ended(TID)
+        self.platform.tasks[-1]["terminal"] = False
+        room_db.reconcile_pass(self.ws)
+        self.platform.tasks[-1]["terminal"], self.platform.down = True, True
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual((self.platform.sent, self.closed()), ([], None))
+
+    def test_a_task_on_a_later_page_is_found(self):
+        self.posted("rq_1")
+        self.platform.page = 2
+        for n in range(3):
+            self.platform.ended(f"task-{n}")
+        self.platform.ended(TID)
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(len(self.platform.sent), 1)
+
+    def test_an_ask_or_a_card_from_before_is_left_as_it_is(self):
+        out = self.posted("rq_1")
+        asks = room_db.RoomAsks(self.ws)
+        rec = asks.get(out["ask_id"])
+        del rec["withdraw"]
+        asks._recs.write(out["ask_id"], rec)
+        with mock.patch.object(pqa, "asking_task", return_value={}):
+            self.card()
+        self.platform.ended(TID, "dead", "cancelled_by_user")
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual((self.platform.sent, len(self.live())), ([], 1))
+
+    def test_a_tap_that_came_first_stands(self):
+        self.posted("rq_1", answered=OWNER)
+        self.platform.ended(TID)
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual((self.platform.sent, self.closed()), ([], None))
+
+    def test_a_question_stop_closed_already_only_closes_its_row(self):
+        self.posted("rq_1")
+        self.platform.close("rq_1", "asker_stopped")
+        self.platform.ended(TID, "dead", "cancelled_by_user")
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(self.platform.sent, [])
+        self.assertTrue(self.closed().startswith("Resolved"))
+
+    def test_a_refused_close_waits_longer_each_time_then_stops_and_stays_visible(self):
+        out = self.posted("rq_1")
+        self.platform.ended(TID)
+        self.platform.refuses = "not now"
+        t0, errors, tried = time.time(), [], []
+        for minutes in range(0, 60 * 24, 5):
+            before = len(self.platform.sent)
+            _, errors = room_db.withdraw_ended(self.ws, room_db._close_for_good, now=t0 + minutes * 60)
+            tried += [minutes] * (len(self.platform.sent) - before)
+        self.assertEqual(tried, [0, 10, 50, 210, 850])
+        self.assertEqual([op for *_, op in self.platform.sent], [f"pqw-{out['ask_id']}-{n}" for n in range(1, 6)])
+        self.assertEqual(errors, [f"question {out['ask_id']}: its task is over, but it is "
+                                  "not withdrawn after 5 tries (not now)"])
+        self.assertIn(errors[0], room_db.reconcile_pass(self.ws)["errors"])
+        self.assertIsNone(self.closed())
+        self.platform.close("rq_1", "no_longer_needed")
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertTrue(self.closed().startswith("Resolved"), "closed by hand, its row follows")
+
+    def test_a_close_that_never_returns_still_counts(self):
+        out = self.posted("rq_1")
+        self.platform.ended(TID)
+        with mock.patch.object(room_q, "platform_execute", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            room_db.reconcile_pass(self.ws)
+        self.assertEqual(room_db.RoomAsks(self.ws).get(out["ask_id"])["withdraw"]["tries"], 1)
+
+    def test_a_card_ends_when_the_owner_stops_its_task_and_not_when_the_task_ends_otherwise(self):
+        for reason, left in (("cancelled_by_user", 0), ("owner_forced_close_outcome_unknown", 0),
+                             ("agent_reported_failed", 1), (None, 1), ("", 1)):
+            with self.subTest(reason):
+                self.setUp()
+                self.card()
+                self.platform.ended(TID, "dead" if reason else "responded", reason)
+                self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                self.assertEqual(len(self.live()), left)
+                self.assertEqual(bool(self.closed()), not left)
+
+    def test_the_close_goes_out_as_this_agent_for_no_task_under_its_operation_id(self):
+        ran = []
+
+        def runner(argv, **_):
+            ran.append(argv)
+            return mock.Mock(stdout='{"ok": true, "state": "done", "result": {}}')
+
+        PLATFORM_EXECUTE(self.ws, DM, "room.question.close", {"question_id": "rq_1"}, "pqw-1", runner=runner)
+        self.assertEqual(ran[0][2:], ["action", "execute", DM, "room.question.close", "--args",
+                                      '{"question_id": "rq_1"}', "--no-task", "--operation-id", "pqw-1"])
 
 
 if __name__ == "__main__":

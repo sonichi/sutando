@@ -56,6 +56,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
+from pending_questions_ended import withdraw_ended
 from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices, RoomClosers
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
@@ -192,19 +193,31 @@ def reconcile_pass(workspace: Path, environ=None, manager=None) -> dict:
         _retire_closed_cards(ws, store, manager, out["retired"])
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"decision cards: {type(e).__name__}: {e}")
-    return _room_question_pass(ws, out)
+    return _room_question_pass(ws, out, manager)
 
 
-def _room_question_pass(ws: Path, out: dict) -> dict:
-    """The pass's room-question part: requested questions never linked are looked up, and confirmed
-    answers still held are applied. `out["room_questions"]` lists what changed; a failure is an error."""
+def _room_question_pass(ws: Path, out: dict, manager=None) -> dict:
+    """The pass's room-question part: requested questions never linked are looked up, confirmed
+    answers still held are applied, and then questions whose task is over are withdrawn. `out["room_questions"]` lists what changed; a failure is an error."""
     try:
         out["room_questions"] = [f"{a}: {msg}" for a, verdict, msg in reconcile_room_asks(ws) if verdict != "waiting"]
         out["room_questions"] += [f"{r['ask_id']}: {r['message']}" for r in apply_room_answers(ws)]
     except Exception as e:  # noqa: BLE001
         out.setdefault("room_questions", [])
         out["errors"].append(f"room questions: {type(e).__name__}: {e}")
+    try:
+        done, errors = withdraw_ended(ws, _close_for_good, manager)
+        out["room_questions"] += done
+        out["errors"] += errors
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"questions of ended tasks: {type(e).__name__}: {e}")
     return out
+
+
+def _close_for_good(ws: Path, ask_id: str, status: str) -> tuple:
+    """`_close_row` with no answer to show, and whether nothing is left to do: closed, or not open any more."""
+    ok, msg = _close_row(ws, ask_id, status)
+    return ok, msg, ok or msg.startswith(REFUSED_PREFIX)
 
 
 def _retire_closed_cards(ws: Path, store, manager, gone: list) -> None:

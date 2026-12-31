@@ -165,7 +165,8 @@ class RoomAsks:
     "owner", "task_id", "prompt", "options", "mark", "choices", "question_id", "linked_operation",
     "created_by"}; `mark` is this ask's own, in the ids of its options, and `choices` turns each id back;
     `question_id` is None until linked, and then `linked_operation` is the operation the server
-    says posted it. The file stem is the ask id. Not a held question: nothing counts it."""
+    says posted it. `withdraw` counts the closes sent once its task is over; a record from before it was
+    kept has none and is never withdrawn. The file stem is the ask id. Not a held question: nothing counts it."""
 
     def __init__(self, workspace):
         self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_ASKS_DIR
@@ -180,7 +181,7 @@ class RoomAsks:
             "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
             "owner": owner, "task_id": task_id, "prompt": prompt, "options": list(options or []),
             "mark": mark, "choices": dict(choices or {}),
-            "question_id": None, "linked_operation": None, "created_by": None,
+            "question_id": None, "linked_operation": None, "created_by": None, "withdraw": {"tries": 0},
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
     def get(self, ask_id: str) -> Optional[dict]:
@@ -203,6 +204,13 @@ class RoomAsks:
         rec = self.get(ask_id)
         if rec is not None:
             rec["checked_at"] = _iso(now)
+            self._recs.write(safe_ask_id(ask_id), rec)
+
+    def withdrawing(self, ask_id: str, tries: int, now: float, why: str = "") -> None:
+        """Count a close before it is sent, so one that never returns still counts; `why` it failed."""
+        rec = self.get(ask_id)
+        if rec is not None:
+            rec["withdraw"] = {"tries": tries, "last": now, "why": why}
             self._recs.write(safe_ask_id(ask_id), rec)
 
     def texted(self, ask_id: str, now: float) -> None:

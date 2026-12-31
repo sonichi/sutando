@@ -162,6 +162,8 @@ Any other Action name is refused before anything is sent.
 | `room.question.ask` | `execute` |
 | `room.question.answer` | `execute` |
 | `room.question.inspect` | `read` |
+| `room.question.close` (a question this agent asked) | `execute` |
+| `room.task.list` (this agent's own tasks in the room) | `read` |
 | `room.message.redact` (the agent's own events) | `execute` |
 | `room.media.upload` (what `send` uses) | `execute` |
 | `room.skills.shared.list`, `room.skills.shared.fetch` | `read` |

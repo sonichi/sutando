@@ -64,6 +64,14 @@ def platform_read(workspace, verb: str, room: str, name: str, arguments: Optiona
                 runner=runner, timeout=timeout)
 
 
+def platform_execute(workspace, room: str, name: str, arguments: dict, operation_id: str,
+                     runner=subprocess.run, timeout: float = READ_TIMEOUT_SEC) -> dict:
+    """One Action as this session's agent, for no task: the same shape as `platform_read`."""
+    from room_action_cli import call  # noqa: PLC0415
+    return call(room_ops_cli(workspace), CAPABILITY_SKILLS, "execute", room, name, arguments,
+                extra=("--no-task", "--operation-id", operation_id), runner=runner, timeout=timeout)
+
+
 def receipt(result) -> Optional[dict]:
     """The structured receipt of an inspected question; None when the result is not one."""
     q = result.get("question") if isinstance(result, dict) else None

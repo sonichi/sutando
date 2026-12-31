@@ -181,6 +181,14 @@ is a room question, for the core and every pool worker alike:
   task that may have posted, with the same last line, and only while its row is open: one answered in chat
   meanwhile is not asked again. When that cannot be told, the request stays the ask with no text
   beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
+- **The task is over.** Every reconcile pass asks the server which of the tasks that asked have ended
+  (`room.task.list`, this agent's own tasks). An open question of an ended task is closed there with
+  `room.question.close` and the reason `no_longer_needed`, and its row is closed as Resolved. A decision
+  card on a task the server serves is withdrawn only when the owner stopped that task. A published result
+  file ends nothing, because a task writes one while its question still waits, and a task the server does
+  not name as ended keeps its question. A close that fails is tried five times over about 14 hours; after
+  that every pass reports it. Questions asked before this was recorded are left as they are, and so are
+  those of another agent (a pool worker's), whose tasks this session cannot read.
 - **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
   [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
   `room.question.inspect`: question id, room, status, who created it, when it expires, its target
