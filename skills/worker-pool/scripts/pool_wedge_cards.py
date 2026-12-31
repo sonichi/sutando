@@ -504,7 +504,7 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
         # A worker in either list has a session: this sweep read its pane.
         if (r.status != STATUS_IN_PROGRESS and card_worker(r) not in {*worker_ids, *wedges}
                 and nothing_left(workspace, r, runner)):
-            manager.resolve(r.id)
+            manager.cancel(r.id)        # not resolved: that tells the owner the work went on
             closed.append(r.id)
             continue
         if subj.get("source") == SOURCE and subj.get("wedge") == ps.CARD_RESTART:
