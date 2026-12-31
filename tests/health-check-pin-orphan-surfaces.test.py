@@ -38,7 +38,7 @@ hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
 
 LSTART = "Sat Aug 23 12:24:57 2026"
-EXP = "2026-12-31T00:00:00Z"
+EXP = "2099-12-31T00:00:00Z"
 
 
 class OrphanSurfacesOnServicePaths(unittest.TestCase):

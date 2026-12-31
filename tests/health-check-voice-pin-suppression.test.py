@@ -43,7 +43,7 @@ hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
 
 LSTART = "Sat Aug 23 12:24:57 2026"
-FUTURE = "2026-12-31T00:00:00Z"
+FUTURE = "2099-12-31T00:00:00Z"
 PAST = "2020-01-01T00:00:00Z"
 EXAMINED = "voice-agent.log not found"
 
