@@ -125,7 +125,7 @@ describe('meeting dictation', () => {
 	it('the plain exit phrase ends the meeting as soon as the note is open', async () => {
 		const t = setup();
 		let opened: Promise<void> | undefined;
-		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 5, onFire: () => { opened = t.md.enter(); } });
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 5, minMs: 20, onFire: () => { opened = t.md.enter(); } });
 		g.schedule();
 		g.noteModelAudio(20);
 		g.noteTurnCompleted();
@@ -642,12 +642,13 @@ describe('meeting entry gate', () => {
 		assert.equal(fired, 1, 'fires once');
 	});
 
-	it('enters when the tool-call turn itself carried the spoken confirmation', () => {
+	it('enters when the tool-call turn itself carried the spoken confirmation', async () => {
 		let fired = 0;
-		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 0, onFire: () => fired++ });
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 0, minMs: 1, onFire: () => fired++ });
 		g.noteModelAudio(0); // speech before the switch is not the confirmation
 		g.schedule();
-		g.noteModelAudio(0);
+		g.noteModelAudio(1);
+		await tick(5);
 		assert.equal(fired, 0, 'not while the confirmation is still being spoken');
 		g.noteTurnCompleted();
 		assert.equal(fired, 1);
@@ -685,9 +686,9 @@ describe('meeting entry on a real voice session', () => {
 	const interrupted = { serverContent: { interrupted: true } };
 	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
 
-	function voice(fallbackMs = 10_000, tailMs = 0) {
+	function voice(fallbackMs = 10_000, tailMs = 0, minMs = 1) {
 		const t = { fired: 0, firedAt: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
-		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, onFire: () => { t.fired++; t.firedAt = Date.now(); } });
+		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, minMs, onFire: () => { t.fired++; t.firedAt = Date.now(); } });
 		const switchMode = {
 			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
 			execute: async () => { t.gate.schedule(); return { status: 'meeting_mode' }; },
@@ -758,7 +759,19 @@ describe('meeting entry on a real voice session', () => {
 		assert.ok(t.firedAt - start >= 555, `entered after ${t.firedAt - start} ms, with speech still playing`);
 	});
 
-	it('a short word after the switch, the confirmation in the next turn: waits for both', async () => {
+	it('a short word after the switch, a pause, then the confirmation: enters after the confirmation', async () => {
+		const t = voice(10_000, 20, 200);
+		await switched(t);
+		t.send(speech(50));
+		t.send(turnComplete);
+		await tick(150);
+		assert.equal(t.fired, 0, 'the confirmation is still to come');
+		t.send(speech(250));
+		t.send(turnComplete);
+		await entered(t);
+	});
+
+	it('a confirmation spread over two turns: waits for the end of both', async () => {
 		const t = voice(10_000, 60);
 		await switched(t);
 		const start = Date.now();

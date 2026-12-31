@@ -120,15 +120,17 @@ export function appendTranscriptHeader(notePath: string, at: Date = new Date()):
 
 /** How long after its computed end speech can still sound: the client's buffer and the room. */
 const PLAYBACK_TAIL_MS = 300;
+/** Speech shorter than this is a word like "okay", not the confirmation: that is still to come. */
+const MIN_CONFIRMATION_MS = 1000;
 
 /**
  * Defers entering dictation until the spoken confirmation has been played: it comes in the turn carrying
  * switch_mode or the next, depending on the model. A fallback covers models that never confirm.
  */
-export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () => void; tailMs?: number }) {
-	const tailMs = opts.tailMs ?? PLAYBACK_TAIL_MS;
+export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () => void; tailMs?: number; minMs?: number }) {
+	const { tailMs = PLAYBACK_TAIL_MS, minMs = MIN_CONFIRMATION_MS } = opts;
 	type Timer = ReturnType<typeof setTimeout>;
-	let pending: { turns: number; spoken: boolean; timer: Timer; playing?: Timer } | null = null;
+	let pending: { turns: number; spokenMs: number; timer: Timer; playing?: Timer } | null = null;
 	let playedAt = 0;
 	const cancel = () => {
 		clearTimeout(pending?.timer);
@@ -143,14 +145,14 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	return {
 		schedule() {
 			cancel();
-			pending = { turns: 0, spoken: false, timer: setTimeout(fire, opts.fallbackMs) };
+			pending = { turns: 0, spokenMs: 0, timer: setTimeout(fire, opts.fallbackMs) };
 		},
 		cancel,
 		/** The model speaks for `ms`, sent faster than it plays; after the switch, that is the confirmation. */
 		noteModelAudio(ms: number) {
 			playedAt = Math.max(playedAt, Date.now()) + ms;
 			if (!pending) return;
-			pending.spoken = true;
+			pending.spokenMs += ms;
 			clearTimeout(pending.playing); // it goes on in another turn, whose end decides
 			pending.playing = undefined;
 		},
@@ -160,7 +162,7 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 			if (pending?.playing) fire();
 		},
 		noteTurnCompleted() {
-			if (!pending || pending.playing || (++pending.turns < 2 && !pending.spoken)) return;
+			if (!pending || pending.playing || (++pending.turns < 2 && pending.spokenMs < minMs)) return;
 			const left = playedAt + tailMs - Date.now();
 			if (left <= 0) fire();
 			else pending.playing = setTimeout(fire, left);
