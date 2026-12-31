@@ -44,6 +44,7 @@ for p in (REPO / "src", REPO / "skills" / "pending-questions" / "scripts", REPO 
 
 import connections as C
 import pending_questions_ask as pqa
+import pending_questions_pr as pull
 import pending_questions_reader as reader
 import pending_questions_room_db as room_db
 import pending_questions_room_question as room_q
@@ -57,6 +58,7 @@ ask_owner_cli = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ask_owner_cli)
 PLATFORM_READ = room_q.platform_read
 PLATFORM_EXECUTE = room_q.platform_execute
+PR_ENDED_AT = pull.ended_at
 
 ANSWERED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 HOST = "test-host"
@@ -78,6 +80,7 @@ class Platform:
         self.questions, self.operations, self.down, self.calls = {}, {}, False, []
         # The real server answers NOT_FOUND to operation.inspect for a question card.
         self.operations_known = True
+        self.prs, self.pr_reads = {}, []
         self.tasks, self.page, self.sent, self.refuses = [], 200, [], None
 
     def post(self, call, qid, op=None, created_at=None):
@@ -131,6 +134,12 @@ class Platform:
     def ended(self, tid, phase="responded", reason=None, room=DM):
         self.tasks.append({"task_id": tid, "room_id": room, "execution_phase": phase, "terminal": phase in (
             "responded", "suppressed", "consolidated", "dead"), "terminal_reason": reason})
+
+    def pr_ended_at(self, pr):
+        self.pr_reads.append(pr)
+        if self.prs is None:
+            raise FileNotFoundError("gh")
+        return self.prs.get(pr)
 
     def execute(self, workspace, room, name, arguments, operation_id, **_):
         self.sent.append((room, name, arguments, operation_id))
@@ -195,7 +204,8 @@ class _Ws(unittest.TestCase):
         self.platform = Platform()
         for p in (mock.patch.object(room_db, "room_store", return_value=(self.store, "the fixture room")),
                   mock.patch.object(room_q, "platform_read", self.platform),
-                  mock.patch.object(room_q, "platform_execute", self.platform.execute)):
+                  mock.patch.object(room_q, "platform_execute", self.platform.execute),
+                  mock.patch.object(pull, "ended_at", self.platform.pr_ended_at)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -2095,6 +2105,150 @@ class TaskIsOver(_Ws):
         PLATFORM_EXECUTE(self.ws, DM, "room.question.close", {"question_id": "rq_1"}, "pqw-1", runner=runner)
         self.assertEqual(ran[0][2:], ["action", "execute", DM, "room.question.close", "--args",
                                       '{"question_id": "rq_1"}', "--no-task", "--operation-id", "pqw-1"])
+
+
+LINK = "https://github.com/acme/app/pull/12"
+NOW = time.time()
+
+
+class AboutAPullRequest(_Ws):
+    """A question about a pull request ends when it is asked again, or when the pull request is over."""
+
+    def about(self, question, context=LINK, kind=None):
+        return pull.about(question, context, kind)
+
+    def out(self, question="Merge #12 now?", qid=None, text=None, **kw):
+        kw = {"default_action": "merge it", "options": [("Hold", "wait")], "context": LINK, **kw}
+        out = room_db.ask_owner(question, urgency="durable", task_file=self.task(text), workspace=self.ws,
+                                host=HOST, store=self.store, **kw)
+        if qid:
+            self.platform.post(out["room_question"], qid)
+            room_db.room_question_linked(self.ws, out["ask_id"], qid)
+        return out
+
+    def cells(self, out):
+        return next(r["cells"] for k, r in self.db.data.items() if out["ask_id"] in json.dumps([k, r]))
+
+    def pending(self, qid):
+        return self.platform.questions[qid]["question"]["status"] == "pending"
+
+    def live(self):
+        return [r.subject["ask_id"] for r in room_db.cards.manager_for(self.ws).active() if r.status == "pending"]
+
+    def test_which_pull_request_a_question_is_about(self):
+        for no in (self.about("Merge #12?", ""), self.about("Merge #12?", None), self.about("Rotate the key?"),
+                   self.about("Merge #123?"), self.about("Merge #12?", LINK + " " + LINK[:-1] + "3"),
+                   self.about("Merge #12?", "https://example.test/acme/app/pull/12")):
+            self.assertEqual(no, {})
+        self.assertEqual(self.about("Publish #12 at 1a2b3c4?"), self.about("publish #12 at 9f8e7d6 ?"))
+        self.assertNotEqual(self.about("Publish #12?")["asks"], self.about("Revert #12?")["asks"])
+
+    def test_only_a_question_that_merging_answers_ends_with_the_pull_request(self):
+        merge = {"pr": "acme/app#12", "asks": "merge", "ends": True}
+        for q in ("Merge #12?", "Merge #12 despite the missing check?", "Merge the new login page, #12?", "merge app#12",
+                  "OK to merge acme/app#12 at 1a2b3c4?", "Shall I merge PR 12?", "Admin merge #12?", "May #12 go in?", "Can app #12 go in now?",
+                  f"Merge {LINK}?"):
+            self.assertEqual(self.about(q), merge, q)
+        for q in ("Approve #12?", "Approve the pull request #12?", "Approve acme/app#12?", f"Approve {LINK}?"):
+            self.assertEqual(self.about(q), {**merge, "asks": "approve"}, q)
+        self.assertFalse(pull.about("Merge #12?", LINK, None, "merge it, then deploy it")["ends"])
+        for q in ("Announce #12?", "Merge #12 and deploy it?", "Merge #12, then announce it?", "Merge #12 & tell them?",
+                  "After #12 is merged, announce it?", "Approve the announcement of #12?", "Who gets #12 first?",
+                  "Revert #12?", "Was it right to merge #12?", "Merge #12 or wait?", "Publish #12?"):
+            self.assertFalse(self.about(q)["ends"], q)
+        self.assertEqual(self.about("Ship the change and tell them?", kind="merge"), merge, "the agent's word decides")
+        self.assertFalse(self.about("Merge #12?", kind="other")["ends"])
+
+    def test_the_command_passes_on_what_kind_of_question_it_is(self):
+        for kind in ("merge", "other"):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = ask_owner_cli.main(["Ship the change?", "--context", LINK, "--kind", kind, "--default", "ship it",
+                                           "--urgency", "durable", "--task-file", self.task(), "--workspace", str(self.ws),
+                                           "--store-adapter", room_db.__file__])
+            self.assertEqual(code, 0)
+        self.assertEqual(sorted((str(r["about"]) for _, r in room_db.RoomAsks(self.ws).entries())),
+                         ["None", str({"pr": "acme/app#12", "ends": True, "asks": "merge"})])
+
+    def test_the_same_question_asked_again_closes_the_older_one(self):
+        old = self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        self.out("Merge #12 despite the missing check?", qid="rq_2", now=NOW - 9000 + 2000)
+        self.assertEqual((self.pending("rq_1"), self.pending("rq_2")), (False, True))
+        self.assertEqual(self.platform.sent[0][2], {"question_id": "rq_1", "reason": "no_longer_needed"})
+        self.assertIn("superseded", self.cells(old)["answer"])
+        self.assertEqual(self.platform.pr_reads, [], "a new question waits for no look-up")
+
+    def test_an_older_card_goes_when_the_new_card_is_there(self):
+        plain = task_text(rule=False)
+        self.out(text=plain)
+        new = self.out(text=plain)
+        self.assertEqual(self.live(), [new["ask_id"]])
+
+    def test_the_older_question_stays_until_the_new_one_is_really_out(self):
+        self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        self.out(now=NOW - 9000 + 2000)
+        room_db.reconcile_pass(self.ws)
+        self.assertTrue(self.pending("rq_1"))
+
+    def test_another_question_or_another_pull_request_replaces_nothing(self):
+        self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        self.out("Approve #12?", qid="rq_2", now=NOW - 9000 + 2000)
+        self.out("Merge #13?", qid="rq_3", now=NOW - 9000 + 3000, context=LINK[:-1] + "3")
+        self.out("Rotate the key?", qid="rq_4", now=NOW - 9000 + 4000)
+        self.out("Rotate the key?", qid="rq_5", now=NOW - 9000 + 5000)
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(self.platform.sent, [])
+
+    def test_a_merged_or_closed_pull_request_ends_its_question_and_its_card(self):
+        out = self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        self.out("Approve #12?", text=task_text(rule=False))
+        self.out("Announce #12?", qid="rq_2")
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        got = room_db.reconcile_pass(self.ws)
+        self.assertEqual(got["errors"], [])
+        self.assertEqual((self.pending("rq_1"), self.pending("rq_2"), self.live()), (False, True, []))
+        self.assertTrue(self.cells(out)["closed"].startswith("Resolved"))
+        self.assertFalse(self.cells(out).get("answer"))
+        self.assertEqual(self.platform.pr_reads, ["acme/app#12"], "one look-up for both")
+
+    def test_an_open_or_unreadable_one_and_one_over_before_the_question_keep_it(self):
+        self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        for prs in ({}, None, {"acme/app#12": NOW - 8001}):
+            self.platform.prs = prs
+            self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+            self.assertTrue(self.pending("rq_1"))
+
+    def test_another_agents_question_is_left_to_that_agent(self):
+        out = self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        asks = room_db.RoomAsks(self.ws)
+        rec = asks.get(out["ask_id"])
+        rec["question"]["asked_by"] = WORKER_AGENT
+        asks._recs.write(out["ask_id"], rec)
+        self.platform.prs["acme/app#12"] = NOW
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(self.platform.sent, [])
+        with mock.patch.dict(os.environ, {C.SESSION_WORKER_ENV: W}), \
+                mock.patch.object(C, "room_agent_mxid", return_value=WORKER_AGENT):
+            room_db.withdraw_ended(self.ws, room_db._close_for_good)
+        self.assertEqual(len(self.platform.sent), 1)
+
+    def test_many_pull_requests_are_looked_up_in_turns(self):
+        for n in range(100, 125):
+            self.out(f"Merge #{n}?", qid=f"rq_{n}", now=NOW - 9000 + 1000 + n, context=f"https://github.com/acme/app/pull/{n}")
+        for turn in range(2):
+            room_db.withdraw_ended(self.ws, room_db._close_for_good, now=NOW + turn * 600)
+            self.assertEqual(len(self.platform.pr_reads), 20 * (turn + 1))
+        self.assertEqual(len(set(self.platform.pr_reads)), 25)
+
+    def test_what_github_says(self):
+        def says(out, code=0):
+            return PR_ENDED_AT("acme/app#12", runner=lambda argv, **_: mock.Mock(returncode=code, stdout=out))
+
+        for state in ("MERGED", "CLOSED"):
+            self.assertEqual(says(f'{{"state": "{state}", "closedAt": "1970-01-01T00:01:00Z"}}'), 60.0)
+        for out in ('{"state": "OPEN", "closedAt": null}', '{"state": "MERGED", "closedAt": null}',
+                    '{"state": "MERGED", "closedAt": ""}', '{"state": ""}', "", "[]", "not json"):
+            self.assertIsNone(says(out), out)
+        self.assertIsNone(says('{"state": "MERGED", "closedAt": "1970-01-01T00:01:00Z"}', code=1))
 
 
 if __name__ == "__main__":

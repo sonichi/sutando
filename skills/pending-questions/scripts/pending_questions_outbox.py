@@ -166,7 +166,7 @@ class RoomAsks:
     "created_by"}; `mark` is this ask's own, in the ids of its options, and `choices` turns each id back;
     `question_id` is None until linked, and then `linked_operation` is the operation the server
     says posted it. `withdraw` counts the closes sent once its task is over; a record from before it was
-    kept has none and is never withdrawn. The file stem is the ask id. Not a held question: nothing counts it."""
+    kept has none and is never withdrawn. `about` is the pull request it asks about, if any. The file stem is the ask id. Not a held question: nothing counts it."""
 
     def __init__(self, workspace):
         self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_ASKS_DIR
@@ -175,13 +175,13 @@ class RoomAsks:
     def save(self, question: dict, room: str, operation_id: str, link: Optional[str] = None,
              now: Optional[float] = None, owner: Optional[str] = None, task_id: Optional[str] = None,
              prompt: Optional[str] = None, options=None, mark: Optional[str] = None,
-             choices: Optional[dict] = None) -> Path:
+             choices: Optional[dict] = None, about: Optional[dict] = None) -> Path:
         ask_id = safe_ask_id((question or {}).get("ask_id"))
         return self._recs.write(ask_id, {
             "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
             "owner": owner, "task_id": task_id, "prompt": prompt, "options": list(options or []),
             "mark": mark, "choices": dict(choices or {}),
-            "question_id": None, "linked_operation": None, "created_by": None, "withdraw": {"tries": 0},
+            "question_id": None, "linked_operation": None, "created_by": None, "withdraw": {"tries": 0}, "about": about,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
     def get(self, ask_id: str) -> Optional[dict]:

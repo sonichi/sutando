@@ -271,7 +271,8 @@ def main(argv=None) -> int:
     ap.add_argument("--acts-on-answer", metavar="self|AGENT_ID", default=None,
                     help="who acts on the answer: self, or another agent's id (refused, exit 5)")
     ap.add_argument("--kind", choices=("merge", "other"), default=None,
-                    help="merge: this card asks to merge a pull request; other: it does not")
+                    help="merge: this card asks to merge a pull request; other: it does not. A merge "
+                         "card is withdrawn when its pull request is merged or closed; any other stays open")
     ap.add_argument("--users-get-it", default=None,
                     help="when users get the change, e.g. 'live on merge', 'next release'")
     ap.add_argument("--work-together", metavar="WHY", default=None,
@@ -340,6 +341,8 @@ def main(argv=None) -> int:
         return 0
     kw = dict(context=args.context, urgency=args.urgency, task_file=args.task_file, workspace=ws,
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
+    if args.kind and "kind" in inspect.signature(mod.ask_owner).parameters:
+        kw["kind"] = args.kind
     store, where = mod.room_store(ws)
     if store is None:
         print(f"room database: not used ({where}); the question is held in the outbox")

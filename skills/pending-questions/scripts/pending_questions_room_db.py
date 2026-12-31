@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import asyncio
 import json
 import os
@@ -214,9 +214,9 @@ def _room_question_pass(ws: Path, out: dict, manager=None) -> dict:
     return out
 
 
-def _close_for_good(ws: Path, ask_id: str, status: str) -> tuple:
-    """`_close_row` with no answer to show, and whether nothing is left to do: closed, or not open any more."""
-    ok, msg = _close_row(ws, ask_id, status)
+def _close_for_good(ws: Path, ask_id: str, status: str, how: Optional[str] = None) -> tuple:
+    """`_close_row`, and whether nothing is left to do: closed, or not open any more."""
+    ok, msg = _close_row(ws, ask_id, status, {"how": how} if how else None)
     return ok, msg, ok or msg.startswith(REFUSED_PREFIX)
 
 
@@ -625,7 +625,7 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None, store=None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
-              options=(), priority: str = "Medium") -> dict:
+              options=(), priority: str = "Medium", kind: Optional[str] = None) -> dict:
     """Hold (core), row, card or text, bounded reconcile, notify — each step reported, none raising.
     `store` is this adapter's store; None leaves the question in the outbox. No outbox record,
     no row: the question is still queued to the owner, and the report says it was not held. A
@@ -643,7 +643,7 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
                  "open it any time from that room. Questions are sent to you as they come up, not on a schedule.")
     link = getattr(store, "link", None) if store is not None else None
     out = core_ask.queue_question(question, context, task_file, ws, host, now, link, intro,
-                                  default_action, reason, options, priority)
+                                  default_action, reason, options, priority, kind=kind)
     out.update({"reconcile": rec, "record": None, "db_error": out["outbox_error"], "link": link,
                 "macos": None, "macos_fix": None, "history_error": None})
     if (out["proactive_file"] or out["card"]) and intro:
@@ -677,6 +677,8 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
             except Exception as e:  # noqa: BLE001
                 rec = {"flushed": [], "closed": [], "moved": [], "errors": [f"{type(e).__name__}: {e}"]}
     out["reconcile"] = rec
+    if out["card"]:
+        _withdraw_replaced(ws)
     if urgency == "live":
         out["macos"], out["macos_fix"] = core_ask.notify_macos(f"Question: {question}")
     return out
@@ -871,7 +873,16 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
         raise ValueError(f"{question_id} is not shown to be the question {ask_id}'s own operation posted"
                          + ("" if state == room_q.ABSENT else " (its records could not all be read; a later "
                                                               "reconcile pass links it once they can)"))
-    return _link(ws, ask_id, found)
+    out = _link(ws, ask_id, found)
+    _withdraw_replaced(ws)
+    return out
+
+
+def _withdraw_replaced(ws: Path) -> None:
+    """A question that has just gone out takes the place of an older one like it. What fails here is done, or
+    reported, by the next pass."""
+    with suppress(Exception):
+        withdraw_ended(ws, _close_for_good, only_replaced=True)
 
 
 def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:

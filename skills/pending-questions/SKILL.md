@@ -189,6 +189,14 @@ is a room question, for the core and every pool worker alike:
   not name as ended keeps its question. A close that fails is tried five times over about 14 hours; after
   that every pass reports it. Questions asked before this was recorded are left as they are, and so are
   those of another agent (a pool worker's), whose tasks this session cannot read.
+- **Its pull request is over, or it is asked again.** A question is about a pull request when it links
+  exactly one on github.com and says its number, or is sent with `--kind merge`. When the same agent asks
+  the same about it again, the older question is closed once the new one is out ("superseded"). A question
+  that merging answers is closed too when GitHub says the pull request was merged or closed after it was
+  asked: one sent with `--kind merge`, or whose words ask only that ("Merge #12?", "Approve #12?", "May #12
+  go in?"). Everything else stays open ("Announce #12?", "Merge #12 and deploy it?"), and so does any
+  question sent with `--kind other`. Send `--kind merge` when the words do not make it plain. GitHub not readable
+  (`gh`) closes nothing. The server's reason is `no_longer_needed` in each case.
 - **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
   [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
   `room.question.inspect`: question id, room, status, who created it, when it expires, its target
