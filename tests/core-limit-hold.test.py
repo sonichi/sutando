@@ -643,6 +643,21 @@ class EdgePaths(unittest.TestCase):
         self.assertEqual(past, datetime(2027, 1, 2, 9, 0, tzinfo=timezone.utc).timestamp())
         self.assertIsNotNone(clh.parse_reset("resets 9am (Not/AZone)", at))
 
+    def test_a_date_with_its_year(self):
+        def utc(*parts):
+            return datetime(*parts, tzinfo=timezone.utc).timestamp()
+        now, want = utc(2026, 12, 31, 14), utc(2027, 1, 5, 13)
+        for words in ("Jan 5, 2027 at 1pm", "Jan 5, 2027, 1pm", "January 5 2027 at 1:00pm", "Jan 5 at 1pm"):
+            for lead in ("You've hit your Fable limit · resets", "2. Wait here, then continue automatically at"):
+                with self.subTest(words, lead=lead):
+                    self.assertEqual(clh.parse_reset(f"{lead} {words} (UTC)", now), want)
+        self.assertEqual(clh.parse_reset("resets Jan 5, 2028 at 1pm (UTC)", now), utc(2028, 1, 5, 13))
+        self.assertEqual(clh.parse_reset("resets Jan 5, 2027 at 1pm (UTC)", want + 60), want, "just passed")
+        self.assertIsNone(clh.parse_reset("resets Jan 5, 2027 at 1pm (UTC)", want + 2 * 3600), "long over")
+        for wrong in ("Jan 35, 2027 at 1pm", "Foo 5, 2027 at 1pm", "Feb 29, 2027 at 1pm"):
+            with self.subTest(wrong):
+                self.assertIsNone(clh.parse_reset(f"resets {wrong} (UTC)", now))
+
     def test_a_clock_time_that_has_just_passed_is_todays(self):
         def at(hour, minute, second=0, day=17):
             return datetime(2026, 10, day, hour, minute, second, tzinfo=timezone.utc).timestamp()
