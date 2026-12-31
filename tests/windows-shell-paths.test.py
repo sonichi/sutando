@@ -29,7 +29,7 @@ class Imitated(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.bin = Path(tmp.name)
         cygpath = self.bin / "cygpath"
-        cygpath.write_text('#!/bin/sh\ncase "$1" in -m|-u) ;; *) exit 1 ;; esac\nprintf "%s" "$2" | sed "s|^/tmp/|C:/Temp/|"\n')
+        cygpath.write_text('#!/bin/sh\ncase "$1" in -m|-u) ;; *) exit 1 ;; esac\nprintf "%s" "$2" | sed "/\\\\.sock$/s|^/tmp/|C:/Temp/|"\n')
         cygpath.chmod(0o755)
 
     def bash(self, ostype, *argv, **env):
