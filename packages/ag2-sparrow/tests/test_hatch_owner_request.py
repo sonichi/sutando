@@ -136,6 +136,14 @@ class Wired(World):
         self.cfg[req.SWITCH] = ""
         self.assertEqual(self.seen_by_the_hook(), [])
 
+    def test_7_a_field_after_text_reaches_the_asking_agent_and_makes_no_card(self):
+        self.cfg[req.SWITCH] = "1"
+        self.task(TID, OWNER, ROOM, "Please send it")
+        self.reply(f"{ANSWER_TEXT}\n\n" + block("send", text=None, to=f"room {ROOM}").replace(
+            "[/ask-owner]", "text: Lunch at noon?\nwhy: they asked\n[/ask-owner]"))
+        self.assertEqual((self.results / f"{TID}.txt").read_text(), f"{ANSWER_TEXT}\n\n{req.MIXED_UP}")
+        self.assertEqual(self.space.posted, [])
+
     def test_7_a_task_file_that_cannot_be_read_still_gets_its_answer_without_the_block(self):
         self.cfg[req.SWITCH] = "1"
         real = Path.read_text
