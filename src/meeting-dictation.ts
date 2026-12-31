@@ -100,15 +100,23 @@ const MIN_ECHO_WORDS = 3;
 const wordsOf = (text: string) => text.toLowerCase().replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
 
 /**
- * True when the line is a run of the confirmation's words, however they are spaced ("comeback").
- * An exit phrase on its own never is: a person ending the meeting sounds the same.
+ * The line without an echo of the confirmation: all of it is a run of the confirmation's words, however
+ * they are spaced ("comeback"), or it starts with such a run up to the confirmation's end.
+ * An exit phrase on its own is never an echo: a person ending the meeting sounds the same.
  */
-export function isConfirmationEcho(line: string, confirmation: string): boolean {
-	const command = findExitCommand(line);
-	if (command && !command.before && !command.after && !command.following) return false;
-	const heard = wordsOf(line).join('');
+export function withoutConfirmationEcho(line: string, confirmation: string): string {
 	const said = wordsOf(confirmation);
-	return said.some((_, from) => said.some((_, to) => to - from >= MIN_ECHO_WORDS - 1 && said.slice(from, to + 1).join('') === heard));
+	const isRun = (heard: string, toEnd: boolean) => said.some((_, from) => said.some((_, to) =>
+		to - from >= MIN_ECHO_WORDS - 1 && (!toEnd || to === said.length - 1) && said.slice(from, to + 1).join('') === heard));
+	const ends = [...line.matchAll(/[\p{L}\p{N}'’]+/gu)].map((m) => m.index + m[0].length).reverse();
+	for (const end of ends) {
+		const start = line.slice(0, end);
+		if (!isRun(wordsOf(start).join(''), end !== ends[0])) continue;
+		const command = findExitCommand(start);
+		if (command && !command.before && !command.after && !command.following) continue;
+		return line.slice(end).replace(/^[\s,.!?。，！？"”]+/, '');
+	}
+	return line;
 }
 
 function hhmmss(d: Date): string {
@@ -263,12 +271,11 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		return run;
 	};
 
-	deps.session.onDictationTranscript(({ text, partial }) => {
-		if (partial || !text) return;
-		if (now().getTime() < confirmation.until && isConfirmationEcho(text, confirmation.text)) {
-			deps.log(`[MeetingDictation] echo of the confirmation ignored (${textSize(text)})`);
-			return;
-		}
+	deps.session.onDictationTranscript(({ text: heard, partial }) => {
+		if (partial || !heard) return;
+		const text = now().getTime() < confirmation.until ? withoutConfirmationEcho(heard, confirmation.text) : heard;
+		if (text !== heard) deps.log(`[MeetingDictation] echo of the confirmation ignored (${textSize(heard)})`);
+		if (!text) return;
 		const command = findExitCommand(text);
 		if (command) {
 			deps.log(`[MeetingDictation] exit phrase heard (${textSize(text)})`);

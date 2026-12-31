@@ -150,9 +150,21 @@ describe('meeting dictation', () => {
 		assert.doesNotMatch(note, /come ?back|silent/i);
 	});
 
+	it('speech in the same line as the end of an echo is kept, and can end the meeting', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say(`${ECHOES[0]} We ship on Friday.`);
+		await tick();
+		assert.equal(t.mode, 'transcription', 'the echo does not end the meeting');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] We ship on Friday\.\n$/);
+		t.provider.say(`${ECHOES[0]} Sutando, come back.`);
+		await tick();
+		assert.equal(t.mode, 'agent');
+	});
+
 	it('a person can end the meeting at once, also when the confirmation ends with the exit phrase', async () => {
 		for (const said of [MEETING_ENTRY_SAY, `Meeting mode on. To bring me back, say ${MEETING_EXIT_PHRASE}.`]) {
-			for (const line of ['Sutando, come back.', 'Okay, Sutando, come back please.', 'Sutando, come back and summarize.', 'We are done. Sutando, come back.']) {
+			for (const line of ['Sutando, come back.', 'Okay, Sutando, come back please.', 'Sutando, come back and summarize.', 'We are done. Sutando, come back.', 'Sutando, come back. What did we decide?']) {
 				const t = setup();
 				await t.md.enter(said);
 				t.provider.say(line);
