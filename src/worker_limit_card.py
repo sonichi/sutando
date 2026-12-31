@@ -233,7 +233,7 @@ def sync_cards(manager, source: str, member: Callable, guard_of: Callable, card_
     """Make the shared cards of `source` say what the open worker records say (`member`, grouped by
     `guard_of`, worded by `card_of`); returns the ids it raised, edited or closed. Safe to repeat:
     nothing is written when nothing changed."""
-    from hitl.schema import STATUS_PENDING
+    from hitl.schema import STATUS_CANCELLED, STATUS_PENDING
     done = []
     with manager.store.locked():
         active = manager.active()
@@ -254,7 +254,10 @@ def sync_cards(manager, source: str, member: Callable, guard_of: Callable, card_
                 manager.store.save(have)
                 done.append(have.id)
         for card in cards.values():
-            manager.resolve(card.id)
+            # Its last worker may be gone, not working again: then nothing may say that the work went on.
+            last = max((r for r in manager.store.all() if member(r) and guard_of(r) == card.guard),
+                       key=lambda r: r.updated_at, default=None)
+            (manager.cancel if last is not None and last.status == STATUS_CANCELLED else manager.resolve)(card.id)
             done.append(card.id)
     return done
 

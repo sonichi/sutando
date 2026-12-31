@@ -228,6 +228,12 @@ class WithTheSweep(Base):
         with patch.object(self.wc, "nothing_left", lambda ws, req, runner=None: self.wc.card_worker(req) == f"{1:032x}"):
             self.wc.resolve_cleared(self.ws, set(), manager=self.manager())
         self.assertEqual([c.title for c in self.cards()], ["Ben is signed out"])
+        with patch.object(self.wc, "nothing_left", lambda ws, req, runner=None: self.wc.card_worker(req) == f"{2:032x}"):
+            self.wc.resolve_cleared(self.ws, set(), manager=self.manager())
+        self.post()
+        self.post()
+        self.assertEqual(self.manager().active(), [])
+        self.assertNotIn("Signed in (", str(self.sent), "it is gone, not signed in")
 
 
 if __name__ == "__main__":
