@@ -14,9 +14,9 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
-import core_quota_notice as cqn  # noqa: E402
-import core_recovery_state as crs  # noqa: E402
-import stop_account as sa  # noqa: E402
+import core_quota_notice as cqn
+import core_recovery_state as crs
+import stop_account as sa
 
 _spec = importlib.util.spec_from_file_location("core_input_watch", REPO / "src" / "core-input-watch.py")
 M = importlib.util.module_from_spec(_spec)
