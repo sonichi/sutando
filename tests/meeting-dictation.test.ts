@@ -758,6 +758,20 @@ describe('meeting entry on a real voice session', () => {
 		assert.ok(t.firedAt - start >= 555, `entered after ${t.firedAt - start} ms, with speech still playing`);
 	});
 
+	it('a short word after the switch, the confirmation in the next turn: waits for both', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		const start = Date.now();
+		t.send(speech(100));
+		t.send(turnComplete);
+		t.send(speech(300));
+		await tick(250);
+		assert.equal(t.fired, 0, 'the confirmation is still being spoken');
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 455, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
 	it('a confirmation the user talks over: enters as it is cut off', async () => {
 		const t = voice(10_000, 60);
 		await switched(t);

@@ -148,9 +148,11 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 		cancel,
 		/** The model speaks for `ms`, sent faster than it plays; after the switch, that is the confirmation. */
 		noteModelAudio(ms: number) {
-			if (pending?.playing) return;
 			playedAt = Math.max(playedAt, Date.now()) + ms;
-			if (pending) pending.spoken = true;
+			if (!pending) return;
+			pending.spoken = true;
+			clearTimeout(pending.playing); // it goes on in another turn, whose end decides
+			pending.playing = undefined;
 		},
 		/** Playback was cut off: nothing of the confirmation is left to play. */
 		noteInterrupted() {
