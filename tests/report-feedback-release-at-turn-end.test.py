@@ -117,6 +117,13 @@ class ReleaseAtTurnEnd(unittest.TestCase):
         self.assertIsNotNone(rf.load_draft(self.ws, old))
         self.assertEqual(self.send("--apply"), ["old"])
 
+    def test_recording_a_repair_does_not_send_an_old_report(self):
+        old = self.hold("old", age=4 * DAY)
+        self.hold("new")
+        other = self.hold("other", age=60)
+        self.assertEqual(self.send("--recovery", other, "started"), ["new"])
+        self.assertIsNotNone(rf.load_draft(self.ws, old))
+
     def test_a_repair_that_failed_just_now_is_not_old(self):
         did = self.hold(age=20 * DAY, state="recovering")
         rf.update_recovery(self.ws, did, "failed")

@@ -130,8 +130,8 @@ starts `--apply` as a separate process, at most once in ten minutes, and the tur
 it. Its output goes to `logs/feedback-recovery.log`. A report that can't go out yet (signed out,
 daily cap) stays and is tried again.
 
-**A report whose hold ended more than three days ago isn't sent by itself**, by the hook or by the
-worker: what it describes may be fixed by now. When the core's session starts, it is told which ones
+**A report whose hold ended more than three days ago isn't sent by itself**, by the hook, the
+worker or a `--recovery` update: what it describes may be fixed by now. When the core's session starts, it is told which ones
 are waiting. Look at each one once (`--drafts` shows the text):
 
 - No longer true, or fixed: `--decide <id> skip`.
@@ -152,7 +152,8 @@ It runs `report-feedback.py --apply --recent` every 60 seconds via launchd and a
 independent of the core. Deadlines persist across restarts and are evaluated on the
 next tick after wake/login; an offline/asleep machine cannot submit at an exact
 wall-clock deadline. Use a persistent checkout and Python installation; reinstall
-if either path changes. Inspect `logs/feedback-recovery.log` for worker errors.
+if either path changes, or if the worker was installed before `--recent` existed (it would
+still send old reports). Inspect `logs/feedback-recovery.log` for worker errors.
 On other platforms, configure the OS scheduler to run the same `--apply --recent` command
 once per minute. Without a periodic worker, deadlines are checked when an agent's turn ends, on an
 explicit `--apply` and on a recovery update.

@@ -872,7 +872,7 @@ def _main() -> None:
         except ValueError as exc:
             ap.error(str(exc))
         print("RECOVERY: " + " ".join(a.recovery))
-        apply_clicks(ws, prefs, device)
+        apply_clicks(ws, prefs, device, recent_only=True)
         return
     if a.apply:
         out = apply_clicks(ws, prefs, device, recent_only=a.recent)
