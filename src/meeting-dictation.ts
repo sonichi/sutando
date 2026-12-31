@@ -99,11 +99,8 @@ const ECHO_WINDOW_MS = 7000;
 const MIN_ECHO_WORDS = 3;
 const wordsOf = (text: string) => text.toLowerCase().replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
 
-/**
- * The line without an echo of the confirmation: all of it is a run of the confirmation's words, however
- * they are spaced ("comeback"), or it starts with such a run up to the confirmation's end.
- * An exit phrase on its own is never an echo: a person ending the meeting sounds the same.
- */
+/** Drops a line made only of the confirmation's words, spaced anyhow, or the start of one that runs to the confirmation's end.
+ * An exit phrase on its own is never taken as an echo: a person ending the meeting sounds the same. */
 export function withoutConfirmationEcho(line: string, confirmation: string): string {
 	const said = wordsOf(confirmation);
 	const isRun = (heard: string, toEnd: boolean) => said.some((_, from) => said.some((_, to) =>
