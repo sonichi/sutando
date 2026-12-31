@@ -242,22 +242,23 @@ def _within_last_run(workspace, worker_id, at: float) -> bool:
         return False
 
 
-RESUME_NOTE = ("Restart note: you were reopened in an earlier conversation, so what you did last may be missing "
-               "from your context{later}. Check your notes, open tasks and the rooms you work in before you act "
-               "on anything recent, and say so when someone relies on it.")
+RESUME_NOTE = ("Restart note: {why}, so what you did last may be missing from your context{other}. "
+               "Check your notes, open tasks and the rooms you work in before you act on anything recent, and say so when someone relies on it.")
 
 
-def _resume_note(newer: str) -> str:
-    known = newer if wi.SESSION_ID_RE.match(newer) else ""
-    return RESUME_NOTE.format(later=f" (the later conversation is session {known})" if known else "")
+def _resume_note(other: str, sure: bool) -> str:
+    why, what = (("you were reopened in an earlier conversation", "the later conversation is session") if sure else
+                 ("it isn't known which conversation you were in last", "you were also seen in session"))
+    return RESUME_NOTE.format(why=why, other=f" ({what} {other})" if wi.SESSION_ID_RE.match(other) else "")
 
 
 def _conversation(workspace, worker_id, recorded: str) -> "tuple[str, list, str]":
-    """(session to resume, notes, the later conversation it had to leave or ""): the newest copy the
-    worker was in, else what is still on disk."""
-    notes, target, left = [], recorded, ""
+    """(session to resume, notes, what to tell the worker or ""): the newest copy the worker was in,
+    else what is still on disk."""
+    notes, target, left, sure = [], recorded, "", False
     seen, at = _seen_session(workspace, worker_id)
     if seen and seen != recorded and not _within_last_run(workspace, worker_id, at):
+        left = seen
         notes.append(f"last seen in session {seen!r}, not reopened: that observer is not known to be from its last run")
     elif seen and seen != recorded:
         try:
@@ -267,16 +268,16 @@ def _conversation(workspace, worker_id, recorded: str) -> "tuple[str, list, str]
         if got["session_id"]:
             target = seen
         else:
-            left = seen
+            left, sure = seen, True
             notes.append(f"last seen in session {seen!r}, not reopened: {got['why']}")
     found = wi.resumable(workspace, worker_id, target)
     if found["missing"]:
-        left = left or target
+        left, sure = left if sure else target, True
         notes.append(f"no transcript for {', '.join(map(repr, found['missing']))}; "
                      f"reopening {found['session_id']!r}, which it was copied from")
     elif found["session_id"] != recorded:
         notes.append(f"reopening {found['session_id']!r}, where it was last seen, instead of the recorded {recorded!r}")
-    return found["session_id"], notes, left
+    return found["session_id"], notes, _resume_note(left, sure) if left else ""
 
 
 def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
@@ -335,9 +336,9 @@ def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
     notes: list = []
     try:
         if runtime == "claude":
-            kw["resume"], notes, left = _conversation(workspace, worker_id, kw["resume"])
-            if left:
-                kw["resume_note"] = _resume_note(left)
+            kw["resume"], notes, told = _conversation(workspace, worker_id, kw["resume"])
+            if told:
+                kw["resume_note"] = told
         close_dead_runs(workspace, worker_id, closed)
         pd.reconcile_interrupted(workspace, worker_id)
         out = spawn(workspace, repo, **kw)
