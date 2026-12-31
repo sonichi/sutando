@@ -14,9 +14,10 @@
     commitments.py drop <id> --reason "<why>"
 
 `add` prints the new id. `due` is the per-pass call of every loop: it evaluates each open
-trigger (commitments_triggers), marks the fired rows due, messages each due row's holder once
-in the commitments room (or once COMMITMENTS_REMINDER_LEAD_MIN before its deadline, fired or not),
-and, once a row is COMMITMENTS_OVERDUE_GRACE_MIN past its deadline (or its later reminder), asks for
+trigger (commitments_triggers), marks the fired rows due, reminds each due row's holder once
+in the commitments room, in plain words (or once COMMITMENTS_REMINDER_LEAD_MIN before its deadline, fired
+or not). In the owner's own DM nothing is posted: `due` prints the reminder for this agent to pass on. It
+also, once a row is COMMITMENTS_OVERDUE_GRACE_MIN past its deadline (or its later reminder), asks for
 a proposal: it tells COMMITMENTS_LEAD, again after COMMITMENTS_LEAD_WINDOW_MIN and then ever later, and
 lists the row on every pass. The owner is asked once, through scripts/ask-owner.py, only when somebody
 has looked and recorded a `propose`: the proposed choice first, with what was found. A row still open
@@ -69,6 +70,7 @@ REMINDER = ("This skill only reminds. Before doing a due action, the holder chec
 LEASE_SEC = 900
 SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
 SELF = "self"  # the holder is this agent: nothing is posted, the row is only surfaced here
+KEPT = "kept"  # the room is the owner's own DM: nothing is posted, this agent passes the text on
 MANIFEST = HERE.parent / "manifest.json"
 DEFAULT_GRACE_MIN = 60
 DEFAULT_LEAD_MIN = 60
@@ -226,7 +228,18 @@ def _is_self(mxid: str, room: Optional[str]) -> bool:
     return bool(mxid) and mxid in (_self_mxid(), _sender_mxid(room))
 
 
+def _owner_dm(room: Optional[str]) -> bool:
+    """Whether `room` is the owner's DM with an agent; one that cannot be told counts as one, so nothing is posted."""
+    try:
+        from connections import is_owner_dm  # noqa: PLC0415
+        return is_owner_dm(room or "")
+    except Exception:  # noqa: BLE001 — unknown keeps the text here, where `due` prints it
+        return True
+
+
 def _mention(mxid: str, room: str, text: str) -> str:
+    if _owner_dm(room):
+        return KEPT
     rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
                              "mention", mxid, text, room])
     try:
@@ -236,33 +249,37 @@ def _mention(mxid: str, room: str, text: str) -> str:
     return SENT if res.get("ok") or res.get("state") == "held" else (NOT_SENT if rc == 0 else UNCERTAIN)
 
 
-def _notify_holder(rec: dict, room: Optional[str]) -> str:
+def holder_text(rec: dict, urgent: bool = False) -> str:
+    """The reminder with its id and commands, for an agent to read in `due`'s output; never posted."""
+    when = f"its deadline ({local_when(rec.get('deadline'))})"
+    what = f"is past {when} and still open" if urgent else f"reaches {when}" if rec.get("status") == "open" else "is due"
+    if rec.get("room_row"):
+        return (f"Commitments table row {rec['room_row']} {what}: {describe(rec)}. A reminder is not permission to act. "
+                "Close the row in the table when done.")
+    return f"Commitment {rec['id']} {what}: {describe(rec)}. {REMINDER} Here: {CLI_PATH} done {rec['id']}"
+
+
+def room_text(rec: dict, urgent: bool = False) -> str:
+    """The same reminder where people read along: what was promised and by when; no id, command or agent rule."""
+    if store.has_summary(rec):
+        when = f"due {local_when(rec['deadline'])}" if rec.get("deadline") else "due now"
+        text = f"you promised this, and it {'is late' if urgent else 'is still open'}: {_plain(rec)} ({when})."
+    else:
+        text = "something you promised is due. It was recorded without a line I can show here, so please ask me which one."
+    ask = "Please say here now how it stands, or what is in the way." if urgent else "Please say here when it is done, or what is in the way."
+    return f"{'Urgent: ' if urgent else 'A reminder: '}{text} {ask}"
+
+
+def _notify_holder(rec: dict, room: Optional[str], urgent: bool = False) -> str:
     if _is_self(rec["holder"], room):
         return SELF
     if not room:
         return NOT_SENT
-    what = f"reaches its deadline ({local_when(rec.get('deadline'))})" if rec.get("status") == "open" else "is due"
-    if rec.get("room_row"):
-        text = (f"Commitments table row {rec['room_row']} {what}. Check the row in this room; "
-                "this reminder is not authorization to act. Close the row in the table when done.")
-    else:
-        text = f"Commitment {rec['id']} {what}: {describe(rec)}. {REMINDER} Here: {CLI_PATH} done {rec['id']}"
-    return _mention(rec["holder"], room, text)
+    return _mention(rec["holder"], room, room_text(rec, urgent))
 
 
 def _escalate_holder(rec: dict, room: Optional[str]) -> str:
-    if _is_self(rec["holder"], room):
-        return SELF
-    if not room:
-        return NOT_SENT
-    late = f"is past its deadline ({local_when(rec.get('deadline'))}) and still open"
-    ask = ("URGENT, escalated: reply in this room now with its status, or name what is "
-           "blocking it. This is not authorization to act.")
-    if rec.get("room_row"):
-        text = f"Commitments table row {rec['room_row']} {late}. {ask}"
-    else:
-        text = f"Commitment {rec['id']} {late}: {describe(rec)}. {ask} When it is done: {CLI_PATH} done {rec['id']}"
-    return _mention(rec["holder"], room, text)
+    return _notify_holder(rec, room, urgent=True)
 
 
 def escalation_target(rec: dict, lead: Optional[str]) -> Optional[str]:
@@ -377,6 +394,15 @@ def left_open_line(rec: dict) -> str:
             f"{_plain(rec)}. The owner has been asked, so don't ask again. See whether it is done, and close it then ({close}).")
 
 
+def kept_line(rec: dict, urgent: bool = False) -> str:
+    """The line for a holder's reminder that was not posted, because its room is the owner's own DM."""
+    to, asked = rec.get("holder"), ""
+    if urgent and rec.get("escalated_to"):
+        to, asked = rec["escalated_to"], f"The owner asks for a solution to a commitment {rec.get('holder')} holds. "
+    return (f"PASS ON to {to}, in a room or DM you share with that agent, never in the owner's DM: "
+            f"{asked}{holder_text(rec, urgent)}")
+
+
 def owner_question(rec: dict) -> tuple:
     """(question, context, options, the proposed choice or None) for the owner: plain words in the question, ids
     only in the context. The proposed choice comes first and says its own name, as its button reads Approve."""
@@ -416,8 +442,10 @@ def on_click(ws: Path, hooks: Hooks, label: str, context: str) -> str:
         return f"{target}: left open; nothing sent"
     if label == ESCALATE:
         out = escalate(ws, hooks, cid.group(1) if cid else None, None if cid else row.group(1))
-        if not (out["escalated"] or out["self_due"]):
+        if not (out["escalated"] or out["self_due"] or out.get("kept")):
             raise ValueError(f"{target}: not escalated ({'; '.join(out['errors']) or 'already escalated'})")
+        if out.get("kept"):
+            return "\n".join([f"{target}: escalated, but nobody has been told yet"] + _kept_escalations(out))
         return f"{target}: escalated" + ("; held by this agent itself, act on it now" if out["self_due"] else "")
     if label == DROP:
         if row:
@@ -426,6 +454,10 @@ def on_click(ws: Path, hooks: Hooks, label: str, context: str) -> str:
         _try_sync(ws, hooks)
         return f"{target}: dropped"
     raise ValueError(f"not a button on the overdue card: {label!r}")
+
+
+def _kept_escalations(out: dict) -> List[str]:
+    return [kept_line(r, urgent=True) for _ok, r in out.get("kept", ())]
 
 
 class Pending(Exception):
@@ -541,7 +573,7 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=stor
     def _apply(records):
         for r in records:
             if r.get("id") == cid and (r.get(key) or {}).get("id") == token:
-                if outcome == SELF:
+                if outcome in (SELF, KEPT):
                     store.touch(r, **{done: store.now_iso(), key: None, done + "_local": True, **(sent or {})})
                 elif outcome == SENT:
                     store.touch(r, **{done: store.now_iso(), key: None, **(sent or {})})
@@ -565,6 +597,8 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
     _settle(ws, rec["id"], done, token, outcome, mutate, unsent, sent)
     if outcome == SELF:
         out[self_bucket].append(rec["id"])
+    elif outcome == KEPT:
+        out.setdefault("kept", []).append((ok, rec))
     elif outcome == SENT:
         out[ok].append(rec["id"])
     else:
@@ -640,7 +674,7 @@ def due(ws: Path, hooks: Hooks) -> dict:
         _send_once(ws, rec, "notified_at", lambda rec=rec: hooks.notify_holder(rec, room) if can_notice(rec) else NOT_SENT,
                    hooks, out,
                    "notified", f"message to holder {rec['holder']}", remind)
-    reminded_now = set(out["notified"]) | set(out["self_due"])
+    reminded_now = set(out["notified"]) | set(out["self_due"]) | {r["id"] for ok, r in out.get("kept", ()) if ok == "notified"}
     for cid in expire_claims(ws, "escalated_at", hooks.wall()):
         out["errors"].append(f"{cid}: an earlier escalation may or may not have gone out; not repeated")
 
@@ -705,6 +739,7 @@ def escalate(ws: Path, hooks: Hooks, cid: Optional[str] = None, room_row: Option
         _send_once(ws, rec, "escalated_at", attempt, hooks, out, "escalated",
                    f"escalation to {'the lead' if to else 'the holder'}", still, mutate,
                    sent={"escalated_to": to, "lead_rounds": 0})
+        out["kept"] = [(ok, {**r, "escalated_to": to}) for ok, r in out.get("kept", ())]
     if room_row:
         pilot, client = _pilot_client(ws, hooks)
         rec = shared.open_row(ws, client, pilot, room_row)
@@ -840,6 +875,9 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                 print(f"Shared commitment {rid} is due; see the room table.")
             for rid in out.get("self_due", ()):
                 print(f"Commitment {rid} is due and held by this agent itself; no room mention was sent.")
+            for ok, r in out.get("kept", ()):
+                if ok == "notified":    # a lead's row is in the NEEDS A PROPOSAL lines below
+                    print(kept_line(r))
             for r in out.get("unproposed", ()):
                 print(unproposed_line(r))
             for r in out.get("left_open", ()):
@@ -865,7 +903,9 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                 print(f"{rid} is held by this agent itself: act on it now; no mention was sent.")
             for e in out["errors"]:
                 print(f"commitments: {e}", file=sys.stderr)
-            if not (out["escalated"] or out["self_due"]):
+            for line in _kept_escalations(out):
+                print(line)
+            if not (out["escalated"] or out["self_due"] or out.get("kept")):
                 print("commitments: not escalated (already escalated, or the send failed)", file=sys.stderr)
                 return 1
         else:

@@ -197,7 +197,7 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                     _mark_due(client, row)
             elif early:
                 send(rec, "notified_at", remind, "notified", "shared early holder reminder")
-            if rec["id"] in out["notified"] + out["self_due"]:
+            if rec["id"] in out["notified"] + out["self_due"] + [r["id"] for _ok, r in out.get("kept", ())]:
                 continue
             grace, wait = hooks.grace(), hooks.escalation_wait()
             lead, window = hooks.lead_agent(), hooks.lead_window()
