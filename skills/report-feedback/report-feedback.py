@@ -81,6 +81,7 @@ AUTO_STATE_FILE = "feedback-auto-reports.json"
 AUTO_DEDUPE_WINDOW_S = 24 * 3600
 AUTO_DAILY_CAP = 5
 HISTORICAL_HOLD_S = 72 * 3600
+OLD_AFTER_S = 3 * 86400
 
 
 def _git(repo: Path, *args: str) -> Optional[str]:
@@ -449,11 +450,12 @@ def register_held(ws: Path, manager, draft_id: str, title: str, device: str) -> 
     ).id
 
 
-def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool = True) -> dict:
+def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool = True,
+                 recent_only: bool = False) -> dict:
     """Register parked drafts that have no card yet, then run every choice the owner clicked.
     A decision that cannot complete (signed out, API down) stays in progress for the next run;
     one whose post landed but whose card did not resolve finishes from its receipt, without posting."""
-    out = {"registered": [], "applied": [], "kept": [], "cancelled": [], "held": []}
+    out = {"registered": [], "applied": [], "kept": [], "cancelled": [], "held": [], "old": []}
     manager = hitl_manager(ws)
     for rec in list_drafts(ws):
         if rec["payload"].get("recovery"):
@@ -463,6 +465,9 @@ def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool 
                 archive_recovery(ws, rec, "disabled")
                 continue
             if not recovery_ready(rec):
+                continue
+            if recent_only and is_old(rec) and requirement_for_draft(manager, rec["id"]) is None:
+                out["old"].append(rec["id"])
                 continue
             recovery = rec["payload"]["recovery"]
             if not recovery.get("released"):
@@ -546,13 +551,21 @@ def pending_clicks(ws: Path) -> int:
         return 0
 
 
-def release_due(ws: Path) -> bool:
-    """Whether a held automatic report can go out now: its hold is over and no card is asking about it."""
-    due = [r for r in list_drafts(ws) if r["payload"].get("recovery") and recovery_ready(r)]
+def is_old(rec: dict, now: float | None = None) -> bool:
+    """Whether a report's hold ended so long ago that someone should look before it is sent."""
+    recovery = rec["payload"]["recovery"]
+    ended = max(recovery["deadline"], recovery.get("updated") or 0)
+    return (time.time() if now is None else now) - ended >= OLD_AFTER_S
+
+
+def due_reports(ws: Path, *, old: bool) -> list:
+    """Held automatic reports whose hold is over and that no card is asking about: the old ones or the rest."""
+    due = [r for r in list_drafts(ws)
+           if r["payload"].get("recovery") and recovery_ready(r) and is_old(r) == old]
     if not due:
-        return False
+        return []
     manager = hitl_manager(ws)
-    return any(requirement_for_draft(manager, r["id"]) is None for r in due)
+    return [r for r in due if requirement_for_draft(manager, r["id"]) is None]
 
 
 def save_draft(ws: Path, rec: dict) -> None:
@@ -837,6 +850,8 @@ def _main() -> None:
                     help="Park the report as a draft and ask with a File / File without logs / Skip card instead of filing.")
     ap.add_argument("--apply", action="store_true",
                     help="Register parked drafts that have no card yet and run the choices the owner clicked.")
+    ap.add_argument("--recent", action="store_true",
+                    help="With --apply: leave reports whose hold ended over three days ago for someone to look at.")
     ap.add_argument("--decide", nargs=2, metavar=("DRAFT_ID", "CHOICE"),
                     help="Apply a choice to a parked draft by hand: file | file_no_logs | skip.")
     ap.add_argument("--drafts", action="store_true", help="List parked drafts as JSON and exit.")
@@ -860,7 +875,7 @@ def _main() -> None:
         apply_clicks(ws, prefs, device)
         return
     if a.apply:
-        out = apply_clicks(ws, prefs, device)
+        out = apply_clicks(ws, prefs, device, recent_only=a.recent)
         print("APPLIED: " + json.dumps(out))
         return
     if a.decide:

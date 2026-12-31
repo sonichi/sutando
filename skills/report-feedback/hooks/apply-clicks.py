@@ -27,7 +27,7 @@ def load_rf():
 
 def release(ws: Path, rf) -> bool:
     """Start --apply on its own when a held report is due; True when it was started."""
-    if not rf.release_due(ws):
+    if not rf.due_reports(ws, old=False):
         return False
     stamp = ws / "state" / "feedback-release-started"
     # A report that can't go out yet (signed out, daily cap) stays due; don't start one every turn.
@@ -37,7 +37,7 @@ def release(ws: Path, rf) -> bool:
     log = ws / "logs" / "feedback-recovery.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "ab") as out:
-        subprocess.Popen([sys.executable, str(SCRIPT), "--apply"], cwd=str(SCRIPT.parents[2]),
+        subprocess.Popen([sys.executable, str(SCRIPT), "--apply", "--recent"], cwd=str(SCRIPT.parents[2]),
                          stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
     return True
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""A held automatic report goes out when an agent's turn ends, with no installed job."""
+"""A held automatic report goes out when an agent's turn ends, with no installed job; an old one waits for a look."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -25,6 +27,9 @@ def _load(name, path):
 
 rf = _load("rf_release", SKILL / "report-feedback.py")
 hook = _load("apply_clicks_release", SKILL / "hooks" / "apply-clicks.py")
+listing = _load("old_reports", SKILL / "hooks" / "old-reports.py")
+DAY = 86400.0
+CORE = {"SUTANDO_CORE_SESSION": "1", "SUTANDO_INSTANCE_ID": ""}
 
 
 class ReleaseAtTurnEnd(unittest.TestCase):
@@ -55,7 +60,7 @@ class ReleaseAtTurnEnd(unittest.TestCase):
         self.hold()
         self.assertEqual(self.turn_ends(), 1)
         args, kw = self.popen.call_args
-        self.assertEqual(args[0][1:], [str(SKILL / "report-feedback.py"), "--apply"])
+        self.assertEqual(args[0][1:], [str(SKILL / "report-feedback.py"), "--apply", "--recent"])
         self.assertTrue(kw["start_new_session"], "it outlives the turn that started it")
 
     def test_nothing_starts_while_nothing_is_due(self):
@@ -88,6 +93,65 @@ class ReleaseAtTurnEnd(unittest.TestCase):
                 mock.patch.object(rf, "apply_clicks") as apply:
             self.turn_ends()
         apply.assert_called_once()
+
+    def test_an_old_report_does_not_start_anything(self):
+        self.hold(age=3 * DAY + 3700)
+        self.assertEqual(self.turn_ends(), 0)
+        self.hold("just under three days", age=3 * DAY + 3500)
+        self.assertEqual(self.turn_ends(), 1)
+
+    def send(self, *args):
+        """The CLI's own release, with the network replaced; the titles that went out."""
+        with mock.patch.object(rf, "resolve_workspace", return_value=self.ws), \
+                mock.patch.object(rf, "read_cloud_auth", return_value=("https://example.test", "t")), \
+                mock.patch.object(rf, "post_feedback", return_value=200) as post, \
+                mock.patch.object(sys, "argv", ["report-feedback.py", *args]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rf.main()
+        return [c.args[1]["title"] for c in post.call_args_list]
+
+    def test_the_automatic_release_leaves_old_reports_and_a_look_sends_them(self):
+        old = self.hold("old", age=20 * DAY)
+        self.hold("new")
+        self.assertEqual(self.send("--apply", "--recent"), ["new"])
+        self.assertIsNotNone(rf.load_draft(self.ws, old))
+        self.assertEqual(self.send("--apply"), ["old"])
+
+    def test_a_repair_that_failed_just_now_is_not_old(self):
+        did = self.hold(age=20 * DAY, state="recovering")
+        rf.update_recovery(self.ws, did, "failed")
+        self.assertEqual(self.send("--apply", "--recent"), ["bridge broken"])
+
+    def listed(self, env=CORE):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+            self.assertEqual(listing.main(workspace=self.ws, rf=rf), 0)
+        return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"] if out.getvalue() else ""
+
+    def test_the_core_is_told_about_old_reports_until_they_are_settled(self):
+        self.assertEqual(self.listed(), "")
+        self.hold("new")
+        did = self.hold("old\none", age=20 * DAY)
+        text = self.listed()
+        self.assertIn(did, text)
+        self.assertIn("old one", text)
+        self.assertNotIn("): new", text)
+        self.send("--decide", did, "skip")
+        self.assertEqual(self.listed(), "")
+
+    def test_only_the_core_is_told_and_only_while_reports_are_on(self):
+        self.hold(age=20 * DAY)
+        self.assertEqual(self.listed({**CORE, "SUTANDO_INSTANCE_ID": "a" * 32}), "")
+        self.assertEqual(self.listed({**CORE, "SUTANDO_CORE_SESSION": ""}), "")
+        (self.ws / "state" / "feedback-prefs.json").write_text(json.dumps({"autoReport": False}))
+        self.assertEqual(self.listed(), "")
+
+    def test_a_long_list_is_cut_and_a_broken_store_costs_nothing(self):
+        for n in range(12):
+            self.hold(f"old {n}", age=20 * DAY)
+        self.assertIn("and 2 more", self.listed())
+        with mock.patch.object(rf, "due_reports", side_effect=RuntimeError("store gone")):
+            self.assertEqual(self.listed(), "")
 
     def test_the_started_step_really_runs(self):
         """A real process, pointed at this workspace, on the path that sends nothing: reports are switched off."""
