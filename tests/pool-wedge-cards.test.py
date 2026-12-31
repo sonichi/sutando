@@ -507,9 +507,22 @@ class AWorkerWithNoSessionLeft(unittest.TestCase):
         self.end_run()
         self.assertEqual(sorted(self.sweep()), sorted([pool_card.id, monitor_card.id]))
         done = manager(self.ws).get(pool_card.id)
-        self.assertEqual(done.status, "resolved")
+        self.assertEqual(done.status, "cancelled")
         self.assertIn(done.status, renotify.TERMINAL_STATUSES)
         self.assertEqual(self.sweep(), [])
+
+    def test_the_owner_is_not_told_that_its_work_went_on(self):
+        from hitl.projector import project
+        sent = []
+        post = lambda: project(manager(self.ws), lambda p: (sent.append(p), {"ok": True, "event_id": f"$e{len(sent)}"})[1], "!room")
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        post()
+        shown = len(sent)
+        self.sweep()
+        post(), post()
+        self.assertGreater(len(sent), shown, "the cards on screen are closed")
+        self.assertNotIn("has continued its work", str(sent))
 
     def test_a_run_never_recorded_as_ended_closes_too(self):
         req = self.pool_card()
