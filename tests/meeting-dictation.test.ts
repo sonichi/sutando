@@ -630,7 +630,7 @@ describe('meeting entry gate', () => {
 	it('enters when the tool-call turn itself carried the spoken confirmation', () => {
 		let fired = 0;
 		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 0, onFire: () => fired++ });
-		g.noteModelAudio(5_000); // speech before the switch is not the confirmation
+		g.noteModelAudio(0); // speech before the switch is not the confirmation
 		g.schedule();
 		g.noteModelAudio(0);
 		assert.equal(fired, 0, 'not while the confirmation is still being spoken');
@@ -671,8 +671,8 @@ describe('meeting entry on a real voice session', () => {
 	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
 
 	function voice(fallbackMs = 10_000, tailMs = 0) {
-		const t = { fired: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
-		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, onFire: () => { t.fired++; } });
+		const t = { fired: 0, firedAt: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
+		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, onFire: () => { t.fired++; t.firedAt = Date.now(); } });
 		const switchMode = {
 			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
 			execute: async () => { t.gate.schedule(); return { status: 'meeting_mode' }; },
@@ -694,6 +694,11 @@ describe('meeting entry on a real voice session', () => {
 		assert.ok(t.gate.pending, 'the switch ran');
 	}
 
+	async function entered(t: ReturnType<typeof voice>) {
+		for (let i = 0; i < 1000 && !t.fired; i++) await tick(5);
+		assert.equal(t.fired, 1);
+	}
+
 	it('switch and confirmation in one turn: enters as that turn ends', async () => {
 		const t = voice();
 		t.send(audio); // a word before the tool call
@@ -701,8 +706,7 @@ describe('meeting entry on a real voice session', () => {
 		t.send(audio);
 		assert.equal(t.fired, 0);
 		t.send(turnComplete);
-		await tick(20);
-		assert.equal(t.fired, 1);
+		await entered(t);
 	});
 
 	it('switch in one turn, confirmation in the next: enters as the second ends', async () => {
@@ -714,20 +718,29 @@ describe('meeting entry on a real voice session', () => {
 		t.send(audio);
 		assert.equal(t.fired, 0);
 		t.send(turnComplete);
-		await tick(20);
-		assert.equal(t.fired, 1);
+		await entered(t);
 	});
 
 	it('a turn that ends before its speech is played: enters after the speech and its tail', async () => {
 		const t = voice(10_000, 60);
 		await switched(t);
+		const start = Date.now();
 		t.send(speech(100));
 		t.send(speech(100));
 		t.send(turnComplete);
-		await tick(210);
-		assert.equal(t.fired, 0, 'the end of the confirmation can still be heard');
-		await tick(120);
-		assert.equal(t.fired, 1);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 255, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
+	it('a word before the switch is still playing: the confirmation waits behind it', async () => {
+		const t = voice(10_000, 60);
+		const start = Date.now();
+		t.send(speech(400));
+		await switched(t);
+		t.send(speech(100));
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 555, `entered after ${t.firedAt - start} ms, with speech still playing`);
 	});
 
 	it('a confirmation the user talks over: enters as it is cut off', async () => {
@@ -736,6 +749,21 @@ describe('meeting entry on a real voice session', () => {
 		t.send(speech(5_000));
 		t.send(interrupted);
 		assert.equal(t.fired, 1);
+	});
+
+	it('the plain exit phrase ends the meeting as soon as the note is open', async () => {
+		const t = setup();
+		let opened: Promise<void> | undefined;
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 5, onFire: () => { opened = t.md.enter(); } });
+		g.schedule();
+		g.noteModelAudio(20);
+		g.noteTurnCompleted();
+		for (let i = 0; i < 1000 && !opened; i++) await tick(5);
+		await opened;
+		assert.equal(t.mode, 'transcription');
+		t.provider.say('Sutando, come back');
+		for (let i = 0; i < 1000 && t.mode !== 'agent'; i++) await tick(5);
+		assert.equal(t.mode, 'agent');
 	});
 
 	it('a cancelled switch never enters while the confirmation still plays', async () => {

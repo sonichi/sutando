@@ -128,7 +128,8 @@ const PLAYBACK_TAIL_MS = 300;
 export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () => void; tailMs?: number }) {
 	const tailMs = opts.tailMs ?? PLAYBACK_TAIL_MS;
 	type Timer = ReturnType<typeof setTimeout>;
-	let pending: { turns: number; playedAt: number | null; timer: Timer; playing?: Timer } | null = null;
+	let pending: { turns: number; spoken: boolean; timer: Timer; playing?: Timer } | null = null;
+	let playedAt = 0;
 	const cancel = () => {
 		clearTimeout(pending?.timer);
 		clearTimeout(pending?.playing);
@@ -142,21 +143,23 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	return {
 		schedule() {
 			cancel();
-			pending = { turns: 0, playedAt: null, timer: setTimeout(fire, opts.fallbackMs) };
+			pending = { turns: 0, spoken: false, timer: setTimeout(fire, opts.fallbackMs) };
 		},
 		cancel,
-		/** The model speaks for `ms`, sent faster than it plays: after the switch, that is the confirmation. */
+		/** The model speaks for `ms`, sent faster than it plays; after the switch, that is the confirmation. */
 		noteModelAudio(ms: number) {
-			if (pending && !pending.playing) pending.playedAt = Math.max(pending.playedAt ?? 0, Date.now()) + ms;
+			if (pending?.playing) return;
+			playedAt = Math.max(playedAt, Date.now()) + ms;
+			if (pending) pending.spoken = true;
 		},
 		/** Playback was cut off: nothing of the confirmation is left to play. */
 		noteInterrupted() {
+			playedAt = 0;
 			if (pending?.playing) fire();
-			else if (pending?.playedAt) pending.playedAt = Date.now() - tailMs;
 		},
 		noteTurnCompleted() {
-			if (!pending || pending.playing || (++pending.turns < 2 && pending.playedAt === null)) return;
-			const left = (pending.playedAt ?? 0) + tailMs - Date.now();
+			if (!pending || pending.playing || (++pending.turns < 2 && !pending.spoken)) return;
+			const left = playedAt + tailMs - Date.now();
 			if (left <= 0) fire();
 			else pending.playing = setTimeout(fire, left);
 		},
