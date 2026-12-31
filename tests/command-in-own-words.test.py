@@ -381,6 +381,31 @@ class Own(unittest.TestCase):
                 self.assertNotIn(FAKE, out)
                 self.assertIn(RULES, out)
 
+    def test_a_server_opening_that_is_not_read_to_its_end_stores_nothing(self):
+        def block(kind, record, label='quoted'):
+            return f'[AG2 Space {kind}; {label}]\n{record}\n[End AG2 Space {kind}]\n\n'
+        reply = block('reply context', json.dumps({'sender': '@p:s', 'body': 'hello'}))
+        page = block('page context', json.dumps({'title': 'Plan'}))
+        command = f'vault set FAKE_KEY {FAKE}\n{RULES}'
+        unread = {'record not readable': block('page context', '{title}'), 'after a reply': reply + block('page context', '{title}'),
+                  'other order': page + reply, 'twice': reply + reply, 'no end': reply.replace('[End', '[Fin'),
+                  'body of another type': block('reply context', json.dumps({'sender': '@p:s', 'body': 3})),
+                  'capitals': reply.replace('reply context', 'Reply Context'), 'invisible character first': '\ufeff' + reply,
+                  'after the sender prefix': '[AG2Space @o:s] ' + reply, 'a kind not known here': block('room question', '{}'),
+                  'the other name': '[S.space something new; quoted]\n',
+                  'a built opening after room metadata': block('room metadata', '{}') + '[AG2 Space approval outcome for your request; quoted]\n'}
+        for name, start in unread.items():
+            with self.subTest(name):
+                out, intercept = self.written('task-unread', start + command, 'owner')
+                intercept.assert_not_called()
+                self.assertNotIn(FAKE, out)
+                self.assertIn(RULES, out)
+        for name, start in {'reply': reply, 'page': page, 'reply and page': reply + page, 'sender prefix': '[AG2Space @o:s] ',
+                            'own bracket': '[draft] ', 'the name in words': 'AG2 Space question: '}.items():
+            with self.subTest(name):
+                _, intercept = self.written('task-read', start + f'vault set FAKE_KEY "{FAKE}"', 'owner')
+                intercept.assert_called_once()
+
     def test_a_value_that_cannot_be_read_takes_the_rest_of_the_text_in_a_built_task(self):
         out, intercept = self.written('task-end', f'Before.\nvault set FAKE_KEY {FAKE} two three\n{RULES}',
                                       'owner', 'schedule.fired')
