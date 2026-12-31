@@ -4919,6 +4919,34 @@ class OneStop(LimitOver):
             self.assertEqual(self.waiting(["$card1", "$card2", "$card3"]), [])
             self.assertEqual(len(tries), 4)             # two refused, then each once
 
+    def days_later(self, days):
+        """`days` pass, with another card posted each day: every record drops what the ledger forgets."""
+        for n in range(days):
+            self.clock[0] += 86400
+            acc.issued_cards.record(self.ws, f"$other{self.clock[0]:.0f}", {"id": "other", "buttons": [
+                {"kind": "reply", "reply": "ok"}]}, room=DM, now=self.clock[0])
+
+    def test_a_weekly_limits_cards_close_after_seven_days(self):
+        for signed_out in self.each_kind():
+            self.stop(signed_out, 3)
+            sent = ["$card1", "$card2", "$card3"]
+            self.days_later(7)
+            for event in sent:
+                self.assertIsNone(acc.issued_cards.live(self.ws, event), "kept to be closed, not to act")
+            self.assertEqual(self.waiting(sent), sent)
+            self.working(3)
+            self.assertEqual(self.waiting(sent), [])
+            self.days_later(4)                          # closed: forgotten like any other card
+            doc = json.loads(acc.issued_cards.ledger_path(self.ws).read_text())
+            self.assertFalse(set(sent) & {*doc["cards"], *doc["retired"]})
+
+    def test_an_old_version_s_cards_of_a_weekly_limit_close_after_seven_days(self):
+        for signed_out in self.each_kind():
+            old = self.old_version(signed_out, 3)
+            self.days_later(7)
+            self.working(3)
+            self.assertEqual(self.waiting(old), [])
+
     # -- the card alone, its request left to the server --------------------------------------------------
 
     def without_item(self):

@@ -90,6 +90,22 @@ def _read(path: Path) -> dict:
     return cards if isinstance(cards, dict) else {}
 
 
+# A limit or signed-out card must be found again when its stop is over, which a weekly limit takes 7 days to
+# be. One that names its stop is kept until closed; one that names none, known by its offer, for this long more.
+UNCLOSED_S = 5 * 86400
+_STOP_OFFERS = ("retry now", "Sign in again")
+
+
+def _unclosed(entry: object, now: float) -> bool:
+    """Whether `entry`, past its time or not, is a limit or signed-out card nobody closed. Kept, not live: its
+    buttons still stop acting at `expires_at`."""
+    if not isinstance(entry, dict) or entry.get("why") == "settled":
+        return False
+    offers = entry.get("offers")
+    return bool(entry.get("stop")) or (isinstance(offers, dict) and any(o in offers for o in _STOP_OFFERS)
+                                       and float(entry.get("expires_at") or 0) > now - UNCLOSED_S)
+
+
 def _retired(path: Path, now: float) -> dict:
     """{event id: {"why": "replaced" | "settled", "expires_at"}} of cards no longer live, unexpired."""
     got = _load(path).get("retired")
@@ -137,8 +153,10 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
     path = ledger_path(workspace)
     with locked_file(path.with_name(path.name + ".lock")):
         live_cards = {k: v for k, v in _read(path).items()
-                      if isinstance(v, dict) and float(v.get("expires_at") or 0) > now}
-        retired = _retired(path, now)
+                      if isinstance(v, dict) and (float(v.get("expires_at") or 0) > now or _unclosed(v, now))}
+        gone = _load(path).get("retired")
+        retired = {**{k: v for k, v in (gone.items() if isinstance(gone, dict) else ()) if _unclosed(v, now)},
+                   **_retired(path, now)}
         # An event the platform hands back for a retried send is no newer card: a superseded or settled one
         # stays retired (a settled card's buttons never act twice), and a live one replaces nothing.
         if edited:

@@ -289,7 +289,7 @@ def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print
 
 
 # Cards posted before stops had ids (or by a caller that names none): the ledger holds them without one.
-OLD_CARD_ID, OLD_KEEP_S = "core-account-switch", 4 * 86400
+OLD_CARD_ID, OLD_KEEP_S = "core-account-switch", 8 * 86400    # a weekly limit, and a day
 OLD_SIGNED_OUT, OLD_RETRY = "account-card:signed-out:", "retry now"
 CARD_TIMES = ("state", "account-card-keys.json")    # event -> when that card was posted (account_card.ISSUED)
 
