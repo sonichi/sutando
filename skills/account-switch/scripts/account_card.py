@@ -771,12 +771,14 @@ def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, ex
             _close_also(ws, found, core=core, execute=execute)
     except Exception as e:  # noqa: BLE001 - unread or unwritten: the item may still be pending, so no words
         return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
-    if stop and found is None:
-        # Its cards went out without the item: each one says it is over, and what is done is kept, so a
-        # close asked again goes on where this one stopped.
+    if stop:
+        # Its cards that carry no item (the further ones; every one when sent without it) each say it is
+        # over. What is done is kept, so a close asked again goes on where this one stopped.
         try:
-            todo = issued_cards.of_stop(ws, stop)
-            if event and (issued_cards.retired(ws, event) or {}).get("why") != "settled":
+            own = {*((found.subject or {}).get("also") or []),
+                   manager.store.projection(found.id).get("event_id") or event} if found is not None else set()
+            todo = [e for e in issued_cards.of_stop(ws, stop) if e not in own]
+            if event and event not in own and (issued_cards.retired(ws, event) or {}).get("why") != "settled":
                 todo.append(event)
             for one in dict.fromkeys(todo):
                 done, code = _over_in_words(ws, one, signed_out, core=core, execute=execute)

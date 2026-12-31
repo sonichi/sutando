@@ -228,6 +228,8 @@ def of_stop(workspace: Path, stop: str) -> list:
     if not path.exists():
         return []
     doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("the card ledger is not an object")
     return [k for k, v in [*(doc.get("retired") or {}).items(), *(doc.get("cards") or {}).items()]
             if isinstance(v, dict) and stop and v.get("stop") == stop and v.get("why") != "settled"]
 

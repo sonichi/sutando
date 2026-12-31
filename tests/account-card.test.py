@@ -4886,6 +4886,39 @@ class OneStop(LimitOver):
             self.monitor().settle_owed()
             self.assertEqual(self.waiting(old), old)
 
+    def test_every_card_of_a_stop_shows_it_is_over_the_further_ones_too(self):
+        for signed_out in self.each_kind():
+            for cards in (1, 3, 22):
+                self.setUp()
+                self.stop(signed_out, cards)
+                sent = [f"$card{n + 1}" for n in range(cards)]
+                self.assertEqual(self.waiting(sent), sent)
+                self.monitor().cleared()
+                room = self.room()
+                for event in sent:
+                    self.assert_done_panel(room.messages[event][ac.CARD_KEY],
+                                           acc.SIGNED_IN_AGAIN if signed_out else acc.LIMIT_OVER)
+                edited = [c[1]["event_id"] for c in self.fake.calls if c[0] == "room.message.edit"]
+                self.assertEqual(sorted(edited), sorted(sent[1:]))      # the first one's edit is the item's own
+                self.assertEqual((room.rows(), len(self.edits)), ((0, 0), 1))
+
+    def test_further_cards_that_could_not_be_closed_are_asked_again_after_a_restart(self):
+        for signed_out in self.each_kind():
+            self.stop(signed_out, 3)
+            real, tries = self.fake.execute, []
+
+            def execute(action, arguments, **kw):
+                tries.append(arguments["event_id"])
+                return {"is_error": True, "code": "UNAVAILABLE"} if len(tries) <= 2 else real(action, arguments, **kw)
+            self.fake.execute = execute
+            self.monitor().cleared()
+            self.assertEqual(self.waiting(["$card1", "$card2", "$card3"]), ["$card2", "$card3"])
+            for _ in range(3):
+                self.clock[0] += 3600
+                self.monitor().cleared()
+            self.assertEqual(self.waiting(["$card1", "$card2", "$card3"]), [])
+            self.assertEqual(len(tries), 4)             # two refused, then each once
+
     # -- the card alone, its request left to the server --------------------------------------------------
 
     def without_item(self):
