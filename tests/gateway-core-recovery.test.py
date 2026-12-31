@@ -125,7 +125,9 @@ class Carriage(Base):
     def test_without_a_health_row_the_record_still_rides(self):
         self.record = {"v": 1, "state": "crash_loop", "actions": ["restart_core"]}
         body = self.beat(None, force=True)
-        self.assertEqual(body["health"], {"alive": None, "motion": "unknown", "recovery": self.record})
+        self.assertEqual(body["health"], {"alive": None, "motion": "unknown", "condition": "unknown", "reason": None,
+                                          "since": None, "recovery": self.record},
+                         "the broker refuses a health without a condition, and the stop then goes untold for an hour")
 
     def test_a_changed_record_beats_inside_the_interval(self):
         self.record = {"v": 1, "state": "running"}

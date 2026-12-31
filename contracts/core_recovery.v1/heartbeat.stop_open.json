@@ -15,6 +15,9 @@
   "health": {
     "alive": true,
     "motion": "idle",
+    "condition": "healthy",
+    "reason": null,
+    "since": null,
     "recovery": {
       "v": 1,
       "incident": "inc_fda5776a",

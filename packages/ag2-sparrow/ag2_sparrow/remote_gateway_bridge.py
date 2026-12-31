@@ -6134,6 +6134,11 @@ PERSON_REASONS = frozenset({"needs-login", "login", "quota-limit", "usage-limit"
                             "fable-limit-unfocused", "turn-rejected", "session-account"})
 
 
+# What a block rides on when no health row is known. The broker refuses a whole beat whose
+# health names no condition, and the block is then held back for an hour.
+_NO_HEALTH = {"alive": None, "motion": "unknown", "condition": "unknown", "reason": None, "since": None}
+
+
 def _diagnostic_health(health: "dict | None") -> "dict | None":
     """A fresh failing independent check is a quiet structured health warning."""
     if health and health.get("condition") == "abnormal" and health.get("reason") in PERSON_REASONS:
@@ -6148,8 +6153,7 @@ def _diagnostic_health(health: "dict | None") -> "dict | None":
             return health
     except (OSError, ValueError, KeyError, TypeError):
         return health
-    row = health or {"alive": None, "motion": "unknown"}
-    return {**row, "condition": "abnormal", "reason": "health-check", "since": ts}
+    return {**(health or _NO_HEALTH), "condition": "abnormal", "reason": "health-check", "since": ts}
 
 
 # The core's recovery record (core_recovery.v1), read by the adapter's injected reader; a
@@ -6191,7 +6195,7 @@ def _with_recovery(health: "dict | None") -> "dict | None":
     rec = _core_recovery()
     if rec is None:
         return health
-    return {**(health or {"alive": None, "motion": "unknown"}), "recovery": rec}
+    return {**(health or _NO_HEALTH), "recovery": rec}
 
 
 # The agent's runtime profile (runtime_profile.v1). An injected reader always wins (None too); else a bridge
@@ -6409,9 +6413,9 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
 def _with_quota(health: "dict | None") -> "dict | None":
     block = _quota_status()
     if block is not None:
-        return {**(health or {"alive": None, "motion": "unknown"}), "quota": block}
+        return {**(health or _NO_HEALTH), "quota": block}
     state = _quota_state()  # only ever in place of the block, never beside it
-    return health if state is None else {**(health or {"alive": None, "motion": "unknown"}), "quota_state": state}
+    return health if state is None else {**(health or _NO_HEALTH), "quota_state": state}
 
 
 def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:

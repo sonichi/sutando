@@ -18,11 +18,12 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
-sys.path.insert(0, str(SRC))
+sys.path[:0] = [str(SRC), str(REPO / "packages" / "ag2-sparrow")]
 os.environ["SUTANDO_TEST_MODE"] = "1"
 
 import cli_wedge
 import core_recovery_state as crs
+from ag2_sparrow import health_command
 from hitl.replies import REPLY_FIELD
 from hitl.schema import ActionReply
 
@@ -715,6 +716,9 @@ class Contract(unittest.TestCase):
                      "heartbeat.stop_open.json"):
             body = fixture(name)
             self.assertIn(crs.CAPABILITY, body["capabilities"])
+            row, why = health_command.validate(body["health"])
+            self.assertEqual((row and {**row, "recovery": body["health"]["recovery"]}, why), (body["health"], None),
+                             f"{name}: the broker refuses a heartbeat without the whole health row")
             self.assertEqual(crs.coerce(body["health"]["recovery"]), body["health"]["recovery"])
             self.assertLessEqual(len(json.dumps(body["health"]["recovery"])), crs.MAX_BYTES)
 
