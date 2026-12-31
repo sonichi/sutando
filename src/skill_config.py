@@ -27,9 +27,8 @@ def manifest_config(manifest: Path) -> dict:
 
 
 # Malformed .env value (key reads as unset): a raw control char other than tab, bad UTF-8, an
-# unclosed quote, or a tab inside the parsed value (tab only surrounds a value or a ` #`).
+# unclosed quote, or a tab inside the parsed value. Other whitespace around it is dropped, NBSP too.
 _CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
-_WS = " \t"
 
 
 def dotenv_entry(key: str, repo_root: Optional[Path] = None) -> "tuple[str, bool]":
@@ -45,11 +44,11 @@ def dotenv_entry(key: str, repo_root: Optional[Path] = None) -> "tuple[str, bool
     for bline in raw.split(b"\n"):
         if bline.endswith(b"\r"):
             bline = bline[:-1]
-        line = bline.decode("utf-8", "surrogateescape").lstrip(_WS)
+        line = bline.decode("utf-8", "surrogateescape").lstrip()
         if line.startswith("export "):
-            line = line[7:].lstrip(_WS)
+            line = line[7:].lstrip()
         name, sep, val = line.partition("=")
-        if not sep or name.strip(_WS) != key:
+        if not sep or name.strip() != key:
             continue
         value = _dotenv_scalar(val)
         if value is None:
@@ -69,14 +68,14 @@ def _dotenv_scalar(val: str) -> "Optional[str]":
     stays), else a ` #` starts a comment."""
     if _CONTROL.search(val) or any("\udc80" <= c <= "\udcff" for c in val):
         return None
-    val = val.strip(_WS)
+    val = val.strip()
     if val[:1] in ("\"", "'"):
         end = val.find(val[0], 1)
         if end == -1:
             return None
-        value = val[1:end].strip(_WS)
+        value = val[1:end].strip()
     else:
-        value = re.split(r"(?:^|[ \t])#", val, maxsplit=1)[0].strip(_WS)
+        value = re.split(r"(?:^|\s)#", val, maxsplit=1)[0].strip()
     return None if "\t" in value else value
 
 

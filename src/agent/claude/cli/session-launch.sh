@@ -528,13 +528,23 @@ forward_skill_manifest_config() {
 # The manifest records, a key the host .env sets reduced to a bare KEY. Exported, a default
 # would sit at env rank and outrank the .env (CLI > env > .env > manifest, src/skill_config.py);
 # a bare key is left unexported and read from the .env by its consumers, so no host value is
-# copied into the session on a manifest's say-so.
+# copied into the session on a manifest's say-so. The records go through files, not a pipe:
+# if that step fails, every default is still forwarded and the launch says so.
 _manifest_config_records() {
   if [ -n "${PY:-}" ] && [ -x "$PY" ] && [ -r "$REPO/src/skill_config.py" ]; then
-    skill_manifest_config_pending "$REPO" "$PY" | "$PY" "$REPO/src/skill_config.py" dotenv-defer "$REPO"
-  else
-    skill_manifest_config_pending "$REPO" "$PY"
+    local _mr _mr_ok=""
+    if _mr="$(mktemp -d 2>/dev/null)" && [ -n "$_mr" ]; then
+      if skill_manifest_config_pending "$REPO" "$PY" > "$_mr/records" \
+        && "$PY" "$REPO/src/skill_config.py" dotenv-defer "$REPO" < "$_mr/records" > "$_mr/deferred"; then
+        cat "$_mr/deferred" && _mr_ok=1
+      fi
+      rm -f "$_mr/records" "$_mr/deferred"
+      rmdir "$_mr" 2>/dev/null || true
+    fi
+    [ -n "$_mr_ok" ] && return 0
+    printf 'skill-manifest-config: the host .env was not applied; skill defaults are used for the keys it sets\n' >&2
   fi
+  skill_manifest_config_pending "$REPO" "$PY"
 }
 
 # Re-points hooks a moved install left on its old path at this checkout. Adds no hook,

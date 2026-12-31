@@ -44,11 +44,11 @@ class ForwardKeepsDotenvAboveManifest(unittest.TestCase):
         skill.mkdir(parents=True)
         (skill / "manifest.json").write_text(json.dumps({"config": {"ZZ_KEY": "0", "ZZ_OTHER": "m"}}))
 
-    def forward(self, dotenv=None, env=None):
+    def forward(self, dotenv=None, env=None, script=FORWARD):
         if dotenv is not None:
             (self.repo / ".env").write_bytes(dotenv)
         base = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.tmp.name}
-        out = subprocess.run(["bash", "-c", FORWARD, "_", str(self.repo)], capture_output=True,
+        out = subprocess.run(["bash", "-c", script, "_", str(self.repo)], capture_output=True,
                              text=True, env={**base, **(env or {})}, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         return out.stdout.splitlines(), out.stderr
@@ -71,6 +71,20 @@ class ForwardKeepsDotenvAboveManifest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIn("ZZ_KEY=0", self.forward(bad)[0])
 
+    def test_a_failing_defer_step_keeps_every_default_and_says_so(self):
+        broken = self.repo / "py"
+        broken.write_text(f'#!/bin/sh\ncase "$*" in *dotenv-defer*) printf "ZZ_KEY"; exit 1;; esac\n'
+                          f'exec "{sys.executable}" "$@"\n')
+        broken.chmod(0o755)
+        for fault in ('PY="$1/py"', "mktemp() { return 1; }"):
+            with self.subTest(fault=fault):
+                lines, err = self.forward(b"ZZ_KEY=1\n", script=FORWARD.replace(
+                    "forward_skill_manifest_config;", f"{fault}; forward_skill_manifest_config;"))
+                self.assertIn("ZZ_KEY=0", lines)
+                self.assertIn("ZZ_OTHER=m", lines)
+                self.assertEqual(err.count("the host .env was not applied"), 1, err)
+        self.assertNotIn("not applied", self.forward(b"ZZ_KEY=1\n")[1])
+
     def test_env_still_outranks_the_dotenv(self):
         lines, _ = self.forward(b"ZZ_KEY=1\n", env={"ZZ_KEY": "2"})
         self.assertIn("ZZ_KEY=2", lines)
@@ -92,6 +106,13 @@ class SharedReaderControlPolicy(unittest.TestCase):
         # A tab is whitespace around a value and before a comment, never part of one.
         self.assertEqual(self.entry(b"K=v\t# tab comment\n"), (("v", True), "v"))
         self.assertEqual(self.entry(b'\tK = "q"\t\n'), (("q", True), "q"))
+
+    def test_a_non_breaking_space_around_a_value_never_changes_it(self):
+        for line in ("\u00a0K=false", "K=\u00a0false", "K=false\u00a0", "K=false\u00a0# off",
+                     "K\u00a0=\u00a0'false'\u00a0# off"):
+            with self.subTest(line=line):
+                self.assertEqual(self.entry(f"{line}\n".encode()), (("false", True), "false"))
+        self.assertEqual(self.entry("K=a\u00a0b\n".encode())[1], "a\u00a0b")
 
     def test_control_bearing_values_are_malformed_not_cut(self):
         for raw in (b"K=a\x1bb\n", b"K=a\tb\n", b"K=a\x7fb\n", b"K=a\rb\n", b"K=a\x0bb\n",
