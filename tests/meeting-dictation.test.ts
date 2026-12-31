@@ -122,6 +122,21 @@ describe('meeting dictation', () => {
 		assert.match(readFileSync(first, 'utf-8'), /^---\ntitle: Meeting notes — \d{4}-\d\d-\d\d \d\d:\d\d\n/);
 	});
 
+	it('the plain exit phrase ends the meeting as soon as the note is open', async () => {
+		const t = setup();
+		let opened: Promise<void> | undefined;
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 5, onFire: () => { opened = t.md.enter(); } });
+		g.schedule();
+		g.noteModelAudio(20);
+		g.noteTurnCompleted();
+		for (let i = 0; i < 1000 && !opened; i++) await tick(5);
+		await opened;
+		assert.equal(t.mode, 'transcription');
+		t.provider.say('Sutando, come back');
+		for (let i = 0; i < 1000 && t.mode !== 'agent'; i++) await tick(5);
+		assert.equal(t.mode, 'agent');
+	});
+
 	it('writes each sentence to the note and exits on the phrase', async () => {
 		const t = setup();
 		await t.md.enter();
@@ -749,21 +764,6 @@ describe('meeting entry on a real voice session', () => {
 		t.send(speech(5_000));
 		t.send(interrupted);
 		assert.equal(t.fired, 1);
-	});
-
-	it('the plain exit phrase ends the meeting as soon as the note is open', async () => {
-		const t = setup();
-		let opened: Promise<void> | undefined;
-		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 5, onFire: () => { opened = t.md.enter(); } });
-		g.schedule();
-		g.noteModelAudio(20);
-		g.noteTurnCompleted();
-		for (let i = 0; i < 1000 && !opened; i++) await tick(5);
-		await opened;
-		assert.equal(t.mode, 'transcription');
-		t.provider.say('Sutando, come back');
-		for (let i = 0; i < 1000 && t.mode !== 'agent'; i++) await tick(5);
-		assert.equal(t.mode, 'agent');
 	});
 
 	it('a cancelled switch never enters while the confirmation still plays', async () => {
