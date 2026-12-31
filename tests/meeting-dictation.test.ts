@@ -707,17 +707,6 @@ describe('meeting entry gate', () => {
 		g.cancel();
 	});
 
-	it('hands over what the model said after the switch, not before it', () => {
-		const said: string[] = [];
-		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 0, minMs: 1, onFire: (s) => said.push(s.trim()) });
-		g.schedule();
-		g.noteTurnCompleted([{ role: 'assistant', content: 'Sure.' }]);
-		g.noteModelAudio(1);
-		g.noteInterrupted();
-		g.noteTurnCompleted([{ role: 'assistant', content: 'Meeting mode on.' }, { role: 'user', content: 'Thanks.' }]);
-		assert.deepEqual(said, ['Meeting mode on.']);
-	});
-
 	it('falls back when no confirmation turn arrives', async () => {
 		let fired = 0;
 		const g = createMeetingEntryGate({ fallbackMs: 10, onFire: () => fired++ });
@@ -748,7 +737,7 @@ describe('meeting entry on a real voice session', () => {
 	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
 
 	function voice(fallbackMs = 10_000, tailMs = 0, minMs = 1) {
-		const t = { fired: 0, firedAt: 0, said: '', send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
+		const t = { fired: 0, firedAt: 0, said: '', transcript: () => '', send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
 		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, minMs, onFire: (said) => { t.said = said ?? ''; t.fired++; t.firedAt = Date.now(); } });
 		const switchMode = {
 			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
@@ -756,13 +745,14 @@ describe('meeting entry on a real voice session', () => {
 		};
 		const session = new VoiceSession({
 			sessionId: 'entry', userId: 'user', apiKey: 'test-key', port: 0, host: '127.0.0.1', initialAgent: 'main',
-			agents: [{ name: 'main', instructions: '', tools: [switchMode], onTurnCompleted: async (ctx: { getRecentTurns(n: number): never[] }) => t.gate.noteTurnCompleted(ctx.getRecentTurns(5)) }],
+			agents: [{ name: 'main', instructions: '', tools: [switchMode], onTurnCompleted: async () => t.gate.noteTurnCompleted() }],
 		} as never);
 		noteAudioForEntry(session as never, t.gate);
 		session.sessionManager.transitionTo('CONNECTING');
 		session.sessionManager.transitionTo('ACTIVE');
 		const { transport } = session as unknown as { transport: { handleMessage(m: unknown): void } };
 		t.send = (m) => transport.handleMessage(m);
+		t.transcript = () => session.conversationContext.items.filter((i) => i.role === 'assistant').map((i) => i.content).join('|');
 		return t;
 	}
 	async function switched(t: ReturnType<typeof voice>) {
@@ -786,14 +776,19 @@ describe('meeting entry on a real voice session', () => {
 		await entered(t);
 	});
 
-	it('hands over the words of the confirmation as the model spoke them', async () => {
+	it('hands over the words the model spoke after the switch, and they still reach the transcript', async () => {
 		const t = voice();
+		const words = (text: string) => t.send({ serverContent: { outputTranscription: { text } } });
+		t.send(audio);
+		words('The budget is approved. ');
 		await switched(t);
 		t.send(audio);
-		for (const text of ['Meeting mode on. Say Sutando, ', 'come back when you need me.']) t.send({ serverContent: { outputTranscription: { text } } });
+		words('Meeting mode on. Say Sutando, ');
+		words('come back when you need me.');
 		t.send(turnComplete);
 		await entered(t);
-		assert.equal(t.said.trim(), 'Meeting mode on. Say Sutando, come back when you need me.');
+		assert.equal(t.said, 'Meeting mode on. Say Sutando, come back when you need me.');
+		assert.equal(t.transcript(), 'The budget is approved. Meeting mode on. Say Sutando, come back when you need me.');
 	});
 
 	it('switch in one turn, confirmation in the next: enters as the second ends', async () => {
@@ -882,7 +877,7 @@ describe('meeting entry on a real voice session', () => {
 			eventBus: { subscribe: () => {} },
 		};
 		const heard: number[] = [];
-		noteAudioForEntry(session, { noteModelAudio: (ms) => heard.push(ms), noteInterrupted: () => {} });
+		noteAudioForEntry(session, { noteModelAudio: (ms) => heard.push(ms), noteModelText: () => {}, noteInterrupted: () => {} });
 		const chunks = [10, 20, 30].map((ms) => Buffer.alloc(48 * ms, ms).toString('base64'));
 		for (const c of chunks) session.handleAudioOutput(c);
 		assert.deepEqual(played, chunks);
@@ -911,7 +906,6 @@ describe('meeting entry on a real voice session', () => {
 	it('voice-agent feeds the gate', () => {
 		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src/voice-agent.ts'), 'utf-8');
 		assert.match(src, /noteAudioForEntry\(session as any, meetingEntry\);/);
-		assert.match(src, /meetingEntry\.noteTurnCompleted\(ctx\.getRecentTurns\(/);
 		assert.match(src, /onFire: \(confirmation\) => enterMeetingDictation\(confirmation\)/);
 		assert.match(src, /meetingDictation\?\.enter\(confirmation\)/);
 	});

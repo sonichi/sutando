@@ -185,9 +185,11 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: (conf
 			playedAt = 0;
 			if (pending?.playing) fire();
 		},
-		/** `recent` ends with this turn's conversation items; the model's last one is what it just said. */
-		noteTurnCompleted(recent: Array<{ role?: string; content?: string }> = []) {
-			if (pending?.spokenMs) pending.said += ` ${recent.filter((t) => t.role === 'assistant').pop()?.content ?? ''}`;
+		/** The words of the model's speech; those after the switch are the confirmation's. */
+		noteModelText(text: string) {
+			if (pending) pending.said += text;
+		},
+		noteTurnCompleted() {
 			if (!pending || pending.playing || (++pending.turns < 2 && pending.spokenMs < minMs)) return;
 			const left = playedAt + tailMs - Date.now();
 			if (left <= 0) fire();
@@ -202,16 +204,22 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: (conf
 /** What the gate needs of a voice session. */
 export interface MeetingEntrySession {
 	handleAudioOutput: (data: string) => void;
-	transport: { audioFormat: { outputSampleRate: number } };
+	transport: { audioFormat: { outputSampleRate: number }; onOutputTranscription?: (text: string) => void };
 	eventBus: { subscribe(event: 'turn.interrupted', handler: () => void): unknown };
 }
 
-/** Tells the gate about every chunk of 16-bit model speech; bodhi's first-audio event would miss speech after a word before the switch. */
-export function noteAudioForEntry(session: MeetingEntrySession, gate: { noteModelAudio(ms: number): void; noteInterrupted(): void }): void {
+/** Tells the gate about every chunk of 16-bit model speech and its words; bodhi's first-audio event would miss speech after a word before the switch. */
+export function noteAudioForEntry(session: MeetingEntrySession, gate: { noteModelAudio(ms: number): void; noteModelText(text: string): void; noteInterrupted(): void }): void {
 	const play = session.handleAudioOutput.bind(session);
 	session.handleAudioOutput = (data) => {
 		gate.noteModelAudio(Buffer.byteLength(data, 'base64') / 2 / session.transport.audioFormat.outputSampleRate * 1000);
 		play(data);
+	};
+	const { transport } = session;
+	const transcribed = transport.onOutputTranscription?.bind(transport);
+	transport.onOutputTranscription = (text) => {
+		gate.noteModelText(text);
+		transcribed?.(text);
 	};
 	session.eventBus.subscribe('turn.interrupted', () => gate.noteInterrupted());
 }
