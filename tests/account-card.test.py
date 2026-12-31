@@ -4291,6 +4291,50 @@ class LimitOver(Base):
         self.assertIn("FORBIDDEN", done["why"])
         self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
 
+    def test_a_card_whose_dm_or_core_cannot_be_read_is_left_as_it_was(self):
+        rc, out = self.run_(["post", "--room", DM])
+        for broken in (mock.patch.object(acc, "_owner_dm", return_value=""),
+                       mock.patch.object(acc, "_owner_dm", side_effect=OSError("unread"))):
+            with broken:
+                rc, done = self.run_(["settle", "--event", out["event_id"]])
+            self.assertEqual((rc, done["status"]), (1, "failed"))
+            self.assertEqual(len(self.fake.calls), 1)
+            self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
+
+    def test_a_closed_card_is_reported_closed_though_its_ledger_could_not_be_written(self):
+        rc, plain = self.run_(["post", "--room", DM])
+        with mock.patch.object(acc.issued_cards, "settle", side_effect=OSError("full")):
+            rc, done = self.run_(["settle", "--event", plain["event_id"]])
+            self.assertEqual((rc, done["status"], done["edited"]), (0, "posted", True))
+            rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit"])
+            rc, done = self.run_(["settle", "--event", out["event_id"]])
+        self.assertEqual((rc, done["resolved"]), (0, out["item"]["id"]))
+        self.assertEqual(self.manager().active(), [])
+
+    def test_an_item_that_cannot_be_named_or_made_again_is_unknown_and_nothing_is_edited(self):
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit"])
+        rc, done = self.run_(["settle", "--event", out["event_id"], "--item", json.dumps(dict(out["item"], id="../x"))])
+        self.assertEqual((rc, done["status"]), (3, "unknown"))
+        self.assertEqual(len(self.manager().active()), 1)
+        self.record(out["item"]["id"]).unlink()
+        with mock.patch.object(acc, "_owner_dm", return_value=""):
+            rc, done = self.run_(["settle", "--event", out["event_id"], "--item", json.dumps(out["item"])])
+        self.assertEqual((rc, done["status"]), (3, "unknown"))
+        self.assertEqual([c[0] for c in self.fake.calls], ["room.message.send"])
+
+    def test_a_second_message_of_the_item_that_is_not_edited_is_asked_again(self):
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit"])
+        item = self.manager().store.load(out["item"]["id"])
+        acc._keep_item(self.ws, item, "$twin", DM)
+        real = self.fake.execute
+        self.fake.execute = lambda *a, **k: {"is_error": True, "code": "FORBIDDEN"}
+        rc, done = self.run_(["settle", "--event", out["event_id"]])
+        self.assertEqual((rc, done["status"]), (3, "unknown"))
+        self.fake.execute = real
+        rc, done = self.run_(["settle", "--event", out["event_id"]])
+        self.assertEqual((rc, self.fake.calls[-1][:1], self.fake.calls[-1][1]["event_id"]),
+                         (0, ("room.message.edit",), "$twin"))
+
     # -- the item must close on every client: the edit always carries it ------------------------------
 
     def record(self, item_id):

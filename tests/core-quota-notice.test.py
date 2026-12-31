@@ -259,6 +259,15 @@ class Sender(Base):
             raise subprocess.TimeoutExpired(cmd, 1)
         self.assertFalse(cqn.card_sender(["x"], self.ws, log=lambda *a: None, run=hung)("t"))
 
+    def test_a_close_with_no_answer_is_not_known_and_a_refused_one_is_refused(self):
+        def hung(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 1)
+        for want, run in ((None, hung), (None, lambda cmd, **kw: mock.Mock(stdout="", returncode=1)),
+                          (None, lambda cmd, **kw: mock.Mock(stdout='{"status": "unknown"}', returncode=3)),
+                          (False, lambda cmd, **kw: mock.Mock(stdout='{"status": "failed"}', returncode=1)),
+                          (True, lambda cmd, **kw: mock.Mock(stdout='{"status": "posted"}', returncode=0))):
+            self.assertIs(cqn.card_sender(["x"], self.ws, log=lambda *a: None, run=run).settle("$e"), want)
+
 
 class ClaudeCoreMonitor(Base):
     def setUp(self):
@@ -696,6 +705,24 @@ class CardsOver(Base):
             return self.can_settle
         send.settle = settle
         self.send = send
+
+    def test_a_limit_whose_close_cannot_be_noted_is_kept_and_closed_on_a_later_pass(self):
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.setUp()
+                q = self.notice()
+                q.hit()
+                broken = (mock.patch.object(Path, "read_text", side_effect=PermissionError) if unreadable
+                          else mock.patch("local_record.write_whole", side_effect=OSError("full")))
+                rec = q.load()
+                with broken:
+                    self.assertFalse(q.retire(rec))
+                    with mock.patch.object(q, "load", return_value=rec):
+                        self.assertEqual(q.cleared(), "")
+                self.assertEqual(self.settled, [])
+                self.assertTrue(self.record()["since"])
+                self.assertEqual(q.cleared(), "quota-cleared")
+                self.assertEqual(self.settled, [("$card1", False)])
 
     def test_a_limit_that_clears_settles_its_card(self):
         q = self.notice()
