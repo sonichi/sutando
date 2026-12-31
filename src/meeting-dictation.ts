@@ -99,7 +99,7 @@ const ECHO_WINDOW_MS = 7000;
 const MIN_ECHO_WORDS = 3;
 const wordsOf = (text: string) => text.toLowerCase().replace(/['’]ll\b/g, ' will').replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
 
-/** Drops a line made only of the confirmation's words, spaced anyhow, or the start of one that runs to the confirmation's end.
+/** Drops a line of only the confirmation's words, or a start up to its end where a sentence ends or an exit command follows.
  * An exit phrase on its own is never taken as an echo: a person ending the meeting sounds the same. */
 export function withoutConfirmationEcho(line: string, confirmation: string): string {
 	const said = wordsOf(confirmation);
@@ -111,7 +111,9 @@ export function withoutConfirmationEcho(line: string, confirmation: string): str
 		if (!isRun(wordsOf(start).join(''), end !== ends[0])) continue;
 		const command = findExitCommand(start);
 		if (command && !command.before && !command.after && !command.following) continue;
-		return line.slice(end).replace(/^[\s,.!?。，！？"”]+/, '');
+		const after = line.slice(end);
+		const rest = after.replace(/^[\s,.!?。，！？"”]+/, '');
+		if (!rest || /^["”]?[.!?。！？]/.test(after) || findExitCommand(rest)) return rest;
 	}
 	return line;
 }

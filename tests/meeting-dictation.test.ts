@@ -162,6 +162,28 @@ describe('meeting dictation', () => {
 		assert.equal(t.mode, 'agent');
 	});
 
+	for (const line of ['and take notes on the budget please', 'I will stay silent and take notes today']) it(`a sentence that goes on past the confirmation's words is kept whole: ${line}`, async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say(line);
+		assert.ok(readFileSync(t.md.notePath!, 'utf-8').endsWith(`] ${line}\n`));
+	});
+
+	it('the end of an echo with a full stop is cut from the speech after it', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say('and take notes. First item is the budget.');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] First item is the budget\.\n$/);
+	});
+
+	it('a person can end the meeting in the same line as an echo without a full stop', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say('Until then I\'ll stay silent and take notes Sutando, come back.');
+		await tick();
+		assert.equal(t.mode, 'agent');
+	});
+
 	it('a person can end the meeting at once, also when the confirmation ends with the exit phrase', async () => {
 		for (const said of [MEETING_ENTRY_SAY, `Meeting mode on. To bring me back, say ${MEETING_EXIT_PHRASE}.`]) {
 			for (const line of ['Sutando, come back.', 'Okay, Sutando, come back please.', 'Sutando, come back and summarize.', 'We are done. Sutando, come back.', 'Sutando, come back. What did we decide?']) {
