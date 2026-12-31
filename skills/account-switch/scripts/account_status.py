@@ -49,7 +49,7 @@ def _row(row: Mapping) -> dict:
             choices += [_choice(i) for i in _only(act, {"label", "kind", "style", "items"})["items"]]
         else:
             choices.append(_choice(act))
-    return {"title": row["title"], "value": row.get("subtitle") or "", "choices": choices}
+    return {"title": row["title"], **({"value": row["subtitle"]} if row.get("subtitle") else {}), "choices": choices}
 
 
 def _buttons(buttons: list) -> list:

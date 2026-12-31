@@ -68,6 +68,11 @@ class Screen(unittest.TestCase):
                             {"label": "Key", "reply": "Add key"}],
                 "note": "No codes here."}]}}]})
 
+    def test_a_row_without_a_value_has_no_value_field(self):
+        """The catalog refuses an empty value, as on a signed-out card's "Account" row."""
+        for row in ({"title": "Account"}, {"title": "Account", "subtitle": ""}):
+            self.assertEqual(root(self.of({**panel(), "groups": [{"rows": [row]}]}))["rows"], [{"title": "Account", "choices": []}])
+
     def test_a_card_it_has_no_field_for_is_no_screen(self):
         self.assertIsNotNone(self.of(panel(buttons=[button()])))
         for name, card in {
