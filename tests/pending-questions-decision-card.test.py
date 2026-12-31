@@ -166,6 +166,40 @@ class QueueQuestion(unittest.TestCase):
         self.assertTrue(out["card"])
         self.assertEqual([(a.label) for a in _manager(ws).get(out["card"]).actions], ["Approve", "Decline"])
 
+    def _card_from(self, text: str):
+        ws = _ws("ag2space")
+        (ws / "tasks").mkdir()
+        tf = ws / "tasks" / "task-1.txt"
+        tf.write_text(text)
+        m = _manager(ws)
+        out = _ask("Go?", task_file=str(tf), workspace=ws, host="h", default_action="go", manager=m)
+        return m.get(out["card"])
+
+    def test_the_card_keeps_the_task_that_asked_and_shows_it_to_no_client(self):
+        req = self._card_from("id: task-1\nsource: ag2space\nchannel_id: !r:x\ntask_id: 7f3a\naccess_tier: owner\ntask: x\n")
+        kept = {k: req.subject.get(k) for k in ("task", "platform_task", "task_room")}
+        self.assertEqual(kept, {"task": "task-1", "platform_task": "7f3a", "task_room": "!r:x"})
+        self.assertFalse(set(kept) & set(req.to_wire().get("subject") or {}))
+
+    def test_a_task_the_server_does_not_serve_is_kept_by_its_own_id_alone(self):
+        for more in ("source: chat\n", "source: ag2space\n", "source: ag2space\nchannel_id: !r:x\n",
+                     "source: ag2space\nchannel_id: !r:x\ntask_id: \n", "source: ag2space\nchannel_id: \ntask_id: 7f3a\n",
+                     "source: chat\nchannel_id: !r:x\ntask_id: 7f3a\n"):
+            with self.subTest(more):
+                self.assertEqual(ask.asking_task(f"id: task-1\n{more}access_tier: owner\ntask: x\n"), {"task": "task-1"})
+
+    def test_no_line_of_the_body_and_no_odd_id_names_a_task(self):
+        for text in ("task: x\nid: task-9\ntask_id: 7f3a\n", "id: \nsource: ag2space\ntask: x\n",
+                     "id: ../task-1\nsource: ag2space\nchannel_id: !r:x\ntask_id: 7f3a\ntask: x\n"):
+            with self.subTest(text):
+                self.assertEqual(ask.asking_task(text), {})
+
+    def test_a_question_asked_from_no_task_names_none(self):
+        ws = _ws("ag2space")
+        m = _manager(ws)
+        out = _ask("Go?", workspace=ws, host="h", default_action="go", manager=m)
+        self.assertFalse({"task", "platform_task", "task_room"} & set(m.get(out["card"]).subject))
+
     def test_options_alone_are_the_buttons_as_given_with_no_approve(self):
         ws = _ws("ag2space")
         m = _manager(ws)
