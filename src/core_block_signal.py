@@ -34,10 +34,12 @@ import contextlib
 import hashlib
 import json
 import os
+import queue
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -287,7 +289,8 @@ def _toml_str(s: str) -> str:
 
 
 def codex_hook_command(repo: str) -> str:
-    return f"bash {shlex.quote(str(Path(repo).resolve() / 'src' / 'core-block-hook.sh'))} codex"
+    # Forward slashes on Windows too: an npm-installed codex runs through Git's env.exe, which halves "\\\\".
+    return f"bash {shlex.quote((Path(repo).resolve() / 'src' / 'core-block-hook.sh').as_posix())} codex"
 
 
 def codex_args(repo: str) -> list:
@@ -303,13 +306,24 @@ class _AppServer:
     """A `codex app-server` over stdio, for the two requests trust seeding needs."""
 
     def __init__(self, argv, env, cwd, timeout):
-        import selectors
         self.deadline = time.monotonic() + timeout
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, env=env, cwd=cwd)
-        self.sel = selectors.DefaultSelector()
-        self.sel.register(self.p.stdout, selectors.EVENT_READ)
+                                  stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env, cwd=cwd)
+        # A thread, not a selector: Windows selects on sockets only.
+        self.lines: queue.Queue[str] = queue.Queue()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
         self.next_id = 0
+
+    def _read(self):
+        """Queue each line, then "" once there are no more."""
+        try:
+            for line in self.p.stdout:
+                self.lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.lines.put("")
 
     def call(self, method, params):
         self.next_id += 1
@@ -318,9 +332,10 @@ class _AppServer:
         self.p.stdin.flush()
         while True:
             left = self.deadline - time.monotonic()
-            if left <= 0 or not self.sel.select(left):
-                raise TimeoutError(f"codex app-server did not answer {method}")
-            line = self.p.stdout.readline()
+            try:
+                line = self.lines.get(timeout=max(left, 0))
+            except queue.Empty:
+                raise TimeoutError(f"codex app-server did not answer {method}") from None
             if not line:
                 raise RuntimeError(f"codex app-server exited before answering {method}")
             msg = json.loads(line)
@@ -334,12 +349,15 @@ class _AppServer:
         self.p.stdin.flush()
 
     def close(self):
-        self.sel.close()
-        for step in (self.p.kill, lambda: self.p.wait(timeout=5), self.p.stdin.close, self.p.stdout.close):
+        # stdin first: on Windows `codex` can be a .cmd, and what it started ends on this, not on the kill.
+        for step in (self.p.stdin.close, self.p.kill, lambda: self.p.wait(timeout=5), lambda: self.reader.join(1)):
             try:
                 step()
             except Exception:  # noqa: BLE001
                 pass
+        # While the thread still reads (a child of codex holds the pipe), closing it would block.
+        if not self.reader.is_alive():
+            self.p.stdout.close()
 
 
 def _our_hooks(result: dict, cmd: str) -> list:
@@ -347,8 +365,9 @@ def _our_hooks(result: dict, cmd: str) -> list:
             if h.get("source") == "sessionFlags" and h.get("command") == cmd]
 
 
-#: Codex answers the whole exchange in well under a second; a launch never waits longer on it.
-SEED_TIMEOUT_S = 5.0
+#: Codex answers in well under a second on macOS and in about two on Windows, more when several start
+#: at once; a launch never waits longer on it.
+SEED_TIMEOUT_S = 15.0 if os.name == "nt" else 5.0
 
 
 def seed_codex_trust(repo: str, codex_home: str, cwd: str, codex_bin: str = "codex",
