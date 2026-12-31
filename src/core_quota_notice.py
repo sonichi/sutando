@@ -287,6 +287,38 @@ def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print
     return send
 
 
+# Cards posted before stops had ids (or by a caller that names none): the ledger holds them without one.
+OLD_CARD_ID, OLD_KEEP_S = "core-account-switch", 4 * 86400
+OLD_SIGNED_OUT, OLD_RETRY = "account-card:signed-out:", "retry now"
+CARD_TIMES = ("state", "account-card-keys.json")    # event -> when that card was posted (account_card.ISSUED)
+
+
+def old_cards(workspace, now: float, tried: float = 0.0) -> list:
+    """[{event, signed_out, sent}] for the limit and signed-out cards of the core that name no stop and were
+    never closed. A limit card offers Retry, or was sent right after `tried` (the notice's own record of a
+    send); a signed-out card's send was named so. The menu the owner asks for is neither."""
+    import issued_cards
+    doc = issued_cards._load(issued_cards.ledger_path(workspace))
+    try:
+        times = json.loads(Path(workspace).joinpath(*CARD_TIMES).read_text(encoding="utf-8"))["cards"]
+    except (OSError, ValueError, KeyError, TypeError):
+        times = {}
+    sends = sorted((float(at), op) for op, at in (doc.get("intents") or {}).items() if op.startswith("account-card:"))
+    out = []
+    for event, card in [*(doc.get("retired") or {}).items(), *(doc.get("cards") or {}).items()]:
+        if not isinstance(card, dict) or card.get("card_id") != OLD_CARD_ID or card.get("stop") or card.get("why") == "settled":
+            continue
+        kept = times.get(event) if isinstance(times, dict) else None
+        # A replaced card keeps no time of its own: it was sent before it was replaced.
+        sent = float(card.get("issued_at") or (kept or {}).get("ts") or float(card.get("expires_at") or 0) - issued_cards.TTL_S)
+        op = next((name for at, name in reversed(sends) if at <= sent), "") if card.get("issued_at") or kept else ""
+        offers = card.get("offers") if isinstance(card.get("offers"), dict) else {}
+        signed_out = op.startswith(OLD_SIGNED_OUT) or "Sign in again" in offers
+        if now - sent <= OLD_KEEP_S and (signed_out or OLD_RETRY in offers or tried and 0 <= sent - tried <= SEND_TIMEOUT_S):
+            out.append({"event": event, "signed_out": signed_out, "sent": sent})
+    return out
+
+
 def new_stop_id() -> str:
     """A new id for one limit or sign-out. Drawn at random, not from the clock or the cause: two stops may
     share both, in one core or across an owner's agents. The record keeps it from before the first send."""
@@ -328,6 +360,7 @@ class QuotaNotice:
         self.name, self.send, self.log, self.now = name, send, log, now
         # With `runtime` ("codex" | "claude"), the limit is also recorded in core_account_health.
         self.runtime, self.account = runtime, account
+        self._ledger = None         # (the card ledger's stamp, the old cards it held)
         self.signin = signin        # a digest of the account in use, to tell its limit from another account's
 
     def _on(self) -> str:
@@ -397,14 +430,21 @@ class QuotaNotice:
         if not rec.get("since"):
             last = rec.get("last")
             if isinstance(last, dict) and (not by_screen or at - float(last.get("back") or at) >= CONFIRM_S):
-                if self.retire(last):
+                if self.retire(last) and self.retire_old(at if not by_screen else float(last["back"]), last):
                     self.save({})
             elif isinstance(last, dict) and last.get("back") is None:
                 self.save({"last": dict(last, back=at)})
             else:
                 self.settle_owed()
+                if not isinstance(last, dict) and self._old():
+                    # Cards of a limit this record no longer tells of: the same proof ends them.
+                    back = float(rec.get("old_back") or at)
+                    if by_screen and at - back < CONFIRM_S:
+                        self.save({"old_back": back})
+                    elif self.retire_old(back if by_screen else at):
+                        self.save({})
             return ""
-        if not by_screen and not self.retire(rec):
+        if not by_screen and not (self.retire(rec) and self.retire_old(at, rec)):
             return ""           # its cards could not be noted as owed: the episode ends on a later pass
         self.save({"last": dict(rec, back=at)} if by_screen else {})
         self.health("ok")
@@ -464,9 +504,45 @@ class QuotaNotice:
         self.settle_owed(now=True)
         return True
 
+    def _old(self, tried: float = 0.0) -> list:
+        """The old cards (`old_cards`) not yet owed. The ledger is read again only when it changed."""
+        if getattr(self.send, "settle", None) is None:
+            return []
+        import issued_cards
+        try:
+            at = issued_cards.ledger_path(self.workspace).stat()
+            stamp = (at.st_mtime_ns, at.st_size, tried)
+            if self._ledger is None or self._ledger[0] != stamp:
+                self._ledger = (stamp, old_cards(self.workspace, self.now(), tried))
+        except FileNotFoundError:
+            return []
+        except Exception as e:  # noqa: BLE001 - unread: the old cards stay as they are
+            self.log("old quota cards not read:", type(e).__name__)
+            return []
+        owed = {r["event"] for r in self._owed() or []}
+        return [c for c in self._ledger[1] if c["event"] not in owed and self.now() - c["sent"] <= OLD_KEEP_S]
+
+    def retire_old(self, before: float, rec: Optional[dict] = None) -> bool:
+        """The core is confirmed working since `before`: every old card sent by then is over, and is owed its
+        closing words. One sent later, or one that names its stop, is not touched. False: not noted."""
+        old = [c for c in self._old(float((rec or {}).get("tried") or 0)) if c["sent"] <= before]
+        if not old:
+            return True
+        owed = self._owed()
+        if owed is None:
+            return False
+        # A few at a time, so the monitor is never held up by many edits; the rest are found again.
+        room, at = max(0, OWED_KEEP - len(owed)), self.now()
+        rows = [dict(c, next=at + 10 * (i // 3)) for i, c in enumerate(old[:room])]
+        if rows and not self._keep_owed(owed + rows):
+            return False
+        self.settle_owed()
+        return True
+
     def settle_owed(self, now: bool = False) -> None:
         """Ask each owed card to say it is over. One that carries an item, or stands for a stop, is asked
-        until that is done, at RETRY_S doubling; another is dropped once refused, or after AGAIN_TRIES."""
+        until that is done, at RETRY_S doubling, and an old card for OLD_KEEP_S; another is dropped once
+        refused, or after AGAIN_TRIES."""
         settle = getattr(self.send, "settle", None)
         owed = self._owed() if settle is not None else None
         if not owed:
@@ -484,7 +560,7 @@ class QuotaNotice:
                 self.log("quota card not settled:", type(e).__name__)
                 done = None
             tries = int(row.get("tries") or 0) + 1
-            kept = row.get("item") or row.get("stop")
+            kept = row.get("item") or row.get("stop") or at - float(row.get("sent") or 0) <= OLD_KEEP_S
             if done is True or (not kept and (done is False or tries >= AGAIN_TRIES)):
                 continue
             left.append(dict(row, tries=tries, next=at + RETRY_S * 2 ** min(tries - 1, AGAIN_TRIES)))
@@ -549,6 +625,8 @@ class QuotaNotice:
             on = self._on()
             if on:
                 rec["on"] = on
+        elif not rec.get("stop") and not rec.get("events"):
+            rec = dict(rec, stop=new_stop_id())     # told before stops had ids and still on: one from now on
         rec["name"] = self.name
         rec["why"] = why
         rec["seen"] = at                 # a limit with no reset time is dated from when it was last seen

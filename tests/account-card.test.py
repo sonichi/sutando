@@ -4713,6 +4713,139 @@ class OneStop(LimitOver):
             self.monitor().hit()
         self.assertEqual(self.room().rows(), (1, 1))
 
+    # -- cards posted before stops had ids -------------------------------------------------------------
+
+    def one_clock(self):
+        """Every time the cards keep is this test's clock."""
+        for f in (acc.post_menu, acc.cmd_post):
+            kept = mock.patch.dict(f.__kwdefaults__, {"now": lambda: self.clock[0]})
+            kept.start()
+            self.addCleanup(kept.stop)
+        clock = mock.patch.object(time, "time", lambda: self.clock[0])
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def old_version(self, signed_out, cards=1, over=False):
+        """What the version before leaves: cards with no item and no stop, and a record with neither its
+        stop nor its events (`over`: it saw the limit end, and forgot the record)."""
+        with mock.patch.object(acc, "waiting_item", lambda *a, **k: None):
+            for n in range(cards):
+                self.run_(["post", "--owner-dm", *(["--signed-out"] if signed_out else ["--retry", "--lead", "limit"])])
+                self.clock[0] += 61
+        why = {"why": "signed-out"} if signed_out else {"why": "quota"}
+        import core_quota_notice as cqn
+        rec = {} if over else {"since": self.clock[0] - 61 * cards, "name": "Claude Code", "told": True, "via": "card",
+                               "tried": self.clock[0] - 61 * cards, "carded": [],
+                               "why": cqn.SIGNED_OUT if signed_out else why["why"]}
+        self.monitor().save(rec)
+        return [f"$card{n + 1}" for n in range(len(self.fake.calls) - cards, len(self.fake.calls))]
+
+    def working(self, times=2):
+        for _ in range(times):
+            self.monitor().cleared(by_screen=True)
+            self.clock[0] += 61
+
+    def waiting(self, events):
+        """Those of `events` that still show their card."""
+        room = self.room()
+        return [e for e in events if ac.CARD_KEY in room.messages[e]]
+
+    def each_kind(self):
+        for signed_out in (False, True):
+            with self.subTest(signed_out=signed_out):
+                self.setUp()
+                self.one_clock()
+                yield signed_out
+
+    def test_an_old_card_closes_on_confirmed_working_whenever_its_limit_ended(self):
+        for signed_out in self.each_kind():
+            for cards, over in ((1, True), (1, False), (3, True), (3, False)):
+                old = self.old_version(signed_out, cards, over)
+                self.working(1)
+                self.assertEqual(self.waiting(old), old)        # one reading is not proof
+                self.working(3)
+                self.assertEqual(self.waiting(old), [], (cards, over))
+            words = {c[1]["body"] for c in self.fake.calls if c[0] == "room.message.edit"}
+            self.assertEqual(words, {f"Account: {acc.SIGNED_IN_AGAIN if signed_out else acc.LIMIT_OVER}"})
+            edits = len(self.fake.calls)
+            self.working(5)
+            self.assertEqual(len(self.fake.calls), edits)       # once
+
+    def test_an_answered_turn_is_proof_for_an_old_card_too(self):
+        for signed_out in self.each_kind():
+            old = self.old_version(signed_out, over=True)
+            self.monitor().cleared()
+            self.assertEqual(self.waiting(old), [])
+
+    def test_an_old_card_whose_limit_is_still_on_stays_and_its_stop_gets_one_id(self):
+        import core_quota_notice as cqn
+        for signed_out in self.each_kind():
+            kw = {"why": cqn.SIGNED_OUT} if signed_out else {}
+            old = self.old_version(signed_out)
+            self.monitor().hit(**kw)
+            stop = cqn.open_stop(self.ws)
+            self.assertRegex(stop, r"^stop_[0-9a-f]{16}$")
+            self.clock[0] += 3 * 3600
+            self.monitor().hit(**kw)
+            self.monitor().settle_owed()
+            self.assertEqual((self.waiting(old), cqn.open_stop(self.ws)), (old, stop))
+            self.working(1)
+            self.monitor().hit(**kw)                            # back before it was known over
+            self.clock[0] += 61
+            self.working(1)
+            self.assertEqual(self.waiting(old), old)
+
+    def test_an_old_card_that_could_not_be_closed_is_asked_again_after_a_restart(self):
+        for signed_out in self.each_kind():
+            old, real = self.old_version(signed_out, over=True), self.fake.execute
+            self.fake.execute = lambda *a, **k: {"is_error": True, "code": "UNAVAILABLE"}
+            self.working(8)                                     # refused for longer than a plain card is asked
+            self.assertEqual(self.waiting(old), old)
+            self.fake.execute = real
+            self.clock[0] += 3600
+            self.working(1)
+            self.assertEqual(self.waiting(old), [])
+
+    def test_a_late_close_of_old_cards_never_reaches_a_later_stop(self):
+        import core_quota_notice as cqn
+        for signed_out in self.each_kind():
+            kw = {"why": cqn.SIGNED_OUT} if signed_out else {}
+            old, real = self.old_version(signed_out, over=True), self.fake.execute
+            self.fake.execute = lambda *a, **k: {"is_error": True, "code": "UNAVAILABLE"}
+            self.working(2)
+            self.fake.execute = real
+            self.assertEqual(self.monitor().hit(**kw), "quota-card")
+            new = f"$card{len(self.fake.calls)}"
+            for _ in range(3):
+                self.clock[0] += 3600
+                self.monitor().hit(**kw)
+            self.assertEqual((self.waiting(old), self.waiting([new])), ([], [new]))
+            self.assertEqual(self.room().phone(), 1)
+
+    def test_the_menu_the_owner_asked_for_is_not_an_old_card(self):
+        for signed_out in self.each_kind():
+            self.run_(["post", "--room", DM, "--reply-to", "$asked"])
+            self.working(4)
+            self.assertEqual(self.waiting(["$card1"]), ["$card1"])
+            self.assertEqual(self.monitor().load(), {})
+
+    def test_an_old_limit_card_with_no_retry_is_known_by_the_record_of_its_send(self):
+        """A Codex core's limit card reads as the menu the owner asks for, so only the record tells it apart."""
+        for over, left in ((False, 0), (True, 1)):
+            self.setUp()
+            self.one_clock()
+            with mock.patch.object(self, "RUNTIME", "codex"):
+                old = self.old_version(False, over=over)
+                self.working(4)
+            self.assertEqual(len(self.waiting(old)), left)
+
+    def test_with_no_reading_of_the_core_working_nothing_old_is_closed(self):
+        for signed_out in self.each_kind():
+            old = self.old_version(signed_out, over=True)
+            self.clock[0] += 2 * 86400
+            self.monitor().settle_owed()
+            self.assertEqual(self.waiting(old), old)
+
 
 if __name__ == "__main__":
     unittest.main()

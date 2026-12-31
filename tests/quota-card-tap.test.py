@@ -286,6 +286,19 @@ class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
         for k, event in enumerate(old):     # the second goes through the plain card the first one's answer posted
             self.assert_does_nothing(event, f"task-old-{k}")
 
+    def test_a_card_that_names_no_stop_acts_on_no_card_that_names_one(self):
+        """A card of the version before, replaced by the card of a later limit that offers the same."""
+        _, old = self.quota_card()
+        path = issued_cards.ledger_path(self.ws)
+        doc = json.loads(path.read_text())
+        doc["cards"][old].pop("stop")
+        path.write_text(json.dumps(doc))
+        new = self.card_again("task-typed")
+        self.assertIsNone(issued_cards.successor(self.ws, old))
+        self.assert_does_nothing(old, "task-old")
+        path = self.tap_task(self.USE, new, name="task-new")
+        self.assertEqual(self.intercept(path), sci.ANSWERED)    # the later card itself still acts
+
     def test_the_later_stops_own_card_acts(self):
         _, new = self.two_stops()
         path = self.tap_task(self.USE, new)

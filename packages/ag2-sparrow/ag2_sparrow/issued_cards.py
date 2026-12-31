@@ -207,7 +207,8 @@ def settle(workspace: Path, event_id: str, *, now: Optional[float] = None, stop:
     path = ledger_path(workspace)
     with locked_file(path.with_name(path.name + ".lock")):
         cards, retired = _read(path), _load(path).get("retired") or {}
-        over = {k: v for k, v in cards.items() if k == str(event_id or "")}
+        over = {k: v for k, v in [*retired.items(), *cards.items()]
+                if k == str(event_id or "") and isinstance(v, dict) and v.get("why") != "settled"}
         if stop:
             over.update({k: v for k, v in [*retired.items(), *cards.items()]
                          if isinstance(v, dict) and v.get("stop") == stop and v.get("why") != "settled"})
@@ -240,14 +241,14 @@ def retired(workspace: Path, event_id: str, *, now: Optional[float] = None) -> O
 def successor(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Optional[tuple]:
     """(event id, record) of the live card that replaced the retired card `event_id`, through any chain of
     replacements; None when it was settled, when nothing that replaced it is live now, or when a card on the
-    way tells of another stop (limit or sign-out) than `event_id` did."""
+    way tells of another stop (limit or sign-out) than `event_id` did, which one that named none always does."""
     now = time.time() if now is None else now
     path = ledger_path(workspace)
     gone, cards, seen = _retired(path, now), _read(path), set()
     at = str(event_id or "")
     stop = (gone.get(at) or {}).get("stop")
     while at in gone and at not in seen:
-        if stop and gone[at].get("stop", stop) != stop:
+        if gone[at].get("stop", stop) != stop:
             return None
         seen.add(at)
         nxt = str(gone[at].get("by") or "")
@@ -255,7 +256,7 @@ def successor(workspace: Path, event_id: str, *, now: Optional[float] = None) ->
             return None
         at = nxt
     entry = live(workspace, at, now=now) if at != str(event_id or "") else None
-    if stop and (entry or {}).get("stop", stop) != stop:
+    if (entry or {}).get("stop", stop) != stop:
         return None
     return (at, entry) if entry is not None and isinstance(cards.get(at), dict) else None
 
