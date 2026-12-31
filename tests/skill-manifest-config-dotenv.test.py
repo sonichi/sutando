@@ -90,6 +90,14 @@ class ForwardKeepsDotenvAboveManifest(unittest.TestCase):
                 (src / f.name).symlink_to(f)
         self.assert_defaults_kept(FORWARD)
 
+    def test_a_read_back_that_stops_halfway_is_not_followed_by_the_whole_list(self):
+        lines, err = self.forward(b"ZZ_KEY=1\n", script=FORWARD.replace(
+            "forward_skill_manifest_config;",
+            'cat() { printf "ZZ_KEY"; return 1; }; forward_skill_manifest_config;'))
+        self.assertNotIn("ZZ_KEYZZ_KEY", "\n".join(lines))
+        self.assertIn("exported=<unset>", lines)
+        self.assertEqual(err.count("some skill defaults could not be passed on"), 1, err)
+
     def assert_defaults_kept(self, script):
         lines, err = self.forward(b"ZZ_KEY=1\n", script=script)
         self.assertIn("ZZ_KEY=0", lines)

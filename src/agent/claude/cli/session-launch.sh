@@ -537,7 +537,10 @@ _manifest_config_records() {
     if skill_manifest_config_pending "$REPO" "$PY" > "$_mr/records" \
       && "$PY" "$REPO/src/skill_config.py" dotenv-defer "$REPO" < "$_mr/records" > "$_mr/deferred" \
       && [ "$(tr -cd '\0' < "$_mr/records" | wc -c)" -eq "$(tr -cd '\0' < "$_mr/deferred" | wc -c)" ]; then
-      cat "$_mr/deferred" && _mr_ok=1
+      # Set first: a cat that fails halfway must not be followed by the whole list again.
+      _mr_ok=1
+      cat "$_mr/deferred" \
+        || printf 'skill-manifest-config: some skill defaults could not be passed on\n' >&2
     fi
     rm -f "$_mr/records" "$_mr/deferred"
     rmdir "$_mr" 2>/dev/null || true
