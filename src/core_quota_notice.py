@@ -540,8 +540,8 @@ class QuotaNotice:
         elif isinstance(last, dict):
             over.append(last)
             rec = {k: v for k, v in rec.items() if k != "last"}
-        for ended in over:
-            self.retire(ended)
+        if not all([self.retire(ended) for ended in over]):
+            return "quota-not-posted"    # its close is not on disk: the record stays, and this comes again
         if not rec.get("since"):
             # One id for this limit or sign-out, from its first sight to its end: every card, retry and
             # close of it names this and nothing else, so a later one of the same cause is never touched.
