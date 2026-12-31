@@ -21,15 +21,15 @@ spec = u.spec_from_file_location("ciw_worker_limit", REPO / "src" / "core-input-
 M = u.module_from_spec(spec)
 spec.loader.exec_module(M)
 
-import limit_auto_switch  # noqa: E402
-import recovery_actions as RA  # noqa: E402
-import runtime_models  # noqa: E402
-import worker_limit_card as wlc  # noqa: E402
-from hitl import recovery, tui_gate  # noqa: E402
-from hitl.manager import HitlManager, HitlStore  # noqa: E402
-from hitl.projector import WIRE_FIELD, project  # noqa: E402
-from hitl.replies import REPLY_FIELD, HitlReplyHandler  # noqa: E402
-from hitl.schema import STATUS_RESOLVED  # noqa: E402
+import limit_auto_switch
+import recovery_actions as RA
+import runtime_models
+import worker_limit_card as wlc
+from hitl import recovery, tui_gate
+from hitl.manager import HitlManager, HitlStore
+from hitl.projector import WIRE_FIELD, project
+from hitl.replies import REPLY_FIELD, HitlReplyHandler
+from hitl.schema import STATUS_RESOLVED
 
 PICKER = (REPO / "tests/fixtures/claude-model-menu/2.1.353-120-columns.txt").read_text()
 FABLE = "You've reached your Fable limit · resets 3am"
@@ -265,6 +265,24 @@ class OneTapForAll(Base):
     def test_one_worker_keeps_the_buttons_of_its_own_card(self):
         got = self.hits(1, "Ada")
         self.assertEqual({a.id for a in self.cards()[0].actions} - {"wait"}, {a.id for a in got.actions})
+
+    def test_one_worker_reads_how_to_go_on_sooner_as_its_own_card_says_it(self):
+        got = self.hits(1, "Ada")
+        [card] = self.cards()
+        said = card.message.split("\n\n")[-1]
+        self.assertIn("To keep working now, tap a model below", said)
+        self.assertIn(said, got.message, "the same words as on the worker's own card")
+        self.hits(2, "Ben")
+        self.assertNotIn("To keep working now", self.cards()[0].message)
+
+    def test_one_worker_without_buttons_reads_about_credits_and_another_account(self):
+        got = self.hits(1, "Ada")
+        with self.manager().store.locked():
+            got.actions = []
+            self.manager().store.save(got)
+        wlc.sync(self.manager())
+        said = self.cards()[0].message
+        self.assertIn("extra credits, /login to switch to another account", said)
 
     def test_a_limit_on_every_model_offers_waiting_first(self):
         self.hits(1, "Ada", WEEKLY)

@@ -21,11 +21,14 @@ from typing import Dict, List, Optional
 
 SOURCE = "worker-limit"     # the shared card's `subject.source`
 FACTS = "limit_facts"       # what a worker's own record knows of its limit
-HANDED = "handed"           # on the shared card: {worker record id: its revision} of the tap handed out
-RESULT = "result"           # on the shared card: how the last tap went, {"switched": n, "failed": {id: why}}
-WAITING = "waiting"         # on the shared card: the owner chose to wait
 WAIT_ID = "wait"
-HANDED_S = 600.0            # a worker that has not answered a tap by then no longer keeps the buttons away
+
+# The shared card's own `subject`: HANDED is {worker record id: its revision} of the tap handed out,
+# RESULT how the last tap went ({"switched": n, "failed": {id: why}}), WAITING the owner's choice to wait.
+HANDED, RESULT, WAITING = "handed", "result", "waiting"
+
+# A worker that has not answered a tap by then no longer keeps the buttons away.
+HANDED_S = 600.0
 
 # -- what the owner reads ----------------------------------------------------
 TITLE_ONE = "{who} is at {limit}"
@@ -163,6 +166,15 @@ def _buttons(members: List, first: Optional[str], when: str, waiting: bool) -> L
     return actions
 
 
+def _sooner(member) -> str:
+    """How one worker goes on sooner, in the words of its own card."""
+    from hitl import recovery, tui_gate
+    controls = [a.id for a in member.actions if recovery.is_recovery(a.id)]
+    menu = bool((member.subject or {}).get("option_for_action"))
+    said = tui_gate.limit_unblock(member.subject["session"], member.runtime, controls=controls or None, menu=menu)
+    return said.replace(tui_gate.RETRY_LINE, tui_gate.RETRY_SEAT_LINE)
+
+
 def _result(members: List, result: Optional[Dict]) -> List[str]:
     """How the last tap went, for the workers still here."""
     lines = [SWITCHED.format(n=result["switched"])] if result and result.get("switched") else []
@@ -198,6 +210,7 @@ def _card(guard: str, members: List, have=None):
         kind="core-blocked", runtime=members[0].runtime, guard=guard,
         title=TITLE_ONE.format(who=who, limit=limit) if len(members) == 1 else TITLE_MANY.format(n=len(members), limit=limit),
         message="\n\n".join([advice, UNTIL.format(who=who, when=when) if when else NO_TIME.format(who=who),
+                             *([_sooner(members[0])] if len(members) == 1 else []),
                              *_result(members, was.get(RESULT))]),
         actions=buttons, device={"id": guard, "name": "worker pool"},
         subject={"source": SOURCE, "remind": False, "recovery": True})
