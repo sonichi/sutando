@@ -512,6 +512,16 @@ class TestSeedCodexTrust(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_an_answer_that_is_not_utf8_is_given_up_on_at_once(self):
+        garbled = Path(self.tmp.name, "garbled.py")
+        garbled.write_text("import sys\nsys.stdin.readline()\n"
+                           "sys.stdout.buffer.write(b'\\xff\\n')\nsys.stdout.flush()\nsys.stdin.read()\n")
+        self.stand_in(garbled)
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "exited before answering initialize"):
+            cbs.seed_codex_trust("/tmp/r", self.home, self.tmp.name, codex_bin=self.codex, timeout=30)
+        self.assertLess(time.monotonic() - t0, 15)
+
     def test_an_rpc_error_or_a_short_list_raises(self):
         for mode, needle in (("error", "hooks unavailable"), ("partial", "listed 2 of")):
             os.environ["FAKE_MODE"] = mode
