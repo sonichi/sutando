@@ -216,9 +216,10 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             [_jump(session)], tui_gate.limit_guard(session), subject, runtime=runtime,
             title=f"{seat} · usage limit", device=device, kind="core-blocked", turn_on_action=False)
     elif which == ps.CARD_HUMAN:
+        import worker_prompt_advice
         req = choice_request(
-            (f"{seat} (tmux session {session}) owes work and is waiting at a gate "
-             "or usage limit. Open its terminal to review the decision."),
+            (f"{worker_prompt_advice.lead(seat, text, here=False)}\n\n"
+             f"{seat} (tmux session {session}) owes work and is waiting at a gate or usage limit."),
             [_jump(session)], f"{SOURCE}:{session}:human", subject, runtime=runtime,
             title=f"{seat} · needs your decision", device=device, kind="core-blocked",
             turn_on_action=False)

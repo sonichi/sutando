@@ -100,6 +100,7 @@ class OneCardPerAccount(Base):
         for n, name in enumerate(("Ada", "Ben"), 1):
             self.out(n, name)
         [card] = self.cards()
+        self.assertIn(wsc.THE_REST, card.message)
         self.works(1)
         [left] = self.cards()
         self.assertEqual((left.id, left.title, left.device["id"]), (card.id, "Ben is signed out", session(2)))
@@ -142,7 +143,9 @@ class OneCardPerAccount(Base):
         [card] = self.cards()
         self.accounts[session(1)] = "two"
         self.out(1, "Ada")
-        self.assertEqual([(c.id, c.revision) for c in self.cards()], [(card.id, card.revision)])
+        M.escalate(self.manager(), "blocked-human", "d", "login", "Select login method:\n❯ 1. Claude account\n  2. Console",
+                   session(1), seat="worker Ada", runtime="claude", workspace=self.ws)
+        self.assertEqual([(c.id, c.revision) for c in self.cards()], [(card.id, card.revision)], "nor does its login menu")
 
     def test_a_limit_and_a_sign_out_are_two_cards_and_neither_touches_the_other(self):
         self.out(1, "Ada")
@@ -184,7 +187,8 @@ class OneCardPerAccount(Base):
     def test_a_card_posted_before_this_stays_the_workers_own_until_it_closes(self):
         with patch.object(wsc, "raise_member", lambda manager, ws, req, name: manager.create(req)):
             old = self.out(1, "Ada")
-        self.assertEqual(self.out(1, "Ada").id, old.id)
+        with patch.object(wlc, "_on_its_own", side_effect=AssertionError("a plain case, not a failure")):
+            self.assertEqual(self.out(1, "Ada").id, old.id)
         self.assertEqual(self.cards(), [])
         self.works(1)
         self.assertEqual(self.manager().active(), [])
@@ -212,6 +216,11 @@ class WithTheSweep(Base):
         self.assertEqual(len(self.cards()), 1, "the monitor has no proof of a sign-in yet")
         self.works(1)
         self.assertEqual(self.manager().active(), [])
+
+    def test_a_card_with_the_proxys_own_button_stays_the_workers(self):
+        self.sweep(1, routed=True, text="  API Error: 500 internal server error\n" + REFUSED + FOOTER)
+        [own] = self.manager().active()
+        self.assertEqual((wsc.is_member(own), own.actions[0].id), (False, self.wc.PROXY_ACTION))
 
     def test_a_worker_that_is_gone_and_owes_nothing_leaves_the_card(self):
         self.out(1, "Ada")

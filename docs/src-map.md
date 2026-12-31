@@ -426,6 +426,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?
 - **`worker_lane.py`** — A pool worker's own agent served by a gateway bridge: the wiring every bridge entry point installs.
 - **`worker_limit_card.py`** — One owner card for all pool workers stopped by the same usage limit.
+- **`worker_prompt_advice.py`** — What the owner's card about a pool worker waiting at a prompt recommends first.
 - **`worker_sign_in_card.py`** — One owner card for all pool workers signed out of the same account.
 - **`workspace_default.py`** — Canonical workspace-directory resolution for Sutando services.
 - **`workspace_default.ts`** — Canonical workspace-directory resolution for Sutando TS services.
