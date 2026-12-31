@@ -154,6 +154,17 @@ class TestLauncherGate(unittest.TestCase):
         self.assertNotIn("sutando-core", argv)
         self.assertEqual(argv[-2:], ["/startup", "--worker"])
 
+    def test_a_restart_note_follows_the_boot_prompt_of_a_resumed_worker_only(self):
+        seat = {"SUTANDO_INSTANCE_ID": "a" * 32, "SUTANDO_TMUX_SESSION": "sutando-worker-" + "a" * 32,
+                "SUTANDO_TASKS_DIR": "/tmp/never-read", "SUTANDO_RESUME_NOTE": "Restart note: check your notes."}
+        sid = "11111111-2222-3333-4444-555555555555"
+        launcher = "skills/worker-pool/scripts/launch-worker-session.sh"
+        argv, _ = _launch_argv({**seat, "SUTANDO_CLAUDE_RESUME": sid}, launcher=launcher)
+        self.assertEqual(argv[argv.index("/startup"):],
+                         ["/startup", "--worker", "Restart", "note:", "check", "your", "notes."])
+        argv, _ = _launch_argv({**seat, "SUTANDO_CLAUDE_SESSION_ID": sid}, launcher=launcher)
+        self.assertEqual(argv[-2:], ["/startup", "--worker"])
+
     def test_control_a_liveness_probe_that_reports_nothing_fails_the_fixture(self):
         """The launcher's poll reads `pgrep -ax claude`; a probe that never names
         the launched process is the launcher's own failure verdict (exit 1), and

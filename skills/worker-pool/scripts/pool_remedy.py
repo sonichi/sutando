@@ -243,9 +243,20 @@ def _within_last_run(workspace, worker_id, at: float) -> bool:
         return False
 
 
-def _conversation(workspace, worker_id, recorded: str) -> "tuple[str, list]":
-    """(session to resume, notes): the newest copy the worker was in, else what is still on disk."""
-    notes, target = [], recorded
+RESUME_NOTE = ("Restart note: you were reopened in an earlier conversation, so what you did last may be missing "
+               "from your context{later}. Check your notes, open tasks and the rooms you work in before you act "
+               "on anything recent, and say so when someone relies on it.")
+
+
+def _resume_note(newer: str) -> str:
+    known = newer if wi.SESSION_ID_RE.match(newer) else ""
+    return RESUME_NOTE.format(later=f" (the later conversation is session {known})" if known else "")
+
+
+def _conversation(workspace, worker_id, recorded: str) -> "tuple[str, list, str]":
+    """(session to resume, notes, the later conversation it had to leave or ""): the newest copy the
+    worker was in, else what is still on disk."""
+    notes, target, left = [], recorded, ""
     seen, at = _seen_session(workspace, worker_id)
     if seen and seen != recorded and not _within_last_run(workspace, worker_id, at):
         notes.append(f"last seen in session {seen!r}, not reopened: that sighting is not known to be from its last run")
@@ -257,12 +268,14 @@ def _conversation(workspace, worker_id, recorded: str) -> "tuple[str, list]":
         if got["session_id"]:
             target = seen
         else:
+            left = seen
             notes.append(f"last seen in session {seen!r}, not reopened: {got['why']}")
     found = wi.resumable(workspace, worker_id, target)
     if found["missing"]:
+        left = left or target
         notes.append(f"no transcript for {', '.join(map(repr, found['missing']))}; "
                      f"reopening {found['session_id']!r}, which it was copied from")
-    return found["session_id"], notes
+    return found["session_id"], notes, left
 
 
 def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
@@ -321,7 +334,9 @@ def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
     notes: list = []
     try:
         if runtime == "claude":
-            kw["resume"], notes = _conversation(workspace, worker_id, kw["resume"])
+            kw["resume"], notes, left = _conversation(workspace, worker_id, kw["resume"])
+            if left:
+                kw["resume_note"] = _resume_note(left)
         close_dead_runs(workspace, worker_id, closed)
         pd.reconcile_interrupted(workspace, worker_id)
         out = spawn(workspace, repo, **kw)

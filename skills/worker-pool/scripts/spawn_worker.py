@@ -464,7 +464,7 @@ def launch_lock(workspace, session_name: str, wait: float = 1.0):
 def spawn(workspace, repo, *, runtime=None, cwd: str = "",
           socket=None, label: str = "", runner=_run,
           require_sentinel: bool = True, resume: str = "",
-          existing_worker_id: str = "") -> dict:
+          existing_worker_id: str = "", resume_note: str = "") -> dict:
     """Create the four parts, in an order where a failure leaves less behind.
 
     Identity first (a record with no process is inert), then the delivery folder,
@@ -546,6 +546,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
         # fresh spawn sets: drop both, then state the single intent.
         env = inherited_env(drop=("SUTANDO_CLAUDE_RESUME", "SUTANDO_CLAUDE_SESSION_ID"))
         env.update(p["env"])
+        # Always set, empty included: a tmux server started by such a launch hands its value to later ones.
+        env["SUTANDO_RESUME_NOTE"] = resume_note if resumed_id else ""
         # The Codex seat stamps this on its declaration, so a viewer can tell this run's seat from a stale one.
         env["SUTANDO_WORKER_INCARNATION_ID"] = (run or rec).get("incarnation_id") or ""
         if runtime == "claude":
