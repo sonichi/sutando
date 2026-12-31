@@ -632,7 +632,7 @@ class Hooks(unittest.TestCase):
         gw._ATTEMPTS.take_ownership()                                   # a restart before it runs
         intercept = mock.Mock(side_effect=AssertionError("intercepted again"))
         with mock.patch.object(gw, "_vault_intercept_fns", return_value=(intercept, None)), \
-                mock.patch.object(gw, "_maybe_fetch_media", side_effect=lambda b, _r=None: b):
+                mock.patch.object(gw, "_maybe_fetch_media", side_effect=lambda b, *_a: b):
             gw._post_task_beats(inflight, force=True)
         text = (gw.TASKS_DIR / f"{gw._ATTEMPTS.get(tid)['run']}.txt").read_text()
         for s in (self.TOKEN, "hunter2secret", "hunter3secret"):
