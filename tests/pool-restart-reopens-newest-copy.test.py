@@ -78,11 +78,12 @@ class Base(unittest.TestCase):
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
         path.write_text(json.dumps(runs))
 
-    def seen(self, sid, seat=WID, age=0.0):
+    def seen(self, sid, seat=WID, age=0.0, observer_age=None):
         now = time.time() - age
+        started = now if observer_age is None else time.time() - observer_age
         ro.write({"schema": 1, "seat": seat, "observer": "claude-observer", "observer_version": "1",
                   "observer_id": "o1", "session": wi.tmux_session_name(seat), "claude_session_id": sid,
-                  "observer_started_at": now, "changed_at": now, "condition_since": None,
+                  "observer_started_at": started, "changed_at": now, "condition_since": None,
                   "last_success_at": None, "heartbeat_at": now, "seq": 1, "phase": "idle",
                   "motion": "idle", "condition": "healthy", "reason": None}, self.ws)
 
@@ -117,7 +118,9 @@ class ReopensTheNewestCopy(Base):
         self.seen(COPY1)
         out = self.recover()
         self.assertEqual((out["outcome"], self.resumed), (rem.RECOVERED, [COPY1]))
-        self.assertNotIn("session_notes", out)
+        self.assertEqual(len(out["session_notes"]), 1)
+        self.assertIn(f"reopening '{COPY1}'", out["session_notes"][0])
+        self.assertIn(f"instead of the recorded '{FIRST}'", out["session_notes"][0])
         self.assertEqual(wi.current(self.ws, WID)["session_id"], COPY1)
         self.assertEqual(self.lineage()[-1], (COPY1, "forked", FIRST))
 
@@ -201,6 +204,29 @@ class FallsBackAndSaysSo(Base):
         self.assertIn("not known to be from its last run", out["session_notes"][0])
         self.assertNotIn(COPY1, [r[0] for r in self.lineage()])
 
+    def test_an_observer_left_over_from_an_earlier_run(self):
+        """It still writes the seat's record, so its heartbeat is fresh and only its start gives it away."""
+        self.transcript(COPY1, FIRST)
+        self.last_run_began(90000)
+        self.seen(COPY1, age=80000)
+        self.recover()
+        self.last_run_began(3600)
+        self.seen(FIRST, observer_age=80000)
+        out = self.recover()
+        self.assertEqual(self.resumed, [COPY1, COPY1])
+        self.assertIn(FIRST, out["session_notes"][0])
+        self.assertIn("not known to be from its last run", out["session_notes"][0])
+
+    def test_a_worker_moved_back_to_the_original_in_its_own_run(self):
+        self.transcript(COPY1, FIRST)
+        self.seen(COPY1)
+        self.recover()
+        self.last_run_began(3600)
+        self.seen(FIRST, observer_age=3000)
+        out = self.recover()
+        self.assertEqual(self.resumed, [COPY1, FIRST])
+        self.assertIn(f"reopening '{FIRST}'", out["session_notes"][0])
+
     def test_a_run_whose_start_cannot_be_read(self):
         self.transcript(COPY1, FIRST)
         self.last_run_began(0, text="yesterday")
@@ -230,7 +256,18 @@ class FallsBackAndSaysSo(Base):
         self.transcript(COPY1, COPY2)
         self.transcript(COPY2, COPY1)
         self.seen(COPY1)
-        out = self.recover()
+        with mock.patch.object(wi, "forked_from", wraps=wi.forked_from) as read:
+            out = self.recover()
+        self.assertEqual((self.resumed, read.call_count), ([FIRST], 2))
+        self.assertIn("no end", out["session_notes"][0])
+
+    def test_more_copies_than_the_limit(self):
+        ids = [f"{n:08x}-0000-4000-8000-00000000c0de" for n in range(4)]
+        for sid, parent in zip(ids, ids[1:] + [FIRST]):
+            self.transcript(sid, parent)
+        self.seen(ids[0])
+        with mock.patch.object(wi, "MAX_COPIES", 3):
+            out = self.recover()
         self.assertEqual(self.resumed, [FIRST])
         self.assertIn("no end", out["session_notes"][0])
 
