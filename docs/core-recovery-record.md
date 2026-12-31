@@ -67,10 +67,20 @@ worker seat or an extra agent lane sends no recovery record, so this does not co
 The writer and the reader both drop a `reason` on any other `state`, or on a Codex record, and
 keep the rest of the record.
 
+### `stop_id`
+
+`stop_id` names the limit or sign-out whose card is still open in the owner's DM: `stop_` + 16 hex,
+minted by the notice (`src/core_quota_notice.py`) and only copied here. It does not follow `state`.
+It is in every record, `running` and `idle` included, from the moment the card is posted until the
+recovery is confirmed, so a core that reads healthy with a `stop_id` is not yet known to be back.
+A later stop has another id. It is absent before the card is posted, and for a stop that was told
+without a card. When the notice's record cannot be read, the last id reported is kept; with none to
+keep, no record is written. An older server ignores the field.
+
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never
   copied from a stored record, so a pause stays one incident across monitor restarts.
-- Every identifier has one shape, enforced on write and on read: `incident` is `inc_` + 8 hex,
+- Every identifier has one shape, enforced on write and on read: `incident` is `inc_` + 8 hex, `stop_id` is `stop_` + 16 hex,
   `account` is `acct_` + 6 hex, `model` is one of `opus`, `sonnet`, `haiku`, `fable`, `default`.
   A value of any other shape is dropped, not cut. Numbers are finite, non-negative and at most
   2^53; anything else (NaN, infinities, booleans) is dropped.

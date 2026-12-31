@@ -294,6 +294,28 @@ def stop_id(runtime: str, why: str, since: float) -> str:
     return "stop_" + hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
+class StopUnread(Exception):
+    """The notice's record exists but cannot be read, so whether a stop is open is not known."""
+
+
+def open_stop(workspace) -> Optional[str]:
+    """The id of the stop whose card is still open, else None. It stays while a recovery is seen but
+    not yet confirmed (kept under `last`), and goes when the record is emptied."""
+    path = Path(workspace).joinpath(*FILE)
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise StopUnread(type(e).__name__) from e
+    if not isinstance(rec, dict):
+        raise StopUnread("not an object")
+    if not rec.get("since") and isinstance(rec.get("last"), dict):
+        rec = rec["last"]
+    carded = rec.get("since") and rec.get("told") and rec.get("via") != "notice"
+    return rec["stop"] if carded and isinstance(rec.get("stop"), str) else None
+
+
 class QuotaNotice:
     """`send(text) -> bool` posts the account card led by `text`; `name` is the runtime as the owner reads it."""
 

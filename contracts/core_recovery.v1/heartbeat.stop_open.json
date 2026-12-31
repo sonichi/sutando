@@ -1,0 +1,31 @@
+{
+  "client": "sutando-gateway-client",
+  "protocol_version": 1,
+  "provider": "remote-gateway",
+  "tier": "owner",
+  "inflight": 0,
+  "status": "idle",
+  "capabilities": [
+    "task-ack",
+    "heartbeat",
+    "core-status",
+    "worker_health.v1",
+    "core_recovery.v1"
+  ],
+  "health": {
+    "alive": true,
+    "motion": "idle",
+    "recovery": {
+      "v": 1,
+      "incident": "inc_fda5776a",
+      "stop_id": "stop_0123456789abcdef",
+      "state": "idle",
+      "since": 1763730120,
+      "runtime": "claude",
+      "model": "opus",
+      "waiting_tasks": 0,
+      "restarts_10m": 0,
+      "actions": []
+    }
+  }
+}
