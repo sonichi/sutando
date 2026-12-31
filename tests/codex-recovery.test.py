@@ -421,7 +421,8 @@ class TransportBoundaryTests(unittest.TestCase):
         answers = [subprocess.CompletedProcess([], 0, stdout="  Fri Oct 30 16:00:00 2026\n"),
                    subprocess.CompletedProcess([], 0, stdout="Fri Oct 30 16:00:01 2026\n"),
                    subprocess.CompletedProcess([], 1, stdout="")]
-        with mock.patch.object(recovery.subprocess, "run", side_effect=answers) as run:
+        with mock.patch.object(recovery.subprocess, "run", side_effect=answers) as run, \
+                mock.patch.object(recovery.os, "name", "posix"):
             self.assertTrue(recovery.same_incarnation(incarnation))
             self.assertFalse(recovery.same_incarnation(incarnation))
             self.assertFalse(recovery.same_incarnation(incarnation))
@@ -433,6 +434,25 @@ class TransportBoundaryTests(unittest.TestCase):
             run.reset_mock()
             self.assertFalse(recovery.same_incarnation("not-a-pid:start"))
             run.assert_not_called()
+
+    def test_windows_compares_the_creation_time_and_asks_no_ps(self):
+        incarnation = "19:Fri Oct 30 16:00:00 2026"
+        with mock.patch.object(recovery.os, "name", "nt"), mock.patch.object(recovery.subprocess, "run") as run:
+            for found, same in ((incarnation, True), ("19:Fri Oct 30 16:00:01 2026", False), ("", False)):
+                with mock.patch("process_incarnation.incarnation", return_value=found) as asked:
+                    self.assertEqual(recovery.same_incarnation(incarnation), same, found)
+                asked.assert_called_once_with("19")
+            run.assert_not_called()
+
+    def test_recovery_reads_a_screen_as_psmux_writes_it(self):
+        record, sent = failed_record(time.time()), []
+        shown = lambda text: f"\x1b[0;1m›\x1b[0m {text}\x1b[0m\n\x1b[0m\n\x1b[0m  gpt-test · 100% left\x1b[0m\n\x1b[0m\n"
+        with tempfile.TemporaryDirectory() as ws, mock.patch.object(recovery, "candidate", return_value=record), \
+                mock.patch.object(recovery, "same_incarnation", return_value=True), \
+                mock.patch.object(recovery, "capture", side_effect=[shown(""), shown(recovery.BOOTSTRAP_PROMPT)]), \
+                mock.patch.object(recovery, "send_keys", side_effect=lambda *a: sent.append(a[3:]) or 0):
+            self.assertTrue(recovery.recover(ws, "core", INCARNATION, "socket", "%7"))
+        self.assertEqual(sent, [("-l", "--", recovery.BOOTSTRAP_PROMPT), ("C-m",)])
 
     def test_capture_preserves_terminal_attributes_and_propagates_transport_failure(self):
         pane = "›\n\x1b[2mgpt-test · 100% left\x1b[0m\n"
