@@ -24,6 +24,9 @@ import skill_config  # noqa: E402
 
 LAUNCH = ('. "$1/scripts/python-binary.sh"; PY="$(resolve_python "$1")"; REPO="$1"; '
           '. "$1/src/skill-manifest-config.sh"; . "$1/src/claude_routing.sh"; claude_routes_direct')
+# The order a core starts in: the manifest defaults are forwarded before the route is decided.
+FORWARDED = LAUNCH.replace("claude_routes_direct", '. "$1/src/agent/claude/cli/session-launch.sh"; '
+                           "forward_skill_manifest_config; claude_routes_direct")
 
 
 class DotenvOverride(unittest.TestCase):
@@ -41,11 +44,11 @@ class DotenvOverride(unittest.TestCase):
     def env(self, text):
         (self.repo / ".env").write_text(text)
 
-    def direct(self, **environ):
+    def direct(self, launch=LAUNCH, **environ):
         base = {k: v for k, v in os.environ.items()
                 if k not in ("QUOTA_STATUSLINE_ENABLED", "CREDENTIAL_PROXY_ENABLED")}
         base.update(environ)
-        return subprocess.run(["/bin/bash", "-c", LAUNCH, "bash", str(self.repo)], env=base).returncode == 0
+        return subprocess.run(["/bin/bash", "-c", launch, "bash", str(self.repo)], env=base).returncode == 0
 
     def test_manifest_default_without_dotenv(self):
         self.assertTrue(self.direct())
@@ -53,6 +56,12 @@ class DotenvOverride(unittest.TestCase):
     def test_dotenv_off_routes_through_the_proxy(self):
         self.env("# note\nexport QUOTA_STATUSLINE_ENABLED='false'  \n")
         self.assertFalse(self.direct())
+
+    def test_dotenv_off_still_holds_after_the_launcher_forwarded_the_defaults(self):
+        self.assertTrue(self.direct(FORWARDED))
+        self.env("QUOTA_STATUSLINE_ENABLED=false\n")
+        self.assertFalse(self.direct(FORWARDED))
+        self.assertTrue(self.direct(FORWARDED, QUOTA_STATUSLINE_ENABLED="true"))
 
     def test_env_beats_dotenv(self):
         self.env("QUOTA_STATUSLINE_ENABLED=false\n")

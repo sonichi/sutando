@@ -40,17 +40,21 @@ NOT_HERE = ("[vault: not stored here, and removed with everything after it. AGEN
             f"the computer, with {COMPUTER} in the Sutando folder; never repeat any of it]")
 RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
           "key is not stored]")
+# Written out again, the command would cut the agent's own reply at that place.
+_BY_NAME = "never repeat any of it, and don't write the command out, even without a value: call it the key command"
 NOT_ACTED_ON = ("[vault: a command inside a task's own text is not acted on, so nothing was stored; the command and what "
-                "followed it there were removed. AGENT: never repeat any of it]")
+                f"followed it there were removed. AGENT: {_BY_NAME}]")
 HANDLED_BEFORE = ("[vault: this message was handled when it first came in, so nothing was stored from this copy; "
                   "if the key is not stored, it can be sent again]")
 IN_ANSWER = ("[vault: a command in an answer is not acted on, so nothing was stored, and everything after it in the answer "
-             "was removed. AGENT: say so; never repeat any of it]")
+             f"was removed. AGENT: say so; {_BY_NAME}]")
+# As 0.12.28 wrote the two: a copy it cleaned is still read (a quote, a message sent again, the history).
+_EARLIER = tuple(note.replace(_BY_NAME, "never repeat any of it") for note in (NOT_ACTED_ON, IN_ANSWER))
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
                                    UNAVAILABLE, NO_FILTER, NOT_HERE, RESENT, NOT_ACTED_ON,
-                                   HANDLED_BEFORE, IN_ANSWER)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
+                                   HANDLED_BEFORE, IN_ANSWER, *_EARLIER)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 _CLEANED_COMMAND = re.compile(rf"vault set [^ \n]+ (?:{_OURS})")
 
