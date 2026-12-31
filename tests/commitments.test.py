@@ -786,9 +786,32 @@ class ReadByPeople(_Clocked):
             self.assertIn(part, line)
         self.assertNotIn("held by this agent itself", out)
         for minutes in (5, 30, 90, 600, 5000):
-            self.assertNotIn("PASS ON", self.cli_at(minutes, "due")[1])
+            later = self.cli_at(minutes, "due")[1]
+            self.assertNotIn("PASS ON", later)
+            self.assertRegex(later, rf"(?m)^{a}\t.*its reminder was not posted; pass it on")
         self.assertEqual(self.posts(), [])
         self.assertTrue(self.rec(a)["notified_at_local"])
+
+    def test_a_reminder_lost_between_the_mark_and_the_print_is_named_on_the_next_pass(self):
+        self.in_the_owners_dm()
+        self.add(FIRE)
+        (self.ws / "flags").mkdir()
+        (self.ws / "flags" / "fire").write_text("x")
+        with mock.patch.object(commitments, "kept_line", side_effect=RuntimeError("died")), self.assertRaises(RuntimeError):
+            self.cli_at(0, "due")
+        for minutes in (5, 20000):
+            self.assertIn("its reminder was not posted; pass it on", self.cli_at(minutes, "due")[1])
+
+    def test_a_lead_that_nobody_told_is_not_marked_as_told(self):
+        self.in_the_owners_dm()
+        self.h.lead_agent = lambda: self.LEAD
+        a = self.late_row()
+        for minutes in (0, 90, 400):
+            out = self.cli_at(minutes, "due")[1]
+        self.assertIn("NEEDS A PROPOSAL", out)
+        self.assertNotIn("its lead, was told", out)
+        self.assertIsNone(self.rec(a).get("lead_notified_at"))
+        self.assertFalse(self.rec(a).get("lead_rounds"))
 
     def test_no_notice_of_any_kind_reaches_the_owners_dm(self):
         self.in_the_owners_dm()
@@ -822,6 +845,7 @@ class ReadByPeople(_Clocked):
         for minutes in (0, 5, 600):
             self.cli_at(minutes, "due")
         self.assertEqual(len(self.posts()), 1)
+        self.assertNotIn("was not posted", self.cli_at(605, "due")[1])
         said = self.posts()[0][4]
         self.assertIn("you promised this, and it is still open: a shareable line (due ", said)
         self.assertIn("Please check first whether it's already done; this is only a reminder.", said)

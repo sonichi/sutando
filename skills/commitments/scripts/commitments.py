@@ -368,6 +368,11 @@ def _reply_words(rec: dict) -> str:
             f"with what you found>\" ({' or '.join(others)} in place of {first}), or \"{ref}: done\".")
 
 
+def _lead_hears(lead: str, room: Optional[str]) -> bool:
+    """Whether a notice to the lead can reach it: nothing is posted in the owner's DM, so there it counts as not told."""
+    return _is_self(lead, room) or not _owner_dm(room)
+
+
 def _notify_lead(rec: dict, room: Optional[str], lead: str) -> str:
     """Ask the holder's lead to look into an overdue row; without a proposal the owner is not asked."""
     if _is_self(lead, room):
@@ -395,6 +400,9 @@ def left_open_line(rec: dict) -> str:
     close = "set the row's Status to Done" if rec.get("room_row") else f"{CLI_PATH} done {rec['id']}"
     return (f"STILL OPEN: {ref}, held by {holder_name(rec.get('holder'))}, was due {local_when(rec.get('deadline'))}: "
             f"{_plain(rec)}. The owner has been asked, so don't ask again. See whether it is done, and close it then ({close}).")
+
+
+NOT_POSTED = "its reminder was not posted; pass it on if you haven't"
 
 
 def kept_line(rec: dict, urgent: bool = False) -> str:
@@ -510,6 +518,7 @@ class Hooks:
     lead_agent: Callable[[], str] = _lead_mxid
     lead_window: Callable[[], float] = _lead_window_sec
     notify_lead: Callable[[dict, Optional[str], str], str] = _notify_lead
+    lead_hears: Callable[[str, Optional[str]], bool] = _lead_hears
     shared: Callable[[], Optional[shared.Pilot]] = shared.configured
     pilot_room: Callable[[Path, str], tuple] = lambda ws, room: store.room_client(ws, room_override=room)
 
@@ -577,7 +586,8 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=stor
         for r in records:
             if r.get("id") == cid and (r.get(key) or {}).get("id") == token:
                 if outcome in (SELF, KEPT):
-                    store.touch(r, **{done: store.now_iso(), key: None, done + "_local": True, **(sent or {})})
+                    store.touch(r, **{done: store.now_iso(), key: None, done + "_local": True, **(sent or {}),
+                                      **({done + "_kept": True} if outcome == KEPT else {})})
                 elif outcome == SENT:
                     store.touch(r, **{done: store.now_iso(), key: None, **(sent or {})})
                 elif outcome == NOT_SENT:
@@ -690,7 +700,7 @@ def due(ws: Path, hooks: Hooks) -> dict:
                        lambda rec=rec: hooks.surface_owner({**rec, "lead": lead}, room) if can_notice(rec) else NOT_SENT,
                        hooks, out, "surfaced", "overdue question to the owner",
                        lambda r, key=key: stage(r) == key and ready(r))
-        elif lead and room and lead != rec.get("holder"):
+        elif lead and room and lead != rec.get("holder") and hooks.lead_hears(lead, room):
             _send_once(ws, rec, "lead_notified_at",
                        lambda rec=rec: hooks.notify_lead(rec, room, lead) if can_notice(rec) else NOT_SENT,
                        hooks, out, "lead_notified", f"overdue report to the lead {lead}",
@@ -873,14 +883,14 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
         elif a.cmd == "due":
             out = due(ws, hooks)
             for r in out["due"]:
-                print(f"{r['id']}\t{r['holder']}\t{r['action']}")
+                print(f"{r['id']}\t{r['holder']}\t{r['action']}" + (f"\t({NOT_POSTED})" if r.get("notified_at_kept") else ""))
             for rid in out["shared_due"]:
-                print(f"Shared commitment {rid} is due; see the room table.")
+                print(f"Shared commitment {rid} is due; see the room table."
+                      + (f" ({NOT_POSTED})" if rid in out.get("shared_kept", ()) else ""))
             for rid in out.get("self_due", ()):
                 print(f"Commitment {rid} is due and held by this agent itself; no room mention was sent.")
-            for ok, r in out.get("kept", ()):
-                if ok == "notified":    # a lead's row is in the NEEDS A PROPOSAL lines below
-                    print(kept_line(r))
+            for _ok, r in out.get("kept", ()):
+                print(kept_line(r))
             for r in out.get("unproposed", ()):
                 print(unproposed_line(r))
             for r in out.get("left_open", ()):

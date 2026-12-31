@@ -67,7 +67,8 @@ commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_
 and prints each due row. That mention is one plain sentence with what was promised and by when; the text
 with the id and commands is for agents and is never posted. A holder on this computer finds the row's id with
 `commitments.py list --holder <its id>`, to close it. When the commitments room is the owner's own DM
-nothing is posted there at all: `due` prints the whole reminder once, as a line starting `PASS ON to <holder>`.
+nothing is posted there at all: `due` prints the whole reminder once, as a line starting `PASS ON to <holder>`,
+and the row's own line says on every pass that its reminder was not posted.
 Give it to that agent in a room or DM you share, never in the owner's DM. With no owner DM on record, no room can be
 told from it, and the same happens. A row still open `COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) after its
 deadline, or after its reminder when that came later, needs a proposal (next section). The owner is asked

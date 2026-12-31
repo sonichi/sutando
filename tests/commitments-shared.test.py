@@ -334,6 +334,19 @@ class Shared(_Base):
         self.due()
         self.assertEqual(asked, ["late"])
 
+    def test_the_lead_of_a_table_in_the_owners_dm_is_not_marked_as_told(self):
+        self.h.lead_agent, told = lambda: "@lead:example.invalid", []
+        self.h.notify_lead = lambda rec, room, who: told.append(who) or cli.KEPT
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        for in_dm, want in ((True, []), (False, ["@lead:example.invalid"])):
+            with mock.patch("connections.is_owner_dm", return_value=in_dm):
+                for _ in range(2):
+                    clock[0] += timedelta(hours=1)
+                    out = self.due()
+            self.assertEqual(len(out["unproposed"]), 1)
+            self.assertEqual(told[:1], want)
+
     def test_escalate_asks_the_lead_to_find_a_solution_for_a_room_row(self):
         lead = "@lead:example.invalid"
         self.h.lead_agent = lambda: lead
@@ -671,6 +684,7 @@ class OwnersDm(_Base):
             first, second = self.due(), self.due()
         self.assertEqual([rec["room_row"] for _ok, rec in first["kept"]], ["r1"])
         self.assertNotIn("kept", second)
+        self.assertEqual(second["shared_kept"], ["r1"])
         self.assertEqual(calls, [])
 
 
