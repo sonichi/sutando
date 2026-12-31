@@ -10,6 +10,8 @@ restart_lock_guarded() {
   command -v resolve_python >/dev/null 2>&1 || . "$REPO/scripts/python-binary.sh"
   py="$(resolve_python "$REPO")"
   [ -n "$py" ] || return 76
+  # Windows has no fcntl and passes no open file to Python: a helper process holds the guard instead.
+  case "${OSTYPE:-}" in msys*|cygwin*) _restart_lock_guarded_by_helper "$py" "$guard" "$@"; return ;; esac
   { exec 9>>"$guard"; } 2>/dev/null || return 76
   # GR_GUARD_WAIT_S: test override; the guarded steps take milliseconds.
   "$py" -c 'import fcntl, sys, time
@@ -28,6 +30,16 @@ while True:
     *) rc=76 ;;
   esac
   exec 9>&-
+  return "$rc"
+}
+
+# restart_lock_guarded's steps where a helper holds the guard: <python> <guard file> <command...>.
+_restart_lock_guarded_by_helper() {
+  local py="$1" guard="$2" rc=0; shift 2
+  command -v take_lock_by_helper >/dev/null 2>&1 || . "$REPO/src/line-lock.sh"
+  take_lock_by_helper "$py" "$guard" "${GR_GUARD_WAIT_S:-10}" || return $?
+  "$@" || rc=$?
+  drop_lock_by_helper
   return "$rc"
 }
 

@@ -45,6 +45,7 @@ NEEDED = (
     "src/workspace_default.py",
     "src/sutando_config.py",
     "src/util_paths.py",
+    "src/host_bash.py",
     "scripts/python-binary.sh",
     "scripts/sutando-config.sh",
 )

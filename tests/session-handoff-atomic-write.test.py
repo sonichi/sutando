@@ -38,7 +38,7 @@ class Harness(unittest.TestCase):
         self.claude_home.mkdir()
         for name in ("session-handoff.sh", "workspace_resolve.sh",
                      "sutando_config.py", "workspace_default.py", "hook_transcript_path.sh",
-                     "context_resume.py", "util_paths.py"):
+                     "context_resume.py", "util_paths.py", "host_bash.py"):
             shutil.copy(REPO / "src" / name, self.repo / "src" / name)
         # Without this chain the run dies before publish and every assertion
         # below passes for the wrong reason.

@@ -74,6 +74,42 @@ class TestClassify(unittest.TestCase):
         self.assertIsNone(tmux_probe.classify(None, b""))
 
 
+class TestConfirmAbsent(unittest.TestCase):
+    """The multiplexer on Windows says nothing about a missing session; its session list has to."""
+
+    def ask(self, listed, session="=core", returncode=1, stderr=b"", name="nt"):
+        def list_sessions():
+            if isinstance(listed, Exception):
+                raise listed
+            return listed
+        with mock.patch.object(tmux_probe, "os", mock.Mock(name=name)) as fake:
+            fake.name = name
+            return tmux_probe.confirm_absent(returncode, stderr, session, list_sessions)
+
+    def listing(self, text, returncode=0, stderr=b""):
+        done = _R(returncode, stderr)
+        done.stdout = text
+        return done
+
+    def test_a_silent_miss_is_absence_only_when_the_list_lacks_the_session(self):
+        self.assertIs(self.ask(self.listing(b"other\r\nwork bench\r\n")), False)
+        self.assertIs(self.ask(self.listing(b"other\nwork bench\n"), session="bench"), False)
+        self.assertIsNone(self.ask(self.listing(b"other\ncore\n")))
+        self.assertIsNone(self.ask(self.listing(b"other\nwork bench\n"), session="work bench"))
+
+    def test_a_list_that_can_t_be_had_proves_nothing(self):
+        for listed in (None, OSError("gone"), subprocess.TimeoutExpired("tmux", 1), self.listing(b"", 1)):
+            self.assertIsNone(self.ask(listed), listed)
+        self.assertIs(self.ask(self.listing(b"", 1, b"no server running on x")), False)
+
+    def test_other_hosts_and_other_answers_never_ask_for_the_list(self):
+        never = AssertionError("asked")
+        self.assertIsNone(self.ask(never, name="posix"))
+        self.assertIsNone(self.ask(never, stderr=b"server exited unexpectedly"))
+        self.assertIsNone(self.ask(never, returncode=2))
+        self.assertIs(self.ask(never, returncode=0), True)
+
+
 class TestHasSession(unittest.TestCase):
     """Real body with subprocess.run stubbed on the shared module."""
 
@@ -164,6 +200,7 @@ class TestTmuxBinary(unittest.TestCase):
             self.assertIs(tmux_probe.has_session("s.sock", "core"), True)
         self.assertEqual(seen["argv0"], "/resolved/tmux")
 
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for tmux")
     def test_has_session_finds_tmux_off_path_via_candidate(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
@@ -220,6 +257,7 @@ class TestTmuxProbeCli(unittest.TestCase):
         return subprocess.run([sys.executable, self.CLI, *argv], env=env,
                               capture_output=True, timeout=15).returncode
 
+    @unittest.skipIf(os.name == "nt" and tmux_probe.tmux_binary() == "tmux", "no multiplexer to ask")
     def test_absent_when_socket_does_not_exist(self):
         self.assertEqual(self._run(["/tmp/sutando-test-no-such-sock", "=x"]), 1)
 
@@ -267,6 +305,56 @@ class TestTmuxProbeCli(unittest.TestCase):
                 self.assertIs(tmux_probe.has_session(sock, "seat-input"), True)
             finally:
                 subprocess.run([tmux, "-S", sock, "kill-server"], check=False)
+
+
+class TestSocketSpelling(unittest.TestCase):
+    def test_windows_spells_every_socket_with_forward_slashes(self):
+        # psmux finds its server by this text.
+        with mock.patch.object(tmux_probe.os, "name", "nt"), mock.patch.object(tmux_probe.os, "sep", "\\"), \
+                mock.patch.object(tmux_probe.tempfile, "gettempdir", return_value="C:\\Users\\A B\\Temp"):
+            with mock.patch.dict(os.environ, {"SUTANDO_TMUX_SOCKET": "D:\\x\\t.sock"}):
+                self.assertEqual(tmux_probe.env_socket(), "D:/x/t.sock")
+            with mock.patch.dict(os.environ, {"SUTANDO_TMUX_SOCKET": ""}):
+                self.assertEqual(tmux_probe.env_socket(), "C:/Users/A B/Temp/sutando-tmux.sock")
+
+    def test_has_session_reports_how_long_each_call_took(self):
+        calls = []
+        with mock.patch.object(tmux_probe.subprocess, "run", return_value=_R(0)):
+            tmux_probe.has_session("/tmp/x", "core", tmux="tmux", calls=calls)
+        self.assertEqual([(name, code) for name, _took, code in calls], [("has-session", 0)])
+        self.assertGreaterEqual(calls[0][1], 0)
+
+
+class TestDefaultSocket(unittest.TestCase):
+    """The socket a reader assumes when SUTANDO_TMUX_SOCKET is unset must be the one the shell
+    side resolves (`scripts/sutando-config.sh tmux-socket`), text for text."""
+
+    REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+    @unittest.skipIf(os.name == "nt", "the POSIX default")
+    def test_posix_keeps_the_literal_default(self):
+        self.assertEqual(tmux_probe.default_socket(), "/tmp/sutando-tmux.sock")
+        self.assertEqual(tmux_probe.default_socket(), tmux_probe.POSIX_DEFAULT_SOCKET)
+
+    @unittest.skipUnless(os.name == "nt", "Windows has no /tmp")
+    def test_windows_names_the_temp_directory_with_forward_slashes(self):
+        import tempfile
+        sock = tmux_probe.default_socket()
+        self.assertNotIn("\\", sock)
+        self.assertTrue(sock.endswith("/sutando-tmux.sock"), sock)
+        self.assertEqual(os.path.normcase(os.path.dirname(sock.replace("/", os.sep))),
+                         os.path.normcase(tempfile.gettempdir().rstrip(os.sep)))
+        self.assertNotEqual(sock, tmux_probe.POSIX_DEFAULT_SOCKET)
+
+    @unittest.skipUnless(os.name == "nt", "the shell side spells it with cygpath there")
+    def test_windows_agrees_with_the_shell_resolver(self):
+        sys.path.insert(0, os.path.join(self.REPO, "src"))
+        from host_bash import bash_exe
+        env = {k: v for k, v in os.environ.items() if k != "SUTANDO_TMUX_SOCKET"}
+        out = subprocess.run([bash_exe(), os.path.join(self.REPO, "scripts", "sutando-config.sh"), "tmux-socket"],
+                             capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), tmux_probe.default_socket())
 
 
 if __name__ == "__main__":

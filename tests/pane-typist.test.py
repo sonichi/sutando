@@ -419,8 +419,10 @@ class Typing(unittest.TestCase):
         self.wait_out()
         with unittest.mock.patch.object(pane_keys, "wait_line", return_value=False):
             self.assertEqual(self.settled(), (pane_keys.BUSY, ""), "another sender has the socket")
-        with unittest.mock.patch.object(pane_keys, "acquire_guard", return_value=pane_keys.UNCERTAIN):
-            self.assertEqual(self.settled(), (0, ""), "the key send refuses a fenced socket itself")
+        fence = pane_keys.guard_path(self.sock) / "uncertain"
+        fence.touch()
+        self.assertEqual(self.settled(), (0, ""), "the key send refuses a fenced socket itself")
+        fence.unlink()
         hold = os.path.join(self.dir, "hold")
         Path(hold).touch()
         with unittest.mock.patch.dict(os.environ, {pane_keys.HOLD_ENV: hold}):

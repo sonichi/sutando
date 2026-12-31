@@ -332,6 +332,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'core-input-watch-chat-escalation.test.py failed' }
           python tests/macos-tools-owner-asked.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'macos-tools-owner-asked.test.py failed' }
+          python tests/host-bash.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'host-bash.test.py failed' }
+          python tests/lock-holder.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'lock-holder.test.py failed' }
+          python tests/process-incarnation.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'process-incarnation.test.py failed' }
+          python tests/tmux-probe.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'tmux-probe.test.py failed' }
+          python tests/windows-shell-paths.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-shell-paths.test.py failed' }
+          python tests/watcher-rearm.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'watcher-rearm.test.py failed' }
+          & 'C:\Program Files\Git\bin\bash.exe' tests/line-lock-windows-helper.test.sh
+          if ($LASTEXITCODE -ne 0) { $failures += 'line-lock-windows-helper.test.sh failed' }
+          & 'C:\Program Files\Git\bin\bash.exe' tests/process-mark-windows.test.sh
+          if ($LASTEXITCODE -ne 0) { $failures += 'process-mark-windows.test.sh failed' }
           python tests/skill-scripts-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'skill-scripts-windows.test.py failed' }
           python tests/connect-apps-precheck-windows.test.py

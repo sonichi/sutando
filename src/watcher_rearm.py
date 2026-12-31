@@ -27,6 +27,9 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from host_bash import bash_exe  # noqa: E402
+
 WORKER_REARM = 'bash "$SUTANDO_WATCHER_CMD" "$SUTANDO_TASKS_DIR" --role session --inbox "$SUTANDO_TASKS_DIR"'
 
 
@@ -51,7 +54,7 @@ def watch_argv(repo: str, workspace: str, instance_id: Optional[str], env=None) 
             raise ValueError("a worker's watcher command comes from SUTANDO_WATCHER_CMD")
     else:
         cmd = f"{repo}/src/watch-tasks-stream.sh"
-    return ["bash", cmd, inbox, "--role", "session", "--inbox", inbox]
+    return [bash_exe(), cmd, inbox, "--role", "session", "--inbox", inbox]
 
 
 def session_verdict(inbox: str, state_dir: str, timeout: float = 15) -> str:
@@ -159,4 +162,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    if os.name == "nt":
+        sys.stdout.reconfigure(newline="\n")  # the shell and Node callers split on it
     sys.exit(main())

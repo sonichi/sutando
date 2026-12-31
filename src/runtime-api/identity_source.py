@@ -16,11 +16,16 @@ from rundir import instance_id
 _HERE = Path(__file__).resolve().parent
 
 
+def _src_on_path() -> None:
+    if (src := str(_HERE.parent)) not in sys.path:
+        sys.path.insert(0, src)
+
+
 def channels_dir() -> str | None:
     """Channel access configs via the canonical resolver (util_paths); None
     if unresolvable — the identity surface then simply omits channel data."""
     try:
-        sys.path.insert(0, str(_HERE.parent))
+        _src_on_path()
         from util_paths import claude_home_path  # noqa: PLC0415
         return str(claude_home_path("channels"))
     except Exception:  # noqa: BLE001
@@ -34,7 +39,7 @@ def host_label() -> str | None:
     if env:
         return env
     try:
-        sys.path.insert(0, str(_HERE.parent))
+        _src_on_path()
         from util_paths import host_label as resolve  # noqa: PLC0415
         return resolve() or None
     except Exception:  # noqa: BLE001

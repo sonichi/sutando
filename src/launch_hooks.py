@@ -26,6 +26,9 @@ import threading
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from host_bash import bash_exe  # noqa: E402
+
 FIELD = "on_launch"
 SUFFIXES = (".py", ".sh")  # the schema's and the linter's contract, enforced here too
 WINDOWS = os.name == "nt"
@@ -43,7 +46,7 @@ def start(hooks: Iterable[Tuple[str, Path]], log_dir: Path, python: str,
         if suffix not in SUFFIXES:
             print(f"launch-hooks: {name}: not started (not a .py or .sh script)", file=sys.stderr)
             continue
-        argv = [python, str(script)] if suffix == ".py" else ["bash", str(script)]
+        argv = [python, str(script)] if suffix == ".py" else [bash_exe(), str(script)]
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
             log = open_log(log_dir / f"launch-hook-{name}.log")
