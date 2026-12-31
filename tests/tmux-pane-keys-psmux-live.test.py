@@ -182,6 +182,17 @@ class RealPane(unittest.TestCase):
             self.arrives(log, got)
         self.nothing_more_arrives(log, got)
 
+    def test_the_name_of_a_key_sent_as_text_is_typed_out(self):
+        target, log, _pid = self.pane()
+        got = ""
+        for direct in ("1", "0"):
+            for word in ("Enter", "enter", "C-c"):
+                done = self.send(target, "-l", "--", word, env={keys.DIRECT_ENV: direct})
+                self.assertEqual(done.returncode, 0, (direct, word, done.stderr))
+                got += word
+                self.arrives(log, got)
+        self.nothing_more_arrives(log, got)
+
     def test_another_process_in_the_pane_gets_nothing(self):
         target, log, pid = self.pane()
         for direct in ("1", "0"):
