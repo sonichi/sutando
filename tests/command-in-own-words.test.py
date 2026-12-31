@@ -359,6 +359,12 @@ class Own(unittest.TestCase):
                         answers.add(answer)
                 self.assertEqual(len(answers), 1, 'every route writes the same answers')
 
+    def test_the_notes_ask_the_agent_not_to_write_the_command_out(self):
+        for note in (grammar.IN_ANSWER, grammar.NOT_ACTED_ON):
+            with self.subTest(note[:40]):
+                self.assertIn('call it the key command', note)
+                self.assertEqual(grammar.redact_vault_commands(f'Sent. {note} After.', placeholder='[cut]'), f'Sent. {note} After.')
+
     def test_an_answer_is_written_when_the_message_had_no_text(self):
         for text in ('', None):
             with self.subTest(text=text):
