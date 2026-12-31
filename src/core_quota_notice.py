@@ -294,10 +294,10 @@ OLD_SIGNED_OUT, OLD_RETRY = "account-card:signed-out:", "retry now"
 CARD_TIMES = ("state", "account-card-keys.json")    # event -> when that card was posted (account_card.ISSUED)
 
 
-def old_cards(workspace, now: float, tried: float = 0.0) -> list:
+def old_cards(workspace, now: float) -> list:
     """[{event, signed_out, sent}] for the limit and signed-out cards of the core that name no stop and were
-    never closed. A limit card offers Retry, or was sent right after `tried` (the notice's own record of a
-    send); a signed-out card's send was named so. The menu the owner asks for is neither."""
+    never closed. A limit card offers Retry; a signed-out card offers Sign in again, or its own send was named
+    so. A card that cannot be told from the menu the owner asks for is left out: that menu is never closed."""
     import issued_cards
     doc = issued_cards._load(issued_cards.ledger_path(workspace))
     try:
@@ -312,10 +312,11 @@ def old_cards(workspace, now: float, tried: float = 0.0) -> list:
         kept = times.get(event) if isinstance(times, dict) else None
         # A replaced card keeps no time of its own: it was sent before it was replaced.
         sent = float(card.get("issued_at") or (kept or {}).get("ts") or float(card.get("expires_at") or 0) - issued_cards.TTL_S)
-        op = next((name for at, name in reversed(sends) if at <= sent), "") if card.get("issued_at") or kept else ""
+        # Its send by the very time it was meant at; a replaced card's, when every send it could be was named so.
+        ops = [op for at, op in sends if (at == sent if card.get("issued_at") else kept and 0 <= sent - at <= SEND_TIMEOUT_S)]
         offers = card.get("offers") if isinstance(card.get("offers"), dict) else {}
-        signed_out = op.startswith(OLD_SIGNED_OUT) or "Sign in again" in offers
-        if now - sent <= OLD_KEEP_S and (signed_out or OLD_RETRY in offers or tried and 0 <= sent - tried <= SEND_TIMEOUT_S):
+        signed_out = "Sign in again" in offers or bool(ops) and all(op.startswith(OLD_SIGNED_OUT) for op in ops)
+        if now - sent <= OLD_KEEP_S and (signed_out or OLD_RETRY in offers):
             out.append({"event": event, "signed_out": signed_out, "sent": sent})
     return out
 
@@ -442,7 +443,7 @@ class QuotaNotice:
         if not rec.get("since"):
             last = rec.get("last")
             if isinstance(last, dict) and (not by_screen or at - float(last.get("back") or at) >= CONFIRM_S):
-                if self.retire(last) and self.retire_old(at if not by_screen else float(last["back"]), last):
+                if self.retire(last) and self.retire_old(at if not by_screen else float(last["back"])):
                     self.save({})
             elif isinstance(last, dict) and last.get("back") is None:
                 self.save({"last": dict(last, back=at)})
@@ -456,7 +457,7 @@ class QuotaNotice:
                     elif self.retire_old(back if by_screen else at):
                         self.save({})
             return ""
-        if not by_screen and not (self.retire(rec) and self.retire_old(at, rec)):
+        if not by_screen and not (self.retire(rec) and self.retire_old(at)):
             return ""           # its cards could not be noted as owed: the episode ends on a later pass
         self.save({"last": dict(rec, back=at)} if by_screen else {})
         self.health("ok")
@@ -516,16 +517,16 @@ class QuotaNotice:
         self.settle_owed(now=True)
         return True
 
-    def _old(self, tried: float = 0.0) -> list:
+    def _old(self) -> list:
         """The old cards (`old_cards`) not yet owed. The ledger is read again only when it changed."""
         if getattr(self.send, "settle", None) is None:
             return []
         import issued_cards
         try:
             at = issued_cards.ledger_path(self.workspace).stat()
-            stamp = (at.st_mtime_ns, at.st_size, tried)
+            stamp = (at.st_mtime_ns, at.st_size)
             if self._ledger is None or self._ledger[0] != stamp:
-                self._ledger = (stamp, old_cards(self.workspace, self.now(), tried))
+                self._ledger = (stamp, old_cards(self.workspace, self.now()))
         except FileNotFoundError:
             return []
         except Exception as e:  # noqa: BLE001 - unread: the old cards stay as they are
@@ -534,10 +535,10 @@ class QuotaNotice:
         owed = {r["event"] for r in self._owed() or []}
         return [c for c in self._ledger[1] if c["event"] not in owed and self.now() - c["sent"] <= OLD_KEEP_S]
 
-    def retire_old(self, before: float, rec: Optional[dict] = None) -> bool:
+    def retire_old(self, before: float) -> bool:
         """The core is confirmed working since `before`: every old card sent by then is over, and is owed its
         closing words. One sent later, or one that names its stop, is not touched. False: not noted."""
-        old = [c for c in self._old(float((rec or {}).get("tried") or 0)) if c["sent"] <= before]
+        old = [c for c in self._old() if c["sent"] <= before]
         if not old:
             return True
         owed = self._owed()

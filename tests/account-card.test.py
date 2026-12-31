@@ -4869,15 +4869,35 @@ class OneStop(LimitOver):
             self.assertEqual(self.waiting(["$card1"]), ["$card1"])
             self.assertEqual(self.monitor().load(), {})
 
-    def test_an_old_limit_card_with_no_retry_is_known_by_the_record_of_its_send(self):
-        """A Codex core's limit card reads as the menu the owner asks for, so only the record tells it apart."""
-        for over, left in ((False, 0), (True, 1)):
-            self.setUp()
-            self.one_clock()
-            with mock.patch.object(self, "RUNTIME", "codex"):
-                old = self.old_version(False, over=over)
-                self.working(4)
-            self.assertEqual(len(self.waiting(old)), left)
+    def test_an_old_card_that_reads_as_the_owners_menu_is_left_open(self):
+        """An old Codex limit card offers no Retry: nothing tells it from the menu, so neither is closed."""
+        self.one_clock()
+        with mock.patch.object(self, "RUNTIME", "codex"):
+            old = self.old_version(False)
+            self.working(4)
+        self.assertEqual(self.waiting(old), old)
+
+    def test_the_owners_menu_beside_an_old_card_is_never_closed_with_it(self):
+        for local in (True, False):                     # with Sign in again, and told by its send's name alone
+            for signed_out in self.each_kind():
+                for after in (0.5, 30, 60, 89, 90, 91, -30, -0.5):
+                    with self.subTest(after=after, local=local), mock.patch.object(
+                            acc, "signin_here", side_effect=lambda cur, over: bool(over and local)):
+                        self.setUp()
+                        first = "old" if after > 0 else "menu"
+                        for what in ("old", "menu") if after > 0 else ("menu", "old"):
+                            if what != first:
+                                self.clock[0] += abs(after)
+                            at = self.clock[0]
+                            if what == "menu":
+                                self.run_(["post", "--room", DM, "--reply-to", "$asked"])
+                            else:
+                                (old,) = self.old_version(signed_out)
+                                self.clock[0] = at
+                        menu = "$card2" if after > 0 else "$card1"
+                        self.clock[0] += 61
+                        self.working(4)
+                        self.assertEqual(self.waiting([old, menu]), [menu])
 
     def test_with_no_reading_of_the_core_working_nothing_old_is_closed(self):
         for signed_out in self.each_kind():
