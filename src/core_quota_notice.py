@@ -35,6 +35,9 @@ RETRY_S = 60.0
 CARDED_KEEP = 100   # the owner messages already answered with the card, this episode
 ROOMED_KEEP = 200   # the room messages already told the limit, this episode
 EVENTS_KEEP = 20    # the cards posted this episode, to change in place once it is over
+# The cards of episodes that are over and not yet changed in place: asked again, across restarts, until done.
+OWED_FILE = ("state", "core-quota-card-owed.json")
+OWED_KEEP = 50
 SEND_TIMEOUT_S = 90.0
 AGAIN_TRIES = 5     # a follow-up card that failed is tried again, RETRY_S doubling this many times, then at that pace
 
@@ -253,20 +256,27 @@ def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print
         if not isinstance(out, dict) or out.get("status") != "posted":
             log("quota card not posted:", str((out or {}).get("why") or "no answer")[:200])
             return False
-        return str(out.get("event_id") or "") or True
+        event = str(out.get("event_id") or "")
+        if event and isinstance(out.get("item"), dict):
+            return {"event": event, "item": out["item"]}    # the card carries an item: kept to close it by
+        return event or True
 
-    def settle(event: str, signed_out: bool = False) -> bool:
-        """The limit (or sign-out) the card at `event` told of is over: its message says so in place."""
-        cmd = [*argv, "--workspace", str(workspace), "settle", "--event", event, *(["--signed-out"] if signed_out else [])]
+    def settle(event: str, signed_out: bool = False, item: Optional[dict] = None, sweep: bool = False):
+        """The limit (or sign-out) the card at `event` told of is over: its message says so in place.
+        True: done. False: refused. None: not known (unread, unwritten, no answer), so ask again.
+        `item`: what the card carries, as `post` printed it. `sweep`: every open item of that kind."""
+        cmd = [*argv, "--workspace", str(workspace), "settle", *(["--open"] if sweep else ["--event", event]),
+               *(["--signed-out"] if signed_out else []),
+               *(["--item", json.dumps(item, sort_keys=True)] if item else [])]
         try:
             r = run(cmd, capture_output=True, text=True, timeout=SEND_TIMEOUT_S, stdin=subprocess.DEVNULL)
             out = json.loads((r.stdout or "").strip().splitlines()[-1])
         except (OSError, subprocess.SubprocessError, ValueError, IndexError) as e:
             log("quota card not settled:", type(e).__name__)
-            return False
+            return None
         if not isinstance(out, dict) or out.get("status") != "posted":
             log("quota card not settled:", str((out or {}).get("why") or "no answer")[:200])
-            return False
+            return False if isinstance(out, dict) and out.get("status") in ("failed", "refused") else None
         return True
     send.settle = settle
     return send
@@ -279,6 +289,7 @@ class QuotaNotice:
                  now: Callable[[], float] = time.time, runtime: str = "",
                  account: Optional[Callable[[], str]] = None, signin: Optional[Callable[[], Optional[str]]] = None):
         self.path = Path(workspace).joinpath(*FILE)
+        self.owed_path = Path(workspace).joinpath(*OWED_FILE)
         self.workspace = Path(workspace)
         self.name, self.send, self.log, self.now = name, send, log, now
         # With `runtime` ("codex" | "claude"), the limit is also recorded in core_account_health.
@@ -350,28 +361,90 @@ class QuotaNotice:
             last = rec.get("last")
             # Kept for a turn that might run into the same limit: once its reset has passed, it is over too.
             if isinstance(last, dict) and last.get("reset_at") is not None and self.now() >= float(last["reset_at"]):
-                self.save({})
-                self.retire(last)
+                if self.retire(last):
+                    self.save({})
+            else:
+                self.settle_owed()
             return ""
         keep = by_screen and rec.get("reset_at") is not None
+        if not keep and not self.retire(rec):
+            return ""           # its cards could not be noted as owed: the episode ends on a later pass
         self.save({"last": rec} if keep else {})
-        if not keep:
-            self.retire(rec)
         self.health("ok")
         return "quota-cleared"
 
-    def retire(self, rec: dict) -> None:
+    def _owed(self) -> Optional[list]:
+        """The cards still to be changed in place; None when the list cannot be read now."""
+        try:
+            raw = json.loads(self.owed_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except ValueError:
+            self.log("quota cards owed: unreadable list dropped")
+            return []
+        except OSError:
+            return None
+        rows = raw.get("owed") if isinstance(raw, dict) else None
+        return [r for r in rows if isinstance(r, dict) and isinstance(r.get("event"), str)] if isinstance(rows, list) else []
+
+    def _keep_owed(self, rows: list) -> bool:
+        from local_record import write_whole
+        try:
+            write_whole(self.owed_path, {"owed": rows[-OWED_KEEP:]})
+            return True
+        except OSError as e:
+            self.log("quota cards owed not kept:", type(e).__name__)
+            return False
+
+    def retire(self, rec: dict) -> bool:
         """The episode `rec` told of is over: each card posted for it says so in place of its buttons, so it
-        waits on the owner no longer. Tried once; a card that cannot be changed stays as it is."""
+        waits on the owner no longer. They are noted as owed first, on disk, and asked until done
+        (`settle_owed`). False when they could not be noted: the caller keeps the episode and comes again."""
         settle = getattr(self.send, "settle", None)
         events = [e for e in rec.get("events") or [] if isinstance(e, str) and e]
-        if settle is None or rec.get("via") != "card":
+        if settle is None or rec.get("via") != "card" or not events:
+            return True
+        owed = self._owed()
+        if owed is None:
+            return False
+        signed_out = (rec.get("why") or "quota") == SIGNED_OUT
+        items, known = rec.get("items") if isinstance(rec.get("items"), dict) else {}, {r["event"] for r in owed}
+        owed += [{"event": e, "signed_out": signed_out, **({"item": items[e]} if isinstance(items.get(e), dict) else {})}
+                 for e in events if e not in known]
+        if not self._keep_owed(owed):
+            return False
+        self.settle_owed(now=True)
+        if items:
+            try:    # a card whose event this record lost still carries its item: every open one of the kind is over
+                settle("", signed_out=signed_out, sweep=True)
+            except Exception as e:  # noqa: BLE001
+                self.log("quota cards not swept:", type(e).__name__)
+        return True
+
+    def settle_owed(self, now: bool = False) -> None:
+        """Ask each owed card to say it is over. One that carries an item is asked until that is done, at
+        RETRY_S doubling; one that carries none is dropped once refused, or after AGAIN_TRIES."""
+        settle = getattr(self.send, "settle", None)
+        owed = self._owed() if settle is not None else None
+        if not owed:
             return
-        for event in events:
+        at, left, asked = self.now(), [], False
+        for row in owed:
+            if not now and at < float(row.get("next") or 0):
+                left.append(row)
+                continue
+            asked = True
             try:
-                settle(event, signed_out=(rec.get("why") or "quota") == SIGNED_OUT)
+                done = settle(row["event"], signed_out=bool(row.get("signed_out")), item=row.get("item"))
             except Exception as e:  # noqa: BLE001 - a card that cannot be changed never stops the core's adapter
                 self.log("quota card not settled:", type(e).__name__)
+                done = None
+            tries = int(row.get("tries") or 0) + 1
+            if done is True or (not row.get("item") and (done is False or tries >= AGAIN_TRIES)):
+                continue
+            left.append(dict(row, tries=tries, next=at + RETRY_S * 2 ** min(tries - 1, AGAIN_TRIES)))
+        if asked:
+            self._keep_owed(left)
 
     def _send(self, rec: dict):
         """What the sender answered: the posted card's event id where it gives one, else whether it was posted."""
@@ -382,14 +455,23 @@ class QuotaNotice:
 
     @staticmethod
     def _with_event(rec: dict, posted) -> dict:
-        events = [e for e in rec.get("events") or [] if isinstance(e, str)]
-        return dict(rec, events=(events + [posted])[-EVENTS_KEEP:]) if isinstance(posted, str) and posted else rec
+        """`rec` with the card just posted: its event and, where its message carries one, its item."""
+        event = posted.get("event") if isinstance(posted, dict) else posted
+        if not (isinstance(event, str) and event):
+            return rec
+        events = ([e for e in rec.get("events") or [] if isinstance(e, str)] + [event])[-EVENTS_KEEP:]
+        out = dict(rec, events=events)
+        if isinstance(posted, dict) and isinstance(posted.get("item"), dict):
+            kept = rec.get("items") if isinstance(rec.get("items"), dict) else {}
+            out["items"] = {**{k: v for k, v in kept.items() if k in events}, event: posted["item"]}
+        return out
 
     def hit(self, reset: str = "", reset_at=None, tasks: Sequence[str] = (), why: str = "quota",
             credits: bool = False, note: str = "", switched: bool = False) -> str:
         """The runtime said it is out of usage (`why` SIGNED_OUT: it is signed out, told the same way). 'quota-card' (posted to the owner's DM), 'quota-not-posted'
         (tried again later), or '' (told already this episode, or tried too recently). `tasks`: the
         owner's messages now waiting on the limit; each gets the card once ('quota-card-again')."""
+        self.settle_owed()
         rec, at = self.load(), self.now()
         over = []                        # earlier episodes this one ends: their cards wait on the owner no longer
         if rec.get("name") and rec.get("name") != self.name:

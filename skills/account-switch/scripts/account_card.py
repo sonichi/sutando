@@ -743,25 +743,31 @@ LIMIT_OVER = "The usage limit is over. Sutando has continued its work."
 SIGNED_IN_AGAIN = "Sutando is signed in again and has continued its work."
 
 
-def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, execute=None) -> tuple:
+def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, execute=None,
+                carried: Optional[dict] = None) -> tuple:
     """(what `settle` prints, its exit code): the card at `event`, in the owner's checked DM, says the limit
     (`signed_out`: the sign-out) is over in place of its buttons, and no button of it acts again.
-    A card that carries its item is resolved: the item's next revision edits the message, as every
-    requirement's does. One posted without it is edited to words here."""
+    A card that carries its item (`carried`: the item as `post` printed it) is resolved: the item's next
+    revision edits the message, as every requirement's does, with or without a record of it here.
+    Status "unknown" (exit 3): the store could not be read or written, nothing was edited, ask again.
+    Words alone close only a card that no record and no caller says carried an item."""
     try:
-        manager, item = _item_at(ws, event)
-    except Exception:  # noqa: BLE001 - an unread store: the words below still close the card
-        manager, item = None, None
-    if item is not None:
-        try:
-            manager.resolve(item.id)
-        except Exception as e:  # noqa: BLE001 - not resolved: the card stays as it was
-            return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
+        manager, found = _item_of(ws, event, carried)
+        if found is None and carried:
+            # The message carries the item and the store has no record of it: the record is made again
+            # from what was posted, so the edit that closes it holds the same id.
+            core = core if core is not None else _core(ws)
+            found = _item_again(ws, carried, event, _owner_dm(ws, core))
+        if found is not None and not found.terminal:
+            manager.resolve(found.id)
+    except Exception as e:  # noqa: BLE001 - unread or unwritten: the item may still be pending, so no words
+        return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
+    if found is not None:
         try:
             issued_cards.settle(ws, event)
         except OSError:
             pass
-        return {"status": "posted", "event_id": event, "resolved": item.id}, 0
+        return {"status": "posted", "event_id": event, "resolved": found.id}, 0
     words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
     try:
         core = core if core is not None else _core(ws)
@@ -1128,14 +1134,61 @@ def _keep_item(ws: Path, item, event: str, room: str) -> None:
     HitlStore(default_store(ws)).save(item, projection={"revision": item.revision, "event_id": event, "room_id": room})
 
 
-def _item_at(ws: Path, event: str):
-    """(the store's manager, the open item shown at `event`), or (None, None)."""
-    from hitl.manager import HitlManager, HitlStore, default_store
+ITEM_FIELDS = ("id", "kind", "runtime", "guard", "message")
+
+
+def item_printed(item) -> dict:
+    """What `post` prints of the item its message carries: enough to make its record again."""
+    return {k: getattr(item, k) for k in ITEM_FIELDS}
+
+
+def _item_of(ws: Path, event: str, carried: Optional[dict] = None):
+    """(the store's manager, the item the card at `event` carries, open or closed; None when the store
+    holds none). By its id when the caller has it, else by the message it is shown at. Raises when a
+    record cannot be read: that is not "no item"."""
+    from hitl.manager import HitlManager, HitlStore, _req_from_dict, default_store
     manager = HitlManager(HitlStore(default_store(ws)))
-    for req, ledger in manager.store.entries():
-        if ledger.get("event_id") == event and (req.subject or {}).get("source") == ITEM_SOURCE and not req.terminal:
-            return manager, req
-    return None, None
+    if carried:
+        if not manager.store.valid_id(str(carried.get("id") or "")):
+            raise ValueError("not an item's id")
+        return manager, manager.store.load(carried["id"])
+    for folder in (manager.store.root, manager.store.archive_root):
+        for path in sorted(folder.glob("hitl_*.json")) if folder.is_dir() else ():
+            try:
+                raw = json.loads(path.read_text())
+            except FileNotFoundError:
+                continue        # archived or removed meanwhile
+            req = _req_from_dict(raw["requirement"])
+            if (raw.get("projection") or {}).get("event_id") == event and (req.subject or {}).get("source") == ITEM_SOURCE:
+                return manager, req
+    return manager, None
+
+
+def settle_open(ws: Path, signed_out: bool = False) -> tuple:
+    """(what `settle --open` prints, its exit code): every open item of a limit card (`signed_out`: of a
+    signed-out card) is resolved, whichever card carries it."""
+    from hitl.manager import HitlManager, HitlStore, default_store
+    try:
+        manager = HitlManager(HitlStore(default_store(ws)))
+        kind = "auth" if signed_out else "billing"
+        done = [r.id for r in manager.active() if (r.subject or {}).get("source") == ITEM_SOURCE and r.kind == kind]
+        for one in done:
+            manager.resolve(one)
+    except Exception as e:  # noqa: BLE001
+        return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
+    return {"status": "posted", "resolved": done}, 0
+
+
+def _item_again(ws: Path, carried: dict, event: str, room: str):
+    """The record of an item its message carries, made again as shown at `event`."""
+    from hitl.schema import HumanRequirement
+    if not room:
+        raise ValueError("the owner's DM is not known")
+    item = HumanRequirement(kind=str(carried["kind"]), runtime=str(carried["runtime"]), message=str(carried["message"]),
+                            id=str(carried["id"]), guard=str(carried.get("guard") or ""), room=room,
+                            subject={"source": ITEM_SOURCE, "remind": False})
+    _keep_item(ws, item, event, room)
+    return item
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
@@ -1166,10 +1219,12 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
     except OSError as e:
-        return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})"}
+        return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})",
+                **({"item": item_printed(item)} if item is not None else {})}
+    carried = {"item": item_printed(item)} if item is not None else {}
     if not kept and (issued_cards.offered(card) or issued_cards.has_picker(card)):
-        return {"status": "posted", "event_id": eid, "why": "a newer card is the one that acts"}
-    return {"status": "posted", "event_id": eid}
+        return {"status": "posted", "event_id": eid, "why": "a newer card is the one that acts", **carried}
+    return {"status": "posted", "event_id": eid, **carried}
 
 
 def _read_json(path: Path) -> dict:
@@ -2378,8 +2433,11 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     s.add_argument("--print", action="store_true")
     s.add_argument("--signed-out", action="store_true", help="the core's login was refused: say so first")
     st = sub.add_parser("settle", help="a quota or signed-out card whose limit or sign-out is over")
-    st.add_argument("--event", required=True)
+    which = st.add_mutually_exclusive_group(required=True)
+    which.add_argument("--event")
+    which.add_argument("--open", action="store_true", help="every open item of the kind, whatever its card")
     st.add_argument("--signed-out", action="store_true")
+    st.add_argument("--item", default="", help="the item the card carries, as `post` printed it (JSON)")
     r = sub.add_parser("reply")
     r.add_argument("--task-file", required=True)
     w = sub.add_parser("switch")
@@ -2410,7 +2468,16 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     if args.cmd == "post":
         return cmd_post(ws, args, core=core, execute=execute, run=run, codex_read=codex_read)
     if args.cmd == "settle":
-        return _emit(*settle_card(ws, args.event, args.signed_out, core=core, execute=execute))
+        try:
+            carried = json.loads(args.item) if args.item else None
+            if carried is not None and not (isinstance(carried, dict) and all(
+                    isinstance(carried.get(k), str) and carried[k] for k in ("id", "kind", "runtime", "message"))):
+                raise ValueError
+        except ValueError:
+            return _emit({"status": "refused", "why": "--item is not an item as post prints it"}, 2)
+        if args.open:
+            return _emit(*settle_open(ws, args.signed_out))
+        return _emit(*settle_card(ws, args.event, args.signed_out, core=core, execute=execute, carried=carried))
     if args.cmd == "reply":
         return cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run, codex_read=codex_read)
     if args.cmd == "switch":

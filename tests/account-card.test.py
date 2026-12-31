@@ -4291,11 +4291,109 @@ class LimitOver(Base):
         self.assertIn("FORBIDDEN", done["why"])
         self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
 
-    def test_an_item_that_cannot_be_kept_still_posts_the_card(self):
+    # -- the item must close on every client: the edit always carries it ------------------------------
+
+    def record(self, item_id):
+        from hitl.manager import default_store
+        return default_store(self.ws) / f"{item_id}.json"
+
+    def closed(self, event, item_id):
+        """The projector's one edit of `event`, checked: the same item, a later revision, resolved."""
+        (edit,) = self.project()
+        after = edit["extra_content"][HITL]
+        self.assertEqual((edit["op"], edit["event_id"]), ("edit", event))
+        self.assertEqual((after["id"], after["status"]), (item_id, "resolved"))
+        self.assertGreater(after["revision"], 1)
+        self.assertNotIn("room.message.edit", [c[0] for c in self.fake.calls])      # never words alone
+
+    def test_post_prints_the_item_its_message_carries(self):
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "Sutando has reached its usage limit"])
+        wire = self.fake.calls[0][1]["extra_content"][HITL]
+        self.assertEqual(out["item"], {k: wire[k] for k in ("id", "kind", "runtime", "guard", "message")})
+        rc, plain = self.run_(["post", "--room", DM])
+        self.assertNotIn("item", plain)
+
+    def test_an_item_whose_record_could_not_be_kept_is_still_closed_by_its_id(self):
         with mock.patch.object(acc, "_keep_item", side_effect=OSError("full")):
-            event = self.limit()
-        rc, done = self.run_(["settle", "--event", event])
-        self.assertEqual((rc, done.get("edited")), (0, True))
+            rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit"])
+        self.assertFalse(self.record(out["item"]["id"]).exists())
+        rc, done = self.run_(["settle", "--event", out["event_id"], "--item", json.dumps(out["item"])])
+        self.assertEqual((rc, done.get("resolved")), (0, out["item"]["id"]))
+        self.closed(out["event_id"], out["item"]["id"])
+
+    def test_a_record_missing_when_it_is_over_is_made_again_from_what_was_posted(self):
+        rc, out = self.run_(["post", "--owner-dm", "--signed-out"])
+        self.record(out["item"]["id"]).unlink()
+        rc, done = self.run_(["settle", "--event", out["event_id"], "--signed-out", "--item", json.dumps(out["item"])])
+        self.assertEqual(rc, 0, done)
+        self.closed(out["event_id"], out["item"]["id"])
+
+    def test_a_record_that_cannot_be_read_is_unknown_never_words_and_closes_on_the_next_try(self):
+        event = self.limit()
+        item = self.fake.calls[0][1]["extra_content"][HITL]
+        path, carried = self.record(item["id"]), json.dumps({k: item[k] for k in acc.ITEM_FIELDS})
+        whole = path.read_text()
+        for argv in (["--item", carried], []):              # with what was posted, and by the message alone
+            path.write_text(whole[:40])
+            rc, done = self.run_(["settle", "--event", event] + argv)
+            self.assertEqual((rc, done["status"]), (3, "unknown"), done)
+            self.assertEqual([c[0] for c in self.fake.calls], ["room.message.send"])
+            path.write_text(whole)
+            self.assertEqual(self.project(), [])
+        rc, done = self.run_(["settle", "--event", event, "--item", carried])
+        self.assertEqual(rc, 0)
+        self.closed(event, item["id"])
+
+    def test_an_item_already_closed_and_put_away_is_done_not_made_again(self):
+        event = self.limit()
+        item = self.fake.calls[0][1]["extra_content"][HITL]
+        self.run_(["settle", "--event", event])
+        self.project()
+        self.manager().store.archive(item["id"])
+        for argv in (["--item", json.dumps({k: item[k] for k in acc.ITEM_FIELDS})], []):
+            rc, done = self.run_(["settle", "--event", event] + argv)
+            self.assertEqual((rc, done.get("resolved")), (0, item["id"]))
+        self.assertEqual(self.project(), [])
+        self.assertNotIn("room.message.edit", [c[0] for c in self.fake.calls])
+
+    def test_every_open_item_of_the_kind_is_closed_on_request(self):
+        first, second = self.limit(), self.run_(["post", "--owner-dm", "--signed-out"])[1]["event_id"]
+        rc, done = self.run_(["settle", "--open"])
+        self.assertEqual((rc, len(done["resolved"])), (0, 1))
+        (edit,) = self.project()
+        self.assertEqual(edit["event_id"], first)
+        self.assertEqual([r.kind for r in self.manager().active()], ["auth"])
+
+    def test_an_item_that_is_not_one_is_refused(self):
+        rc, done = self.run_(["settle", "--event", "$e", "--item", "{}"])
+        self.assertEqual((rc, done["status"]), (2, "refused"))
+
+    def test_the_edit_goes_out_after_the_monitor_restarts_between_the_failure_and_the_retry(self):
+        import core_quota_notice as cqn
+        clock = [1_000_000.0]
+
+        def run(cmd, **kw):         # the account card command, as the monitor's sender runs it
+            rc, out = self.run_(cmd[cmd.index("--workspace") + 2:])
+            return mock.Mock(stdout=json.dumps(out) + "\n", returncode=rc)
+
+        def monitor():              # a fresh one holds nothing in memory
+            return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None, run=run),
+                                   log=lambda *a: None, now=lambda: clock[0])
+        (self.ws / "state").mkdir(exist_ok=True)
+        self.assertEqual(monitor().hit(), "quota-card")
+        item = self.fake.calls[0][1]["extra_content"][HITL]
+        event, path = self.manager().projection_target(item["id"]), self.record(item["id"])
+        whole = path.read_text()
+        path.write_text(whole[:40])                                     # the store cannot be read when it is over
+        self.assertEqual(monitor().cleared(), "quota-cleared")
+        self.assertEqual(len(self.fake.calls), 1)                       # nothing was edited to words
+        path.write_text(whole)
+        self.assertEqual(self.project(), [])                            # and the item is still pending
+        clock[0] += 3600
+        monitor().cleared()                                             # after a restart: the list on disk is asked
+        self.closed(event, item["id"])
+        owed = json.loads((self.ws / "state" / "core-quota-card-owed.json").read_text())
+        self.assertEqual(owed, {"owed": []})
 
 
 if __name__ == "__main__":

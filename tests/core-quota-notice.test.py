@@ -659,14 +659,21 @@ class CardsOver(Base):
 
     def setUp(self):
         super().setUp()
-        self.settled, self.can_settle = [], True
+        self.settled, self.can_settle, self.items, self.with_item, self.swept = [], True, [], False, []
 
         def send(text, signed_out=False):
             self.cards.append(text)
-            return f"$card{len(self.cards)}" if self.posted else False
+            event = f"$card{len(self.cards)}"
+            if self.posted and self.with_item:
+                return {"event": event, "item": {"id": f"hitl_{len(self.cards):012x}", "kind": "billing"}}
+            return event if self.posted else False
 
-        def settle(event, signed_out=False):
+        def settle(event, signed_out=False, item=None, sweep=False):
+            if sweep:
+                self.swept.append(signed_out)
+                return True
             self.settled.append((event, signed_out))
+            self.items.append(item)
             return self.can_settle
         send.settle = settle
         self.send = send
@@ -735,7 +742,7 @@ class CardsOver(Base):
         q.cleared()
         self.assertEqual(self.settled, [("$card1", False)])
 
-        def broken(event, signed_out=False):
+        def broken(event, signed_out=False, item=None, sweep=False):
             raise RuntimeError("no room")
         self.posted, self.send.settle = True, broken
         self.now[0] += 120
@@ -764,6 +771,74 @@ class CardsOver(Base):
         failed = cqn.card_sender(["x"], self.ws, log=lambda *a: None,
                                  run=lambda cmd, **kw: mock.Mock(stdout='{"status": "failed"}', returncode=1))
         self.assertFalse(failed.settle("$e"))
+
+    def owed(self):
+        path = self.ws / "state" / "core-quota-card-owed.json"
+        return json.loads(path.read_text())["owed"] if path.exists() else []
+
+    def test_a_card_that_carries_an_item_is_settled_with_it(self):
+        self.with_item = True
+        q = self.notice()
+        q.hit()
+        self.assertEqual(self.record()["items"], {"$card1": {"id": "hitl_000000000001", "kind": "billing"}})
+        q.cleared()
+        self.assertEqual(self.items, [{"id": "hitl_000000000001", "kind": "billing"}])
+        self.assertEqual((self.owed(), self.swept), ([], [False]))
+
+    def test_an_item_not_known_to_be_closed_is_asked_again_after_a_restart_until_it_is(self):
+        self.with_item = True
+        q = self.notice()
+        q.hit()
+        for answer in (None, False):                    # unread, then refused: its item may still be pending
+            self.can_settle = answer
+            self.now[0] += 3600
+            self.notice().cleared()                     # a new monitor each time: the list is on disk
+            self.assertEqual([r["event"] for r in self.owed()], ["$card1"])
+        asked = len(self.settled)
+        self.notice().cleared()
+        self.assertEqual(len(self.settled), asked)      # not before its next time
+        self.can_settle = True
+        self.now[0] += 3600
+        self.assertEqual(self.notice().hit(), "quota-card")     # a new limit's pass asks too
+        self.assertEqual((self.settled[-1], self.items[-1]["id"]), (("$card1", False), "hitl_000000000001"))
+        self.assertEqual(self.owed(), [])
+
+    def test_a_card_with_no_item_is_asked_a_few_times_when_nothing_is_known_then_dropped(self):
+        q = self.notice()
+        q.hit()
+        self.can_settle = None
+        q.cleared()
+        for _ in range(cqn.AGAIN_TRIES + 2):
+            self.now[0] += 86400
+            q.cleared()
+        self.assertEqual((len(self.settled), self.owed()), (cqn.AGAIN_TRIES, []))
+
+    def test_cards_that_cannot_be_noted_as_owed_keep_the_episode_open(self):
+        q = self.notice()
+        q.hit()
+        (self.ws / "state" / "core-quota-card-owed.json").mkdir()      # unreadable and unwritable
+        self.assertEqual(q.cleared(), "")
+        self.assertTrue(self.record().get("since"))
+        (self.ws / "state" / "core-quota-card-owed.json").rmdir()
+        self.assertEqual(q.cleared(), "quota-cleared")
+        self.assertEqual(self.settled, [("$card1", False)])
+
+    def test_the_injected_command_keeps_the_item_and_passes_it_back(self):
+        calls, item = [], {"id": "hitl_0123456789ab", "kind": "billing", "runtime": "claude", "guard": "g", "message": "m"}
+        answers = [{"status": "posted", "event_id": "$e", "item": item}, {"status": "unknown", "why": "unread"},
+                   {"status": "posted", "event_id": "$e", "resolved": item["id"]}, {"status": "posted", "resolved": []}]
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout=json.dumps(answers[len(calls) - 1]) + "\n", returncode=0)
+        send = cqn.card_sender(["py", "card.py"], self.ws, log=lambda *a: None, run=run)
+        self.assertEqual(send("words"), {"event": "$e", "item": item})
+        self.assertIsNone(send.settle("$e", item=item))
+        self.assertIs(send.settle("$e", item=item), True)
+        head = ["py", "card.py", "--workspace", str(self.ws), "settle"]
+        self.assertEqual(calls[2], head + ["--event", "$e", "--item", json.dumps(item, sort_keys=True)])
+        self.assertIs(send.settle("", signed_out=True, sweep=True), True)
+        self.assertEqual(calls[3], head + ["--open", "--signed-out"])
 
 
 if __name__ == "__main__":
