@@ -49,8 +49,9 @@ chose. A restart follows the copy: the seat's runtime observation names the
 session it was last in, and the copy's transcript names the one it came from
 (`forkedFrom`). When that trail reaches the worker's lineage, every copy on it is
 recorded as `forked` and the newest is resumed. A session with no such trail is
-never adopted, nor is one seen before the worker's last run began, and a copy whose transcript is gone gives way to its nearest
+never adopted, nor is one named by an observer older than the worker's last run, and a copy whose transcript is gone gives way to its nearest
 ancestor on disk, with the reason in `session_notes`.
+Any restart into another session than the recorded one says so there too.
 Whenever a restart has to leave the later conversation, the worker's first prompt
 says so (`SUTANDO_RESUME_NOTE`).
 
