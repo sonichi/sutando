@@ -115,6 +115,25 @@ test('a core seat writes debounced records through the engine CLI and heartbeats
   assert(beat.heartbeat_at > rec.heartbeat_at);
 });
 
+test('each record names the conversation the session is in now, and an unknown id keeps the last one', async () => {
+  const h = await boot({ SUTANDO_INSTANCE_ID: WID, SUTANDO_TMUX_SESSION: 'sutando-worker-' + WID });
+  const seen = async () => {
+    h.tick(16000);
+    await h.flushTimers();
+    return JSON.parse(h.runs.at(-1).init.stdin).claude_session_id;
+  };
+  assert.equal(await seen(), 'claude-session-1');
+  h.$.session.id = async () => 'copy-of-session-1';
+  await h.flushTimers();
+  assert.equal(await seen(), 'copy-of-session-1', 'a heartbeat alone is enough: no turn has to follow the copy');
+  h.$.session.id = async () => '';
+  await h.flushTimers();
+  assert.equal(await seen(), 'copy-of-session-1');
+  h.$.session.id = async () => { throw new Error('no id'); };
+  await h.flushTimers();
+  assert.equal(await seen(), 'copy-of-session-1');
+});
+
 test('a completed step records last_success_at and clears the condition', async () => {
   const h = await boot({ SUTANDO_INSTANCE_ID: WID, SUTANDO_TMUX_SESSION: 'sutando-worker-' + WID });
   await h.fire('turn.start', { turnId: 't1' });
