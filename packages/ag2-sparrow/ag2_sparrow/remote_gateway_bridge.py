@@ -7514,11 +7514,11 @@ _SERVER_BUILT_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook", "automa
 _SERVER_BUILT_TEXT = re.compile(
     r"\s*\[[\w. ]{1,20} (?:answer to your room question|approval outcome|outcome of the Action"
     r"|answer on the screen|Desktop remote action)", re.I)
-# Any opening of the server's, also one this version cannot read, after invisible marks and sender prefixes. The
-# prefix is the name in one word and a user id; the same word before anything else is an opening.
+# Any opening of the server's, also one this version cannot read, after invisible marks and sender prefixes. A
+# prefix is the name in one word and a sender, in whatever form; an opening has a semicolon after its kind.
 _SERVER_OPENING = re.compile(
-    r"[\s\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]*(?:\[AG2Space\s+@[^\]]+\]\s*)*\[\s*(?:(?:"
-    + "|".join(map(re.escape, local_task_protocol._MARKER_PRODUCTS)) + r")\b|AG2Space\b(?!\s+@))", re.I)
+    r"[\s\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]*(?:\[AG2Space\s[^\];]+\]\s*)*\[\s*(?:(?:"
+    + "|".join(map(re.escape, local_task_protocol._MARKER_PRODUCTS)) + r")\b|AG2Space\b(?!\s[^\];]+\]))", re.I)
 
 
 # The mention path adds these to a person's own message; unlike _NOT_A_NEW_MESSAGE (which keeps edits
