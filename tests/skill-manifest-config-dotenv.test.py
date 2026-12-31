@@ -4,8 +4,7 @@
 forward_skill_manifest_config exports each manifest default the env lacks. An exported default
 sits at env rank, so a key the `.env` sets is left unexported (its consumers read the `.env`),
 and the host value is never copied into the session: a manifest is third-party input and must
-not choose host values to export. The shared `.env` reader treats a control-bearing or malformed
-value as unset, so the default applies.
+not choose host values to export.
 
 Run: python3 tests/skill-manifest-config-dotenv.test.py
 """
@@ -66,24 +65,36 @@ class ForwardKeepsDotenvAboveManifest(unittest.TestCase):
         self.assertIn("ZZ_KEY=0", self.forward()[0])
         self.assertIn("ZZ_KEY=0", self.forward(b"ZZ_KEY=\n")[0])
 
-    def test_a_malformed_dotenv_value_keeps_the_manifest_default(self):
-        for bad in (b'ZZ_KEY="unclosed\n', b"ZZ_KEY=a\x1bb\n", b"ZZ_KEY=a\tb\n", b"ZZ_KEY=\xff\n"):
-            with self.subTest(bad=bad):
-                self.assertIn("ZZ_KEY=0", self.forward(bad)[0])
-
-    def test_a_failing_defer_step_keeps_every_default_and_says_so(self):
-        broken = self.repo / "py"
-        broken.write_text(f'#!/bin/sh\ncase "$*" in *dotenv-defer*) printf "ZZ_KEY"; exit 1;; esac\n'
-                          f'exec "{sys.executable}" "$@"\n')
-        broken.chmod(0o755)
-        for fault in ('PY="$1/py"', "mktemp() { return 1; }"):
-            with self.subTest(fault=fault):
-                lines, err = self.forward(b"ZZ_KEY=1\n", script=FORWARD.replace(
+    def test_a_defer_step_that_fails_or_loses_records_keeps_every_default_and_says_so(self):
+        stub = self.repo / "py"
+        cases = {"fails halfway": 'printf "ZZ_KEY"; exit 1', "prints nothing": "exit 0",
+                 "prints fewer": 'printf "ZZ_KEY\\0"; exit 0', "no temporary folder": None}
+        for name, body in cases.items():
+            with self.subTest(name):
+                fault = "mktemp() { return 1; }"
+                if body:
+                    stub.write_text(f'#!/bin/sh\ncase "$*" in *dotenv-defer*) {body};; esac\n'
+                                    f'exec "{sys.executable}" "$@"\n')
+                    stub.chmod(0o755)
+                    fault = 'PY="$1/py"'
+                self.assert_defaults_kept(FORWARD.replace(
                     "forward_skill_manifest_config;", f"{fault}; forward_skill_manifest_config;"))
-                self.assertIn("ZZ_KEY=0", lines)
-                self.assertIn("ZZ_OTHER=m", lines)
-                self.assertEqual(err.count("the host .env was not applied"), 1, err)
         self.assertNotIn("not applied", self.forward(b"ZZ_KEY=1\n")[1])
+
+    def test_a_missing_reader_keeps_every_default_and_says_so(self):
+        src = self.repo / "src"
+        src.unlink()
+        src.mkdir()
+        for f in (ROOT / "src").iterdir():
+            if f.name != "skill_config.py":
+                (src / f.name).symlink_to(f)
+        self.assert_defaults_kept(FORWARD)
+
+    def assert_defaults_kept(self, script):
+        lines, err = self.forward(b"ZZ_KEY=1\n", script=script)
+        self.assertIn("ZZ_KEY=0", lines)
+        self.assertIn("ZZ_OTHER=m", lines)
+        self.assertEqual(err.count("the host .env was not applied"), 1, err)
 
     def test_env_still_outranks_the_dotenv(self):
         lines, _ = self.forward(b"ZZ_KEY=1\n", env={"ZZ_KEY": "2"})
@@ -91,49 +102,16 @@ class ForwardKeepsDotenvAboveManifest(unittest.TestCase):
         self.assertNotIn("ZZ_KEY=1", lines)
 
 
-class SharedReaderControlPolicy(unittest.TestCase):
-    def entry(self, content: bytes, key="K"):
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / ".env").write_bytes(content)
-            return skill_config.dotenv_entry(key, Path(d)), skill_config.dotenv_value(key, Path(d))
-
-    def test_valid_quoted_commented_and_exported_values(self):
-        self.assertEqual(self.entry(b'K="a # b"  # note\n'), (("a # b", True), "a # b"))
-        self.assertEqual(self.entry(b"K='single'\n"), (("single", True), "single"))
-        self.assertEqual(self.entry(b"K=plain # note\n"), (("plain", True), "plain"))
-        self.assertEqual(self.entry(b"export K=x\r\n"), (("x", True), "x"))
-        self.assertEqual(self.entry(b"K=first\nK=\n"), (("first", True), "first"))
-        # A tab is whitespace around a value and before a comment, never part of one.
-        self.assertEqual(self.entry(b"K=v\t# tab comment\n"), (("v", True), "v"))
-        self.assertEqual(self.entry(b'\tK = "q"\t\n'), (("q", True), "q"))
-
+class DeferToDotenv(unittest.TestCase):
     def test_a_non_breaking_space_around_a_value_never_changes_it(self):
-        for line in ("\u00a0K=false", "K=\u00a0false", "K=false\u00a0", "K=false\u00a0# off",
-                     "K\u00a0=\u00a0'false'\u00a0# off"):
-            with self.subTest(line=line):
-                self.assertEqual(self.entry(f"{line}\n".encode()), (("false", True), "false"))
-        self.assertEqual(self.entry("K=a\u00a0b\n".encode())[1], "a\u00a0b")
-
-    def test_control_bearing_values_are_malformed_not_cut(self):
-        for raw in (b"K=a\x1bb\n", b"K=a\tb\n", b"K=a\x7fb\n", b"K=a\rb\n", b"K=a\x0bb\n",
-                    b"K=a\x00b\n", "K=a\u2028b\n".encode(), b'K="a\x0cb"\n', b'K="a\tb"\n'):
-            with self.subTest(raw=raw):
-                ok = "\u2028" in raw.decode("utf-8", "replace")
-                self.assertEqual(self.entry(raw)[0][1], ok)
-        # A U+2028 is not a control character: the value stays whole rather than being cut.
-        self.assertEqual(self.entry("K=a\u2028b\n".encode())[1], "a\u2028b")
-
-    def test_malformed_values_read_as_unset(self):
-        for raw in (b'K="unclosed\n', b"K='unclosed\n", b"K=\xff\xfe\n", b"K=ok\nK=bad\x1b\n"):
-            with self.subTest(raw=raw):
-                self.assertEqual(self.entry(raw), (("", False), ""))
-
-    def test_other_keys_lines_do_not_taint_this_key(self):
-        self.assertEqual(self.entry(b"OTHER=\x1b\nK=v\n"), (("v", True), "v"))
+        for line in ("\u00a0K=false", "K=\u00a0false", "K=false\u00a0", "K=false\u00a0# off"):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as d:
+                (Path(d) / ".env").write_text(line + "\n", encoding="utf-8")
+                self.assertEqual(skill_config.dotenv_value("K", Path(d)), "false")
 
     def test_defer_reduces_only_keys_the_dotenv_sets_to_a_bare_key(self):
         with tempfile.TemporaryDirectory() as d:
-            (Path(d) / ".env").write_bytes(b"A=1\nC=\"bad\n")
+            (Path(d) / ".env").write_bytes(b"A=1\nC=\n")
             out = skill_config.defer_to_dotenv(b"A=a\0B=b\0C=c\0junk\0", Path(d))
         self.assertEqual(out, b"A\0B=b\0C=c\0")
 

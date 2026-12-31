@@ -26,57 +26,33 @@ def manifest_config(manifest: Path) -> dict:
     return cfg if isinstance(cfg, dict) else {}
 
 
-# Malformed .env value (key reads as unset): a raw control char other than tab, bad UTF-8, an
-# unclosed quote, or a tab inside the parsed value. Other whitespace around it is dropped, NBSP too.
-_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
-
-
-def dotenv_entry(key: str, repo_root: Optional[Path] = None) -> "tuple[str, bool]":
-    """(value, valid) for `key` in the host's `.env`: the last non-empty value, or ("", False) when
-    any line for the key is malformed (see the policy above). Lines split only at `\\n` (a
-    trailing `\\r` ends a CRLF line), so no other separator can cut a value. Never raises."""
+def dotenv_value(key: str, repo_root: Optional[Path] = None) -> str:
+    """The last non-empty `KEY=value` line of the host's `.env`, or "" (never raises)."""
     try:
         from sutando_config import resolve_dotenv
-        raw = resolve_dotenv(repo_root).read_bytes()
+        lines = resolve_dotenv(repo_root).read_text(encoding="utf-8").splitlines()
     except Exception:  # noqa: BLE001 - an unreadable .env is an absent one
-        return "", True
+        return ""
     found = ""
-    for bline in raw.split(b"\n"):
-        if bline.endswith(b"\r"):
-            bline = bline[:-1]
-        line = bline.decode("utf-8", "surrogateescape").lstrip()
+    for line in lines:
+        line = line.strip()
         if line.startswith("export "):
             line = line[7:].lstrip()
         name, sep, val = line.partition("=")
         if not sep or name.strip() != key:
             continue
-        value = _dotenv_scalar(val)
-        if value is None:
-            return "", False
-        found = value or found
-    return found, True
+        found = _dotenv_scalar(val) or found
+    return found
 
 
-def dotenv_value(key: str, repo_root: Optional[Path] = None) -> str:
-    """The last non-empty `KEY=value` line of the host's `.env`, or "" when absent or malformed."""
-    value, valid = dotenv_entry(key, repo_root)
-    return value if valid else ""
-
-
-def _dotenv_scalar(val: str) -> "Optional[str]":
-    """One .env value, or None when malformed: a quoted value ends at its closing quote (a # inside
-    stays), else a ` #` starts a comment."""
-    if _CONTROL.search(val) or any("\udc80" <= c <= "\udcff" for c in val):
-        return None
+def _dotenv_scalar(val: str) -> str:
+    """One .env value: a quoted value ends at its closing quote (a # inside stays), else a ` #` starts a comment."""
     val = val.strip()
     if val[:1] in ("\"", "'"):
         end = val.find(val[0], 1)
-        if end == -1:
-            return None
-        value = val[1:end].strip()
-    else:
-        value = re.split(r"(?:^|\s)#", val, maxsplit=1)[0].strip()
-    return None if "\t" in value else value
+        if end != -1:
+            return val[1:end].strip()
+    return re.split(r"(?:^|\s)#", val, maxsplit=1)[0].strip()
 
 
 def config_value(key: str, manifest: Optional[Path] = None, cli=None,
@@ -109,7 +85,7 @@ def defer_to_dotenv(records: bytes, repo_root: Optional[Path] = None) -> bytes:
     nothing for a bare `KEY` (it still forwards a value the env already has). The `.env` value is
     never returned: an exported value would sit at env rank, and copying it would let a manifest
     (third-party input) choose host data to put in the environment. Readers already take that
-    key from the `.env` (`config_value`). A malformed `.env` line counts as unset."""
+    key from the `.env` (`config_value`)."""
     out = []
     for rec in records.split(b"\0"):
         key, sep, _default = rec.partition(b"=")

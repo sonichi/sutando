@@ -62,10 +62,6 @@ printf 'SUTANDO_FIXTURE_CONFIG_VAR=\n' > "$TMP/repo/.env"
 out_dot3="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
 grep -qx <<<"$out_dot3" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
 check $? "an empty .env value falls back to the manifest default"
-printf 'SUTANDO_FIXTURE_CONFIG_VAR="unclosed\n' > "$TMP/repo/.env"
-out_dot4="$(env -i HOME="$HOME" PATH="$STUB_PATH" bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
-grep -qx <<<"$out_dot4" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
-check $? "a malformed .env value falls back to the manifest default"
 rm -f "$TMP/repo/.env"
 
 # No skills/ at all (a checkout that removed it, or none installed): no crash,
