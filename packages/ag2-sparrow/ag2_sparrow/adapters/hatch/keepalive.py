@@ -1732,9 +1732,10 @@ def _say_hook_missing(cfg: dict, now: float) -> None:
         if said.is_file() and said.read_text(encoding="utf-8") == since:
             return
         _cli._write(said, since, 0o600)
-        print(f"{HOOK_MISSING} the hook that wakes you for s.space messages has not run since {_utc(hook)}. Run "
-              f"`ag2-sparrow-hatch setup --mxid {cfg.get('AGENT_MXID') or '<your agent id>'}` once. If it prints a hook "
-              "definition, register it exactly as printed. If your host refuses, stop there. This is said once.")
+        print(f"{HOOK_MISSING} the hook {_cli.hook_id()} that wakes you for s.space messages has not run since {_utc(hook)}. "
+              "Look for it with your hooks tool. If it is there but switched off, switch it on. If it is not there, run "
+              f"`ag2-sparrow-hatch setup --mxid {cfg.get('AGENT_MXID') or '<your agent id>'}` once and register the hook "
+              "definition it prints, exactly as printed. If your host refuses, stop there. This is said once.")
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE hook missing: {diagnostics.describe(e)}", file=sys.stderr)
 

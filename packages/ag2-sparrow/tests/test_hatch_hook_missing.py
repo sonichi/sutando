@@ -53,6 +53,7 @@ class HookMissing(unittest.TestCase):
         self.assertEqual(line.count("\n"), 1)
         self.assertTrue(line.startswith(keepalive.HOOK_MISSING))
         self.assertIn(f"ag2-sparrow-hatch setup --mxid {AGENT}", line)
+        self.assertIn("there but switched off, switch it on", line)  # setup calls a disabled hook registered
         self.assertIn("If your host refuses, stop there", line)
         for later in (900, 1800, 86400):
             self.assertEqual(self.said(self.now + later), "")
