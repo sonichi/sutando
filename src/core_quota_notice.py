@@ -39,6 +39,7 @@ EVENTS_KEEP = 20    # the cards posted this episode, to change in place once it 
 # The cards of episodes that are over and not yet changed in place: asked again, across restarts, until done.
 OWED_FILE = ("state", "core-quota-card-owed.json")
 OWED_KEEP = 50
+OTHERS_KEEP = 4     # the limits of other accounts or models still open beside the newest
 SEND_TIMEOUT_S = 90.0
 AGAIN_TRIES = 5     # a follow-up card that failed is tried again, RETRY_S doubling this many times, then at that pace
 
@@ -246,11 +247,15 @@ def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print
     """send(text) -> posted: runs the injected account card command with `text` leading the card.
     `signed_out`: the core is signed out, so the card offers sign-in, not Retry. `item` False: the message
     is the card alone, and its stop's id stays in this computer's records."""
-    def send(text: str, signed_out: bool = False, stop: str = "", follow: bool = False) -> bool:
-        """`stop`: this limit's (or sign-out's) own id. `follow`: a further card of a stop already told."""
+    def send(text: str, signed_out: bool = False, stop: str = "", follow: bool = False,
+             stop_account: str = "", stop_model: str = "") -> bool:
+        """`stop`: this limit's (or sign-out's) own id. `follow`: a further card of a stop already told.
+        `stop_account`, `stop_model`: whose stop it is, as its item says it."""
         cmd = [*argv, "--workspace", str(workspace), "post", "--owner-dm",
                "--signed-out" if signed_out else "--retry", "--lead", text,
-               *(["--stop", stop] if stop else []), *(["--follow"] if follow else []), *([] if item else ["--no-item"])]
+               *(["--stop", stop] if stop else []),
+               *(["--stop-account", stop_account] if stop_account else []), *(["--stop-model", stop_model] if stop_model else []),
+               *(["--follow"] if follow else []), *([] if item else ["--no-item"])]
         try:
             r = run(cmd, capture_output=True, text=True, timeout=SEND_TIMEOUT_S, stdin=subprocess.DEVNULL)
             out = json.loads((r.stdout or "").strip().splitlines()[-1])
@@ -332,33 +337,60 @@ class StopUnread(Exception):
     """The notice's record exists but cannot be read, so whether a stop is open is not known."""
 
 
+def _family(model: Optional[str]) -> str:
+    """The family a model's name, alias or id belongs to, "" when it names none."""
+    import quota_availability as qa
+    return qa._model_family(qa._norm_model((model or "").lower())) or ""
+
+
 def open_stop(workspace) -> Optional[str]:
-    """The id of the stop whose card is still open, else None (`open_card`)."""
-    return open_card(workspace)[0]
+    """The id of the stop whose card is still open, else None (`open_marks`)."""
+    return open_marks(workspace).get("stop_id")
 
 
-def open_card(workspace) -> tuple:
-    """(the id of the stop whose card is still open, that stop's first card's event), each None when not
-    known. They stay while a recovery is seen but not yet confirmed (kept under `last`), and go when the
-    record is emptied."""
+#: What a record says of the open stop, each only when known; a client reads them under the same names.
+STOP_MARKS = ("stop_account", "stop_model")
+
+
+def open_marks(workspace) -> dict:
+    """The newest stop whose card is still open: its `stop_id`, its first card's `original_event_id`, and its
+    `stop_account` and `stop_model`, each only when known; {} for none. `other_stops`: the rest, newest
+    first, each without its event. A stop stays while a recovery is seen but not yet confirmed (kept under
+    `last`), and goes once it is over."""
     path = Path(workspace).joinpath(*FILE)
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None, None
+        return {}
     except (OSError, ValueError) as e:
         raise StopUnread(type(e).__name__) from e
     if not isinstance(rec, dict):
         raise StopUnread("not an object")
-    if not rec.get("since") and isinstance(rec.get("last"), dict):
-        rec = rec["last"]
-    carded = rec.get("since") and rec.get("told") and rec.get("via") != "notice"
-    if not (carded and isinstance(rec.get("stop"), str)):
-        return None, None
+    newest = rec["last"] if not rec.get("since") and isinstance(rec.get("last"), dict) else rec
+    stops = [r for r in (newest, *_others(rec)) if _carded(r) and isinstance(r.get("stop"), str)]
+    if not stops:
+        return {}
+    rec, rest = stops[0], [{"stop_id": r["stop"], **_marks_of(r)} for r in stops[1:]]
     events = rec.get("events") if isinstance(rec.get("events"), list) else []
     # Only the newest EVENTS_KEEP are kept, so a full list may have lost the first.
     first = events[0] if events and len(events) < EVENTS_KEEP and isinstance(events[0], str) else None
-    return rec["stop"], first
+    return {"stop_id": rec["stop"], **({"original_event_id": first} if first else {}),
+            **_marks_of(rec), **({"other_stops": rest[:OTHERS_KEEP]} if rest else {})}
+
+
+def _marks_of(rec: dict) -> dict:
+    return {k: rec[k] for k in STOP_MARKS if rec.get(k)}
+
+
+def _carded(rec: dict) -> bool:
+    """Whether `rec` tells of a stop whose card was posted."""
+    return bool(rec.get("since") and rec.get("told") and rec.get("via") != "notice")
+
+
+def _others(rec: dict) -> list:
+    """The limits of other accounts or models `rec` keeps open beside its own, newest first."""
+    kept = rec.get("others")
+    return [r for r in kept if isinstance(r, dict) and r.get("since")] if isinstance(kept, list) else []
 
 
 class QuotaNotice:
@@ -366,13 +398,16 @@ class QuotaNotice:
 
     def __init__(self, workspace, name: str, send: Callable[[str], bool], log: Callable[..., None] = print,
                  now: Callable[[], float] = time.time, runtime: str = "",
-                 account: Optional[Callable[[], str]] = None, signin: Optional[Callable[[], Optional[str]]] = None):
+                 account: Optional[Callable[[], str]] = None, signin: Optional[Callable[[], Optional[str]]] = None,
+                 kind: str = "claude", model: Optional[Callable[[], Optional[str]]] = None):
         self.path = Path(workspace).joinpath(*FILE)
         self.owed_path = Path(workspace).joinpath(*OWED_FILE)
         self.workspace = Path(workspace)
         self.name, self.send, self.log, self.now = name, send, log, now
         # With `runtime` ("codex" | "claude"), the limit is also recorded in core_account_health.
         self.runtime, self.account = runtime, account
+        self.model = model          # the model in use, to tell its limit from another model's
+        self.kind = kind            # the runtime whose account `signin` reads ("codex" | "claude")
         self._ledger = None         # (the card ledger's stamp, the old cards it held)
         self.signin = signin        # a digest of the account in use, to tell its limit from another account's
 
@@ -382,10 +417,59 @@ class QuotaNotice:
         except Exception:  # noqa: BLE001 - unread: the limit is taken for the one already told
             return ""
 
-    def _other_account(self, rec: dict) -> bool:
-        """Whether the account in use is known to be another than the one `rec` tells of."""
-        on = self._on()
+    def _model(self) -> str:
+        """The family of the model in use, "" when it is not known."""
+        try:
+            return _family(self.model() if self.model else "")
+        except Exception:  # noqa: BLE001 - unread: not known
+            return ""
+
+    @staticmethod
+    def _other_account(rec: dict, on: str) -> bool:
+        """Whether the account `on` is known to be another than the one `rec` tells of."""
         return bool(on and rec.get("on") and on != rec["on"])
+
+    def _other_limit(self, rec: dict, on: str, of: Optional[str]) -> bool:
+        """Whether a limit of account `on` on `of` (a model's family, "" every model, None not known) is known
+        to be another than the one `rec` tells of."""
+        return self._other_account(rec, on) or (of is not None and rec.get("of") is not None and of != rec["of"])
+
+    @staticmethod
+    def _over(rec: dict, on: str, model: str, at: float) -> bool:
+        """Whether a core working on account `on` and `model` shows the stop `rec` tells of is over: the account
+        and the model that stopped work again, or that limit's own known reset time has passed. One that cannot
+        be read shows nothing of a stop that names one. A sign-out is over by any sign-in."""
+        if (rec.get("why") or "quota") == SIGNED_OUT:
+            return True
+        same = (not rec.get("on") or rec["on"] == on) and (not rec.get("of") or rec["of"] == model)
+        return same or (rec.get("reset_at") is not None and at >= float(rec["reset_at"]))
+
+    def _put_aside(self, rec: dict, others: list) -> Optional[list]:
+        """`others` with `rec`, a limit still open, first. The oldest past OTHERS_KEEP is closed, since the record
+        can name no more; None when that could not be noted."""
+        rec = {k: v for k, v in rec.items() if k not in ("back", "last", "others")}
+        kept = [rec, *others]
+        if len(kept) > OTHERS_KEEP and not all([self.retire(r) for r in kept[OTHERS_KEEP:]]):
+            return None
+        return kept[:OTHERS_KEEP]
+
+    def _still_open(self, others: list, by_screen: bool, on: str, model: str, at: float) -> list:
+        """`others` without those this recovery ends, by the proof `cleared` asks for."""
+        left = []
+        for rec in others:
+            if not self._over(rec, on, model, at):
+                left.append({k: v for k, v in rec.items() if k != "back"})
+            elif by_screen and at - float(rec.get("back") or at) < CONFIRM_S:
+                left.append(dict(rec, back=rec.get("back") or at))
+            elif not self.retire(rec):
+                left.append(rec)
+        return left
+
+    def _marks(self, on: str, of: Optional[str]) -> dict:
+        """Whose stop this is, as a client is told it (STOP_MARKS). Made once, when the stop starts."""
+        import stop_account
+        account = stop_account.label(self.workspace, self.kind, on)
+        return {**({"stop_account": account} if account else {}), **({"stop_model": of} if of else {})}
 
     def health(self, state: str, resets_at=None) -> None:
         if not self.runtime:
@@ -438,28 +522,53 @@ class QuotaNotice:
         reading of the screen showed the core ready or working, as it also does while a turn runs into
         the same limit again. So the episode is kept under `last`, still open, and ends on a further
         such reading at least CONFIRM_S after the first, with no limit seen between. Nothing ends it
-        but these calls: no clock, no reset time, no reading that is missing or old."""
+        but these calls: no clock, no reset time, no reading that is missing or old.
+        A limit this recovery does not end (`_over`: another account or model works) is put aside, still open."""
         rec, at = self.load(), self.now()
+        kept, last = _others(rec), rec.get("last")
+        if not (kept or rec.get("since") or isinstance(last, dict)):
+            return self._cleared(rec, [], by_screen, at)
+        on, model = self._on(), self._model()
+        others = self._still_open(kept, by_screen, on, model, at)
+        now = rec if rec.get("since") else last
+        if isinstance(now, dict) and _carded(now) and not self._over(now, on, model, at):
+            aside = self._put_aside(now, others)
+            if aside is None:
+                return ""
+            self.save({"others": aside})
+            if now is last:
+                return ""
+            self.health("ok")
+            return "quota-cleared"
+        if others != kept:
+            rec = dict(rec, others=others)
+            self.save(rec if others else {k: v for k, v in rec.items() if k != "others"})
+        return self._cleared(rec, others, by_screen, at)
+
+    def _cleared(self, rec: dict, others: list, by_screen: bool, at: float) -> str:
+        """`cleared` for the record's own episode; `others` stay as they are."""
+        aside = {"others": others} if others else {}
+        rec = {k: v for k, v in rec.items() if k != "others"}
         if not rec.get("since"):
             last = rec.get("last")
             if isinstance(last, dict) and (not by_screen or at - float(last.get("back") or at) >= CONFIRM_S):
                 if self.retire(last) and self.retire_old(at if not by_screen else float(last["back"])):
-                    self.save({})
+                    self.save(aside)
             elif isinstance(last, dict) and last.get("back") is None:
-                self.save({"last": dict(last, back=at)})
+                self.save({"last": dict(last, back=at), **aside})
             else:
                 self.settle_owed()
                 if not isinstance(last, dict) and self._old():
                     # Cards of a limit this record no longer tells of: the same proof ends them.
                     back = float(rec.get("old_back") or at)
                     if by_screen and at - back < CONFIRM_S:
-                        self.save({"old_back": back})
+                        self.save({"old_back": back, **aside})
                     elif self.retire_old(back if by_screen else at):
-                        self.save({})
+                        self.save(aside)
             return ""
         if not by_screen and not (self.retire(rec) and self.retire_old(at)):
             return ""           # its cards could not be noted as owed: the episode ends on a later pass
-        self.save({"last": dict(rec, back=at)} if by_screen else {})
+        self.save({"last": dict(rec, back=at), **aside} if by_screen else aside)
         self.health("ok")
         return "quota-cleared"
 
@@ -589,7 +698,8 @@ class QuotaNotice:
                      bool(rec.get("switched")))
         named = {}
         if getattr(self.send, "stops", False) and isinstance(rec.get("stop"), str):
-            named = {"stop": rec["stop"], **({"follow": True} if follow else {})}
+            named = {"stop": rec["stop"], **({"follow": True} if follow else {}),
+                     **_marks_of(rec)}
         return self.send(text, signed_out=True, **named) if why == SIGNED_OUT else self.send(text, **named)
 
     @staticmethod
@@ -606,12 +716,19 @@ class QuotaNotice:
         return out
 
     def hit(self, reset: str = "", reset_at=None, tasks: Sequence[str] = (), why: str = "quota",
-            credits: bool = False, note: str = "", switched: bool = False) -> str:
+            credits: bool = False, note: str = "", switched: bool = False, model: Optional[str] = None) -> str:
         """The runtime said it is out of usage (`why` SIGNED_OUT: it is signed out, told the same way). 'quota-card' (posted to the owner's DM), 'quota-not-posted'
         (tried again later), or '' (told already this episode, or tried too recently). `tasks`: the
-        owner's messages now waiting on the limit; each gets the card once ('quota-card-again')."""
+        owner's messages now waiting on the limit; each gets the card once ('quota-card-again').
+        `model`: the one whose own limit it is, "" for the whole account's, None when that is not known.
+        The limit of another account or model than the one told is a stop of its own; the one told stays open."""
         self.settle_owed()
         rec, at = self.load(), self.now()
+        # Just after a switch the limit may still be the previous account's: whose it is is not known.
+        on = "" if switched else self._on()
+        of = _family(model) or (None if model else model)
+        others = [{k: v for k, v in r.items() if k != "back"} for r in _others(rec)]
+        rec.pop("others", None)
         over = []                        # earlier episodes this one ends: their cards wait on the owner no longer
         if rec.get("name") and rec.get("name") != self.name:
             over, rec = over + [rec], {}     # another runtime's limit (the core switched): this one is new
@@ -619,27 +736,43 @@ class QuotaNotice:
             over, rec = over + [rec], {}     # signed out after a limit, or the other way: a new episode
         until = rec.get("reset_at")
         # The reset time is an estimate that moves or goes missing while the core stays stopped: it ends nothing.
-        if rec.get("told") and until is not None and at >= float(until) and self._other_account(rec):
+        if rec.get("told") and why == SIGNED_OUT and until is not None and at >= float(until) and self._other_account(rec, on):
             over, rec = over + [rec], {}     # the earlier account's limit reset and this is another's
+        if rec.get("told") and why != SIGNED_OUT and self._other_limit(rec, on, of):
+            over, rec = over + [rec], {}     # another account's limit, or another model's
         last = rec.get("last")
         if isinstance(last, dict) and last.get("since") and last.get("name") == self.name and last.get("why") == why \
-                and not self._other_account(last):
+                and not self._other_limit(last, on, of):
             # A turn ran against the limit already told, or it is back before it was known to be over.
             rec = {k: v for k, v in last.items() if k != "back"}
         elif isinstance(last, dict):
             over.append(last)
             rec = {k: v for k, v in rec.items() if k != "last"}
-        if not all([self.retire(ended) for ended in over]):
+        # Only an account that is known tells one limit from another's; its known reset time ends it.
+        aside = [r for r in over if _carded(r) and r.get("on") and (r.get("why") or "quota") != SIGNED_OUT
+                 and not (r.get("reset_at") is not None and at >= float(r["reset_at"]))]
+        if not rec.get("since") and why != SIGNED_OUT:
+            back = next((r for r in others if r.get("name") == self.name and not self._other_limit(r, on, of)), None)
+            if back is not None:
+                others.remove(back)
+                rec = back               # that account or model stands at its limit again: the same stop
+        for r in aside:
+            others = self._put_aside(r, others) if others is not None else None
+        if others is None or not all([self.retire(ended) for ended in over if ended not in aside]):
             return "quota-not-posted"    # its close is not on disk: the record stays, and this comes again
         if not rec.get("since"):
             # One id for this limit or sign-out, from its first sight to its end: every card, retry and
             # close of it names this and nothing else, so a later one of the same cause is never touched.
             rec = {"since": at, "stop": new_stop_id()}
-            on = self._on()
             if on:
                 rec["on"] = on
+            if of is not None and why != SIGNED_OUT:
+                rec["of"] = of
+            rec.update(self._marks(on, rec.get("of")))
         elif not rec.get("stop") and not rec.get("events"):
             rec = dict(rec, stop=new_stop_id())     # told before stops had ids and still on: one from now on
+        if others:
+            rec["others"] = others
         rec["name"] = self.name
         rec["why"] = why
         rec["seen"] = at                 # a limit with no reset time is dated from when it was last seen

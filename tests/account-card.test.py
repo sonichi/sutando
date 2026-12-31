@@ -4716,6 +4716,16 @@ class OneStop(LimitOver):
         item = self.fake.calls[0][1]["extra_content"][HITL]
         self.assertEqual((item["id"], item["subject"]["stop_id"], out["item"]["stop_id"]),
                          (acc.item_id_of("stop_a"), "stop_a", "stop_a"))
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit", "--stop", "stop_b",
+                             "--stop-account", "sacc_7d20c4e91b5f", "--stop-model", "fable"])
+        marks = {"stop_id": "stop_b", "stop_account": "sacc_7d20c4e91b5f", "stop_model": "fable"}
+        self.assertEqual(self.fake.calls[-1][1]["extra_content"][HITL]["subject"], marks)
+        self.assertEqual({k: out["item"][k] for k in marks}, marks, "and so does the item kept to close it by")
+        again = acc._item_again(self.ws, {**out["item"], "id": acc.item_id_of("stop_c")}, "$again", "!dm:x")
+        self.assertEqual({k: again.subject[k] for k in marks}, marks)
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit", "--stop", "stop_d",
+                             "--stop-account", "someone@example.com", "--stop-model", "gpt"])
+        self.assertEqual(self.fake.calls[-1][1]["extra_content"][HITL]["subject"], {"stop_id": "stop_d"})
         rc, bad = self.run_(["post", "--owner-dm", "--retry", "--stop", "not a stop"])
         self.assertEqual((rc, bad["status"]), (2, "refused"))
         rc, bad = self.run_(["settle"])

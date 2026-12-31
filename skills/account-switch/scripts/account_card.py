@@ -1218,14 +1218,23 @@ def item_id_of(stop: str) -> str:
     return "hitl_" + hashlib.sha256(stop.encode()).hexdigest()[:12]
 
 
-def waiting_item(body: str, signed_out: bool, room: str, operation_id: str, stop: str = ""):
+STOP_MARKS = {"stop_account": re.compile(r"sacc_[0-9a-f]{12}"), "stop_model": re.compile(r"opus|sonnet|haiku|fable")}
+
+
+def stop_marks(said) -> dict:
+    """Whose stop it is, from what a caller or a kept item says of it: only values of the known shape."""
+    return {k: v for k, v in ((k, (said or {}).get(k)) for k in STOP_MARKS) if isinstance(v, str) and STOP_MARKS[k].fullmatch(v)}
+
+
+def waiting_item(body: str, signed_out: bool, room: str, operation_id: str, stop: str = "", marks=None):
     """What a limit or signed-out card asks of the owner, as the item every client lists (`space.ag2.hitl`):
     the card's opening line, pending until the limit or sign-out is over. Its only alert is the card.
     `stop`: the caller's id of this one limit or sign-out; the item's id comes from it and the item
-    names it (`subject.stop_id`), so nothing sent for the same stop is a second item."""
+    names it (`subject.stop_id`), so nothing sent for the same stop is a second item. `marks`: the
+    account and the model that stopped (STOP_MARKS), beside the stop's id."""
     from hitl.schema import HumanRequirement
     line = next((" ".join(s.split()) for s in body.splitlines() if s.strip()), "Account")
-    subject = {"source": ITEM_SOURCE, "remind": False, **({"stop_id": stop} if stop else {})}
+    subject = {"source": ITEM_SOURCE, "remind": False, **({"stop_id": stop, **stop_marks(marks)} if stop else {})}
     return HumanRequirement(kind="auth" if signed_out else "billing", runtime=runtime(), message=line, room=room,
                             guard=f"{ITEM_SOURCE}:{stop or operation_id}", subject=subject,
                             **({"id": item_id_of(stop)} if stop else {}))
@@ -1259,7 +1268,8 @@ ITEM_FIELDS = ("id", "kind", "runtime", "guard", "message")
 def item_printed(item) -> dict:
     """What `post` prints of the item its message carries: enough to make its record again."""
     stop = (item.subject or {}).get("stop_id")
-    return {**{k: getattr(item, k) for k in ITEM_FIELDS}, **({"stop_id": stop} if stop else {})}
+    return {**{k: getattr(item, k) for k in ITEM_FIELDS},
+            **({"stop_id": stop, **stop_marks(item.subject)} if stop else {})}
 
 
 def _item_of(ws: Path, event: str, carried: Optional[dict] = None):
@@ -1306,7 +1316,7 @@ def _item_again(ws: Path, carried: dict, event: str, room: str):
     item = HumanRequirement(kind=str(carried["kind"]), runtime=str(carried["runtime"]), message=str(carried["message"]),
                             id=str(carried["id"]), guard=str(carried.get("guard") or ""), room=room,
                             subject={"source": ITEM_SOURCE, "remind": False,
-                                     **({"stop_id": carried["stop_id"]} if carried.get("stop_id") else {})})
+                                     **({"stop_id": carried["stop_id"], **stop_marks(carried)} if carried.get("stop_id") else {})})
     _keep_item(ws, item, event, room)
     return item
 
@@ -1506,7 +1516,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         # answers with the message already posted.
         op = send_id(ws, f"account-card:stop:{stop}", cur.get("held") or [])
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
-                item=waiting_item(body, args.signed_out, room, op, stop)
+                item=waiting_item(body, args.signed_out, room, op, stop, vars(args))
                 if stuck and not getattr(args, "no_item", False) else None, stop=stop)
     if out.get("event_id"):
         try:
@@ -2564,6 +2574,8 @@ def main(argv=None, *, core=None, execute=None, room_op=None, popen=subprocess.P
     s.add_argument("--print", action="store_true")
     s.add_argument("--signed-out", action="store_true", help="the core's login was refused: say so first")
     s.add_argument("--stop", default="", help="the caller's id of this one limit or sign-out")
+    s.add_argument("--stop-account", default="", help="the id of the account that stopped (stop_account.label)")
+    s.add_argument("--stop-model", default="", help="the model whose own limit it is")
     s.add_argument("--follow", action="store_true", help="a further card of a stop already told: no new item")
     s.add_argument("--no-item", action="store_true", help="the card alone, without the request beside it")
     st = sub.add_parser("settle", help="a quota or signed-out card whose limit or sign-out is over")

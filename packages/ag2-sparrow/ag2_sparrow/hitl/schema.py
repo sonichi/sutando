@@ -21,7 +21,7 @@ WIRE_FIELD = "space.ag2.hitl"
 NOTICE_FIELD = "space.ag2.hitl_notice"
 # The subject fields a card may show. The rest of `subject` is the producer's own bookkeeping
 # (claims, tokens, leases, session keys) and never leaves the host.
-WIRE_SUBJECT_FIELDS = ("tool", "input", "options", "choices", "stop_id")
+WIRE_SUBJECT_FIELDS = ("tool", "input", "options", "choices", "stop_id", "stop_account", "stop_model")
 # A recovery card also shows its tap's receipt outcome (hitl.recovery), so a client knows the answer.
 WIRE_RECEIPT_OUTCOMES = ("done", "refused", "stale", "failed")
 # subject key: the line a card closed by an agent's word shows as its result ("Answered in chat: Approve").

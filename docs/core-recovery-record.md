@@ -82,10 +82,43 @@ keep, no record is written. An older server ignores the field.
 `stop_id`, for as long, and never without it. It is left out when it is not known (the send's answer was
 lost, or the card was posted by a version that did not keep it).
 
+### Whose stop it is
+
+| Field | Shape | Meaning |
+|---|---|---|
+| `stop_account` | `sacc_` + 12 hex | the account that stopped |
+| `stop_model` | `opus`, `sonnet`, `haiku`, `fable` | the model whose own limit it is; never for a limit on every model or a sign-out |
+| `account_now` | `sacc_` + 12 hex | the account in use now, with or without a stop |
+| `other_stops` | at most 4 of `{stop_id, stop_account, stop_model}`, newest first | the stops of other accounts or models still open beside `stop_id`, which names the newest |
+
+The card carries the same `stop_account` and `stop_model` beside its `stop_id` (`space.ag2.hitl`,
+`subject`). Both are set when the stop starts and stay as they are until it ends. Each field is left out
+when it is not known, and none of the stop's fields stands without `stop_id`.
+
+A `sacc_` id is an HMAC of the account's local digest under a random secret of this workspace
+(`src/stop_account.py`, `state/recovery/account-key`). It is the same across restarts, retries and
+renewed tokens, and another for another account, runtime or agent; ids of two agents are never compared.
+`account` (`acct_` + 6 hex) is a plain hash prefix and names the relaunch hold's account: do not use it
+to match a stop.
+
+What closes a stop, for the engine and for a reader:
+
+- The core is confirmed working on the account and the model that stopped. A stop that names a model
+  needs that model to be in use.
+- Or the core is confirmed working on any account, and that limit's own known reset time has passed. A
+  limit with no known reset time stays open. The clock alone closes nothing.
+- An account or a model that cannot be read now closes no stop that names one. A stop that never had an
+  account, an old record's too, closes on any confirmed recovery.
+- A sign-out closes on any confirmed sign-in, whatever the account.
+
+A changed `stop_id` says nothing of the earlier stop, which may stand in `other_stops`: a stop is over
+once it is in neither. When a fifth other stop would be kept, the oldest is closed.
+
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never
   copied from a stored record, so a pause stays one incident across monitor restarts.
 - Every identifier has one shape, enforced on write and on read: `incident` is `inc_` + 8 hex, `stop_id` is `stop_` + 16 hex,
+  `stop_account` and `account_now` are `sacc_` + 12 hex,
   `account` is `acct_` + 6 hex, `model` is one of `opus`, `sonnet`, `haiku`, `fable`, `default`.
   A value of any other shape is dropped, not cut. Numbers are finite, non-negative and at most
   2^53; anything else (NaN, infinities, booleans) is dropped.
@@ -327,7 +360,7 @@ of the record the broker accepted, so a live run can see the record leave the Ma
 
 ## Contract fixtures
 
-`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,heartbeat.session_account,action,receipt}.json` are literal bodies, copied
+`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,heartbeat.session_account,heartbeat.stop_open,action,receipt}.json` are literal bodies, copied
 byte-identical into the backend and the clients. `receipt.json` is the receipt as first
 contracted and stays byte-identical; a reader must still accept it. `receipt.tap.json` is the
 shape written today (the same body plus `tap_revision`), and `receipt.pending.json` is a started

@@ -41,6 +41,7 @@ for _p in (str(REPO / "src"), str(Path(__file__).resolve().parent)):
 
 import codex_core_model  # noqa: E402
 import core_account_health  # noqa: E402
+import stop_account  # noqa: E402
 import core_quota_notice  # noqa: E402
 import supervised_host  # noqa: E402
 from cli_wedge_patterns import ABNORMAL_PATTERNS, PROVIDER_LIMIT_PATTERNS  # noqa: E402
@@ -228,8 +229,7 @@ def log(*parts) -> None:
 
 def auth_file() -> str:
     """The login file of the Codex home the app-server child runs on (CODEX_HOME, else ~/.codex)."""
-    home = os.environ.get("CODEX_HOME") or os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".codex")
-    return os.path.join(home, "auth.json")
+    return stop_account.codex_login()
 
 
 def auth_print(path: Optional[str] = None) -> Optional[tuple]:
@@ -1533,7 +1533,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 turn_timeout=_number("SUTANDO_SEAT_TURN_TIMEOUT", 0.0),
                 quota=None if a.worker or not ACCOUNT_CARD.is_file() else core_quota_notice.QuotaNotice(
                     workspace, "Codex", core_quota_notice.card_sender([sys.executable, str(ACCOUNT_CARD)], workspace, log),
-                    log))
+                    log, signin=lambda: stop_account.codex_digest(auth_file()), kind="codex"))
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, seat.request_stop)
     watcher = Watcher(host.inbox, seat.wake) if a.watcher else None

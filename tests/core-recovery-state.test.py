@@ -740,7 +740,10 @@ class Contract(unittest.TestCase):
         """The core reads idle again while the stop's card is still open: the id stays in the record."""
         want = fixture("heartbeat.stop_open.json")["health"]["recovery"]
         got = derive({"state": "idle-ready"}, runtime="claude", model="opus", waiting_tasks=0, restarts_10m=0,
-                     stop_id="stop_0123456789abcdef", original_event_id="$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE")
+                     stop={"stop_id": "stop_0123456789abcdef", "stop_account": "sacc_7d20c4e91b5f", "stop_model": "fable",
+                           "original_event_id": "$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE",
+                           "other_stops": [{"stop_id": "stop_fedcba9876543210", "stop_account": "sacc_e1839a60d4c7"}]},
+                     account_now="sacc_e1839a60d4c7")
         self.assertEqual(got, want)
 
     def test_the_heartbeat_fixtures_name_the_capability_and_fit_the_bounds(self):

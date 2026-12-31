@@ -324,8 +324,13 @@ TOKEN_HEX = 12
 
 
 def _secret(workspace: Path) -> bytes:
-    """This host's key for row tokens (state/recovery/option-key, 0600), made on first use."""
-    path = status_path("recovery", workspace) / "option-key"
+    """This host's key for row tokens."""
+    return host_key(workspace, "option-key")
+
+
+def host_key(workspace: Path, name: str) -> bytes:
+    """This host's own random key `name` (state/recovery/<name>, 0600), made on first use."""
+    path = status_path("recovery", workspace) / name
     try:
         got = path.read_bytes()
         if len(got) >= 32:
@@ -333,7 +338,7 @@ def _secret(workspace: Path) -> bytes:
     except OSError:
         pass
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".option-key-")
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{name}-")
     with os.fdopen(fd, "wb") as f:
         f.write(secrets.token_bytes(32))
     os.chmod(tmp, 0o600)

@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Whose stop it is: the id of the account and the model that stopped, on the card and in the heartbeat's
+record (src/stop_account.py, core_quota_notice, core_recovery_state). All accounts here are made up."""
+import base64
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+import core_quota_notice as cqn  # noqa: E402
+import core_recovery_state as crs  # noqa: E402
+import stop_account as sa  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("core_input_watch", REPO / "src" / "core-input-watch.py")
+M = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(M)
+
+A, B = "a" * 16, "b" * 16
+NOW = 1_763_730_000.0
+SHAPE = re.compile(r"sacc_[0-9a-f]{12}")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws, self.t, self.on, self.sent = Path(td.name), NOW, A, []
+        self.model, self.stops, self.closed, self.settles = "opus", [], [], True
+
+        def send(text, signed_out=False, stop="", follow=False, stop_account="", stop_model=""):
+            self.sent.append((stop_account, stop_model))
+            self.stops.append(stop)
+            return {"event": f"$card{len(self.sent)}", "item": {"id": stop}}
+        send.stops = True
+        send.settle = lambda event, signed_out=False, item=None, stop="": self.closed.append(stop) or True
+        self.send = send
+
+    def notice(self, **over):
+        return cqn.QuotaNotice(self.ws, "Claude Code", self.send, log=lambda *a: None, now=lambda: self.t,
+                               **{"signin": lambda: self.on, "model": lambda: self.model, **over})
+
+    def record(self, account=None, runtime="claude"):
+        with patch.object(crs.core_limit_hold, "launch_identity", return_value=("opus", account or self.on)):
+            return crs.gather(self.ws, {"state": "idle-ready"}, now=self.t, runtime=runtime)
+
+
+class TheId(Base):
+    def test_it_is_stable_here_differs_by_account_and_runtime_and_says_nothing_of_the_account(self):
+        first = sa.label(self.ws, "claude", A)
+        self.assertRegex(first, SHAPE)
+        self.assertEqual(sa.label(self.ws, "claude", A), first)
+        self.assertEqual(len({first, sa.label(self.ws, "claude", B), sa.label(self.ws, "codex", A)}), 3)
+        self.assertNotIn(A[:6], first)
+        key = self.ws / "state" / "recovery" / sa.KEY
+        self.assertEqual((len(key.read_bytes()), key.stat().st_mode & 0o777), (32, 0o600))
+        self.assertNotEqual(key.read_bytes(), sa.runtime_models._secret(self.ws), "a key of its own")
+
+    def test_another_agent_gives_the_same_account_another_id(self):
+        with tempfile.TemporaryDirectory() as other:
+            self.assertNotEqual(sa.label(other, "claude", A), sa.label(self.ws, "claude", A))
+
+    def test_no_account_or_no_secret_is_no_id(self):
+        self.assertEqual((sa.label(self.ws, "claude", ""), sa.label(self.ws, "claude", None)), ("", ""))
+        with patch.object(sa.runtime_models, "host_key", side_effect=PermissionError):
+            self.assertEqual(sa.label(self.ws, "claude", A), "")
+
+    def test_a_codex_login_is_told_by_its_account_never_its_tokens(self):
+        def login(account, email, token="t1"):
+            part = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
+            path = self.ws / "auth.json"
+            path.write_text(json.dumps({"tokens": {"account_id": account, "id_token": f"h.{part}.s", "access_token": token}}))
+            return sa.codex_digest(path)
+        one = login("acc-1", "one@example.com")
+        self.assertRegex(one, r"^[0-9a-f]{16}$")
+        self.assertEqual(login("acc-1", "one@example.com", "t2"), one, "a renewed token is the same account")
+        self.assertNotEqual(login("acc-2", "one@example.com"), one)
+        (self.ws / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "made-up", "tokens": None}))
+        self.assertEqual((sa.codex_digest(self.ws / "auth.json"), sa.codex_digest(self.ws / "none.json")), ("", ""))
+        with patch.dict(os.environ, {"CODEX_HOME": str(self.ws)}):
+            self.assertEqual(sa.codex_login(), str(self.ws / "auth.json"))
+
+
+class OnTheStop(Base):
+    def test_the_card_and_the_record_name_the_same_account_and_model(self):
+        self.notice().hit("3pm", NOW + 7200, model="Fable")
+        told = sa.label(self.ws, "claude", A)
+        self.assertEqual(self.sent, [(told, "fable")])
+        rec = self.record()
+        self.assertEqual((rec["stop_account"], rec["stop_model"], rec["account_now"]), (told, "fable", told))
+
+    def test_it_stays_through_a_restart_a_further_card_and_a_switch(self):
+        self.notice().hit("3pm", NOW + 7200, model="Fable")
+        self.t += 600
+        self.notice().hit("3pm", NOW + 7200, tasks=["task-2"])
+        self.on = B
+        self.assertEqual(len(set(self.sent)), 1, "a further card of the stop says the same")
+        self.assertEqual(len(self.sent), 2)
+        rec = self.record()
+        self.assertEqual((rec["stop_account"], rec["account_now"]),
+                         (sa.label(self.ws, "claude", A), sa.label(self.ws, "claude", B)))
+
+    def test_a_limit_on_every_model_names_none(self):
+        self.notice().hit("3pm", NOW + 7200)
+        self.assertEqual(self.sent, [(sa.label(self.ws, "claude", A), "")])
+        self.assertNotIn("stop_model", self.record())
+
+    def test_a_sign_out_names_no_model(self):
+        self.notice().hit(why=cqn.SIGNED_OUT, model="Fable")
+        self.assertEqual(self.sent, [(sa.label(self.ws, "claude", A), "")])
+
+    def test_an_account_that_cannot_be_read_is_left_out(self):
+        self.on = ""
+        self.notice().hit("3pm", NOW + 7200, model="Fable")
+        self.assertEqual(self.sent, [("", "fable")])
+        with patch.object(crs.core_limit_hold, "launch_identity", side_effect=OSError):
+            rec = crs.gather(self.ws, {"state": "idle-ready"}, now=self.t, runtime="claude")
+        self.assertEqual([k for k in ("stop_account", "account_now") if k in rec], [])
+        self.assertIn("stop_id", rec)
+
+    def test_just_after_a_switch_nobody_is_named(self):
+        self.notice().hit("3pm", NOW + 7200, switched=True)
+        self.assertEqual(self.sent, [("", "")])
+        self.assertNotIn("on", self.notice().load())
+
+    def test_an_old_record_without_the_fields_is_read_and_closed_as_before(self):
+        q = self.notice()
+        q.hit("3pm", NOW + 7200, model="Fable")
+        old = {k: v for k, v in q.load().items() if k not in ("on", "of", *cqn.STOP_MARKS)}
+        q.save(old)
+        self.assertEqual([k for k in cqn.STOP_MARKS if k in self.record()], [])
+        q.hit("3pm", NOW + 7200, tasks=["task-2"])
+        self.assertEqual(self.sent[-1], ("", ""), "nothing is made up for it")
+        self.assertEqual((q.cleared(), q.load()), ("quota-cleared", {}))
+
+    def test_a_codex_core_names_its_own_account(self):
+        self.notice(kind="codex").hit("3pm", NOW + 7200)
+        with patch.object(sa, "codex_digest", return_value=B):
+            rec = self.record(runtime="codex")
+        self.assertEqual((rec["stop_account"], rec["account_now"]),
+                         (sa.label(self.ws, "codex", A), sa.label(self.ws, "codex", B)))
+
+
+class WhatCloses(Base):
+    """A recovery closes the stop of the account and the model that work again, and no other."""
+
+    def stopped(self, reset=NOW + 7200, **how):
+        self.assertEqual(self.notice().hit("3pm" if reset else "", reset, **how), "quota-card")
+        return self.stops[-1]
+
+    def works(self, by_screen=True):
+        """The core is seen working for longer than a confirmation takes."""
+        for _ in range(3):
+            self.notice().cleared(by_screen=by_screen)
+            self.t += cqn.CONFIRM_S
+        return self.closed
+
+    def open(self):
+        rec = self.record()
+        return [rec.get("stop_id"), *(r["stop_id"] for r in rec.get("other_stops") or [])]
+
+    def test_the_same_account_after_a_restart_closes_it_once_confirmed(self):
+        first = self.stopped(model="")
+        self.assertEqual(self.notice().cleared(by_screen=True), "quota-cleared")
+        self.assertEqual((self.closed, self.open()), ([], [first]))
+        self.t += cqn.CONFIRM_S
+        self.notice().cleared(by_screen=True)
+        self.assertEqual((self.closed, self.notice().load()), ([first], {}))
+
+    def test_another_account_working_never_closes_it_and_its_own_does(self):
+        for by_screen in (True, False):
+            with self.subTest(by_screen=by_screen):
+                first = self.stopped(model="")
+                self.on = B
+                self.assertEqual(self.notice().cleared(by_screen=by_screen), "quota-cleared", "the core does work")
+                self.assertNotIn(first, self.works(by_screen))
+                self.assertEqual(self.open(), [first])
+                self.on = A
+                self.assertEqual(self.works(by_screen).count(first), 1)
+                self.assertEqual(self.notice().load(), {})
+                self.t = NOW
+
+    def test_it_closes_once_its_known_reset_time_has_passed_and_the_core_works(self):
+        first = self.stopped(model="")
+        self.on = B
+        self.works()
+        self.t = NOW + 7200
+        self.assertEqual(self.closed, [], "the clock alone closes nothing")
+        self.assertEqual(self.works(), [first])
+
+    def test_without_a_known_reset_time_it_stays_open(self):
+        first = self.stopped(reset=None, model="")
+        self.on, self.t = B, NOW + 30 * 86400
+        self.assertEqual((self.works(), self.open()), ([], [first]))
+
+    def test_another_model_working_never_closes_a_models_own_limit(self):
+        first = self.stopped(model="Fable")
+        self.assertEqual((self.works(), self.open()), ([], [first]))
+        for unknown in ("", "default", None):
+            self.model = unknown
+            self.assertEqual(self.works(), [], unknown)
+        self.model = "claude-fable-5-2[1m]"
+        self.assertEqual(self.works(), [first])
+
+    def test_a_limit_on_every_model_closes_on_whatever_model_works(self):
+        first = self.stopped(model="")
+        self.model = "haiku"
+        self.assertEqual(self.works(), [first])
+
+    def test_an_account_that_cannot_be_read_now_closes_only_a_stop_that_never_had_one(self):
+        first = self.stopped(model="")
+        self.on = ""
+        self.assertEqual((self.works(), self.open()), ([], [first]))
+        self.on = A
+        self.assertEqual(self.works(), [first])
+        self.on = ""
+        second = self.stopped(model="")
+        self.assertEqual(self.works(), [first, second])
+        self.on = A
+        third = self.stopped(model="")
+        self.on, self.t = "", NOW + 7200
+        self.assertEqual(self.works(), [first, second, third], "its own reset time has passed")
+
+    def test_the_account_read_between_two_readings_decides_the_second(self):
+        first = self.stopped(model="")
+        self.notice().cleared(by_screen=True)
+        self.t += cqn.CONFIRM_S
+        self.on = B
+        self.notice().cleared(by_screen=True)
+        self.assertEqual((self.closed, self.open()), ([], [first]))
+        self.on = A
+        self.notice().cleared(by_screen=True)
+        self.assertEqual(self.closed, [], "seen once again on its account: not confirmed yet")
+        self.assertEqual(self.works(), [first])
+
+    def test_a_sign_out_closes_on_any_sign_in(self):
+        self.assertEqual(self.notice().hit(why=cqn.SIGNED_OUT), "quota-card")
+        self.on = B
+        self.assertEqual(self.works(), self.stops)
+
+    def test_two_accounts_stopped_are_two_stops_and_each_closes_by_itself(self):
+        first = self.stopped(model="")
+        self.on, self.t = B, self.t + 60
+        second = self.stopped(model="")
+        self.assertEqual((self.open(), self.closed), ([second, first], []))
+        rec = self.record()
+        self.assertEqual(rec["other_stops"], [{"stop_id": first, "stop_account": sa.label(self.ws, "claude", A)}])
+        self.assertEqual((self.works(), self.open()), ([second], [first]))
+        self.on = A
+        self.assertEqual(self.works(), [second, first])
+
+    def test_back_at_the_first_accounts_limit_it_is_the_same_stop_with_no_second_card(self):
+        first = self.stopped(model="")
+        self.on = B
+        second = self.stopped(model="")
+        self.on = A
+        self.assertEqual(self.notice().hit("3pm", NOW + 7200, model=""), "")
+        self.assertEqual((self.open(), self.stops, self.closed), ([first, second], [first, second], []))
+
+    def test_one_models_limit_and_the_accounts_are_two_stops_an_unknown_one_is_the_one_told(self):
+        first = self.stopped(model="Fable")
+        self.assertEqual(self.notice().hit("3pm", NOW + 7200), "", "not known which: the one told")
+        second = self.stopped(model="")
+        self.assertEqual(self.open(), [second, first])
+        self.assertEqual((self.works(), self.open()), ([second], [first]), "opus works: the account's limit is over")
+
+    def test_just_after_a_switch_the_limit_is_taken_for_the_one_told(self):
+        first = self.stopped(model="")
+        self.on = B
+        self.assertEqual(self.notice().hit("3pm", NOW + 7200, switched=True), "")
+        self.notice().cleared(by_screen=True)
+        self.assertEqual(self.notice().hit("3pm", NOW + 7200, switched=True), "")
+        self.assertEqual((self.open(), self.stops), ([first], [first]))
+
+    def test_a_sign_out_or_another_runtime_leaves_a_known_accounts_limit_open(self):
+        first = self.stopped(model="")
+        self.assertEqual(self.notice().hit(why=cqn.SIGNED_OUT), "quota-card")
+        self.assertEqual((self.open(), self.closed), ([self.stops[1], first], []))
+        self.on = B
+        self.assertEqual(self.works(), [self.stops[1]])
+        self.assertEqual(self.open(), [first])
+
+    def test_the_list_is_bounded_and_a_stop_it_cannot_name_is_closed(self):
+        for on in "abcdef":
+            self.on = on * 16
+            self.stopped(model="")
+        self.assertEqual((self.open(), self.closed), (self.stops[:0:-1], self.stops[:1]))
+        self.assertEqual(len(self.notice().load()["others"]), cqn.OTHERS_KEEP)
+
+    def test_a_close_that_cannot_be_noted_is_kept_and_asked_again(self):
+        first = self.stopped(model="")
+        self.on = B
+        self.works()
+        self.on = A
+        with patch.object(cqn.QuotaNotice, "_keep_owed", return_value=False):
+            self.assertEqual((self.works(), self.open()), ([], [first]))
+        self.assertEqual(self.works(), [first])
+
+
+class WhoSaysIt(Base):
+    """What each caller of the notice tells it of the account and the model."""
+
+    def test_the_monitor_names_the_model_a_limit_names_and_no_other(self):
+        for said, of in (("You've reached your Fable limit. Run /model", "fable"),
+                         ("You've hit your weekly limit · resets 3pm", ""), ("You've hit your usage limit", None)):
+            with self.subTest(said=said):
+                q = self.notice()
+                q.save({})
+                self.assertEqual(M.quota_step(q, True, said, self.t), "quota-card")
+                self.assertEqual(q.load().get("of"), of)
+
+    def test_the_held_loop_names_the_account_and_the_holds_model(self):
+        import core_held_inbox
+        hold = {"kind": "usage-limit", "reset_at": NOW + 7200, "model": "fable"}
+        for every, of in ((False, "fable"), (True, ""), (None, None)):
+            with self.subTest(every=every):
+                loop = core_held_inbox.HeldInbox(self.ws, REPO, now=lambda: self.t, launch=lambda ws: 0, log=lambda *a: None)
+                loop.quota.send, loop.quota.now = self.send, lambda: self.t
+                loop.quota.save({})
+                with patch.object(core_held_inbox.HeldInbox, "binding", return_value=dict(hold, all_models=every)), \
+                        patch.object(M.core_limit_hold, "handle_owner_actions"), \
+                        patch.object(M.core_limit_hold, "account_fingerprint", return_value=A):
+                    self.assertEqual(loop.step(), "held")
+                self.assertEqual((loop.quota.load().get("of"), loop.quota.load().get("on")), (of, A))
+
+
+class TheRecord(Base):
+    def test_a_value_of_another_shape_is_dropped_and_nothing_of_a_stop_stands_without_its_id(self):
+        good = {"v": 1, "state": "idle", "stop_id": "stop_0123456789abcdef", "stop_account": "sacc_7d20c4e91b5f",
+                "stop_model": "fable", "account_now": "sacc_e1839a60d4c7"}
+        self.assertEqual(crs.coerce(good), good)
+        for key, bad in (("stop_account", "acct_3f9a2b"), ("stop_account", "someone@example.com"),
+                         ("stop_model", "default"), ("account_now", "sacc_7D20C4E91B5F")):
+            self.assertNotIn(key, crs.coerce({**good, key: bad}), bad)
+        self.assertEqual(crs.coerce({k: v for k, v in good.items() if k != "stop_id"}),
+                         {"v": 1, "state": "idle", "account_now": "sacc_e1839a60d4c7"})
+
+    def test_the_other_stops_keep_their_shape_and_their_bound(self):
+        one = {"stop_id": "stop_0123456789abcdef", "stop_account": "sacc_7d20c4e91b5f", "stop_model": "fable"}
+        rec = {"v": 1, "state": "idle", "stop_id": "stop_fedcba9876543210"}
+        self.assertEqual(crs.coerce({**rec, "other_stops": [dict(one, more="x"), {"stop_id": "bad"}, "x"]})["other_stops"], [one])
+        self.assertEqual(crs.coerce({**rec, "other_stops": [dict(one, stop_account="acct_3f9a2b")]})["other_stops"],
+                         [{"stop_id": one["stop_id"], "stop_model": "fable"}])
+        self.assertEqual(len(crs.coerce({**rec, "other_stops": [one] * 9})["other_stops"]), crs.MAX_OTHER_STOPS)
+        for bad in ([], "x", None, [{}]):
+            self.assertNotIn("other_stops", crs.coerce({**rec, "other_stops": bad}), bad)
+        self.assertNotIn("other_stops", crs.coerce({"v": 1, "state": "idle", "other_stops": [one]}))
+
+    def test_a_notice_that_cannot_be_read_keeps_what_was_last_said_of_the_stop(self):
+        self.notice().hit("3pm", NOW + 7200, model="Fable")
+        rec = self.record()
+        crs.publish(self.ws, rec, self.t)
+        (self.ws / "state" / "core-quota-card.json").write_text("{")
+        self.assertEqual({k: self.record().get(k) for k in crs.STOP_FIELDS}, {k: rec.get(k) for k in crs.STOP_FIELDS})
+
+
+if __name__ == "__main__":
+    unittest.main()
