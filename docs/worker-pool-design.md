@@ -49,7 +49,7 @@ chose. A restart follows the copy: the seat's runtime observation names the
 session it was last in, and the copy's transcript names the one it came from
 (`forkedFrom`). When that trail reaches the worker's lineage, every copy on it is
 recorded as `forked` and the newest is resumed. A session with no such trail is
-never adopted, and a copy whose transcript is gone gives way to its nearest
+never adopted, nor is one seen before the worker's last run began, and a copy whose transcript is gone gives way to its nearest
 ancestor on disk, with the reason in `session_notes`.
 
 **A worker has an id, a base label, and an optional display override.** The id is

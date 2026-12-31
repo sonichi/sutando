@@ -71,6 +71,13 @@ class Base(unittest.TestCase):
         rows += [{"type": "user", "sessionId": sid, "message": {"content": "hello"}, **mark}] * 3
         (self.projects / f"{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
+    def last_run_began(self, ago, text=None):
+        path = wi.incarnations_path(self.ws, WID)
+        runs = json.loads(path.read_text())
+        runs["incarnations"][-1]["started_at"] = text or time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - ago))
+        path.write_text(json.dumps(runs))
+
     def seen(self, sid, seat=WID, age=0.0):
         now = time.time() - age
         ro.write({"schema": 1, "seat": seat, "observer": "claude-observer", "observer_version": "1",
@@ -124,6 +131,7 @@ class ReopensTheNewestCopy(Base):
 
     def test_the_last_sighting_counts_long_after_the_worker_died(self):
         self.transcript(COPY1, FIRST)
+        self.last_run_began(90000)
         self.seen(COPY1, age=86400)
         self.recover()
         self.assertEqual(self.resumed, [COPY1])
@@ -178,6 +186,28 @@ class FallsBackAndSaysSo(Base):
         out = self.recover()
         self.assertEqual((out["outcome"], self.resumed), (rem.FAILED, [FIRST]))
         self.assertIn("No conversation found", out["why"])
+
+    def test_a_sighting_from_before_the_last_run(self):
+        """The worker ran again, unobserved, in a newer copy: the old sighting must not send it back."""
+        self.transcript(COPY1, FIRST)
+        self.transcript(COPY2, FIRST)
+        self.last_run_began(90000)
+        self.seen(COPY2, age=86400)
+        self.recover()
+        self.last_run_began(3600)
+        self.seen(COPY1, age=7200)
+        out = self.recover()
+        self.assertEqual(self.resumed, [COPY2, COPY2])
+        self.assertIn("not known to be from its last run", out["session_notes"][0])
+        self.assertNotIn(COPY1, [r[0] for r in self.lineage()])
+
+    def test_a_run_whose_start_cannot_be_read(self):
+        self.transcript(COPY1, FIRST)
+        self.last_run_began(0, text="yesterday")
+        self.seen(COPY1)
+        out = self.recover()
+        self.assertEqual(self.resumed, [FIRST])
+        self.assertIn("not known to be from its last run", out["session_notes"][0])
 
     def test_a_conversation_that_is_no_copy_of_this_workers(self):
         self.transcript(STRANGER)

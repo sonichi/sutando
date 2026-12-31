@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -220,22 +221,35 @@ def close_dead_runs(workspace, worker_id, closed: list | None = None,
     return closed
 
 
-def _seen_session(workspace, worker_id) -> str:
-    """The conversation the worker's observer last named, or "". Age doesn't matter: a dead
-    worker's last record is the point."""
+def _seen_session(workspace, worker_id) -> "tuple[str, float]":
+    """(the conversation the worker's observer last named or "", when it said so). Past its lease
+    too: a dead worker's last record is the point."""
     try:
         rec = json.loads(runtime_observation.record_path(Path(workspace), worker_id).read_text(encoding="utf-8"))
         rec = runtime_observation.validate(rec)
     except (OSError, ValueError):
-        return ""
-    return (rec["claude_session_id"] or "") if rec["seat"] == worker_id else ""
+        return "", 0.0
+    return (rec["claude_session_id"] or "") if rec["seat"] == worker_id else "", rec["heartbeat_at"]
+
+
+def _within_last_run(workspace, worker_id, at: float) -> bool:
+    """Whether `at` falls in the worker's last run: an earlier sighting says nothing of where that run went."""
+    started = _last_run(workspace, worker_id).get("started_at")
+    if not started:
+        return True
+    try:
+        return at >= datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _conversation(workspace, worker_id, recorded: str) -> "tuple[str, list]":
     """(session to resume, notes): the newest copy the worker was in, else what is still on disk."""
     notes, target = [], recorded
-    seen = _seen_session(workspace, worker_id)
-    if seen and seen != recorded:
+    seen, at = _seen_session(workspace, worker_id)
+    if seen and seen != recorded and not _within_last_run(workspace, worker_id, at):
+        notes.append(f"last seen in session {seen!r}, not reopened: that sighting is not known to be from its last run")
+    elif seen and seen != recorded:
         try:
             got = wi.adopt_copy(workspace, worker_id, seen)
         except (OSError, wi.IdentityError) as e:  # an unrecorded copy must not cost the restart
