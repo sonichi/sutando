@@ -1279,6 +1279,8 @@ class EndToEndThroughTheRealScript(unittest.TestCase):
         return pg.deliver("hello", "probe", "codex", f"{self.tmp.name}/s.sock", refuse_if_pending=True,
                           runner=lambda argv, **k: subprocess.run(argv, env=env, **k), **kw)
 
+    # There the key sender starts tmux without a shell, and a script can't stand in for it.
+    @unittest.skipIf(sys.platform == "win32", "on Windows tmux-pane-keys-psmux-live covers this in a real pane")
     def test_dim_placeholder_sends_and_typed_text_refuses(self):
         out = self._run(CODEX_DIM_IDLE)
         self.assertEqual((out.status, out.code), ("sent", 0), out.message)

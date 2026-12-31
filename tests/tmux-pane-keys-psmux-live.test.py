@@ -14,6 +14,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 import tmux_pane_keys as keys  # noqa: E402
+from delivery import pane_gate  # noqa: E402
 from host_bash import bash_exe  # noqa: E402
 
 WINDOWS = sys.platform == "win32"
@@ -57,6 +58,28 @@ with open(sys.argv[1], "ab") as log:
         log.write(ctypes.string_at(text, got.value * 2))
         log.flush()
 '''
+# The same, drawn as Codex's input box: what is typed stands in the box, and Enter empties it.
+BOX = '''
+import ctypes, sys
+kernel, got, text = ctypes.windll.kernel32, ctypes.c_ulong(), ctypes.create_unicode_buffer(256)
+kernel.GetStdHandle.restype = ctypes.c_void_p
+keyboard = ctypes.c_void_p(kernel.GetStdHandle(-10))
+assert kernel.SetConsoleMode(keyboard, 0x200)
+assert kernel.SetConsoleMode(ctypes.c_void_p(kernel.GetStdHandle(-11)), 7)
+sys.stdout.reconfigure(encoding="utf-8")
+def draw(typed):
+    hint = "\\x1b[2mAsk Codex to do anything\\x1b[0m"
+    print("\\x1b[2J\\x1b[H\\x1b[1m\\u203a\\x1b[0m " + (typed or hint) + "\\n\\n  gpt-5 \\u00b7 90% left", flush=True)
+typed = sys.argv[2] if len(sys.argv) > 2 else ""
+draw(typed)
+with open(sys.argv[1], "ab") as log:
+    while kernel.ReadConsoleW(keyboard, text, 200, ctypes.byref(got), None):
+        keys = ctypes.wstring_at(text, got.value)
+        log.write(keys.encode("utf-16-le", "surrogatepass"))
+        log.flush()
+        typed = "" if "\\r" in keys else typed + keys
+        draw(typed)
+'''
 
 
 class PsmuxIsThere(unittest.TestCase):
@@ -87,6 +110,7 @@ class RealPane(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         (self.tmp / "reader.py").write_text(READER, encoding="utf-8")
+        (self.tmp / "box.py").write_text(BOX, encoding="utf-8")
         self.sock = (self.tmp / "t.sock").as_posix()
         self.addCleanup(self.tmux, "kill-server")
 
@@ -94,14 +118,14 @@ class RealPane(unittest.TestCase):
         return subprocess.run([TMUX, "-u", "-S", self.sock, *args], capture_output=True, text=True,
                               encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=60)
 
-    def pane(self, *drawn, name="one"):
+    def pane(self, *drawn, name="one", program="reader.py", want="ready"):
         """Start a session running the reader; (target, its log, the pane's pid) once it waits for keys."""
         log = self.tmp / f"{name}.log"
-        words = [sys.executable, self.tmp / "reader.py", log, *drawn]
+        words = [sys.executable, self.tmp / program, log, *drawn]
         command = "& " + " ".join("'%s'" % str(w).replace("'", "''") for w in words)
         made = self.tmux("new-session", "-d", "-s", name, "-x", "120", "-y", "30", command)
         self.assertEqual(made.returncode, 0, made.stderr)
-        want = drawn[0] if drawn else "ready"
+        want = drawn[0] if drawn else want
         shot = self.until(lambda: self.tmux("capture-pane", "-p", "-t", name).stdout, lambda text: want in text)
         self.assertIn(want, shot)
         pane, pid = self.tmux("display-message", "-p", "-t", name, "#{pane_id} #{pane_pid}").stdout.split()
@@ -264,6 +288,17 @@ class RealPane(unittest.TestCase):
         self.assertEqual(self.send(first, "-l", "--", "mine").returncode, 0)
         self.arrives(first_log, "mine")
         self.nothing_more_arrives(second_log)
+
+    def test_a_line_reaches_codexs_box_only_when_it_is_empty(self):
+        _target, log, _pid = self.pane(program="box.py", want="90% left")
+        out = pane_gate.deliver("hello", "one", "codex", self.sock, refuse_if_pending=True)
+        self.assertEqual((out.status, out.code), ("sent", 0), out.message)
+        self.arrives(log, "hello\r")
+        _target, log, _pid = self.pane("half typed", name="two", program="box.py")
+        out = pane_gate.deliver("hello", "two", "codex", self.sock, refuse_if_pending=True)
+        self.assertEqual((out.status, out.code), ("pending", 5), out.message)
+        self.assertIn("half typed", out.message)
+        self.nothing_more_arrives(log)
 
     def test_senders_at_the_same_time_never_mix_their_text(self):
         target, log, _pid = self.pane()
