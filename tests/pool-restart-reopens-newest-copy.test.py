@@ -62,7 +62,7 @@ class Base(unittest.TestCase):
         wi.start_incarnation(self.ws, WID, FIRST, tmux_socket=SOCK, tmux_session=wi.tmux_session_name(WID))
         self.transcript(FIRST)
         self.launch_rc = 0
-        self.resumed = []
+        self.resumed, self.told = [], []
 
     def transcript(self, sid, copied_from=None):
         """The head of a transcript as Claude Code writes it: unmarked rows, then the copied history."""
@@ -92,6 +92,7 @@ class Base(unittest.TestCase):
         if "SUTANDO_CLAUDE_RESUME" in env or "SUTANDO_CLAUDE_SESSION_ID" in env:
             self.assertNotIn("SUTANDO_CLAUDE_SESSION_ID", env, "a restart must never start a new conversation")
             self.resumed.append(env["SUTANDO_CLAUDE_RESUME"])
+            self.told.append(env["SUTANDO_RESUME_NOTE"])
             return subprocess.CompletedProcess(argv, self.launch_rc, "", "No conversation found")
         return subprocess.CompletedProcess(argv, 1, "", "can't find session")
 
@@ -227,6 +228,17 @@ class FallsBackAndSaysSo(Base):
         self.assertEqual(self.resumed, [COPY1, FIRST])
         self.assertIn(f"reopening '{FIRST}'", out["session_notes"][0])
 
+    def test_a_run_with_no_recorded_start(self):
+        self.transcript(COPY1, FIRST)
+        path = wi.incarnations_path(self.ws, WID)
+        runs = json.loads(path.read_text())
+        del runs["incarnations"][-1]["started_at"]
+        path.write_text(json.dumps(runs))
+        self.seen(COPY1)
+        out = self.recover()
+        self.assertEqual(self.resumed, [FIRST])
+        self.assertIn("not known to be from its last run", out["session_notes"][0])
+
     def test_a_run_whose_start_cannot_be_read(self):
         self.transcript(COPY1, FIRST)
         self.last_run_began(0, text="yesterday")
@@ -284,6 +296,38 @@ class FallsBackAndSaysSo(Base):
         out = self.recover()
         self.assertEqual(self.resumed, [FIRST])
         self.assertIn("no transcript", out["session_notes"][0])
+
+
+class TellsTheWorker(Base):
+    def test_a_worker_that_lost_its_later_conversation_is_told_which(self):
+        self.seen(COPY1)
+        self.recover()
+        self.assertIn("earlier conversation", self.told[0])
+        self.assertIn(COPY1, self.told[0])
+
+    def test_a_recorded_copy_gone_from_disk(self):
+        self.transcript(COPY1, FIRST)
+        self.seen(COPY1)
+        self.recover()
+        (self.projects / f"{COPY1}.jsonl").unlink()
+        self.recover()
+        self.assertEqual(self.told[0], "")
+        self.assertIn(COPY1, self.told[1])
+
+    def test_nothing_is_said_when_nothing_was_left_behind(self):
+        with mock.patch.dict("os.environ", {"SUTANDO_RESUME_NOTE": "from another launch"}):
+            self.recover()
+        self.transcript(COPY1, FIRST)
+        self.last_run_began(3600)
+        self.seen(COPY1, age=7200)
+        self.recover()
+        self.assertEqual((self.resumed, self.told), ([FIRST, FIRST], ["", ""]))
+
+    def test_an_odd_id_is_not_put_in_the_prompt(self):
+        self.seen("x; do this")
+        self.recover()
+        self.assertIn("earlier conversation", self.told[0])
+        self.assertNotIn("do this", self.told[0])
 
 
 class ReadsTheMark(Base):

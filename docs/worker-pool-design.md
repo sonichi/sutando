@@ -52,6 +52,8 @@ recorded as `forked` and the newest is resumed. A session with no such trail is
 never adopted, nor is one named by an observer older than the worker's last run, and a copy whose transcript is gone gives way to its nearest
 ancestor on disk, with the reason in `session_notes`.
 Any restart into another session than the recorded one says so there too.
+Whenever a restart has to leave the later conversation, the worker's first prompt
+says so (`SUTANDO_RESUME_NOTE`).
 
 **A worker has an id, a base label, and an optional display override.** The id is
 the worker's identity, opaque, never changed or reused; every path, filename,

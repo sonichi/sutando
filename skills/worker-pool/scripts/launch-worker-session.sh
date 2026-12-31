@@ -83,6 +83,8 @@ BOOT_PROMPT="/startup --worker"
 SESSION_ARGS=()
 if [ -n "${SUTANDO_CLAUDE_RESUME:-}" ]; then
   SESSION_ARGS=(--resume "$SUTANDO_CLAUDE_RESUME")
+  # The worker can't notice by itself that it came back without its latest turns.
+  if [ -n "${SUTANDO_RESUME_NOTE:-}" ]; then BOOT_PROMPT="$BOOT_PROMPT $SUTANDO_RESUME_NOTE"; fi
 elif [ -n "${SUTANDO_CLAUDE_SESSION_ID:-}" ]; then
   SESSION_ARGS=(--session-id "$SUTANDO_CLAUDE_SESSION_ID")
 fi
