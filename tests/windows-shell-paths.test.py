@@ -38,7 +38,9 @@ class Imitated(unittest.TestCase):
         return subprocess.run(["bash", *argv], capture_output=True, text=True, env=full, timeout=60)
 
     def config(self, ostype, *args, **env):
-        return self.bash(ostype, str(REPO / "scripts/sutando-config.sh"), *args, **env).stdout
+        done = self.bash(ostype, str(REPO / "scripts/sutando-config.sh"), *args, **env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
 
     def test_the_socket_has_the_native_spelling_only_under_git_bash(self):
         self.assertEqual(self.config("msys", "tmux-socket"), "C:/Temp/sutando-tmux.sock")
@@ -49,7 +51,8 @@ class Imitated(unittest.TestCase):
     def test_the_runtime_answer_names_the_same_socket(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as home:
             for host, said in (("msys", "C:/Temp/sutando-tmux.sock"), ("darwin24", "/tmp/sutando-tmux.sock")):
-                answer = self.config(host, "runtime", HOME=home, SUTANDO_RUN_DIR=f"{home}/run")
+                # Told it is a Mac, the script refuses Linux's own python3 as Apple's placeholder.
+                answer = self.config(host, "runtime", HOME=home, SUTANDO_RUN_DIR=f"{home}/run", SUTANDO_PY=sys.executable)
                 self.assertEqual(json.loads(answer)["socket"], said, host)
 
     def test_the_run_folder_under_git_bash_is_the_portable_one(self):
