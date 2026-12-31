@@ -44,6 +44,15 @@ be captured reliably. A dead Codex worker starts a fresh conversation under
 the same worker ID and inbox; `--resume` refuses rather than claim continuity it
 cannot prove. Pending deliveries remain assigned to that worker.
 
+Claude can also copy a running conversation into a new session id, which nobody
+chose. A restart follows the copy: the seat's runtime observation names the
+session it was last in, and the copy's transcript names the one it came from
+(`forkedFrom`). When that trail reaches the worker's lineage, every copy on it is
+recorded as `forked` and the newest is resumed. A session with no such trail is
+never adopted, nor is one named by an observer older than the worker's last run, and a copy whose transcript is gone gives way to its nearest
+ancestor on disk, with the reason in `session_notes`.
+Any restart into another session than the recorded one says so there too.
+
 **A worker has an id, a base label, and an optional display override.** The id is
 the worker's identity, opaque, never changed or reused; every path, filename,
 roster key and header names it. The base `label` is a mutable routing alias,
