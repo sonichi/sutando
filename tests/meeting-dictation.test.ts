@@ -4,8 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { MEETING_NOT_STARTED_SAY, MEETING_STOPPED_SAY, MEETING_STOPPED_UNSAVED_SAY } from '../src/meeting-dictation.js';
-import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
-import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
+import { VoiceSession, type DictationTranscriptEvent } from 'bodhi-realtime-agent';
+import { z } from 'zod';
+import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, noteAudioForEntry, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
@@ -119,6 +120,21 @@ describe('meeting dictation', () => {
 		assert.notEqual(t.md.notePath, first, 'a second meeting the same day does not append to the first');
 		assert.match(stamps[0], /^\d{4}-\d\d-\d\d-\d{4}$/);
 		assert.match(readFileSync(first, 'utf-8'), /^---\ntitle: Meeting notes — \d{4}-\d\d-\d\d \d\d:\d\d\n/);
+	});
+
+	it('the plain exit phrase ends the meeting as soon as the note is open', async () => {
+		const t = setup();
+		let opened: Promise<void> | undefined;
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 5, minMs: 20, onFire: () => { opened = t.md.enter(); } });
+		g.schedule();
+		g.noteModelAudio(20);
+		g.noteTurnCompleted();
+		for (let i = 0; i < 1000 && !opened; i++) await tick(5);
+		await opened;
+		assert.equal(t.mode, 'transcription');
+		t.provider.say('Sutando, come back');
+		for (let i = 0; i < 1000 && t.mode !== 'agent'; i++) await tick(5);
+		assert.equal(t.mode, 'agent');
 	});
 
 	it('writes each sentence to the note and exits on the phrase', async () => {
@@ -626,6 +642,21 @@ describe('meeting entry gate', () => {
 		assert.equal(fired, 1, 'fires once');
 	});
 
+	it('enters when the tool-call turn itself carried the spoken confirmation', async () => {
+		let fired = 0;
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 0, minMs: 1, onFire: () => fired++ });
+		g.noteModelAudio(0); // speech before the switch is not the confirmation
+		g.schedule();
+		g.noteModelAudio(1);
+		await tick(5);
+		assert.equal(fired, 0, 'not while the confirmation is still being spoken');
+		g.noteTurnCompleted();
+		assert.equal(fired, 1);
+		g.noteTurnCompleted();
+		assert.equal(fired, 1, 'fires once');
+		g.cancel();
+	});
+
 	it('falls back when no confirmation turn arrives', async () => {
 		let fired = 0;
 		const g = createMeetingEntryGate({ fallbackMs: 10, onFire: () => fired++ });
@@ -645,6 +676,170 @@ describe('meeting entry gate', () => {
 		await tick(20);
 		assert.equal(fired, 0);
 		assert.equal(g.pending, false);
+	});
+});
+
+describe('meeting entry on a real voice session', () => {
+	const audio = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(48).toString('base64'), mimeType: 'audio/pcm' } }] } } };
+	const speech = (ms: number) => ({ serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(48 * ms).toString('base64'), mimeType: 'audio/pcm' } }] } } });
+	const turnComplete = { serverContent: { turnComplete: true } };
+	const interrupted = { serverContent: { interrupted: true } };
+	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
+
+	function voice(fallbackMs = 10_000, tailMs = 0, minMs = 1) {
+		const t = { fired: 0, firedAt: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
+		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, minMs, onFire: () => { t.fired++; t.firedAt = Date.now(); } });
+		const switchMode = {
+			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
+			execute: async () => { t.gate.schedule(); return { status: 'meeting_mode' }; },
+		};
+		const session = new VoiceSession({
+			sessionId: 'entry', userId: 'user', apiKey: 'test-key', port: 0, host: '127.0.0.1', initialAgent: 'main',
+			agents: [{ name: 'main', instructions: '', tools: [switchMode], onTurnCompleted: async () => t.gate.noteTurnCompleted() }],
+		} as never);
+		noteAudioForEntry(session as never, t.gate);
+		session.sessionManager.transitionTo('CONNECTING');
+		session.sessionManager.transitionTo('ACTIVE');
+		const { transport } = session as unknown as { transport: { handleMessage(m: unknown): void } };
+		t.send = (m) => transport.handleMessage(m);
+		return t;
+	}
+	async function switched(t: ReturnType<typeof voice>) {
+		t.send(toolCall);
+		for (let i = 0; i < 100 && !t.gate.pending; i++) await tick(5);
+		assert.ok(t.gate.pending, 'the switch ran');
+	}
+
+	async function entered(t: ReturnType<typeof voice>) {
+		for (let i = 0; i < 1000 && !t.fired; i++) await tick(5);
+		assert.equal(t.fired, 1);
+	}
+
+	it('switch and confirmation in one turn: enters as that turn ends', async () => {
+		const t = voice();
+		t.send(audio); // a word before the tool call
+		await switched(t);
+		t.send(audio);
+		assert.equal(t.fired, 0);
+		t.send(turnComplete);
+		await entered(t);
+	});
+
+	it('switch in one turn, confirmation in the next: enters as the second ends', async () => {
+		const t = voice();
+		t.send(audio); // a word before the tool call
+		await switched(t);
+		t.send(turnComplete);
+		assert.equal(t.fired, 0, 'the confirmation is still to come');
+		t.send(audio);
+		assert.equal(t.fired, 0);
+		t.send(turnComplete);
+		await entered(t);
+	});
+
+	it('a turn that ends before its speech is played: enters after the speech and its tail', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		const start = Date.now();
+		t.send(speech(100));
+		t.send(speech(100));
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 255, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
+	it('a word before the switch is still playing: the confirmation waits behind it', async () => {
+		const t = voice(10_000, 60);
+		const start = Date.now();
+		t.send(speech(400));
+		await switched(t);
+		t.send(speech(100));
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 555, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
+	it('a short word after the switch, a pause, then the confirmation: enters after the confirmation', async () => {
+		const t = voice(10_000, 20, 200);
+		await switched(t);
+		t.send(speech(50));
+		t.send(turnComplete);
+		await tick(150);
+		assert.equal(t.fired, 0, 'the confirmation is still to come');
+		t.send(speech(250));
+		t.send(turnComplete);
+		await entered(t);
+	});
+
+	it('a confirmation spread over two turns: waits for the end of both', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		const start = Date.now();
+		t.send(speech(100));
+		t.send(turnComplete);
+		t.send(speech(300));
+		await tick(250);
+		assert.equal(t.fired, 0, 'the confirmation is still being spoken');
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 455, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
+	it('a confirmation the user talks over: enters as it is cut off', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		t.send(speech(5_000));
+		t.send(interrupted);
+		assert.equal(t.fired, 1);
+	});
+
+	it('a cancelled switch never enters while the confirmation still plays', async () => {
+		const t = voice();
+		await switched(t);
+		t.send(speech(40));
+		t.send(turnComplete);
+		t.gate.cancel();
+		await tick(80);
+		assert.equal(t.fired, 0);
+	});
+
+	it('every chunk of speech is still played, once and in order', async () => {
+		const played: string[] = [];
+		const session = {
+			handleAudioOutput(this: unknown, data: string) { assert.equal(this, session); played.push(data); },
+			transport: { audioFormat: { outputSampleRate: 24_000 } },
+			eventBus: { subscribe: () => {} },
+		};
+		const heard: number[] = [];
+		noteAudioForEntry(session, { noteModelAudio: (ms) => heard.push(ms), noteInterrupted: () => {} });
+		const chunks = [10, 20, 30].map((ms) => Buffer.alloc(48 * ms, ms).toString('base64'));
+		for (const c of chunks) session.handleAudioOutput(c);
+		assert.deepEqual(played, chunks);
+		assert.deepEqual(heard, [10, 20, 30]);
+	});
+
+	it('no spoken confirmation: enters by the time limit', async () => {
+		const t = voice(60);
+		await switched(t);
+		t.send(turnComplete);
+		assert.equal(t.fired, 0);
+		await tick(90);
+		assert.equal(t.fired, 1);
+	});
+
+	it('a cancelled switch never enters', async () => {
+		const t = voice(30);
+		await switched(t);
+		t.send(audio);
+		t.gate.cancel();
+		t.send(turnComplete);
+		await tick(60);
+		assert.equal(t.fired, 0);
+	});
+
+	it('voice-agent feeds the gate', () => {
+		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src/voice-agent.ts'), 'utf-8');
+		assert.match(src, /noteAudioForEntry\(session as any, meetingEntry\);/);
 	});
 });
 

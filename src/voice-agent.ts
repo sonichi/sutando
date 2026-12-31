@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { liveTranscriptInUse, onLiveTranscriptReleased } from './recording-tools.js';
 import { voiceTranscriptPath,startLiveTranscript, appendLiveTranscript, removeLiveFile, removeLeftoverTranscripts } from './live-transcript.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
-import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, MEETING_NOT_STARTED_SAY, MEETING_RESTARTED_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
+import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, MEETING_NOT_STARTED_SAY, MEETING_RESTARTED_SAY, noteAudioForEntry, restoreAfterFreshConnection } from './meeting-dictation.js';
 import { transcriberSignIn } from './meeting-transcriber.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
@@ -1293,6 +1293,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 	// A fresh provider connection keeps only the recent conversation: meeting dictation restores the rest.
 	restoreAfterFreshConnection(session.eventBus, meetingDictation);
+	noteAudioForEntry(session as any, meetingEntry);
 	let shuttingDown = false;
 	if (existsSync(MEETING_CUT_SHORT)) {
 		// After the first turn, so the sentence does not cut into the greeting.
