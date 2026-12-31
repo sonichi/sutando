@@ -4356,14 +4356,6 @@ class LimitOver(Base):
         self.assertEqual(self.project(), [])
         self.assertNotIn("room.message.edit", [c[0] for c in self.fake.calls])
 
-    def test_every_open_item_of_the_kind_is_closed_on_request(self):
-        first, second = self.limit(), self.run_(["post", "--owner-dm", "--signed-out"])[1]["event_id"]
-        rc, done = self.run_(["settle", "--open"])
-        self.assertEqual((rc, len(done["resolved"])), (0, 1))
-        (edit,) = self.project()
-        self.assertEqual(edit["event_id"], first)
-        self.assertEqual([r.kind for r in self.manager().active()], ["auth"])
-
     def test_an_item_that_is_not_one_is_refused(self):
         rc, done = self.run_(["settle", "--event", "$e", "--item", "{}"])
         self.assertEqual((rc, done["status"]), (2, "refused"))
@@ -4394,6 +4386,217 @@ class LimitOver(Base):
         self.closed(event, item["id"])
         owed = json.loads((self.ws / "state" / "core-quota-card-owed.json").read_text())
         self.assertEqual(owed, {"owed": []})
+
+
+class Room:
+    """The owner's DM as a client holds it: each posted message with its newest edit applied, and the two
+    list rules as the clients have them (web: per message; phone: per item id)."""
+
+    def __init__(self, calls, edits, given=None):
+        """`given`: the event the platform answered each operation with, where it answers a repeat with the first."""
+        self.messages = {}
+        for n, (action, arguments, op, _room) in enumerate(calls, 1):
+            if action == "room.message.send":
+                self.messages.setdefault((given or {}).get(op) or f"$card{n}",
+                                         {"body": arguments["body"], **arguments["extra_content"]})
+        for n, (action, arguments, _op, _room) in enumerate(calls, 1):
+            if action == "room.message.edit" and arguments["event_id"] in self.messages:
+                self.messages[arguments["event_id"]] = {"body": arguments["body"]}
+        for e in edits:
+            if e.get("op") == "edit" and e["event_id"] in self.messages:
+                self.messages[e["event_id"]] = {"body": e["body"], **e.get("extra_content", {})}
+
+    def web(self):
+        """A requirement is read before a panel; pending panels of one matter fold into one row."""
+        rows, matters = 0, set()
+        for content in self.messages.values():
+            item, card = content.get(HITL), content.get(ac.CARD_KEY)
+            if isinstance(item, dict):
+                rows += item.get("status") == "pending"
+            elif isinstance(card, dict) and card.get("state") in ("pending", "error"):
+                marker = card.get(acc.CONTROLS) or {}
+                matter = "limit" if marker.get("limit") else "signed_out" if marker.get("signed_out") else None
+                if matter and matter not in matters:
+                    matters.add(matter)
+                    rows += 1
+        return rows
+
+    def phone(self):
+        """One item per id: it waits unless a copy with a higher revision, or no longer pending, says otherwise."""
+        best = {}
+        for content in self.messages.values():
+            item = content.get(HITL)
+            if isinstance(item, dict):
+                rank = (item.get("revision", 0), item.get("status") != "pending")
+                if item["id"] not in best or rank > best[item["id"]][0]:
+                    best[item["id"]] = (rank, item.get("status"))
+        return sum(1 for _, status in best.values() if status == "pending")
+
+    def ids(self):
+        return sorted({c[HITL]["id"] for c in self.messages.values() if isinstance(c.get(HITL), dict)})
+
+    def rows(self):
+        return (self.web(), self.phone())
+
+
+class OneStop(LimitOver):
+    """One limit or sign-out is one outstanding item on every client, from its first card until it is over:
+    the real notice, card command and projector, over the stand-in transport."""
+
+    def setUp(self):
+        super().setUp()
+        (self.ws / "state").mkdir(exist_ok=True)
+        self.clock, self.edits, self.unknown_settles, self.lost_replies = [1_000_000.0], [], 0, 0
+
+    def run_card(self, cmd, **kw):
+        argv = cmd[cmd.index("--workspace") + 2:]
+        if argv[0] == "settle" and self.unknown_settles:
+            self.unknown_settles -= 1
+            return mock.Mock(stdout=json.dumps({"status": "unknown", "why": "unread"}) + "\n", returncode=3)
+        rc, out = self.run_(argv)
+        if argv[0] == "post" and self.lost_replies:
+            self.lost_replies -= 1
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return mock.Mock(stdout=json.dumps(out) + "\n", returncode=rc)
+
+    def monitor(self):
+        """A fresh one each time: nothing is held in memory between two passes."""
+        import core_quota_notice as cqn
+        return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None,
+                                                                         run=self.run_card),
+                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude")
+
+    def room(self):
+        from hitl import projector
+
+        def send(payload):
+            self.edits.append(payload)
+            return {"ok": True, "event_id": payload.get("event_id") or "$new"}
+        projector.project_pass(self.manager(), send, DM)
+        return Room(self.fake.calls, self.edits, getattr(self.fake, "given", None))
+
+    def stop(self, signed_out, cards):
+        import core_quota_notice as cqn
+        kw = {"why": cqn.SIGNED_OUT} if signed_out else {}
+        self.assertEqual(self.monitor().hit(**kw), "quota-card")
+        for n in range(1, cards):
+            self.clock[0] += 5
+            self.assertEqual(self.monitor().hit(tasks=[f"task-{i}" for i in range(1, n + 1)], **kw), "quota-card-again")
+        return kw
+
+    def test_a_stop_is_one_item_however_many_cards_and_all_of_it_closes(self):
+        for signed_out in (False, True):
+            for cards in (1, 2, 20, 21, 22, 30):
+                with self.subTest(signed_out=signed_out, cards=cards):
+                    self.setUp()
+                    self.stop(signed_out, cards)
+                    room = self.room()
+                    self.assertEqual((len(room.messages), len(room.ids()), room.rows()), (cards, 1, (1, 1)))
+                    self.assertEqual(self.monitor().cleared(), "quota-cleared")
+                    self.assertEqual(self.room().rows(), (0, 0))
+
+    def test_a_close_first_answered_unknown_is_asked_again_by_a_new_monitor_until_nothing_waits(self):
+        for signed_out in (False, True):
+            for cards in (20, 21, 22):
+                with self.subTest(signed_out=signed_out, cards=cards):
+                    self.setUp()
+                    self.stop(signed_out, cards)
+                    self.unknown_settles = 1
+                    self.monitor().cleared()
+                    self.assertEqual(self.room().rows(), (1, 1))
+                    for _ in range(5):
+                        self.clock[0] += 600
+                        self.monitor().cleared()
+                        room = self.room()
+                    self.assertEqual(room.rows(), (0, 0))
+
+    def test_a_further_card_carries_no_item_and_asks_nothing(self):
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit", "--stop", "stop_a", "--follow"])
+        self.assertEqual((rc, out.get("item")), (0, None))
+        sent = self.fake.calls[0][1]["extra_content"]
+        self.assertEqual((set(sent), sent[ac.CARD_KEY]["state"]), ({ac.CARD_KEY}, "info"))
+        self.assertTrue(sent[ac.CARD_KEY][acc.CONTROLS].get("limit"))       # the controls are drawn as before
+
+    def test_the_item_names_its_stop_and_its_id_comes_from_it(self):
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit", "--stop", "stop_a"])
+        item = self.fake.calls[0][1]["extra_content"][HITL]
+        self.assertEqual((item["id"], item["subject"]["stop_id"], out["item"]["stop_id"]),
+                         (acc.item_id_of("stop_a"), "stop_a", "stop_a"))
+        rc, bad = self.run_(["post", "--owner-dm", "--retry", "--stop", "not a stop"])
+        self.assertEqual((rc, bad["status"]), (2, "refused"))
+        rc, bad = self.run_(["settle"])
+        self.assertEqual((rc, bad["status"]), (2, "refused"))
+
+    def test_a_post_whose_answer_was_lost_is_sent_again_as_the_same_operation(self):
+        self.fake.replay = True                         # the platform answers a repeated operation with its first post
+        self.lost_replies = 1
+        self.assertEqual(self.monitor().hit(), "quota-not-posted")
+        self.assertEqual(self.room().rows(), (1, 1))    # it is in the room all the same
+        self.clock[0] += 120
+        self.assertEqual(self.monitor().hit(), "quota-card")
+        first, second = self.fake.calls
+        self.assertEqual((first[2], first[1]["extra_content"][HITL]["id"]), (second[2], second[1]["extra_content"][HITL]["id"]))
+        self.monitor().cleared()
+        room = self.room()
+        (edit,) = self.edits
+        self.assertEqual((edit["extra_content"][HITL]["status"], len(room.messages), room.rows()), ("resolved", 1, (0, 0)))
+
+    def test_a_lost_answer_and_the_limit_over_before_the_next_try_still_closes_the_item(self):
+        self.lost_replies = 1
+        self.monitor().hit()
+        self.clock[0] += 5
+        self.monitor().cleared()                        # the notice never learned the card's event
+        self.assertEqual(self.room().rows(), (0, 0))
+
+    def test_a_platform_that_posts_the_repeat_as_a_second_message_still_has_one_id_and_both_close(self):
+        self.lost_replies = 1
+        self.monitor().hit()
+        self.clock[0] += 120
+        self.monitor().hit()
+        room = self.room()
+        self.assertEqual((len(room.messages), len(room.ids()), room.phone()), (2, 1, 1))
+        self.monitor().cleared()
+        self.assertEqual(self.room().rows(), (0, 0))
+
+    def test_a_monitor_restarted_in_the_middle_of_a_stop_mints_nothing_new(self):
+        self.monitor().hit()
+        self.clock[0] += 5
+        self.assertEqual(self.monitor().hit(), "")      # a health pass of a new monitor: nothing is sent
+        self.clock[0] += 5
+        self.monitor().hit(tasks=["task-1"])
+        self.clock[0] += 3600
+        self.monitor().hit(tasks=["task-1", "task-2"])
+        room = self.room()
+        self.assertEqual((len(room.messages), len(room.ids()), room.rows()), (3, 1, (1, 1)))
+
+    def test_an_item_whose_record_could_not_be_kept_closes_by_its_stop(self):
+        with mock.patch.object(acc, "_keep_item", side_effect=OSError("full")):
+            self.monitor().hit()
+        self.assertEqual(self.manager().store.all(), [])
+        self.monitor().cleared()
+        self.assertEqual(self.room().rows(), (0, 0))
+        self.assertNotIn("room.message.edit", [c[0] for c in self.fake.calls])
+
+    def test_a_late_close_of_an_earlier_stop_cannot_close_a_newer_one_of_the_same_kind(self):
+        self.monitor().hit()
+        old = self.room().ids()
+        self.unknown_settles = 1
+        self.assertEqual(self.monitor().cleared(), "quota-cleared")     # over, its close not yet known to be done
+        self.clock[0] += 30
+        self.assertEqual(self.monitor().hit(), "quota-card")            # the same cause again: a new stop
+        room = self.room()
+        new = [i for i in room.ids() if i not in old]
+        self.assertEqual((len(new), room.phone()), (1, 2))
+        self.clock[0] += 3600
+        self.monitor().hit()                                            # the old close is asked again, and done
+        room = self.room()
+        state = {c[HITL]["id"]: c[HITL]["status"] for c in room.messages.values() if HITL in c}
+        self.assertEqual(state, {old[0]: "resolved", new[0]: "pending"})
+        self.assertEqual(room.rows(), (1, 1))
+        for _ in range(3):                                              # and asking again changes nothing
+            self.clock[0] += 3600
+            self.monitor().hit()
+        self.assertEqual(self.room().rows(), (1, 1))
 
 
 if __name__ == "__main__":

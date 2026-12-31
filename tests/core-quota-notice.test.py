@@ -290,6 +290,22 @@ class ClaudeCoreMonitor(Base):
                   USAGE_LIMIT.replace("3pm", "8pm"))
         self.assertEqual(len(self.cards), 2, "another reset is another limit")
 
+    def test_a_reading_that_shows_nothing_new_is_not_a_recovery(self):
+        """Over only on proof from the screen: an empty or unread capture, or the limit's own screen read
+        again, leaves the episode as it stands. Nothing else (no clock, no other session's report) ends it."""
+        self.q = self.notice("Claude Code")
+        self.step(SETTLED, USAGE_LIMIT)
+        told = self.record()
+        for settled, pane in ((RUNNING, ""), (RUNNING, "   \n"), (RUNNING, None), (("unknown", None, None), ""),
+                              (SETTLED, USAGE_LIMIT)):
+            self.step(settled, pane)
+            now = self.record()
+            self.assertEqual((now.get("since"), now.get("stop"), bool(now.get("told"))),
+                             (told["since"], told["stop"], True), (settled, pane))
+            self.assertTrue(cqn.in_force(now, 0))
+        self.step(RUNNING, WORKED)                      # the core is seen working again: that is the proof
+        self.assertFalse(cqn.in_force(self.record(), 0))
+
     def test_around_its_reset_the_limit_on_screen_is_todays_and_told_once(self):
         reset, q = time.mktime(time.localtime()[:3] + (8, 30, 0, 0, 0, -1)), self.notice("Claude Code")
         text = "You've hit your session limit · resets 8:30am"
@@ -659,21 +675,20 @@ class CardsOver(Base):
 
     def setUp(self):
         super().setUp()
-        self.settled, self.can_settle, self.items, self.with_item, self.swept = [], True, [], False, []
+        self.settled, self.can_settle, self.items, self.with_item, self.stops, self.sent = [], True, [], False, [], []
 
-        def send(text, signed_out=False):
+        def send(text, signed_out=False, stop="", follow=False):
             self.cards.append(text)
+            self.sent.append((stop, follow))
             event = f"$card{len(self.cards)}"
-            if self.posted and self.with_item:
+            if self.posted and (self.with_item or (stop and not follow)):
                 return {"event": event, "item": {"id": f"hitl_{len(self.cards):012x}", "kind": "billing"}}
             return event if self.posted else False
 
-        def settle(event, signed_out=False, item=None, sweep=False):
-            if sweep:
-                self.swept.append(signed_out)
-                return True
+        def settle(event, signed_out=False, item=None, stop=""):
             self.settled.append((event, signed_out))
             self.items.append(item)
+            self.stops.append(stop)
             return self.can_settle
         send.settle = settle
         self.send = send
@@ -742,7 +757,7 @@ class CardsOver(Base):
         q.cleared()
         self.assertEqual(self.settled, [("$card1", False)])
 
-        def broken(event, signed_out=False, item=None, sweep=False):
+        def broken(event, signed_out=False, item=None, stop=""):
             raise RuntimeError("no room")
         self.posted, self.send.settle = True, broken
         self.now[0] += 120
@@ -783,7 +798,7 @@ class CardsOver(Base):
         self.assertEqual(self.record()["items"], {"$card1": {"id": "hitl_000000000001", "kind": "billing"}})
         q.cleared()
         self.assertEqual(self.items, [{"id": "hitl_000000000001", "kind": "billing"}])
-        self.assertEqual((self.owed(), self.swept), ([], [False]))
+        self.assertEqual(self.owed(), [])
 
     def test_an_item_not_known_to_be_closed_is_asked_again_after_a_restart_until_it_is(self):
         self.with_item = True
@@ -826,7 +841,8 @@ class CardsOver(Base):
     def test_the_injected_command_keeps_the_item_and_passes_it_back(self):
         calls, item = [], {"id": "hitl_0123456789ab", "kind": "billing", "runtime": "claude", "guard": "g", "message": "m"}
         answers = [{"status": "posted", "event_id": "$e", "item": item}, {"status": "unknown", "why": "unread"},
-                   {"status": "posted", "event_id": "$e", "resolved": item["id"]}, {"status": "posted", "resolved": []}]
+                   {"status": "posted", "event_id": "$e", "resolved": item["id"]}, {"status": "posted", "resolved": None},
+                   {"status": "posted", "event_id": "$f"}]
 
         def run(cmd, **kw):
             calls.append(cmd)
@@ -837,8 +853,11 @@ class CardsOver(Base):
         self.assertIs(send.settle("$e", item=item), True)
         head = ["py", "card.py", "--workspace", str(self.ws), "settle"]
         self.assertEqual(calls[2], head + ["--event", "$e", "--item", json.dumps(item, sort_keys=True)])
-        self.assertIs(send.settle("", signed_out=True, sweep=True), True)
-        self.assertEqual(calls[3], head + ["--open", "--signed-out"])
+        self.assertIs(send.settle("", signed_out=True, stop="stop_1"), True)       # by its stop alone
+        self.assertEqual(calls[3], head + ["--stop", "stop_1", "--signed-out"])
+        self.assertEqual(send("more", stop="stop_1", follow=True), "$f")
+        self.assertEqual(calls[4][-3:], ["--stop", "stop_1", "--follow"])
+        self.assertTrue(send.stops)
 
 
 if __name__ == "__main__":

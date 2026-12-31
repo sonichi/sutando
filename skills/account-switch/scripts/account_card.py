@@ -744,30 +744,38 @@ SIGNED_IN_AGAIN = "Sutando is signed in again and has continued its work."
 
 
 def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, execute=None,
-                carried: Optional[dict] = None) -> tuple:
+                carried: Optional[dict] = None, stop: str = "") -> tuple:
     """(what `settle` prints, its exit code): the card at `event`, in the owner's checked DM, says the limit
     (`signed_out`: the sign-out) is over in place of its buttons, and no button of it acts again.
-    A card that carries its item (`carried`: the item as `post` printed it) is resolved: the item's next
-    revision edits the message, as every requirement's does, with or without a record of it here.
-    Status "unknown" (exit 3): the store could not be read or written, nothing was edited, ask again.
+    A card that carries its item is resolved, by the item's own id alone (`stop`: the stop it stands
+    for; `carried`: the item as `post` printed it): the item's next revision edits the message, as every
+    requirement's does, with or without a record of it here, and any other message that came to carry
+    the same item is edited to the same closing words.
+    Status "unknown" (exit 3): the store could not be read or written, or such a message not edited; ask again.
     Words alone close only a card that no record and no caller says carried an item."""
+    named = dict(carried or {}, id=item_id_of(stop)) if stop else carried
     try:
-        manager, found = _item_of(ws, event, carried)
-        if found is None and carried:
+        manager, found = _item_of(ws, event, named)
+        if found is None and carried and event:
             # The message carries the item and the store has no record of it: the record is made again
             # from what was posted, so the edit that closes it holds the same id.
             core = core if core is not None else _core(ws)
-            found = _item_again(ws, carried, event, _owner_dm(ws, core))
+            found = _item_again(ws, named, event, _owner_dm(ws, core))
         if found is not None and not found.terminal:
             manager.resolve(found.id)
+            found = manager.store.load(found.id) or found
+        if found is not None:
+            _close_also(ws, found, core=core, execute=execute)
     except Exception as e:  # noqa: BLE001 - unread or unwritten: the item may still be pending, so no words
         return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
-    if found is not None:
+    if found is not None or stop:
         try:
-            issued_cards.settle(ws, event)
+            if event:
+                issued_cards.settle(ws, event)
         except OSError:
             pass
-        return {"status": "posted", "event_id": event, "resolved": found.id}, 0
+        # A stop with no record and no message known here posted no card that this computer can name.
+        return {"status": "posted", "event_id": event, "resolved": found.id if found is not None else None}, 0
     words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
     try:
         core = core if core is not None else _core(ws)
@@ -1119,19 +1127,47 @@ def _owner_dm(ws: Path, core: dict) -> str:
 ITEM_SOURCE = "account-card"   # subject.source of the item a limit or signed-out card carries
 
 
-def waiting_item(body: str, signed_out: bool, room: str, operation_id: str):
+STOP_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+
+
+def item_id_of(stop: str) -> str:
+    """The one item of a stop: every card, retry and close of that stop names this id."""
+    return "hitl_" + hashlib.sha256(stop.encode()).hexdigest()[:12]
+
+
+def waiting_item(body: str, signed_out: bool, room: str, operation_id: str, stop: str = ""):
     """What a limit or signed-out card asks of the owner, as the item every client lists (`space.ag2.hitl`):
-    the card's opening line, pending until the limit or sign-out is over. Its only alert is the card."""
+    the card's opening line, pending until the limit or sign-out is over. Its only alert is the card.
+    `stop`: the caller's id of this one limit or sign-out; the item's id comes from it and the item
+    names it (`subject.stop_id`), so nothing sent for the same stop is a second item."""
     from hitl.schema import HumanRequirement
     line = next((" ".join(s.split()) for s in body.splitlines() if s.strip()), "Account")
+    subject = {"source": ITEM_SOURCE, "remind": False, **({"stop_id": stop} if stop else {})}
     return HumanRequirement(kind="auth" if signed_out else "billing", runtime=runtime(), message=line, room=room,
-                            guard=f"{ITEM_SOURCE}:{operation_id}", subject={"source": ITEM_SOURCE, "remind": False})
+                            guard=f"{ITEM_SOURCE}:{stop or operation_id}", subject=subject,
+                            **({"id": item_id_of(stop)} if stop else {}))
 
 
 def _keep_item(ws: Path, item, event: str, room: str) -> None:
-    """Record `item` as shown at `event`, so its next revision edits that message."""
+    """Record `item` as shown at `event`, so its next revision edits that message. An item already
+    recorded (its stop's card sent again) keeps its record and its message; another message that came
+    to carry it is noted (`subject.also`) and closed with it."""
     from hitl.manager import HitlStore, default_store
-    HitlStore(default_store(ws)).save(item, projection={"revision": item.revision, "event_id": event, "room_id": room})
+    store = HitlStore(default_store(ws))
+    with store.locked():
+        known = store.load(item.id)
+        if known is None:
+            store.save(item, projection={"revision": item.revision, "event_id": event, "room_id": room})
+            return
+        ledger = store.projection(item.id)
+        also = [e for e in (known.subject or {}).get("also") or [] if isinstance(e, str)]
+        if event == ledger.get("event_id") or event in also:
+            return
+        known.subject = {**(known.subject or {}), "also": (also + [event])[-ALSO_KEEP:]}
+        store.save(known, projection=ledger)
+
+
+ALSO_KEEP = 20
 
 
 ITEM_FIELDS = ("id", "kind", "runtime", "guard", "message")
@@ -1139,7 +1175,8 @@ ITEM_FIELDS = ("id", "kind", "runtime", "guard", "message")
 
 def item_printed(item) -> dict:
     """What `post` prints of the item its message carries: enough to make its record again."""
-    return {k: getattr(item, k) for k in ITEM_FIELDS}
+    stop = (item.subject or {}).get("stop_id")
+    return {**{k: getattr(item, k) for k in ITEM_FIELDS}, **({"stop_id": stop} if stop else {})}
 
 
 def _item_of(ws: Path, event: str, carried: Optional[dict] = None):
@@ -1164,19 +1201,21 @@ def _item_of(ws: Path, event: str, carried: Optional[dict] = None):
     return manager, None
 
 
-def settle_open(ws: Path, signed_out: bool = False) -> tuple:
-    """(what `settle --open` prints, its exit code): every open item of a limit card (`signed_out`: of a
-    signed-out card) is resolved, whichever card carries it."""
-    from hitl.manager import HitlManager, HitlStore, default_store
-    try:
-        manager = HitlManager(HitlStore(default_store(ws)))
-        kind = "auth" if signed_out else "billing"
-        done = [r.id for r in manager.active() if (r.subject or {}).get("source") == ITEM_SOURCE and r.kind == kind]
-        for one in done:
-            manager.resolve(one)
-    except Exception as e:  # noqa: BLE001
-        return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
-    return {"status": "posted", "resolved": done}, 0
+def _close_also(ws: Path, item, *, core=None, execute=None) -> None:
+    """Every other message that came to carry `item` (its card sent twice) says what the item's own
+    message says now. Raises when one could not be edited: it would still read as waiting."""
+    also = [e for e in (item.subject or {}).get("also") or [] if isinstance(e, str)]
+    if not also:
+        return
+    from hitl.projector import fallback_body
+    core = core if core is not None else _core(ws)
+    room = _owner_dm(ws, core)
+    execute = execute if execute is not None else _execute(ws, str(core.get("instance") or "") or None)
+    for event in also:
+        answer = execute("room.message.edit", {"event_id": event, "body": fallback_body(item)},
+                         operation_id=f"account-card:over:{ac.send_key(room, event, lambda: 0.0)}", room_id=room)
+        if not isinstance(answer, dict) or answer.get("is_error") or not ac._event_id(answer):
+            raise RuntimeError("a second message of the item was not edited")
 
 
 def _item_again(ws: Path, carried: dict, event: str, room: str):
@@ -1186,7 +1225,8 @@ def _item_again(ws: Path, carried: dict, event: str, room: str):
         raise ValueError("the owner's DM is not known")
     item = HumanRequirement(kind=str(carried["kind"]), runtime=str(carried["runtime"]), message=str(carried["message"]),
                             id=str(carried["id"]), guard=str(carried.get("guard") or ""), room=room,
-                            subject={"source": ITEM_SOURCE, "remind": False})
+                            subject={"source": ITEM_SOURCE, "remind": False,
+                                     **({"stop_id": carried["stop_id"]} if carried.get("stop_id") else {})})
     _keep_item(ws, item, event, room)
     return item
 
@@ -1350,6 +1390,10 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
             menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "", retry=args.retry, names=names)
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}, 1
+    if getattr(args, "follow", False) and not WORKER:
+        # The stop's first card carries its one item. This one answers a later message about the same
+        # stop: it tells the same and asks nothing new, so no client lists it beside the first.
+        card = {**card, "state": "info"}
     if args.print:
         return {"body": body, "card": card, "handler": HANDLER}, 0
     room = args.room
@@ -1374,9 +1418,14 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
     op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
-    stuck = not WORKER and (args.signed_out or args.retry)
+    stop, follow = getattr(args, "stop", "") or "", bool(getattr(args, "follow", False))
+    stuck = not WORKER and (args.signed_out or args.retry) and not follow
+    if stop and stuck and not getattr(args, "operation_id", ""):
+        # One stop, one send: the same stop's card sent again is the same operation, so the platform
+        # answers with the message already posted.
+        op = send_id(ws, f"account-card:stop:{stop}", cur.get("held") or [])
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
-                item=waiting_item(body, args.signed_out, room, op) if stuck else None)
+                item=waiting_item(body, args.signed_out, room, op, stop) if stuck else None)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
@@ -2432,10 +2481,11 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     s.add_argument("--retry", action="store_true", help="add a Retry button (the quota card)")
     s.add_argument("--print", action="store_true")
     s.add_argument("--signed-out", action="store_true", help="the core's login was refused: say so first")
+    s.add_argument("--stop", default="", help="the caller's id of this one limit or sign-out")
+    s.add_argument("--follow", action="store_true", help="a further card of a stop already told: no new item")
     st = sub.add_parser("settle", help="a quota or signed-out card whose limit or sign-out is over")
-    which = st.add_mutually_exclusive_group(required=True)
-    which.add_argument("--event")
-    which.add_argument("--open", action="store_true", help="every open item of the kind, whatever its card")
+    st.add_argument("--event", default="")
+    st.add_argument("--stop", default="", help="the stop the card stands for, as given to post")
     st.add_argument("--signed-out", action="store_true")
     st.add_argument("--item", default="", help="the item the card carries, as `post` printed it (JSON)")
     r = sub.add_parser("reply")
@@ -2465,6 +2515,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     else:
         from workspace_default import resolve_workspace
         ws = Path(resolve_workspace())
+    if args.cmd == "post" and args.stop and not STOP_RE.fullmatch(args.stop):
+        return _emit({"status": "refused", "why": "that is not a stop's id"}, 2)
     if args.cmd == "post":
         return cmd_post(ws, args, core=core, execute=execute, run=run, codex_read=codex_read)
     if args.cmd == "settle":
@@ -2475,9 +2527,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
                 raise ValueError
         except ValueError:
             return _emit({"status": "refused", "why": "--item is not an item as post prints it"}, 2)
-        if args.open:
-            return _emit(*settle_open(ws, args.signed_out))
-        return _emit(*settle_card(ws, args.event, args.signed_out, core=core, execute=execute, carried=carried))
+        if not (args.event or args.stop) or (args.stop and not STOP_RE.fullmatch(args.stop)):
+            return _emit({"status": "refused", "why": "settle needs the card's event or its stop"}, 2)
+        return _emit(*settle_card(ws, args.event, args.signed_out, core=core, execute=execute, carried=carried,
+                                  stop=args.stop))
     if args.cmd == "reply":
         return cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run, codex_read=codex_read)
     if args.cmd == "switch":
