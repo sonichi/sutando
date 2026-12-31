@@ -302,7 +302,11 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             runtime=runtime, title=f"{seat} · {abn.kind}: {cause}", device=device,
             kind="choice" if via_proxy else "core-blocked", turn_on_action=via_proxy)
     manager = manager or manager_for(workspace)
-    made = manager.create(req)
+    if subject.get("episode"):
+        import worker_limit_card
+        made = worker_limit_card.raise_member(manager, Path(workspace), req, seat, text, text)
+    else:
+        made = manager.create(req)
     return {"worker_id": worker_id, "outcome": "carded", "hitl_id": made.id, "wedge": which}
 
 
@@ -534,4 +538,6 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
                                     ((observations or {}).get(w) or {}).get("work_outstanding"))):
             manager.resolve(r.id)
             closed.append(r.id)
+    import worker_limit_card
+    worker_limit_card.sync(manager)         # also after a monitor that stopped between its record and the card
     return closed

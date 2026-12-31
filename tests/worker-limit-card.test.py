@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Workers stopped by the same usage limit reach the owner as ONE card.
+
+Each worker's monitor raised its own card, so one limit on one account rang once per worker. Now the
+workers' records stay their own and the owner reads one card made from them (src/worker_limit_card.py):
+one per account and limited model, what to do first, edited in place as workers join and leave, and
+closed with the last of them.
+"""
+import importlib.util as u
+import os
+import pathlib
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+spec = u.spec_from_file_location("ciw_worker_limit", REPO / "src" / "core-input-watch.py")
+M = u.module_from_spec(spec)
+spec.loader.exec_module(M)
+
+import limit_auto_switch  # noqa: E402
+import runtime_models  # noqa: E402
+import worker_limit_card as wlc  # noqa: E402
+from hitl import tui_gate  # noqa: E402
+from hitl.manager import HitlManager, HitlStore  # noqa: E402
+from hitl.projector import project  # noqa: E402
+from hitl.schema import STATUS_RESOLVED  # noqa: E402
+
+PICKER = (REPO / "tests/fixtures/claude-model-menu/2.1.353-120-columns.txt").read_text()
+FABLE = "You've reached your Fable limit · resets 3am"
+OPUS = "You've reached your Opus limit · resets 3am"
+WEEKLY = "You've hit your weekly limit · resets 3am"
+WORKING = "❯ task-9\n● Done: the summary is in the room.\n✻ Worked for 2m 14s · done 4:05 PM\n"
+
+
+def session(n):
+    return f"sutando-worker-{n:032x}"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = pathlib.Path(td.name)
+        self.sent, self.accounts = [], {}
+        self.menu(PICKER)
+        for target, name, new in ((limit_auto_switch, "card_order", lambda run: []),
+                                  (M.core_limit_hold, "limit_account", lambda ws, seat=None: self.accounts.get(seat, "one"))):
+            p = patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def menu(self, picker):
+        self.reads = getattr(self, "reads", 0) + 1
+        runtime_models.record(self.ws, "claude", runtime_models.free_models(picker) if picker else [], now=self.reads)
+
+    def manager(self):
+        return HitlManager(HitlStore(self.ws / "state" / "hitl" / "requirements"))  # fresh, as another monitor's
+
+    def hits(self, n, name, said=FABLE):
+        got = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", said, session(n),
+                         seat=f"worker {name}", runtime="claude", workspace=self.ws)
+        self.assertTrue(wlc.is_member(got), "the worker's own record is shown on the shared card")
+        self.post()
+        return got
+
+    def works(self, n):
+        M.resolve_escalations(self.manager(), session(n), pane=WORKING, runtime="claude", workspace=self.ws)
+        self.post()
+
+    def post(self):
+        project(self.manager(), lambda p: (self.sent.append(p), {"ok": True, "event_id": f"$e{len(self.sent)}"})[1], "!room")
+
+    def cards(self):
+        return [r for r in self.manager().active() if r.subject.get("source") == wlc.SOURCE]
+
+    def new_messages(self):
+        return [p for p in self.sent if p.get("op") == "message"]
+
+
+class OneCardPerCause(Base):
+    def test_four_workers_at_one_limit_are_one_card_and_one_alert(self):
+        for n, name in enumerate(("Ada", "Ben", "Cleo", "Dan"), 1):
+            self.hits(n, name)
+        [card] = self.cards()
+        self.assertEqual(card.title, "4 workers are at the Fable limit")
+        self.assertIn("Ada, Ben, Cleo and Dan can't continue until ", card.message)
+        self.assertEqual(len(self.new_messages()), 1, "a worker that joins edits the card, it does not ring again")
+        self.assertIn("4 workers are at the Fable limit", str(self.sent[-1]))
+
+    def test_one_worker_is_named_in_the_title(self):
+        self.hits(1, "Ada")
+        self.assertEqual(self.cards()[0].title, "Ada is at the Fable limit")
+
+    def test_a_worker_that_works_again_leaves_and_the_last_one_closes_it(self):
+        for n, name in enumerate(("Ada", "Ben", "Cleo"), 1):
+            self.hits(n, name)
+        [card] = self.cards()
+        self.works(1)
+        [left] = self.cards()
+        self.assertEqual((left.id, left.title), (card.id, "2 workers are at the Fable limit"))
+        self.assertNotIn("Ada", left.message)
+        self.works(2)
+        self.works(3)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual([r.id for r in self.manager().active()], [])
+        self.assertEqual(self.manager().get(card.id).status, STATUS_RESOLVED)
+        self.hits(1, "Ada")
+        self.assertNotEqual(self.cards()[0].id, card.id, "a limit after that is a new card")
+
+    def test_another_model_or_another_account_is_another_card(self):
+        self.accounts[session(3)] = "two"
+        self.hits(1, "Ada")
+        self.hits(2, "Ben", OPUS)
+        self.hits(3, "Cleo")
+        self.assertEqual(sorted(c.title for c in self.cards()),
+                         ["Ada is at the Fable limit", "Ben is at the Opus limit", "Cleo is at the Fable limit"])
+
+    def test_a_screen_that_repaints_changes_nothing(self):
+        self.hits(1, "Ada")
+        [card] = self.cards()
+        for said in (FABLE, FABLE + "\n❯ task-2", FABLE):
+            self.hits(1, "Ada", said)
+        self.assertEqual([(c.id, c.revision) for c in self.cards()], [(card.id, card.revision)])
+        self.assertEqual(wlc.sync(self.manager()), [])
+
+    def test_a_screen_that_says_less_keeps_what_is_known(self):
+        self.accounts[session(1)] = ""      # an unread account: the screen is read again on every tick
+        self.hits(1, "Ada", "You've reached your Fable limit")
+        self.assertIn("I can't read when it ends.", self.cards()[0].message)
+        self.hits(1, "Ada", FABLE)
+        self.assertIn("until ", self.cards()[0].message)
+        [card] = self.cards()
+        self.hits(1, "Ada", "You've hit your usage limit")
+        self.assertEqual([(c.id, c.title, c.message) for c in self.cards()], [(card.id, card.title, card.message)])
+
+    def test_monitors_that_see_it_at_once_make_one_card(self):
+        go, ts = threading.Barrier(6), []
+
+        def one(n):
+            m = self.manager()
+            go.wait()
+            M.escalate(m, "blocked-human", "d", "turn-rejected", FABLE, session(n), seat=f"worker W{n}",
+                       runtime="claude", workspace=self.ws)
+        for n in range(1, 7):
+            ts.append(threading.Thread(target=one, args=(n,)))
+            ts[-1].start()
+        for t in ts:
+            t.join(60)
+        [card] = self.cards()
+        self.assertEqual(card.title, "6 workers are at the Fable limit")
+
+
+class WhatItRecommends(Base):
+    def test_a_model_limit_recommends_the_model_the_automatic_switch_would_take(self):
+        self.hits(1, "Ada")
+        row = limit_auto_switch.pick(self.ws, "claude", None, "Fable")
+        self.assertTrue(self.cards()[0].message.startswith(f"I recommend switching to {row['label']}, "))
+
+    def test_a_list_read_later_is_what_it_recommends_from(self):
+        self.menu(None)
+        self.hits(1, "Ada")
+        self.menu(PICKER)
+        self.hits(1, "Ada")
+        self.assertIn("I recommend switching to ", self.cards()[0].message)
+        self.assertEqual(len(self.new_messages()), 1)
+
+    def test_a_limit_on_every_model_recommends_waiting(self):
+        self.hits(1, "Ada", WEEKLY)
+        [card] = self.cards()
+        self.assertTrue(card.message.startswith(wlc.WAIT_EVERY), card.message)
+        self.assertEqual(card.title, "Ada is at the usage limit")
+
+    def test_no_other_model_known_recommends_waiting(self):
+        self.menu(None)
+        self.hits(1, "Ada")
+        self.assertTrue(self.cards()[0].message.startswith(wlc.WAIT + "\n"), self.cards()[0].message)
+
+
+class ALimitIsNeverSilent(Base):
+    def test_when_the_shared_card_fails_the_worker_shows_its_own(self):
+        with patch.object(wlc, "_card", side_effect=RuntimeError("broken")):
+            got = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, session(1),
+                             seat="worker Ada", runtime="claude", workspace=self.ws)
+        self.assertFalse(wlc.is_member(got))
+        self.post()
+        self.assertEqual(len(self.new_messages()), 1)
+        self.assertIn(got.id, str(self.sent[0]))
+
+    def test_a_card_from_before_stays_that_workers_own_until_it_closes(self):
+        with patch.object(wlc, "raise_member", lambda m, ws, req, *a: m.create(req)):
+            old = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, session(1),
+                             seat="worker Ada", runtime="claude", workspace=self.ws)
+        got = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, session(1),
+                         seat="worker Ada", runtime="claude", workspace=self.ws)
+        self.assertEqual((got.id, wlc.is_member(got), self.cards()), (old.id, False, []))
+
+    def test_the_cores_own_limit_card_is_unchanged(self):
+        got = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, "sutando-core",
+                         runtime="claude", workspace=self.ws)
+        self.assertTrue(tui_gate.limit_card(got))
+        self.assertFalse(wlc.is_member(got))
+        self.assertEqual(self.cards(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
