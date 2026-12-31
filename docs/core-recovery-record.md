@@ -90,6 +90,7 @@ lost, or the card was posted by a version that did not keep it).
 | `stop_model` | `opus`, `sonnet`, `haiku`, `fable` | the model whose own limit it is; never for a limit on every model or a sign-out |
 | `account_now` | `sacc_` + 12 hex | the account in use now, with or without a stop |
 | `other_stops` | at most 4 of `{stop_id, stop_account, stop_model}`, newest first | the stops of other accounts or models still open beside `stop_id`, which names the newest |
+| `other_stops_cut` | a whole number, 1 or more | how many more stops are open than `other_stops` names; left out when it names them all |
 
 The card carries the same `stop_account` and `stop_model` beside its `stop_id` (`space.ag2.hitl`,
 `subject`). Both are set when the stop starts and stay as they are until it ends. Each field is left out
@@ -105,14 +106,15 @@ What closes a stop, for the engine and for a reader:
 
 - The core is confirmed working on the account and the model that stopped. A stop that names a model
   needs that model to be in use.
-- Or the core is confirmed working on any account, and that limit's own known reset time has passed. A
-  limit with no known reset time stays open. The clock alone closes nothing.
+- A reset time closes nothing, whether it has passed or not. It is only a reason to look again.
 - An account or a model that cannot be read now closes no stop that names one. A stop that never had an
-  account, an old record's too, closes on any confirmed recovery.
-- A sign-out closes on any confirmed sign-in, whatever the account.
+  account, an old record's too, closes on any confirmed recovery of its runtime.
+- A sign-out closes once the account that was signed out is confirmed working, or runs into a limit. Another
+  account's sign-in leaves it open.
 
 A changed `stop_id` says nothing of the earlier stop, which may stand in `other_stops`: a stop is over
-once it is in neither. When a fifth other stop would be kept, the oldest is closed.
+once it is in neither and `other_stops_cut` is absent. While `other_stops_cut` stands, a stop that is not
+named may still be open: close nothing for being absent. The engine itself keeps every open stop.
 
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never

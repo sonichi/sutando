@@ -753,7 +753,7 @@ class CardsOver(Base):
                 self.assertEqual(self.settled, [("$card1", False)])
 
     def test_a_stop_that_ends_another_waits_until_the_close_of_that_one_is_kept(self):
-        """One failed write of what is owed, then a restart: the limit is closed, and so is the sign-out."""
+        """One failed write of what is owed, then a restart: the sign-out a limit shows over is closed, and so is the limit."""
         import local_record
         real = local_record.write_whole
         for worked in (False, True):
@@ -762,10 +762,10 @@ class CardsOver(Base):
                     self.setUp()
                     self.send.stops = by_stop
                     q, failed = self.notice(), []
-                    self.assertEqual(q.hit(), "quota-card")
+                    self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
                     first = self.record()["stop"]
                     if worked:
-                        q.cleared(by_screen=True)       # seen working once: the limit is kept as the last one
+                        q.cleared(by_screen=True)       # seen working once: the sign-out is kept as the last one
                     self.now[0] += 100
 
                     def once(path, value, *a, **kw):
@@ -774,15 +774,15 @@ class CardsOver(Base):
                             raise OSError("full")
                         return real(path, value, *a, **kw)
                     with mock.patch.object(local_record, "write_whole", side_effect=once):
-                        self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-not-posted")
+                        self.assertEqual(q.hit(), "quota-not-posted")
                     self.assertEqual((len(failed), len(self.cards), self.settled), (1, 1, []))
                     kept = self.record()
                     self.assertEqual((kept.get("last") or kept)["stop"], first)
                     q = self.notice()                   # the monitor starts again
-                    self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
-                    self.assertEqual(self.settled, [("$card1", False)])
+                    self.assertEqual(q.hit(), "quota-card")
+                    self.assertEqual(self.settled, [("$card1", True)])
                     self.assertEqual(q.cleared(), "quota-cleared")
-                    self.assertEqual(self.settled, [("$card1", False), ("$card2", True)])
+                    self.assertEqual(self.settled, [("$card1", True), ("$card2", False)])
                     self.assertEqual(q._owed(), [])
 
     def test_a_limit_that_clears_settles_its_card(self):
@@ -950,9 +950,11 @@ class CardsOver(Base):
         self.now[0] += 700
         on[0] = "b"
         self.assertEqual(q.hit(), "quota-card")
-        self.assertEqual(self.settled, [("$card1", False)])
+        self.assertEqual(self.settled, [], "no reset time shows the first account works")
+        q.cleared()
+        self.assertEqual(self.settled, [("$card2", False)])
 
-    def test_another_limit_ends_the_one_kept_and_the_one_told(self):
+    def test_a_sign_out_leaves_the_limit_told_open_until_the_core_works(self):
         q, reset = self.notice(), self.now[0] + 3600
         q.hit("3pm", reset)
         q.cleared()
@@ -960,7 +962,9 @@ class CardsOver(Base):
         self.assertEqual(self.settled, [("$card1", False)])
         self.now[0] += 120
         self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
-        self.assertEqual(self.settled, [("$card1", False), ("$card2", False)])
+        self.assertEqual(self.settled, [("$card1", False)])
+        q.cleared()
+        self.assertEqual(sorted(self.settled), [("$card1", False), ("$card2", False), ("$card3", True)])
 
     def test_a_card_that_cannot_be_settled_or_was_never_posted_stops_nothing(self):
         q = self.notice()

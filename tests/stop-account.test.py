@@ -186,13 +186,33 @@ class WhatCloses(Base):
                 self.assertEqual(self.notice().load(), {})
                 self.t = NOW
 
-    def test_it_closes_once_its_known_reset_time_has_passed_and_the_core_works(self):
+    def test_its_reset_time_closes_nothing_whoever_works(self):
+        for on, model, own in ((B, "opus", ""), (A, "opus", "Fable"), ("", "opus", ""), (A, "", "Fable")):
+            for by_screen in (True, False):
+                with self.subTest(on=on, model=model, own=own, by_screen=by_screen):
+                    self.setUp()
+                    first = self.stopped(model=own)
+                    self.on, self.model = on, model
+                    for self.t in (NOW + 7199, NOW + 7200, NOW + 90 * 86400):
+                        self.assertEqual((self.works(by_screen), self.open()), ([], [first]))
+                    self.on, self.model = A, "fable"
+                    self.assertEqual((self.works(by_screen), self.open()), ([first], [None]))
+
+    def test_still_limited_past_its_reset_time_it_is_the_same_stop(self):
         first = self.stopped(model="")
+        self.t = NOW + 7201
+        self.assertEqual(self.notice().hit("", None, model=""), "")
         self.on = B
-        self.works()
-        self.t = NOW + 7200
-        self.assertEqual(self.closed, [], "the clock alone closes nothing")
-        self.assertEqual(self.works(), [first])
+        second = self.stopped(reset=NOW + 14400, model="")
+        self.assertEqual((self.open(), self.closed), ([second, first], []))
+        self.on = A
+        self.assertEqual(self.notice().hit("", None, model=""), "")
+        self.assertEqual((self.open(), self.stops, self.closed), ([first, second], [first, second], []))
+
+    def test_working_again_before_its_reset_time_closes_it(self):
+        first = self.stopped(model="Fable")
+        self.model, self.t = "fable", NOW + 60
+        self.assertEqual((self.works(), self.open()), ([first], [None]))
 
     def test_without_a_known_reset_time_it_stays_open(self):
         first = self.stopped(reset=None, model="")
@@ -225,7 +245,7 @@ class WhatCloses(Base):
         self.on = A
         third = self.stopped(model="")
         self.on, self.t = "", NOW + 7200
-        self.assertEqual(self.works(), [first, second, third], "its own reset time has passed")
+        self.assertEqual((self.works(), self.open()), ([first, second], [third]), "its reset time says nothing")
 
     def test_the_account_read_between_two_readings_decides_the_second(self):
         first = self.stopped(model="")
@@ -239,10 +259,59 @@ class WhatCloses(Base):
         self.assertEqual(self.closed, [], "seen once again on its account: not confirmed yet")
         self.assertEqual(self.works(), [first])
 
-    def test_a_sign_out_closes_on_any_sign_in(self):
-        self.assertEqual(self.notice().hit(why=cqn.SIGNED_OUT), "quota-card")
+    def test_a_sign_out_closes_on_its_own_accounts_sign_in_alone(self):
+        for own in ("works", "limit"):
+            with self.subTest(own=own):
+                self.setUp()
+                first = self.stopped(reset=None, why=cqn.SIGNED_OUT)
+                self.on = B
+                self.assertEqual((self.works(), self.open()), ([], [first]))
+                second = self.stopped(model="")
+                self.assertEqual((self.open(), self.closed), ([second, first], []), "a limit of the other account")
+                self.on = A
+                if own == "works":
+                    self.assertEqual((self.works(), self.open()), ([first], [second]))
+                else:
+                    third = self.stopped(model="")
+                    self.assertEqual((self.open(), self.closed), ([third, second], [first]), "a limit needs a sign-in")
+
+    def test_two_accounts_signed_out_are_two_stops(self):
+        first = self.stopped(reset=None, why=cqn.SIGNED_OUT)
         self.on = B
-        self.assertEqual(self.works(), self.stops)
+        second = self.stopped(reset=None, why=cqn.SIGNED_OUT)
+        self.on = A
+        self.assertEqual(self.notice().hit(why=cqn.SIGNED_OUT), "", "signed out again: the same stop")
+        self.assertEqual((self.open(), self.stops), ([first, second], [first, second]))
+        self.on = B
+        self.assertEqual((self.works(), self.open()), ([second], [first]))
+
+    def test_a_sign_out_is_never_taken_for_another_stop_kept_open(self):
+        for kept, on in ((cqn.SIGNED_OUT, ""), ("quota", A)):
+            with self.subTest(kept=kept, on=on):
+                self.setUp()
+                first = self.stopped(reset=None, why=kept)
+                self.on = B
+                self.works()
+                self.on = on
+                second = self.stopped(reset=None, why=cqn.SIGNED_OUT)
+                self.assertEqual((self.open(), self.closed), ([second, first], []))
+
+    def test_a_sign_out_of_nobody_known_closes_on_any_sign_in(self):
+        self.on = ""
+        first = self.stopped(reset=None, why=cqn.SIGNED_OUT)
+        self.on = B
+        self.assertEqual((self.works(), self.open()), ([first], [None]))
+
+    def test_another_runtime_working_closes_nothing_even_of_an_unknown_account(self):
+        self.on = ""
+        first = self.stopped(model="")
+        claude, codex = self.notice, cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.t)
+        codex.cleared()
+        self.assertEqual((self.closed, self.open()), ([], [first]))
+        self.assertEqual(codex.hit(), "quota-card")
+        self.assertEqual((self.closed, self.open()), ([], [self.stops[1], first]))
+        claude().cleared()
+        self.assertEqual((self.closed, self.open()), ([first], [self.stops[1]]))
 
     def test_two_accounts_stopped_are_two_stops_and_each_closes_by_itself(self):
         first = self.stopped(model="")
@@ -283,15 +352,24 @@ class WhatCloses(Base):
         self.assertEqual(self.notice().hit(why=cqn.SIGNED_OUT), "quota-card")
         self.assertEqual((self.open(), self.closed), ([self.stops[1], first], []))
         self.on = B
-        self.assertEqual(self.works(), [self.stops[1]])
-        self.assertEqual(self.open(), [first])
+        self.assertEqual((self.works(), self.open()), ([], [self.stops[1], first]))
+        self.on = A
+        self.assertEqual((sorted(self.works()), self.open()), (sorted(self.stops), [None]))
 
-    def test_the_list_is_bounded_and_a_stop_it_cannot_name_is_closed(self):
-        for on in "abcdef":
+    def test_a_stop_the_heartbeat_has_no_room_for_stays_open_and_is_counted(self):
+        for n, on in enumerate("abcdefg", 1):
             self.on = on * 16
             self.stopped(model="")
-        self.assertEqual((self.open(), self.closed), (self.stops[:0:-1], self.stops[:1]))
-        self.assertEqual(len(self.notice().load()["others"]), cqn.OTHERS_KEEP)
+            self.assertEqual(self.record().get("other_stops_cut"), n - 5 if n > 5 else None)
+        self.assertEqual((self.open(), self.closed), (self.stops[:1:-1], []))
+        self.assertEqual([r["stop"] for r in self.notice().load()["others"]], self.stops[5::-1])
+        self.on = A
+        self.assertEqual(self.works(), self.stops[:1], "one that was cut closes on its own recovery")
+        self.assertEqual((self.open(), self.record()["other_stops_cut"]), (self.stops[:1:-1], 1))
+        self.on = "g" * 16
+        self.works()
+        self.assertEqual(self.open(), self.stops[5:0:-1])
+        self.assertNotIn("other_stops_cut", self.record(), "all are named again")
 
     def test_a_close_that_cannot_be_noted_is_kept_and_asked_again(self):
         first = self.stopped(model="")
@@ -347,7 +425,12 @@ class TheRecord(Base):
         self.assertEqual(crs.coerce({**rec, "other_stops": [dict(one, more="x"), {"stop_id": "bad"}, "x"]})["other_stops"], [one])
         self.assertEqual(crs.coerce({**rec, "other_stops": [dict(one, stop_account="acct_3f9a2b")]})["other_stops"],
                          [{"stop_id": one["stop_id"], "stop_model": "fable"}])
-        self.assertEqual(len(crs.coerce({**rec, "other_stops": [one] * 9})["other_stops"]), crs.MAX_OTHER_STOPS)
+        full = crs.coerce({**rec, "other_stops": [one] * 9})
+        self.assertEqual((len(full["other_stops"]), full["other_stops_cut"]), (crs.MAX_OTHER_STOPS, 9 - crs.MAX_OTHER_STOPS))
+        self.assertEqual(crs.coerce(full), full)
+        self.assertEqual(crs.coerce({**rec, "other_stops": [one, {"stop_id": "bad"}], "other_stops_cut": 2})["other_stops_cut"], 3)
+        for bad in (0, -1, True, "2", "", None):
+            self.assertNotIn("other_stops_cut", crs.coerce({**rec, "other_stops": [one], "other_stops_cut": bad}), bad)
         for bad in ([], "x", None, [{}]):
             self.assertNotIn("other_stops", crs.coerce({**rec, "other_stops": bad}), bad)
         self.assertNotIn("other_stops", crs.coerce({"v": 1, "state": "idle", "other_stops": [one]}))
