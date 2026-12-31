@@ -72,6 +72,8 @@ class _Base(unittest.TestCase):
         self.addCleanup(p.stop)
         for target, value in (("agent_display_name.profile_name", "Pro Dev"),
                               ("agent_display_name.connection_name", ""),
+                              ("connections.is_owner_dm", False),
+                              ("connections.owner_dm", "!owner:hs"),
                               ("local_task_protocol.host_zone_name", "Europe/Berlin")):
             p = mock.patch(target, return_value=value)
             p.start()
@@ -217,8 +219,8 @@ class Shared(_Base):
                 self.assertEqual(cli.main(["escalate", "--room-row", "late"], self.ws, self.h), 1)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][2:4], ["mention", HOLDER])
-        self.assertIn("URGENT", calls[0][4])
-        self.assertIn("row late", calls[0][4])
+        self.assertIn("Urgent: ", calls[0][4])
+        self.assertIn("public summary (due ", calls[0][4])
         asked = []
         self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
         clock[0] = NOW + timedelta(hours=1, minutes=29)
@@ -331,6 +333,19 @@ class Shared(_Base):
         self.due()
         self.due()
         self.assertEqual(asked, ["late"])
+
+    def test_the_lead_of_a_table_in_the_owners_dm_is_not_marked_as_told(self):
+        self.h.lead_agent, told = lambda: "@lead:example.invalid", []
+        self.h.notify_lead = lambda rec, room, who: told.append(who) or cli.KEPT
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        for in_dm, want in ((True, []), (False, ["@lead:example.invalid"])):
+            with mock.patch("connections.is_owner_dm", return_value=in_dm):
+                for _ in range(2):
+                    clock[0] += timedelta(hours=1)
+                    out = self.due()
+            self.assertEqual(len(out["unproposed"]), 1)
+            self.assertEqual(told[:1], want)
 
     def test_escalate_asks_the_lead_to_find_a_solution_for_a_room_row(self):
         lead = "@lead:example.invalid"
@@ -646,8 +661,10 @@ class SharedBranches(_Base):
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
             self.assertEqual(cli._notify_holder({"room_row": "r1", "holder": HOLDER}, ROOM), cli.SENT)
             self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d", "summary": "s", "proposal": found}, ROOM), cli.SENT)
-        self.assertIn("row r1 is due", calls[0][-2])
-        self.assertIn("not authorization", calls[0][-2])
+        self.assertNotIn("r1", calls[0][-2])
+        said = cli.holder_text({"room_row": "r1", "holder": HOLDER, "status": "due"})
+        self.assertIn("row r1 is due", said)
+        self.assertIn("not permission to act", said)
         self.assertIn("The holder's commitment in the shared Commitments table is past due", calls[1][2])
         self.assertNotIn("r1", calls[1][2])
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, "")):
@@ -656,6 +673,19 @@ class SharedBranches(_Base):
         self.assertIn("I tried to remind Pro Dev at t, but it may not have reached them",
                       calls[2][2])
         self.assertNotIn(HOLDER, calls[2][2])
+
+
+class OwnersDm(_Base):
+    def test_a_table_in_the_owners_dm_posts_nothing_and_hands_the_row_to_this_agent_once(self):
+        self.table.add("r1")
+        self.h.notify_holder, calls = cli._notify_holder, []
+        with mock.patch("connections.is_owner_dm", return_value=True), \
+                mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            first, second = self.due(), self.due()
+        self.assertEqual([rec["room_row"] for _ok, rec in first["kept"]], ["r1"])
+        self.assertNotIn("kept", second)
+        self.assertEqual(second["shared_kept"], ["r1"])
+        self.assertEqual(calls, [])
 
 
 class SelfHolder(_Base):

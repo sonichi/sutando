@@ -31,12 +31,18 @@ is a later slice (needs metering).
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
+import sys
 import time
 import uuid
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: src/file_lock.py's FLOCK answers the flock calls
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "src"))
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 MODES = frozenset({"observe", "record", "notify", "taskify"})
 STANDING_MODES = frozenset({"observe", "record", "notify"})  # taskify = explicit card

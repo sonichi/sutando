@@ -44,6 +44,10 @@ Suites live at `tests/skills/worker-pool/`.
 
 Killing a worker's tmux session does not stop it: the remedy timer's next sweep
 (every 5 minutes) sees a dead session and resumes it on the same conversation.
+When the runtime copied that conversation into a new session id while the worker ran, the
+restart reopens the newest copy: the id the worker's observer last named, taken only if its
+transcript says it was copied from one in the worker's lineage. If that transcript is gone it
+reopens the one it was copied from and says so in `session_notes`.
 Use `pool_manage.py`, which records the owner's decision where the remedy, the
 sweep and the router read it. Run from the repo root; `--workspace` defaults to
 the resolved workspace. Each verb prints one JSON line; exit 0 done, 1 failed,

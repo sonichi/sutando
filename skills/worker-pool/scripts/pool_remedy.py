@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -42,6 +43,7 @@ def _sibling(name):
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parents[2] / "src"))
 import pool_suspension  # noqa: E402
+import runtime_observation  # noqa: E402
 sup = _sibling("pool_supervise")
 sw = _sibling("spawn_worker")
 pd = _sibling("pool_delivery")
@@ -219,6 +221,65 @@ def close_dead_runs(workspace, worker_id, closed: list | None = None,
     return closed
 
 
+def _seen_session(workspace, worker_id) -> "tuple[str, float]":
+    """(the conversation the worker's observer last named or "", when that observer started).
+    Past its lease too: a dead worker's last record is the point."""
+    try:
+        rec = json.loads(runtime_observation.record_path(Path(workspace), worker_id).read_text(encoding="utf-8"))
+        rec = runtime_observation.validate(rec)
+    except (OSError, ValueError):
+        return "", 0.0
+    return rec["claude_session_id"] or "", rec["observer_started_at"]
+
+
+def _within_last_run(workspace, worker_id, at: float) -> bool:
+    """Whether an observer started at `at` belongs to the last run: one left over from an earlier run
+    can still write the record, with a fresh heartbeat."""
+    started = _last_run(workspace, worker_id).get("started_at")
+    try:
+        return at >= datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+RESUME_NOTE = ("Restart note: {why}, so what you did last may be missing from your context{other}. "
+               "Check your notes, open tasks and the rooms you work in before you act on anything recent, and say so when someone relies on it.")
+
+
+def _resume_note(other: str, sure: bool) -> str:
+    why, what = (("you were reopened in an earlier conversation", "the later conversation is session") if sure else
+                 ("it isn't known which conversation you were in last", "you were also seen in session"))
+    return RESUME_NOTE.format(why=why, other=f" ({what} {other})" if wi.SESSION_ID_RE.match(other) else "")
+
+
+def _conversation(workspace, worker_id, recorded: str) -> "tuple[str, list, str]":
+    """(session to resume, notes, what to tell the worker or ""): the newest copy the worker was in,
+    else what is still on disk."""
+    notes, target, left, sure = [], recorded, "", False
+    seen, at = _seen_session(workspace, worker_id)
+    if seen and seen != recorded and not _within_last_run(workspace, worker_id, at):
+        left = seen
+        notes.append(f"last seen in session {seen!r}, not reopened: that observer is not known to be from its last run")
+    elif seen and seen != recorded:
+        try:
+            got = wi.adopt_copy(workspace, worker_id, seen)
+        except (OSError, wi.IdentityError) as e:  # an unrecorded copy must not cost the restart
+            got = {"session_id": None, "why": f"{type(e).__name__}: {e}"}
+        if got["session_id"]:
+            target = seen
+        else:
+            left, sure = seen, True
+            notes.append(f"last seen in session {seen!r}, not reopened: {got['why']}")
+    found = wi.resumable(workspace, worker_id, target)
+    if found["missing"]:
+        left, sure = left if sure else target, True
+        notes.append(f"no transcript for {', '.join(map(repr, found['missing']))}; "
+                     f"reopening {found['session_id']!r}, which it was copied from")
+    elif found["session_id"] != recorded:
+        notes.append(f"reopening {found['session_id']!r}, where it was last seen, instead of the recorded {recorded!r}")
+    return found["session_id"], notes, _resume_note(left, sure) if left else ""
+
+
 def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
     """Recover one worker. Never raises for an expected refusal: the caller is a
     timer with nobody watching, so every outcome is a value it can record."""
@@ -272,15 +333,21 @@ def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
         return {"worker_id": worker_id, "outcome": INDETERMINATE, "probe": probe}
 
     closed: list = []
+    notes: list = []
     try:
+        if runtime == "claude":
+            kw["resume"], notes, told = _conversation(workspace, worker_id, kw["resume"])
+            if told:
+                kw["resume_note"] = told
         close_dead_runs(workspace, worker_id, closed)
         pd.reconcile_interrupted(workspace, worker_id)
         out = spawn(workspace, repo, **kw)
     except (sw.SpawnRefused, sw.SpawnRetained, OSError) as e:
         return {"worker_id": worker_id, "outcome": FAILED, "why": str(e),
-                "closed_runs": closed}
+                "closed_runs": closed, **({"session_notes": notes} if notes else {})}
     return {"worker_id": worker_id, "outcome": RECOVERED, "closed_runs": closed,
             "session_id": out.get("runtime_session_id"),
+            **({"session_notes": notes} if notes else {}),
             **({"plugin_dirs_skipped": out["plugin_dirs_skipped"]} if out.get("plugin_dirs_skipped") else {})}
 
 

@@ -499,8 +499,31 @@ def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeA
     return "unlisted" if menu_gates else None
 
 
+# The model and its settings as the footer shows them before the folder. A setting not listed here only
+# leaves the text in the box.
+_FOOTER_MODEL = re.compile(
+    r"\s*(?:gpt-|codex|o[1-9])[\w.-]*(?: (?:default|none|minimal|low|medium|high|xhigh|max|ultra))?(?: fast)?\s*", re.I)
+
+
+def _is_wrapped_footer(rows: List[str], folder: Optional[str]) -> bool:
+    """Whether `rows` (no colour), joined, are the model, "·" and `folder` (in full or under `~`), and
+    nothing else. Blanks are left out: a wrap at one drops it."""
+    if not folder or not os.path.isabs(folder):
+        return False
+    model, dot, _rest = rows[0].partition("·")
+    if not dot or not _FOOTER_MODEL.fullmatch(model):
+        return False
+    folder, home = os.path.normpath(folder), os.path.normpath(os.path.expanduser("~"))
+    names = [folder] + (["~" + folder[len(home):]] if folder == home or folder.startswith(home + os.sep) else [])
+
+    def bare(text: str) -> str:
+        return "".join(text.split()).replace(os.sep, "/")
+    return any(bare("".join(rows)) == bare(f"{model}·{name}") for name in names)
+
+
 def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspace=None,
-                        socket=None, session=None, verdict: Optional[Verdict] = None) -> Optional[str]:
+                        socket=None, session=None, verdict: Optional[Verdict] = None,
+                        cwd: Optional[str] = None) -> Optional[str]:
     """The composer's text when it is EXACTLY one of the runtime's automation leftovers and
     nothing else, else None. Both parsers must agree: the prompt row alone misses a
     multi-line draft whose first row happens to read the same, and the composer's frame must
@@ -513,9 +536,9 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     if dialog_below(capture, adapter):
         return None
     if composer_boxed(capture, adapter):
-        # A wrapped footer looks like any short question, so only the known hint row may follow it.
+        # A wrapped footer looks like any short question, unless the rows are wholly the model and the CLI's own folder.
         below = [row for row in after_prompt(capture, adapter).splitlines() if row and not BORDER_LINE.match(row)]
-        if len(below) > 1 and not pane_composer.box_hint_row(below[1]):
+        if len(below) > 1 and not pane_composer.box_hint_row(below[1]) and not _is_wrapped_footer(below, cwd):
             return None
     else:
         rows = capture.split("\n")
@@ -1188,6 +1211,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
     lo.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
     lo.add_argument("--session", default=None, help="the seat the record must vouch for")
+    lo.add_argument("--cwd", default=None, help="the folder the CLI runs in, which a wrapped footer ends in")
     pr = sub.add_parser("prompt-row")
     pr.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     ct = sub.add_parser("composer-text")
@@ -1279,7 +1303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "leftover":
         # Exit 0 + the text only when the composer holds an automation leftover and nothing
         # else; any other content, or no prompt, exits 1 and must be left alone.
-        text = automation_leftover(_read_stdin(), adapter, a.workspace, a.socket, a.session)
+        text = automation_leftover(_read_stdin(), adapter, a.workspace, a.socket, a.session, cwd=a.cwd)
         if text is None:
             return 1
         print(text)

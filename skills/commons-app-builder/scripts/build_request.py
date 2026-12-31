@@ -20,7 +20,10 @@ room-commons' `action` exits 3 for an outcome it cannot know), and 4 when anothe
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import hashlib
 import json
 import os
@@ -70,6 +73,8 @@ TEMPLATE_DIR = SKILL_DIR / "templates"
 _SRC = Path(__file__).resolve().parents[3] / "src"  # lint-workspace-resolution: allow-repo-root
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 # Where the task-envelope key lives; None is the resolved workspace. Tests point it at a temp one.
 WORKSPACE: Optional[Path] = None

@@ -58,15 +58,21 @@ function taskChange(state, line) {
   }
   if (line?.type === 'response_item' && p.type === 'message' && p.role === 'user') {
     const active = state.activeTask;
-    const startupContext = Array.isArray(p.content) && p.content.length === 2 && p.content.every((part) => part?.type === 'input_text'
+    // Codex's own first message is not the prompt. Newer versions label each part and may write it after
+    // turn_context; without labels only the known text, ahead of turn_context, counts.
+    const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
+    const labelled = Array.isArray(kinds) && ['environments.environment_context',
+      'agents_md.instructions,environments.environment_context'].includes(kinds.join());
+    const startupContext = Array.isArray(kinds) ? labelled : !active?.contextSeen
+      && Array.isArray(p.content) && p.content.length === 2 && p.content.every((part) => part?.type === 'input_text'
       && typeof part.text === 'string') && p.content[0].text.startsWith('# AGENTS.md instructions for ')
       && p.content[0].text.trimEnd().endsWith('</INSTRUCTIONS>')
       && p.content[1].text.startsWith('<environment_context>')
       && p.content[1].text.trimEnd().endsWith('</environment_context>');
-    if (active && !active.contextSeen && !active.startupContextSeen && startupContext && at >= active.startedAt) {
+    if (active && !active.promptSha256 && !active.startupContextSeen && startupContext && at >= active.startedAt) {
       return {activeTask: {...active, startupContextSeen: true}};
     }
-    if (!active?.contextSeen || active.promptSha256 || state.turnSucceeded || !(at >= active.startedAt)
+    if (startupContext || !active?.contextSeen || active.promptSha256 || state.turnSucceeded || !(at >= active.startedAt)
         || p.content?.length !== 1 || p.content[0]?.type !== 'input_text'
         || typeof p.content[0].text !== 'string' || !p.content[0].text) return clear;
     return {completedTask: null, failedTask: null, activeTask: {...active, acceptedAt: at,

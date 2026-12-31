@@ -13,9 +13,12 @@ the workspace is the durable per-user location and survives app updates.
 
 from __future__ import annotations
 
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import re
 import contextlib
-import fcntl
 import json
 import os
 import subprocess
@@ -25,6 +28,8 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 from local_task_protocol import valid_local_task_id  # noqa: E402
 from shepherd_contract import (  # noqa: E402

@@ -5,7 +5,8 @@ description: "macOS native integrations: screen capture, calendar, reminders, co
 
 # macOS Tools
 
-Native macOS integrations via AppleScript. No API keys needed — works on any Mac.
+Native macOS integrations via AppleScript. No API keys needed — works on any Mac. On Windows the
+Calendar, Reminders, Contacts and email scripts refuse and say they need a Mac.
 
 **Calendar, Reminders and Contacts need the owner's consent.** Driving those apps raises a macOS
 permission prompt on the owner's screen. The order: (1) the Superpower Station connector
