@@ -1695,6 +1695,8 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         return None
     try:
         import recovery_actions
+        import worker_limit_card
+        worker_limit_card.step(manager, workspace)
         pending = recovery_actions.has_pending(workspace)
         brain = recovery_actions.session_env(socket, session, "CLAUDE_CONFIG_DIR") if seat and pending else None
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,

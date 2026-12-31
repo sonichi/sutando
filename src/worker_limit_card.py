@@ -4,6 +4,8 @@ Each worker keeps its own limit requirement (`hitl.tui_gate.LIMIT_EPISODE`): its
 pool's sweep raise, answer and close it as before. Those are marked `hitl.manager.ON_SHARED_CARD`,
 so they are records, not messages. `sync` derives the card the owner sees from the open ones: one
 per runtime, account and limited model, edited as workers join or leave and closed with the last.
+A tap on it is taken by `hand_out` as the same tap on each worker's record, whose own monitor checks
+and runs it as if it had been tapped there; the shared card says how it went when all have answered.
 
 What to recommend is limit_auto_switch's choice, never decided here. The owner's sentences are the
 constants below, and only there.
@@ -19,6 +21,11 @@ from typing import Dict, List, Optional
 
 SOURCE = "worker-limit"     # the shared card's `subject.source`
 FACTS = "limit_facts"       # what a worker's own record knows of its limit
+HANDED = "handed"           # on the shared card: {worker record id: its revision} of the tap handed out
+RESULT = "result"           # on the shared card: how the last tap went, {"switched": n, "failed": {id: why}}
+WAITING = "waiting"         # on the shared card: the owner chose to wait
+WAIT_ID = "wait"
+HANDED_S = 600.0            # a worker that has not answered a tap by then no longer keeps the buttons away
 
 # -- what the owner reads ----------------------------------------------------
 TITLE_ONE = "{who} is at {limit}"
@@ -30,6 +37,14 @@ WAIT_EVERY = "I recommend waiting: this limit covers every model."
 WAIT = "I recommend waiting: I see no other model to switch to."
 UNTIL = "{who} can't continue until {when}."
 NO_TIME = "{who} can't continue. I can't read when it ends."
+SWITCH_ALL = "Switch all {n} to {model}"
+WAIT_UNTIL = "Wait until {when}"
+WAIT_ONLY = "Wait"
+OK_WAITING = "Waiting, as you chose. They go on when the limit ends."
+SWITCHED = "{n} switched."
+STILL = "{who} is still blocked: {why}"
+STILL_NO_WHY = "{who} is still blocked."
+NOT_TAKEN = "The tap did not reach the workers. Please tap again."
 
 _SEAT = re.compile(r"^(?:worker )?(.*?)(?: \([0-9a-f]{32}\))?$")
 
@@ -79,6 +94,7 @@ def raise_member(manager, workspace: Path, req, name: str, prompt: Optional[str]
     """`manager.create(req)` for a worker's usage-limit requirement, shown on the shared card. When that
     can't be done the worker's own card is shown instead: a limit is never silent."""
     from hitl.manager import ON_SHARED_CARD
+    from hitl.schema import STATUS_PENDING
     try:
         with manager.store.locked():
             have = next((r for r in manager.active() if (r.runtime, r.kind, r.guard) == (req.runtime, req.kind, req.guard)
@@ -91,6 +107,11 @@ def raise_member(manager, workspace: Path, req, name: str, prompt: Optional[str]
                          "name": _SEAT.match(name).group(1) or name}
                 if have is not None and fresh != facts:
                     have.subject = {**have.subject, FACTS: fresh}
+                    if have.status == STATUS_PENDING and fresh["list_at"] != facts.get("list_at"):
+                        # A new read of the model list gives its buttons new ids: the old ones run nothing.
+                        have.actions = list(req.actions)
+                        have.subject.update({k: v for k, v in (req.subject or {}).items() if k != FACTS})
+                        have.revision += 1
                     manager.store.save(have)
                 facts = fresh
             req.subject = {**(req.subject or {}), ON_SHARED_CARD: True, FACTS: facts}
@@ -124,24 +145,62 @@ def _names(members: List) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def _card(guard: str, members: List):
-    """The shared card for `members`, as it should read now."""
+def _buttons(members: List, first: Optional[str], when: str, waiting: bool) -> List:
+    """What the shared card offers, the recommended one (`first`, else waiting) first: one worker's own
+    buttons, or what every worker at the limit can take."""
+    from hitl import recovery
+    from hitl.schema import Action
+    actions = list(members[0].actions)
+    if len(members) > 1:
+        shared = set.intersection(*({a.id for a in m.actions if recovery.is_recovery(a.id)} for m in members))
+        actions = [Action(a.id, a.kind, SWITCH_ALL.format(n=len(members), model=a.label.removeprefix("Switch to "))
+                          if a.id.startswith(recovery.SWITCH_MODEL + ":") else a.label)
+                   for a in actions if a.id in shared]
+    actions.sort(key=lambda a: a.id != first)
+    if not waiting:
+        at = 1 if any(a.id == first for a in actions) else 0
+        actions.insert(at, Action(WAIT_ID, "confirmation", WAIT_UNTIL.format(when=when) if when else WAIT_ONLY))
+    return actions
+
+
+def _result(members: List, result: Optional[Dict]) -> List[str]:
+    """How the last tap went, for the workers still here."""
+    lines = [SWITCHED.format(n=result["switched"])] if result and result.get("switched") else []
+    if result and result.get("not_taken"):
+        lines.append(NOT_TAKEN)
+    for m in members:
+        if m.id in ((result or {}).get("failed") or {}):
+            why = result["failed"][m.id]
+            lines.append((STILL if why else STILL_NO_WHY).format(who=_names([m]), why=why))
+    return lines
+
+
+def _card(guard: str, members: List, have=None):
+    """The shared card for `members`, as it should read now; `have` is the card as it stands."""
     from core_quota_notice import reset_from_epoch
     from hitl.recovery import SEAT_MODEL_SWITCH
     from hitl.schema import HumanRequirement
+    was = (have.subject or {}) if have is not None else {}
     facts = [m.subject[FACTS] for m in members]
     model = facts[0].get("model") or ""
     limit = MODEL_LIMIT.format(model=model.capitalize()) if model else ANY_LIMIT
     who = _names(members)
     switch = next((f["switch"] for f in facts if f.get("switch")), None)
     ends = max((f["until"] for f in facts if f.get("until")), default=None)
-    advice = (SWITCH.format(model=switch["model"]) + " " + SEAT_MODEL_SWITCH if switch
+    when = reset_from_epoch(ends) if ends else ""
+    waiting = bool(was.get(WAITING))
+    buttons = _buttons(members, switch["id"] if switch else None, when, waiting)
+    offered = bool(switch) and any(a.id == switch["id"] for a in buttons)
+    advice = (OK_WAITING if waiting
+              else SWITCH.format(model=switch["model"]) + ("" if offered else " " + SEAT_MODEL_SWITCH) if switch
               else WAIT_EVERY if not model and any(f.get("every") for f in facts) else WAIT)
     return HumanRequirement(
         kind="core-blocked", runtime=members[0].runtime, guard=guard,
         title=TITLE_ONE.format(who=who, limit=limit) if len(members) == 1 else TITLE_MANY.format(n=len(members), limit=limit),
-        message=f"{advice}\n\n{UNTIL.format(who=who, when=reset_from_epoch(ends)) if ends else NO_TIME.format(who=who)}",
-        device={"id": guard, "name": "worker pool"}, subject={"source": SOURCE, "remind": False})
+        message="\n\n".join([advice, UNTIL.format(who=who, when=when) if when else NO_TIME.format(who=who),
+                             *_result(members, was.get(RESULT))]),
+        actions=buttons, device={"id": guard, "name": "worker pool"},
+        subject={"source": SOURCE, "remind": False, "recovery": True})
 
 
 def sync(manager, joining=None) -> List[str]:
@@ -157,7 +216,8 @@ def sync(manager, joining=None) -> List[str]:
                         key=lambda r: r.created_at):
             causes.setdefault(_guard(m), []).append(m)
         for guard, members in causes.items():
-            want, have = _card(guard, members), cards.pop(guard, None)
+            have = cards.pop(guard, None)
+            want = _card(guard, members, have)
             if have is None:
                 done.append(manager.create(want).id)
             elif have.status == STATUS_PENDING and (have.title, have.message, have.actions) != (want.title, want.message, want.actions):
@@ -170,3 +230,86 @@ def sync(manager, joining=None) -> List[str]:
             manager.resolve(card.id)
             done.append(card.id)
     return done
+
+
+def step(manager, workspace: Path, now: Optional[float] = None) -> None:
+    """One tick of any session's monitor, before it runs its own taps: give a tap on a shared card to its
+    workers, and once they have answered say on the card how it went. One monitor at a time does it."""
+    if not any((r.subject or {}).get("source") == SOURCE for r in manager.active()):
+        return
+    from hitl.schema import STATUS_IN_PROGRESS
+    at = time.time() if now is None else now
+    with manager.store.locked():
+        active = manager.active()
+        for card in [r for r in active if (r.subject or {}).get("source") == SOURCE and r.status == STATUS_IN_PROGRESS]:
+            members = [m for m in active if is_member(m) and _guard(m) == card.guard]
+            if card.chosen_action == WAIT_ID:
+                manager.reopen(card.id, _keep({WAITING: True}))
+            elif HANDED in card.subject:
+                _answered(manager, workspace, card, members, at)
+            else:
+                hand_out(manager, workspace, card, members, at)
+    sync(manager)
+
+
+def _keep(facts: Dict):
+    """A `reopen` patch: the shared card's last tap replaced by what `facts` says of it."""
+    def patch(card) -> None:
+        card.subject = {**{k: v for k, v in card.subject.items() if k not in (HANDED, RESULT, WAITING)}, **facts}
+    return patch
+
+
+def hand_out(manager, workspace: Path, card, members: List, now: float) -> None:
+    """The tap `card` accepted, given to each waiting worker's record as a tap of its own."""
+    import json
+
+    import recovery_actions
+    from hitl import recovery
+    from hitl.schema import STATUS_PENDING, ActionReply
+    aid, tap = str(card.chosen_action), {}
+    path = recovery.actions_dir(workspace) / f"{card.id}.json"
+    keyed = any(aid in ((m.subject or {}).get("option_for_action") or {}) for m in members)
+    if recovery.is_recovery(aid) and not keyed:
+        try:
+            tap = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            if now - float(card.updated_at) >= recovery_actions.ORPHAN_CLICK_S:
+                manager.reopen(card.id, _keep({RESULT: {"not_taken": True}}))
+            return      # the reply handler writes it just after it takes the tap
+    handed = {}
+    for m in members:
+        if m.status != STATUS_PENDING or not any(a.id == aid for a in m.actions):
+            continue
+        reply = ActionReply(hitl_id=m.id, expected_revision=m.revision, action_id=aid, guard=m.guard,
+                            room=m.room, event_id=card.accepted_event)
+        manager.apply_action(reply)
+        handed[m.id] = reply.expected_revision
+        if tap:
+            recovery.write_action(workspace, reply, str(tap.get("sender") or ""), str(tap.get("room") or ""),
+                                  now=tap.get("at"), tapped_at=tap.get("tapped_at"))
+    card.subject = {**card.subject, HANDED: handed}
+    manager.store.save(card)
+    if tap:
+        path.unlink(missing_ok=True)
+
+
+def _answered(manager, workspace: Path, card, members: List, now: float) -> None:
+    """Once no worker still runs the tap: the card asks again, saying who went on and who did not."""
+    import recovery_actions
+    from hitl import recovery
+    from hitl.schema import STATUS_IN_PROGRESS
+    handed, aid = card.subject[HANDED], str(card.chosen_action)
+    left = {m.id: m for m in members if m.id in handed}
+    if any(m.status == STATUS_IN_PROGRESS for m in left.values()) and now - float(card.updated_at) < HANDED_S:
+        return
+    if not handed:
+        manager.reopen(card.id, _keep({RESULT: {"not_taken": True}}))
+        return
+    failed = {}
+    for rid in left if recovery.is_recovery(aid) else ():      # a menu's own wait leaves the limit standing
+        got = recovery_actions._receipt_of(workspace, left[rid], aid, handed[rid]) or {}
+        if got.get("outcome") != "done" or aid != recovery.REFRESH_OPTIONS:
+            failed[rid] = str(got.get("reason") or "")
+    switched = sum(1 for rid in handed if rid not in left and aid.startswith(recovery.SWITCH_MODEL + ":")
+                   and (recovery.read_receipt(workspace, rid) or {}).get("outcome") == "done")
+    manager.reopen(card.id, _keep({RESULT: {"switched": switched, "failed": failed}}))

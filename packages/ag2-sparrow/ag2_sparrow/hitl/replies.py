@@ -97,9 +97,10 @@ def _as_text(reply: ActionReply) -> ActionReply:
 
 def owed_words(req: Optional[HumanRequirement], reply: ActionReply) -> str:
     """What the owner typed with a tap when nothing else reads it, else "". A card about a session is
-    finished by that session's monitor, which reads the button only; a `turn_on_action` card or a
-    hook's own card has a reader of its own."""
-    if req is None or not (req.subject or {}).get("session") or req.turn_on_action:
+    finished by that session's monitor, which reads the button only, and so is a recovery card several
+    sessions share; a `turn_on_action` card or a hook's own card has a reader of its own."""
+    subject = (req.subject or {}) if req is not None else {}
+    if not (subject.get("session") or subject.get("recovery")) or req.turn_on_action:
         return ""
     return typed_words(req, reply)
 

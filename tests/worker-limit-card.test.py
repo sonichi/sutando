@@ -22,11 +22,13 @@ M = u.module_from_spec(spec)
 spec.loader.exec_module(M)
 
 import limit_auto_switch  # noqa: E402
+import recovery_actions as RA  # noqa: E402
 import runtime_models  # noqa: E402
 import worker_limit_card as wlc  # noqa: E402
-from hitl import tui_gate  # noqa: E402
+from hitl import recovery, tui_gate  # noqa: E402
 from hitl.manager import HitlManager, HitlStore  # noqa: E402
-from hitl.projector import project  # noqa: E402
+from hitl.projector import WIRE_FIELD, project  # noqa: E402
+from hitl.replies import REPLY_FIELD, HitlReplyHandler  # noqa: E402
 from hitl.schema import STATUS_RESOLVED  # noqa: E402
 
 PICKER = (REPO / "tests/fixtures/claude-model-menu/2.1.353-120-columns.txt").read_text()
@@ -68,6 +70,7 @@ class Base(unittest.TestCase):
         return got
 
     def works(self, n):
+        M.verify_step(self.manager(), self.ws, session(n), False, state="busy", seat=session(n))
         M.resolve_escalations(self.manager(), session(n), pane=WORKING, runtime="claude", workspace=self.ws)
         self.post()
 
@@ -197,6 +200,10 @@ class ALimitIsNeverSilent(Base):
         got = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, session(1),
                          seat="worker Ada", runtime="claude", workspace=self.ws)
         self.assertEqual((got.id, wlc.is_member(got), self.cards()), (old.id, False, []))
+        RA.ask_again(self.manager(), old.id, "It asks again.")      # a tap that did not end the limit
+        got = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, session(1),
+                         seat="worker Ada", runtime="claude", workspace=self.ws)
+        self.assertEqual((got.id, wlc.is_member(got), self.cards()), (old.id, False, []), "a posted card never hides")
 
     def test_the_cores_own_limit_card_is_unchanged(self):
         got = M.escalate(self.manager(), "blocked-human", "d", "turn-rejected", FABLE, "sutando-core",
@@ -204,6 +211,164 @@ class ALimitIsNeverSilent(Base):
         self.assertTrue(tui_gate.limit_card(got))
         self.assertFalse(wlc.is_member(got))
         self.assertEqual(self.cards(), [])
+
+
+class OneTapForAll(Base):
+    """The real reply handler, each worker's own executor, and the projector on one store."""
+
+    def setUp(self):
+        super().setUp()
+        self.runs, self.rc = [], {}
+        self.switch = "switch_model:" + limit_auto_switch.pick(self.ws, "claude", None, "Fable")["key"]
+
+    def tap(self, aid=None, n=0, **more):
+        [card] = self.cards()
+        self.handler = HitlReplyHandler(self.manager(), "@o:x", workspace=self.ws, log=lambda m: None)
+        self.handler.offer({"type": "message.created", "event_id": f"$tap{n}", "actor_id": "@o:x", "room_id": "!room",
+                            "content": {REPLY_FIELD: {"hitl_id": card.id, "expected_revision": card.revision,
+                                                      "action_id": aid or self.switch, "guard": card.guard, **more}}})
+        return self.handler.last_outcome
+
+    def monitor(self, n):
+        """Worker `n`'s monitor tick: the shared step, then its own taps, as recovery_step does."""
+        m = self.manager()
+        wlc.step(m, self.ws)
+
+        def runner(argv, **kw):
+            self.runs.append(argv[argv.index("--session") + 1])
+            return M.subprocess.CompletedProcess(argv, self.rc.get(n, 0), "", "")
+        out = RA.run_pending(m, RA.Target(self.ws, "/s", session(n), seat=session(n), send_key=lambda k: True), runner=runner)
+        self.post()
+        return out
+
+    def four(self):
+        for n, name in enumerate(("Ada", "Ben", "Cleo", "Dan"), 1):
+            self.hits(n, name)
+
+    def test_the_recommended_switch_is_the_first_button_and_waiting_is_offered(self):
+        self.four()
+        labels = [a.label for a in self.cards()[0].actions]
+        self.assertRegex(labels[0], r"^Switch all 4 to \S+")
+        self.assertRegex(labels[1], r"^Wait until ")
+        self.assertNotIn("Open terminal", " ".join(labels), "no one terminal is all four")
+        self.assertTrue(all(a in {x["id"] for x in self.sent[-1]["extra_content"][WIRE_FIELD]["actions"]}
+                            for a in (self.switch, "wait")))
+
+    def test_the_recommended_model_is_first_wherever_the_list_has_it(self):
+        last = runtime_models.offer(self.ws, "claude", None, "fable")[-1]
+        with patch.object(limit_auto_switch, "pick", lambda *a, **k: last):
+            self.four()
+        [card] = self.cards()
+        self.assertEqual(card.actions[0].id, f"switch_model:{last['key']}")
+        self.assertIn(f"switching to {last['label']},", card.message)
+
+    def test_one_worker_keeps_the_buttons_of_its_own_card(self):
+        got = self.hits(1, "Ada")
+        self.assertEqual({a.id for a in self.cards()[0].actions} - {"wait"}, {a.id for a in got.actions})
+
+    def test_a_limit_on_every_model_offers_waiting_first(self):
+        self.hits(1, "Ada", WEEKLY)
+        self.assertEqual(self.cards()[0].actions[0].id, "wait")
+
+    def test_one_press_switches_all_each_by_its_own_monitor_once(self):
+        self.four()
+        [card] = self.cards()
+        self.assertEqual(self.tap(), "applied")
+        for _ in range(2):
+            for n in range(1, 5):
+                self.monitor(n)
+        self.assertEqual(sorted(self.runs), [session(n) for n in range(1, 5)])
+        self.assertEqual(list(recovery.actions_dir(self.ws).glob("*.json")), [], "every hand-off was taken")
+        self.assertEqual(self.cards()[0].status, "in_progress", "their screens have not shown it yet")
+        for n in range(1, 5):
+            self.works(n)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(self.manager().get(card.id).status, STATUS_RESOLVED)
+        [_, cleared] = [p["body"] for p in self.new_messages()]
+        self.assertTrue(cleared.startswith("✓ Cleared — 4 workers"), "one notice for all of them")
+
+    def test_one_that_fails_stays_with_its_reason_and_can_be_tried_again(self):
+        self.four()
+        [card] = self.cards()
+        self.rc[2] = 7
+        self.tap()
+        for n in range(1, 5):
+            self.monitor(n)
+        for n in (1, 3, 4):
+            self.works(n)
+        self.monitor(2)
+        [left] = self.cards()
+        self.assertEqual((left.id, left.status, left.title), (card.id, "pending", "Ben is at the Fable limit"))
+        self.assertIn("3 switched.\n\nBen is still blocked: ", left.message)
+        why = recovery.read_receipt(self.ws, next(r.id for r in self.manager().active() if wlc.is_member(r)))["reason"]
+        self.assertTrue(why and why in left.message, left.message)
+        self.rc.clear()
+        self.assertEqual(self.tap(n=1), "applied")
+        self.monitor(2)
+        self.works(2)
+        self.assertEqual(self.cards(), [])
+        self.assertEqual(self.runs.count(session(2)), 2)
+
+    def test_a_worker_that_joins_during_a_switch_is_not_switched_by_it(self):
+        self.hits(1, "Ada")
+        self.tap()
+        self.monitor(1)
+        self.hits(2, "Ben")
+        self.monitor(2)
+        self.works(1)
+        self.monitor(2)
+        self.assertEqual(self.runs, [session(1)])
+        self.assertEqual(self.cards()[0].title, "Ben is at the Fable limit")
+
+    def test_waiting_is_taken_once_and_switching_stays_open(self):
+        self.four()
+        self.assertEqual(self.tap("wait"), "applied")
+        self.monitor(1)
+        [card] = self.cards()
+        self.assertTrue(card.message.startswith(wlc.OK_WAITING))
+        self.assertEqual((card.actions[0].id, "wait" in [a.id for a in card.actions]), (self.switch, False))
+        self.assertEqual(self.runs, [])
+
+    def test_a_tap_whose_hand_off_never_came_asks_again(self):
+        self.four()
+        self.tap()
+        [card] = self.cards()
+        (recovery.actions_dir(self.ws) / f"{card.id}.json").unlink()
+        wlc.step(self.manager(), self.ws)
+        self.assertEqual(self.cards()[0].status, "in_progress", "the file is written just after the tap is taken")
+        wlc.step(self.manager(), self.ws, now=card.updated_at + RA.ORPHAN_CLICK_S + 1)
+        self.assertIn(wlc.NOT_TAKEN, self.cards()[0].message)
+        self.assertEqual(self.runs, [])
+
+    def test_a_worker_whose_monitor_is_gone_does_not_keep_the_buttons_away(self):
+        self.four()
+        self.tap()
+        self.monitor(1)
+        [card] = self.cards()
+        wlc.step(self.manager(), self.ws, now=card.updated_at + wlc.HANDED_S + 1)
+        self.assertEqual(self.cards()[0].status, "pending")
+        self.tap(n=1)       # every worker is still on the first tap, so nobody takes this one
+        for _ in range(2):
+            wlc.step(self.manager(), self.ws)
+        self.assertEqual(self.cards()[0].status, "pending")
+        self.assertIn(wlc.NOT_TAKEN, self.cards()[0].message)
+
+    def test_a_new_read_of_the_model_list_renews_the_buttons(self):
+        self.four()
+        self.menu(PICKER)
+        for n, name in enumerate(("Ada", "Ben", "Cleo", "Dan"), 1):
+            self.hits(n, name)
+        fresh = "switch_model:" + limit_auto_switch.pick(self.ws, "claude", None, "Fable")["key"]
+        self.assertNotEqual(fresh, self.switch)
+        self.assertEqual(self.cards()[0].actions[0].id, fresh)
+        self.tap(fresh)
+        self.monitor(1)
+        self.assertEqual(self.runs, [session(1)])
+
+    def test_words_typed_with_a_tap_reach_the_agent(self):
+        self.four()
+        self.tap(answer="but leave Ben on Fable")
+        self.assertIn("but leave Ben on Fable", self.handler.last_words or "")
 
 
 if __name__ == "__main__":
