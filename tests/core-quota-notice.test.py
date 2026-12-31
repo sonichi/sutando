@@ -188,7 +188,7 @@ class Episode(Base):
         for off in (599, 600, 602, 3000):
             self.now[0] = 1_000_000.0 + off
             self.assertEqual(q.hit("8:30 AM", reset), "", off)
-        q.cleared(by_screen=True)
+        q.cleared()                             # a turn was answered: that limit is over
         self.assertEqual(q.hit("1:30 PM", reset + 5 * 3600), "quota-card", "the next window's limit")
         self.assertEqual(len(self.cards), 2)
 
@@ -202,7 +202,7 @@ class Episode(Base):
         on[0] = "b"
         self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
         q.cleared(by_screen=True)
-        on[0] = ""                              # an account that cannot be read: the reset alone tells
+        on[0] = ""                              # an account that cannot be read is taken for the one told
         self.assertEqual(q.hit("8:30 AM", reset), "")
         q.cleared(by_screen=True)
         self.assertEqual(on_account("Codex").hit("8:30 AM", reset), "quota-card")
@@ -214,14 +214,28 @@ class Episode(Base):
         q.cleared()                             # a turn that answered ended it for good
         self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
 
-    def test_a_reset_time_that_passed_makes_the_next_limit_a_new_card(self):
+    def test_a_reset_time_that_passed_ends_nothing_and_is_not_told_on(self):
         q = self.notice()
         q.hit("4:00 PM", self.now[0] + 600)
         self.now[0] += 300
         self.assertEqual(q.hit(), "")
+        self.assertEqual(self.record()["reset"], "4:00 PM", "still ahead: a reading without it forgets nothing")
         self.now[0] += 400
-        self.assertEqual(q.hit(), "quota-card")
-        self.assertEqual(len(self.cards), 2)
+        self.assertEqual(q.hit(), "")
+        self.assertEqual(len(self.cards), 1)
+        self.assertTrue(cqn.in_force(self.record(), self.now[0]), "still stopped, now with no time known")
+        self.assertEqual(q.hit(tasks=["dm-2"]), "quota-card-again")
+        self.assertIn("does not say when", self.cards[-1])
+
+    def test_an_estimate_that_moves_is_the_one_told_from_then_on(self):
+        q, reset = self.notice(), self.now[0] + 600
+        q.hit("4:00 PM", reset)
+        q.hit("9:00 PM", reset + 5 * 3600)
+        self.assertEqual((self.record()["reset"], self.record()["reset_at"]), ("9:00 PM", reset + 5 * 3600))
+        self.assertEqual(q.hit("9:00 PM", reset + 5 * 3600, tasks=["dm-2"]), "quota-card-again")
+        self.assertIn("resets 9:00 PM", self.cards[-1])
+        self.now[0] = reset + 1                 # past the first estimate, not the one that replaced it
+        self.assertTrue(cqn.in_force(self.record(), self.now[0]))
 
 
 class Words(unittest.TestCase):
@@ -297,7 +311,21 @@ class ClaudeCoreMonitor(Base):
         self.step(RUNNING, WORKED)
         self.step(("blocked-human", "turn-rejected", "You've hit your usage limit · resets 8pm"),
                   USAGE_LIMIT.replace("3pm", "8pm"))
-        self.assertEqual(len(self.cards), 2, "another reset is another limit")
+        self.assertEqual(len(self.cards), 1, "another time given is no proof that it was over")
+
+    def test_a_reset_on_screen_that_moves_or_goes_missing_keeps_the_stop_and_the_recovery_record_names_it(self):
+        self.q = self.notice("Claude Code")
+        self.step(SETTLED, USAGE_LIMIT)
+        stop = cqn.open_stop(self.ws)
+        self.assertTrue(stop)
+        for worked in (False, True):            # seen again at once, or after one reading of a turn that ran
+            for said in (" · resets 8pm", "", " · resets 3pm"):
+                if worked:
+                    self.step(RUNNING, WORKED)
+                line = "You've hit your usage limit" + said
+                self.step(("blocked-human", "turn-rejected", line), USAGE_LIMIT.replace(
+                    "You've hit your usage limit · resets 3pm", line))
+                self.assertEqual((cqn.open_stop(self.ws), len(self.cards)), (stop, 1), (worked, said))
 
     def test_a_reading_that_shows_nothing_new_is_not_a_recovery(self):
         """Over only on proof from the screen: an empty or unread capture, or the limit's own screen read
@@ -815,11 +843,51 @@ class CardsOver(Base):
         self.assertEqual(q.hit("3pm", reset), "quota-card")
         self.assertNotEqual(self.record()["stop"], first)
 
+    def test_an_estimate_that_moves_or_goes_missing_ends_no_stop(self):
+        """Same account, runtime and cause, and no confirmed recovery between: one stop, one card, none closed."""
+        for before, worked in ((1001, False), (-100, True), (1001, True), (-100, False)):
+            for off in (None, 3600, -3600, 0):
+                with self.subTest(before=before, worked=worked, off=off):
+                    self.setUp()
+                    self.send.stops = True      # as the command that posts the card: a close goes by its stop
+                    q, reset = self.notice(), self.now[0] + 1000
+                    self.assertEqual(q.hit("3pm", reset), "quota-card")
+                    stop = self.record()["stop"]
+                    self.now[0] = reset + before
+                    if worked:
+                        q.cleared(by_screen=True)       # one reading: not yet known to be over
+                        self.now[0] += 10
+                    for _ in range(3):
+                        self.assertEqual(q.hit(*(("", None) if off is None else ("8pm", reset + off))), "")
+                        self.now[0] += 20
+                    self.assertEqual((cqn.open_stop(self.ws), self.sent, self.settled), (stop, [(stop, False)], []))
+                    self.assertFalse((self.ws / "state" / "core-quota-card-owed.json").exists())
+                    q.hit("8pm", reset + 7200, tasks=["dm-2"])      # a further card adds no item of its own
+                    self.assertEqual(self.sent, [(stop, False), (stop, True)])
+                    q.cleared(by_screen=True)
+                    self.now[0] += cqn.CONFIRM_S
+                    q.cleared(by_screen=True)           # now it is known to be over: closed, once
+                    self.assertEqual((self.stops, cqn.open_stop(self.ws)), ([stop], None))
+                    self.assertEqual(q.hit("8pm", reset + 7200), "quota-card")
+                    self.assertNotIn(self.record()["stop"], (stop, None))
+
+    def test_past_its_reset_another_accounts_limit_is_a_new_stop(self):
+        on = ["a"]
+        q = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0])
+        q.hit("3pm", self.now[0] + 600)
+        self.now[0] += 700
+        self.assertEqual(q.hit(), "")
+        q.hit("3pm", self.now[0] + 600)
+        self.now[0] += 700
+        on[0] = "b"
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertEqual(self.settled, [("$card1", False)])
+
     def test_another_limit_ends_the_one_kept_and_the_one_told(self):
         q, reset = self.notice(), self.now[0] + 3600
         q.hit("3pm", reset)
-        q.cleared(by_screen=True)
-        self.assertEqual(q.hit("9pm", reset + 6 * 3600), "quota-card")     # not the limit kept: that one is over
+        q.cleared()
+        self.assertEqual(q.hit("9pm", reset + 6 * 3600), "quota-card")
         self.assertEqual(self.settled, [("$card1", False)])
         self.now[0] += 120
         self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")

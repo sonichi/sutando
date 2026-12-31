@@ -5,9 +5,9 @@ A core at its limit cannot answer, so nobody learns why it went quiet. Each core
 runtime's limit (the Codex seat from the app-server's turn errors, the Claude Code monitor from the
 pane's limit banner) and hands it here. One card when the limit hits, then one more for every owner
 message that arrives while it lasts (`tasks`), so no message waits silently behind the limit; a
-message is carded once. A new episode starts after the limit cleared (a turn that answered, the banner
-gone, or the reset time given has passed) and came back; the same reset time on the same account is the
-same limit, gone from the screen only while a turn ran against it.
+message is carded once. A new episode starts after the limit was known to be over (`cleared`) and came
+back, or when another account, runtime or cause stops the core. The reset time is an estimate: one that
+moves, passes or goes missing changes what is told, never which episode it is.
 The episode lives in `<workspace>/state/core-quota-card.json`, so a restart does not send it again.
 Once the episode is over, each card posted for it is changed in place to say so (the sender's `settle`): a card
 waits on the owner until its own message changes, and a newer card under it does not end that.
@@ -333,14 +333,13 @@ class QuotaNotice:
     def _on(self) -> str:
         try:
             return (self.signin() if self.signin else "") or ""
-        except Exception:  # noqa: BLE001 - unread: the reset time alone tells the limits apart
+        except Exception:  # noqa: BLE001 - unread: the limit is taken for the one already told
             return ""
 
-    def _same(self, rec: dict, reset_at) -> bool:
-        """Whether a limit that resets at `reset_at` is the one `rec` tells of."""
-        until, on = rec.get("reset_at"), self._on()
-        return (reset_at is not None and until is not None and abs(float(reset_at) - float(until)) <= SAME_RESET_S
-                and (not on or not rec.get("on") or on == rec["on"]))
+    def _other_account(self, rec: dict) -> bool:
+        """Whether the account in use is known to be another than the one `rec` tells of."""
+        on = self._on()
+        return bool(on and rec.get("on") and on != rec["on"])
 
     def health(self, state: str, resets_at=None) -> None:
         if not self.runtime:
@@ -530,11 +529,12 @@ class QuotaNotice:
         if rec.get("since") and (rec.get("why") or "quota") != why:
             over, rec = over + [rec], {}     # signed out after a limit, or the other way: a new episode
         until = rec.get("reset_at")
-        if rec.get("told") and until is not None and at >= float(until) and not self._same(rec, reset_at):
-            over, rec = over + [rec], {}     # the earlier limit reset and this is a new one
+        # The reset time is an estimate that moves or goes missing while the core stays stopped: it ends nothing.
+        if rec.get("told") and until is not None and at >= float(until) and self._other_account(rec):
+            over, rec = over + [rec], {}     # the earlier account's limit reset and this is another's
         last = rec.get("last")
         if isinstance(last, dict) and last.get("since") and last.get("name") == self.name and last.get("why") == why \
-                and (self._same(last, reset_at) or last.get("reset_at") is None):
+                and not self._other_account(last):
             # A turn ran against the limit already told, or it is back before it was known to be over.
             rec = {k: v for k, v in last.items() if k != "back"}
         elif isinstance(last, dict):
@@ -552,9 +552,14 @@ class QuotaNotice:
         rec["name"] = self.name
         rec["why"] = why
         rec["seen"] = at                 # a limit with no reset time is dated from when it was last seen
+        told_at, moved = rec.get("reset_at"), False
         if reset_at is not None:
+            moved = told_at is None or abs(float(reset_at) - float(told_at)) > SAME_RESET_S
             rec["reset_at"] = float(reset_at)
-        if reset and not rec.get("reset"):
+        elif told_at is not None and at >= float(told_at):
+            # Still stopped past the time given, and no other is known: that time is not told on.
+            rec = {k: v for k, v in rec.items() if k not in ("reset", "reset_at")}
+        if reset and (moved or not rec.get("reset")):
             rec["reset"] = reset[:60]
         if credits:
             rec["credits"] = True        # the account can go on with usage credits: the card says how
