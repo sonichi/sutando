@@ -762,6 +762,9 @@ def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, ex
             core = core if core is not None else _core(ws)
             found = _item_again(ws, named, event, _owner_dm(ws, core))
         if found is not None and not found.terminal:
+            with manager.store.locked():        # kept first: the edit that says resolved shows the panel too
+                found.subject = {**(found.subject or {}), "closing_panel": over_card(signed_out)[1]}
+                manager.store.save(found, projection=manager.store.projection(found.id))
             manager.resolve(found.id)
             found = manager.store.load(found.id) or found
         if found is not None:
@@ -792,9 +795,28 @@ def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, ex
     return _over_in_words(ws, event, signed_out, core=core, execute=execute)
 
 
+def over_card(signed_out: bool) -> tuple:
+    """(body, card) a limit or signed-out card's message shows once that is over: the same panel, done,
+    with no button and without the marker by which an app draws the account controls."""
+    words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
+    return ac.build(CARD_ID, "done", title="Account", avatar_=ac.avatar(initial="A"), text=words,
+                    body=f"Account: {words}")
+
+
+def _edit_over(execute, room: str, event: str, body: str, card: dict) -> object:
+    """The closing edit, with its panel. A server whose edit takes words only refuses the panel by name;
+    it gets the words, as a send of its own."""
+    op = f"account-card:over:{ac.send_key(room, event, lambda: 0.0)}"
+    answer = execute("room.message.edit", {"event_id": event, "body": body, "extra_content": {ac.CARD_KEY: card}},
+                     operation_id=f"{op}:panel", room_id=room)
+    said = json.dumps(answer, default=str) if isinstance(answer, dict) and answer.get("is_error") else ""
+    if "INVALID_INPUT" in said or "extra_content" in said:
+        answer = execute("room.message.edit", {"event_id": event, "body": body}, operation_id=op, room_id=room)
+    return answer
+
+
 def _over_in_words(ws: Path, event: str, signed_out: bool, *, core=None, execute=None) -> tuple:
     """`settle` for one card that carries no item: its message is edited to say it is over."""
-    words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -802,8 +824,7 @@ def _over_in_words(ws: Path, event: str, signed_out: bool, *, core=None, execute
         if not room:
             return {"status": "failed", "why": "the owner's DM is not known"}, 1
         execute = execute if execute is not None else _execute(ws, lane or None)
-        answer = execute("room.message.edit", {"event_id": event, "body": f"Account: {words}"},
-                         operation_id=f"account-card:over:{ac.send_key(room, event, lambda: 0.0)}", room_id=room)
+        answer = _edit_over(execute, room, event, *over_card(signed_out))
     except Exception as e:  # noqa: BLE001 - not edited: the card stays as it was
         return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
     if not isinstance(answer, dict) or answer.get("is_error") or not ac._event_id(answer):
@@ -1230,8 +1251,7 @@ def _close_also(ws: Path, item, *, core=None, execute=None) -> None:
     room = _owner_dm(ws, core)
     execute = execute if execute is not None else _execute(ws, str(core.get("instance") or "") or None)
     for event in also:
-        answer = execute("room.message.edit", {"event_id": event, "body": fallback_body(item)},
-                         operation_id=f"account-card:over:{ac.send_key(room, event, lambda: 0.0)}", room_id=room)
+        answer = _edit_over(execute, room, event, fallback_body(item), over_card(item.kind == "auth")[1])
         if not isinstance(answer, dict) or answer.get("is_error") or not ac._event_id(answer):
             raise RuntimeError("a second message of the item was not edited")
 

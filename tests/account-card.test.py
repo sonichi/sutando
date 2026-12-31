@@ -4278,10 +4278,50 @@ class LimitOver(Base):
         self.assertEqual((rc, done), (0, {"status": "posted", "event_id": out["event_id"], "edited": True}))
         action, arguments, operation, room = self.fake.calls[-1]
         self.assertEqual((action, room, arguments),
-                         ("room.message.edit", DM, {"event_id": out["event_id"], "body": f"Account: {acc.LIMIT_OVER}"}))
+                         ("room.message.edit", DM, {"event_id": out["event_id"], "body": f"Account: {acc.LIMIT_OVER}",
+                                                    "extra_content": {ac.CARD_KEY: acc.over_card(False)[1]}}))
         self.assertIsNone(acc.issued_cards.live(self.ws, out["event_id"]))
         rc, done = self.run_(["settle", "--event", out["event_id"], "--signed-out"])
         self.assertEqual(self.fake.calls[-1][1]["body"], f"Account: {acc.SIGNED_IN_AGAIN}")
+
+    def assert_done_panel(self, panel, words):
+        self.assertEqual((panel["id"], panel["state"], panel["text"]), (acc.CARD_ID, "done", words))
+        self.assertFalse({"buttons", "groups", acc.CONTROLS} & set(panel), "nothing on it acts")
+
+    def test_every_closing_edit_shows_the_panel_done(self):
+        for signed_out, words in ((False, acc.LIMIT_OVER), (True, acc.SIGNED_IN_AGAIN)):
+            for item in (True, False):
+                with self.subTest(signed_out=signed_out, item=item):
+                    self.setUp()
+                    out = self.run_(["post", "--owner-dm", *(["--signed-out"] if signed_out else ["--retry", "--lead", "x"]),
+                                     "--stop", "stop_a", *([] if item else ["--no-item"])])[1]
+                    rc, _ = self.run_(["settle", "--stop", "stop_a", "--event", out["event_id"]]
+                                      + (["--signed-out"] if signed_out else []))
+                    self.assertEqual(rc, 0)
+                    edits = self.project()
+                    if item:
+                        (edit,) = edits                 # both keys in one edit: the request resolved, the panel done
+                        self.assertEqual(edit["extra_content"][HITL]["status"], "resolved")
+                        self.assertNotIn("closing_panel", json.dumps(edit["extra_content"][HITL]))
+                    else:
+                        self.assertEqual(edits, [])
+                        edit = self.fake.calls[-1][1]
+                        self.assertEqual((set(edit["extra_content"]), edit["event_id"]), ({ac.CARD_KEY}, out["event_id"]))
+                    self.assert_done_panel(edit["extra_content"][ac.CARD_KEY], words)
+
+    def test_a_server_whose_edit_takes_words_only_gets_the_words(self):
+        rc, out = self.run_(["post", "--room", DM])
+        real, asked = self.fake.execute, []
+
+        def execute(action, arguments, **kw):
+            asked.append(kw["operation_id"])
+            if "extra_content" in arguments:
+                return {"is_error": True, "code": "INVALID_INPUT"}
+            return real(action, arguments, **kw)
+        self.fake.execute = execute
+        rc, done = self.run_(["settle", "--event", out["event_id"]])
+        self.assertEqual((rc, self.fake.calls[-1][1]), (0, {"event_id": out["event_id"], "body": f"Account: {acc.LIMIT_OVER}"}))
+        self.assertEqual(len(set(asked)), 2)            # each its own send
 
     def test_an_edit_the_platform_refuses_changes_nothing_and_says_so(self):
         rc, out = self.run_(["post", "--room", DM])
@@ -4445,7 +4485,7 @@ class Room:
                                          {"body": arguments["body"], **arguments["extra_content"]})
         for n, (action, arguments, _op, _room) in enumerate(calls, 1):
             if action == "room.message.edit" and arguments["event_id"] in self.messages:
-                self.messages[arguments["event_id"]] = {"body": arguments["body"]}
+                self.messages[arguments["event_id"]] = {"body": arguments["body"], **arguments.get("extra_content", {})}
         for e in edits:
             if e.get("op") == "edit" and e["event_id"] in self.messages:
                 self.messages[e["event_id"]] = {"body": e["body"], **e.get("extra_content", {})}
@@ -4746,9 +4786,9 @@ class OneStop(LimitOver):
             self.clock[0] += 61
 
     def waiting(self, events):
-        """Those of `events` that still show their card."""
+        """Those of `events` whose card is not shown as done."""
         room = self.room()
-        return [e for e in events if ac.CARD_KEY in room.messages[e]]
+        return [e for e in events if room.messages[e].get(ac.CARD_KEY, {}).get("state", "done") != "done"]
 
     def each_kind(self):
         for signed_out in (False, True):

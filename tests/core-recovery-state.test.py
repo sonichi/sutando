@@ -676,6 +676,38 @@ class OpenStop(unittest.TestCase):
             self.assertFalse(crs.update(self.ws, {"state": "running"}, runtime="claude", now=self.t))
         self.assertIsNone(crs.read(self.ws, max_age_s=None))
 
+    def test_the_first_cards_event_stands_beside_the_id_and_goes_with_it(self):
+        def event():
+            self.tick()
+            return (crs.read(self.ws, max_age_s=None) or {}).get("original_event_id")
+        self.assertIsNone(event())
+        self.notice.hit("3pm", NOW + 7200)
+        self.assertEqual(event(), "$card")
+        self.notice.hit("3pm", NOW + 7200, tasks=["typed"])     # a further card is not the original
+        self.assertEqual(event(), "$card")
+        self.notice.cleared(by_screen=True)
+        self.assertEqual(event(), "$card", "recovery is not confirmed")
+        whole = self.file.read_text()
+        self.file.write_text("{torn")
+        self.assertEqual(event(), "$card", "unreadable: the last pair is kept")
+        self.file.write_text(whole)
+        self.t += self.cqn.CONFIRM_S
+        self.notice.cleared(by_screen=True)
+        self.tick()
+        self.assertEqual([k for k in crs.read(self.ws, max_age_s=None) if k in ("stop_id", "original_event_id")], [])
+
+    def test_an_event_that_is_not_known_is_left_out(self):
+        self.notice.hit("3pm", NOW + 7200)
+        rec = self.notice.load()
+        rec.pop("events")
+        self.notice.save(rec)
+        self.assertEqual(self.tick(), rec["stop"])
+        self.assertNotIn("original_event_id", crs.read(self.ws, max_age_s=None))
+        for bad in ("card", "$", "$a b", "$a\n", 7):
+            self.assertNotIn("original_event_id", crs.coerce(
+                {"v": 1, "state": "idle", "stop_id": rec["stop"], "original_event_id": bad}), repr(bad))
+        self.assertNotIn("original_event_id", crs.coerce({"v": 1, "state": "idle", "original_event_id": "$card"}))
+
     def test_an_id_of_another_shape_is_dropped(self):
         for bad in ("stop_", "stop_0123456789ABCDEF", "stop_0123456789abcdef\n", 7):
             self.assertNotIn("stop_id", crs.coerce({"v": 1, "state": "idle", "stop_id": bad}), repr(bad))
@@ -708,7 +740,7 @@ class Contract(unittest.TestCase):
         """The core reads idle again while the stop's card is still open: the id stays in the record."""
         want = fixture("heartbeat.stop_open.json")["health"]["recovery"]
         got = derive({"state": "idle-ready"}, runtime="claude", model="opus", waiting_tasks=0, restarts_10m=0,
-                     stop_id="stop_0123456789abcdef")
+                     stop_id="stop_0123456789abcdef", original_event_id="$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE")
         self.assertEqual(got, want)
 
     def test_the_heartbeat_fixtures_name_the_capability_and_fit_the_bounds(self):

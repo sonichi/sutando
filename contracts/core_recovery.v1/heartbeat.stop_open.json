@@ -22,6 +22,7 @@
       "v": 1,
       "incident": "inc_fda5776a",
       "stop_id": "stop_0123456789abcdef",
+      "original_event_id": "$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE",
       "state": "idle",
       "since": 1763730120,
       "runtime": "claude",

@@ -332,13 +332,19 @@ class StopUnread(Exception):
 
 
 def open_stop(workspace) -> Optional[str]:
-    """The id of the stop whose card is still open, else None. It stays while a recovery is seen but
-    not yet confirmed (kept under `last`), and goes when the record is emptied."""
+    """The id of the stop whose card is still open, else None (`open_card`)."""
+    return open_card(workspace)[0]
+
+
+def open_card(workspace) -> tuple:
+    """(the id of the stop whose card is still open, that stop's first card's event), each None when not
+    known. They stay while a recovery is seen but not yet confirmed (kept under `last`), and go when the
+    record is emptied."""
     path = Path(workspace).joinpath(*FILE)
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None
+        return None, None
     except (OSError, ValueError) as e:
         raise StopUnread(type(e).__name__) from e
     if not isinstance(rec, dict):
@@ -346,7 +352,12 @@ def open_stop(workspace) -> Optional[str]:
     if not rec.get("since") and isinstance(rec.get("last"), dict):
         rec = rec["last"]
     carded = rec.get("since") and rec.get("told") and rec.get("via") != "notice"
-    return rec["stop"] if carded and isinstance(rec.get("stop"), str) else None
+    if not (carded and isinstance(rec.get("stop"), str)):
+        return None, None
+    events = rec.get("events") if isinstance(rec.get("events"), list) else []
+    # Only the newest EVENTS_KEEP are kept, so a full list may have lost the first.
+    first = events[0] if events and len(events) < EVENTS_KEEP and isinstance(events[0], str) else None
+    return rec["stop"], first
 
 
 class QuotaNotice:

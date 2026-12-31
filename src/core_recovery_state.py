@@ -104,7 +104,8 @@ _CREDIT_TEXT = re.compile(r"\bout of (?:usage )?credits?\b|\bcredit balance\b|\b
 #: The documented shape of each identifier the record carries; a value of any other shape is dropped.
 MODEL_NAMES = ("opus", "sonnet", "haiku", "fable", "default")
 _SHAPES = {"incident": re.compile(r"inc_[0-9a-f]{8}"), "account": re.compile(r"acct_[0-9a-f]{6}"),
-           "model": re.compile("|".join(MODEL_NAMES)), "stop_id": re.compile(r"stop_[0-9a-f]{16}")}
+           "model": re.compile("|".join(MODEL_NAMES)), "stop_id": re.compile(r"stop_[0-9a-f]{16}"),
+           "original_event_id": re.compile(r"\$[A-Za-z0-9._~:/+=-]{1,254}")}
 MAX_INT = 2 ** 53
 # A model switch names an opaque row token (runtime_models.record), never a model or a label.
 _MODEL_KEY = re.compile(r"o[0-9a-f]{12}")
@@ -151,6 +152,8 @@ def coerce(record: Any) -> Optional[dict]:
         value = record.get(key)
         if isinstance(value, str) and shape.fullmatch(value):
             out[key] = value
+    if "stop_id" not in out:
+        out.pop("original_event_id", None)      # it names that stop's card, and nothing without the stop
     if record.get("runtime") in RUNTIMES:
         out["runtime"] = record["runtime"]
     if record.get("reason") in REASONS and out["state"] in REASON_STATES and out.get("runtime") != "codex":
@@ -175,7 +178,7 @@ def coerce(record: Any) -> Optional[dict]:
     return {k: out[k] for k in _ORDER if k in out}
 
 
-_ORDER = ("v", "incident", "stop_id", "state", "reason", "since", "reset_at", "runtime", "model", "account",
+_ORDER = ("v", "incident", "stop_id", "original_event_id", "state", "reason", "since", "reset_at", "runtime", "model", "account",
           "waiting_tasks", "restarts_10m", "actions", "switch_models", "model_labels", "switch_runtimes", "menu")
 #: A label is the runtime's own words for a choice: printable, bounded, never a purchase.
 _LABEL_MAX = 80
@@ -287,7 +290,7 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
            waiting_tasks: Optional[int] = None, restarts_10m: Optional[int] = None,
            runtimes_available: tuple = (), models_offered: Optional[list] = None,
            model_labels: Optional[list] = None, crash_since: Optional[float] = None,
-           stop_id: Optional[str] = None) -> dict:
+           stop_id: Optional[str] = None, original_event_id: Optional[str] = None) -> dict:
     """The C1 recovery block for this moment. Pure: every input is passed in.
     `models_offered` is the keys of the runtime's own model list a switch may name
     (runtime_models.offer); without it no model switch is offered.
@@ -319,6 +322,8 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
                     "state": state, "since": since}
     if stop_id:
         record["stop_id"] = stop_id     # whatever the state: a stop stays open until recovery is confirmed
+        if original_event_id:
+            record["original_event_id"] = original_event_id
     # Read from this tick's screen only, so it goes when the screen does.
     if supervisor.get("state") == "blocked-human" and supervisor.get("kind") == SESSION_ACCOUNT:
         record["reason"] = SESSION_ACCOUNT
@@ -538,20 +543,21 @@ def gather(workspace: Path, supervisor: Optional[dict], *, now: float, runtime: 
         restarts_10m=None if launches is None else len(launches), runtimes_available=runtimes_on_host(),
         crash_since=crash_loop_start(workspace, now) if launches else None,
         models_offered=[e["key"] for e in offered], model_labels=[e["label"] for e in offered],
-        stop_id=_stop_id(workspace))
+        **dict(zip(("stop_id", "original_event_id"), _open_card(workspace))))
 
 
-def _stop_id(workspace: Path) -> Optional[str]:
-    """The open stop's id, copied from the notice that minted it. A notice that cannot be read keeps the
-    last id reported; with none to keep it raises, since a record without the id would read as closed."""
+def _open_card(workspace: Path) -> tuple:
+    """(the open stop's id, its first card's event), copied from the notice that minted the id. A notice
+    that cannot be read keeps the last pair reported; with no id to keep it raises, since a record without
+    the id would read as closed."""
     import core_quota_notice
     try:
-        return core_quota_notice.open_stop(workspace)
+        return core_quota_notice.open_card(workspace)
     except core_quota_notice.StopUnread:
-        kept = (read(workspace, max_age_s=None) or {}).get("stop_id")
-        if kept is None:
+        kept = read(workspace, max_age_s=None) or {}
+        if kept.get("stop_id") is None:
             raise
-        return kept
+        return kept["stop_id"], kept.get("original_event_id")
 
 
 def _offered(workspace: Path, runtime: Optional[str], model: Optional[str], hold: Optional[dict]) -> list:

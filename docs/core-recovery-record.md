@@ -78,6 +78,10 @@ agents never share one, and it says nothing of when or why. It is absent before 
 without a card. When the notice's record cannot be read, the last id reported is kept; with none to
 keep, no record is written. An older server ignores the field.
 
+`original_event_id` is the event id of the message that carries that stop's first card. It stands beside
+`stop_id`, for as long, and never without it. It is left out when it is not known (the send's answer was
+lost, or the card was posted by a version that did not keep it).
+
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never
   copied from a stored record, so a pause stays one incident across monitor restarts.
