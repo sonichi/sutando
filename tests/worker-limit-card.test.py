@@ -114,6 +114,22 @@ class OneCardPerCause(Base):
         self.hits(1, "Ada")
         self.assertNotEqual(self.cards()[0].id, card.id, "a limit after that is a new card")
 
+    def test_a_last_worker_that_is_gone_closes_it_without_word_of_work(self):
+        for ends in (("cancel", "cancel"), ("resolve", "cancel"), ("cancel", "resolve")):
+            with self.subTest(ends=ends):
+                self.sent.clear()
+                for n, name in enumerate(("Ada", "Ben"), 1):
+                    self.hits(n, name)
+                [card] = self.cards()
+                for n, how in enumerate(ends, 1):
+                    own = next(r for r in self.manager().active() if r.subject.get("session") == session(n))
+                    getattr(self.manager(), how)(own.id)
+                    wlc.sync(self.manager())
+                    self.post()
+                self.post()
+                self.assertEqual(self.manager().get(card.id).status, "cancelled" if ends[-1] == "cancel" else "resolved")
+                self.assertEqual("has continued its work" in str(self.sent), ends[-1] == "resolve")
+
     def test_another_model_or_another_account_is_another_card(self):
         self.accounts[session(3)] = "two"
         self.hits(1, "Ada")
