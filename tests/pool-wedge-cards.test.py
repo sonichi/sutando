@@ -457,5 +457,97 @@ class CardEdges(unittest.TestCase):
             sys.modules.update(saved)
 
 
+class NoSession(Tmux):
+    """tmux answers for the worker's session with `err`; the monitor's and the pool's cards read it alike."""
+
+    def __init__(self, err=f"can't find session: {NAME}"):
+        super().__init__("")
+        self.err = err
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        return Done(1, "", self.err)
+
+
+class AWorkerWithNoSessionLeft(unittest.TestCase):
+    """Nobody can clear these cards from a pane: the session they quote is gone."""
+
+    def setUp(self):
+        self.ws = pool()
+
+    def end_run(self):
+        wi.end_incarnation(self.ws, WID, wi.incarnations(self.ws, WID)[-1]["incarnation_id"], "killed")
+
+    def pool_card(self, pane="gate", which=HUMAN):
+        return card(self.ws, which, PANES[pane])[2]
+
+    def monitor_card(self, session=NAME):
+        from hitl import tui_gate
+        req = tui_gate.requirement_for("blocked-human", "selection", PANES["limit"], session, "awaiting user: selection",
+                                       "blocked", runtime="claude", episode=tui_gate.LIMIT_EPISODE,
+                                       guard=tui_gate.limit_guard(session))
+        self.assertEqual(req.kind, "core-blocked")
+        return manager(self.ws).create(req)
+
+    def owe(self):
+        inbox = self.ws / "deliveries" / WID
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "task-9.txt").write_text("x")
+        (self.ws / "tasks").mkdir(exist_ok=True)
+        (self.ws / "tasks" / "task-9.txt").write_text("id: task-9\ntask: x\n")
+
+    def sweep(self, tmux=None, **kw):
+        # What the pool's sweep passes for a worker it can't observe: no clear, no wedge, no session.
+        kw.setdefault("observations", {WID: {"session_alive": None, "work_outstanding": False}})
+        return wc.resolve_cleared(self.ws, set(), manager=manager(self.ws), runner=tmux or NoSession(), **kw)
+
+    def test_its_pending_cards_close_and_remind_no_more(self):
+        from hitl import renotify
+        pool_card, monitor_card = self.pool_card(), self.monitor_card()
+        self.end_run()
+        self.assertEqual(sorted(self.sweep()), sorted([pool_card.id, monitor_card.id]))
+        done = manager(self.ws).get(pool_card.id)
+        self.assertEqual(done.status, "resolved")
+        self.assertIn(done.status, renotify.TERMINAL_STATUSES)
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_run_never_recorded_as_ended_closes_too(self):
+        req = self.pool_card()
+        self.assertEqual(self.sweep(), [req.id])
+
+    def test_owed_work_keeps_them(self):
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        self.owe()
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_tmux_that_gives_no_clear_answer_closes_nothing(self):
+        def boom(*a, **k):
+            raise OSError("no tmux")
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        for tmux in (NoSession("permission denied"), NoSession(""), boom):
+            self.assertEqual(self.sweep(tmux), [])
+
+    def test_a_live_session_keeps_them(self):
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        self.assertEqual(self.sweep(Tmux(PANES["limit"])), [])
+
+    def test_an_unreadable_deliveries_folder_closes_nothing(self):
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        (self.ws / "deliveries").mkdir(exist_ok=True)
+        (self.ws / "deliveries" / WID).write_text("not a folder")
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_pressed_card_and_another_sessions_card_stay(self):
+        pressed = self.pool_card("frozen", FROZEN)
+        press(self.ws, pressed, wc.ESCAPE_ACTION)
+        self.monitor_card("sutando-core")
+        self.end_run()
+        self.assertEqual(self.sweep(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
