@@ -169,6 +169,19 @@ describe('meeting dictation', () => {
 		assert.ok(readFileSync(t.md.notePath!, 'utf-8').endsWith(`] ${line}\n`));
 	});
 
+	for (const [line, noted] of [
+		['and take notes on the budget. Sutando, come back.', 'and take notes on the budget.'],
+		['silent and take notes for Anna. Sutando come back', 'silent and take notes for Anna.'],
+	]) it(`an exit phrase later in the line cuts nothing before it: ${line}`, async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		const note = t.md.notePath!;
+		t.provider.say(line);
+		await tick();
+		assert.equal(t.mode, 'agent');
+		assert.ok(readFileSync(note, 'utf-8').endsWith(`] ${noted}\n`));
+	});
+
 	it('the end of an echo with a full stop is cut from the speech after it', async () => {
 		const t = setup();
 		await t.md.enter(MEETING_ENTRY_SAY);

@@ -113,7 +113,7 @@ export function withoutConfirmationEcho(line: string, confirmation: string): str
 		if (command && !command.before && !command.after && !command.following) continue;
 		const after = line.slice(end);
 		const rest = after.replace(/^[\s,.!?。，！？"”]+/, '');
-		if (!rest || command || /^["”]?[.!?。！？]/.test(after) || findExitCommand(rest)) return rest;
+		if (!rest || command || /^["”]?[.!?。！？]/.test(after) || findExitCommand(rest)?.before === '') return rest;
 	}
 	return line;
 }
