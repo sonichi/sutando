@@ -23,7 +23,8 @@ class HookMissing(unittest.TestCase):
         self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.marker = self.state / "installed-script.sha256"
         self.enterContext(mock.patch.object(cli, "installed_marker_path", lambda: self.marker))
-        self.cfg = {"AGENT_MXID": AGENT, "STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
+        self.cfg = {"AGENT_MXID": AGENT, "STATE_DIR": str(self.state), "GATEWAY_INSTANCE": "",
+                    "REPLY_COMMAND": "/opt/muse/bin/ag2-sparrow-hatch"}
         self.now = time.time()
 
     def ran(self, ago):
@@ -52,7 +53,7 @@ class HookMissing(unittest.TestCase):
         line = self.said()
         self.assertEqual(line.count("\n"), 1)
         self.assertTrue(line.startswith(keepalive.HOOK_MISSING))
-        self.assertIn(f"ag2-sparrow-hatch setup --mxid {AGENT}", line)
+        self.assertIn(f"`/opt/muse/bin/ag2-sparrow-hatch setup --mxid {AGENT}`", line)
         self.assertIn("there but switched off, switch it on", line)  # setup calls a disabled hook registered
         self.assertIn("If your host refuses, stop there", line)
         for later in (900, 1800, 86400):
@@ -83,6 +84,14 @@ class HookMissing(unittest.TestCase):
         text = keepalive.render_task("ag2-sparrow-hatch")
         self.assertIn(f"starting with {keepalive.HOOK_MISSING}, do what that line says, once", text)
         self.assertIn("Change nothing else, retry nothing, and post nothing anywhere", text)
+
+    def test_whoever_registers_the_task_is_given_the_same_rule(self):
+        self.assertIn(keepalive.TASK_RULE, keepalive.register_step(self.cfg))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                mock.patch.object(keepalive, "last_keepawake", return_value=None):
+            cli._keepalive_facts(self.cfg)
+        self.assertIn(f"instruction: {keepalive.TASK_RULE}", out.getvalue())
 
 
 if __name__ == "__main__":

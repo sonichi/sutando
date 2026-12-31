@@ -78,6 +78,9 @@ UPGRADE_HELD = "upgrade-held"
 RESTART_PENDING, UNSUPPORTED_INSTALL = running_version.RESTART_PENDING, "unsupported-install"
 # Starts the one line of the scheduled run that asks the agent to do something itself.
 HOOK_MISSING = "WAKE-UP MISSING:"
+# The scheduler never reads the task file, so whoever registers the task has to be given this too.
+TASK_RULE = (f"If its output has a line starting with {HOOK_MISSING}, do what that line says, once. "
+             "Change nothing else, retry nothing, and post nothing anywhere.")
 REASON_HINTS = {
     UPGRADE_HELD: "another install's ag2-sparrow upgrade of this Python environment is not settled, "
                   "so its files are unverified and Sparrow is not restarted until it settles",
@@ -667,16 +670,15 @@ def register_step(cfg: dict) -> str:
     """What the agent must do: Hatch's scheduler does not run task files dropped on disk."""
     return (f"create a scheduled task through your scheduler (a file on disk is not enough): "
             f"name {task_name()}, every {INTERVAL_MIN} minutes, running exactly: "
-            f"{scheduled_command(cfg)} ; then confirm it appears in your scheduled "
-            "task list")
+            f"{scheduled_command(cfg)} ; with this instruction for the run: {TASK_RULE} "
+            "Then confirm it appears in your scheduled task list")
 
 
 def render_task(command: str, scheduled: str = "") -> str:
     return (f"{TASK_MARKER}\n# {task_name()} (every {INTERVAL_MIN} minutes)\n\n"
             "Run this command once, then stop. It keeps this agent awake, restarts the AG2 "
             "Space listener (Sparrow) only if it is down, and appends one line to the "
-            f"keepalive log. If its output has a line starting with {HOOK_MISSING}, do what that line says, "
-            "once. Change nothing else, retry nothing, and post nothing anywhere.\n\n"
+            f"keepalive log. {TASK_RULE}\n\n"
             f"```sh\n{scheduled or keepawake_command(command)}\n```\n")
 
 
@@ -1734,7 +1736,7 @@ def _say_hook_missing(cfg: dict, now: float) -> None:
         _cli._write(said, since, 0o600)
         print(f"{HOOK_MISSING} the hook {_cli.hook_id()} that wakes you for s.space messages has not run since {_utc(hook)}. "
               "Look for it with your hooks tool. If it is there but switched off, switch it on. If it is not there, run "
-              f"`ag2-sparrow-hatch setup --mxid {cfg.get('AGENT_MXID') or '<your agent id>'}` once and register the hook "
+              f"`{_cli.command_line(_command(cfg), 'setup', '--mxid', cfg.get('AGENT_MXID') or '<your agent id>')}` once and register the hook "
               "definition it prints, exactly as printed. If your host refuses, stop there. This is said once.")
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE hook missing: {diagnostics.describe(e)}", file=sys.stderr)
