@@ -82,6 +82,17 @@ Sutando posts no macOS desktop notifications unless you opt in:
 
 Off by default. Only a JSON `true` turns them on; any other value, or a config that cannot be read, leaves them off. Every macOS sender asks the one reader: `resolve_macos_notifications()` in `src/sutando_config.py` (TypeScript: `resolveMacosNotifications()` in `src/sutando_config.ts`; shell: `bash scripts/sutando-config.sh macos-notifications`, used by `src/macos-notify.sh`). With it off, pending questions, bridge restarts, the agent shepherd and health alerts still reach you through your DM or the core's task queue; a banner that only acknowledged your own action (a context drop, a screen recording) is simply not shown.
 
+## Account card as a screen (`cards.account_status`)
+
+```json
+{ "cards": { "account_status": true } }
+```
+
+Off by default; only a JSON `true` turns it on. With it on, the account card and a usage-limit or signed-out card
+also carry an `AccountStatus` screen under `space.ag2.surface`, beside the card they are today, and the record of
+their buttons is made from that screen. A card the screen has no field for goes out as before. Leave it off until
+the apps draw `AccountStatus`.
+
 ## Windows launch route (`launch.windows_route`)
 
 Sutando has two sets of launchers: the PowerShell scripts (`src/startup.ps1` and its siblings) and the

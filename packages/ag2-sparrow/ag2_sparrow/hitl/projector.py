@@ -38,6 +38,7 @@ from .schema import (
 )
 
 CARD_FIELD = "space.ag2.card"
+SURFACE_FIELD = "space.ag2.surface"
 Sender = Callable[[Dict], Dict]
 Clock = Callable[[], float]
 
@@ -320,10 +321,11 @@ def pending_ids(manager: HitlManager, clock: Optional[Clock] = None,
 
 
 def _closing_panel(req: HumanRequirement) -> Dict:
-    """The panel a closed requirement's message shows from then on (`subject.closing_panel`), for one
-    posted beside a card: an edit replaces the whole content, so without it the card is gone."""
-    panel = (req.subject or {}).get("closing_panel")
-    return {CARD_FIELD: panel} if req.terminal and isinstance(panel, dict) else {}
+    """The panel a closed requirement's message shows from then on (`subject.closing_panel`, and the screen
+    `closing_surface`), for one posted beside a card: an edit replaces the whole content, so without it the
+    card is gone."""
+    shows = {CARD_FIELD: (req.subject or {}).get("closing_panel"), SURFACE_FIELD: (req.subject or {}).get("closing_surface")}
+    return {k: v for k, v in shows.items() if req.terminal and isinstance(v, dict)}
 
 
 def project(manager: HitlManager, send: Sender, room_id: str,

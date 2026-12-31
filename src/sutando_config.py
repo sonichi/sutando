@@ -69,6 +69,7 @@ _KNOWN_TOP_LEVEL_KEYS = {
     "stand",          # this instance's `Stand:` commit-trailer value
     "skills",
     "notifications",
+    "cards",
     "egress",
     "launch",
 }
@@ -86,6 +87,7 @@ _OBJECT_TOP_LEVEL_KEYS = {
     "bridges",
     "skills",
     "notifications",
+    "cards",
     "egress",
     "launch",
 }
@@ -679,6 +681,23 @@ def resolve_macos_notifications(repo_root: Optional[Path] = None) -> bool:
         print(f"sutando config: notifications.macos must be a JSON boolean, got {val!r}; "
               f"treated as false", file=sys.stderr)
         return False
+    return val is True
+
+
+def resolve_account_status(repo_root: Optional[Path] = None) -> bool:
+    """``cards.account_status``: whether the account card also goes out as an AccountStatus screen.
+
+    Off by default. Only a real JSON ``true`` opts in; any other value, or a config that cannot be read,
+    is off, so the card goes out as it always did.
+    """
+    try:
+        val = (load_config(repo_root).get("cards") or {}).get("account_status")
+    except Exception as exc:  # noqa: BLE001 - a card must go out whatever the config holds
+        print(f"sutando config: cannot read cards.account_status ({exc}); treated as false", file=sys.stderr)
+        return False
+    if val is not None and not isinstance(val, bool):
+        print(f"sutando config: cards.account_status must be a JSON boolean, got {val!r}; treated as false",
+              file=sys.stderr)
     return val is True
 
 

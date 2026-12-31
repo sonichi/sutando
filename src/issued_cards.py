@@ -134,19 +134,21 @@ def intend(workspace: Path, operation_id: str, *, now: Optional[float] = None) -
 
 def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: str = "", lane: str = "",
            handler: str = "", now: Optional[float] = None, ttl_s: float = TTL_S,
-           issued_at: Optional[float] = None, edited: bool = False, stop: str = "") -> bool:
+           issued_at: Optional[float] = None, edited: bool = False, stop: str = "",
+           surface: Optional[Mapping[str, object]] = None) -> bool:
     """Remember that this agent posted `card` as `event_id` in `room` on connection `lane`; `handler` is
     the script that runs its commands. Older records of the same card id in that room are dropped; a card
     issued before a live one of its id (`issued_at`, from intend()) is retired instead. With `edited`,
     `card` is what `event_id` shows now (an accepted edit of a card this agent posted there): that event's
     earlier record, live or retired, gives way to it. `stop`: the limit or sign-out the card tells of, so no
-    tap on it ever reaches the card of another one. False when the card offers no reply to remember, or
+    tap on it ever reaches the card of another one. `surface`: the screen the message also shows, kept for the
+    edit that closes it. False when the card offers no reply to remember, or
     was not kept."""
     if not (isinstance(event_id, str) and event_id.startswith("$")):
         return False
     payloads, picker, card_id = offered(card), has_picker(card), str(card.get("id") or "")
     sealed = {"sealed": sealed_offers(card)} if sealed_offers(card) else {}
-    of_stop = {"stop": stop} if stop else {}
+    of_stop = {**({"stop": stop} if stop else {}), **({"surface": dict(surface)} if surface else {})}
     from file_lock import locked_file
     from local_record import write_whole
     now = time.time() if now is None else now
@@ -207,7 +209,7 @@ def _retire_until(entry: object, now: float) -> float:
 
 
 # What a retired record keeps of its card, so a later tap on it is still known as one on this agent's card.
-_KEPT = ("room", "card_id", "lane", "handler", "offers", "picker", "sealed", "stop")
+_KEPT = ("room", "card_id", "lane", "handler", "offers", "picker", "sealed", "stop", "surface")
 
 
 def _retire(entry: object, why: str, now: float, by: str = "") -> dict:
@@ -250,6 +252,15 @@ def of_stop(workspace: Path, stop: str) -> list:
         raise ValueError("the card ledger is not an object")
     return [k for k, v in [*(doc.get("retired") or {}).items(), *(doc.get("cards") or {}).items()]
             if isinstance(v, dict) and stop and v.get("stop") == stop and v.get("why") != "settled"]
+
+
+def unclosed(workspace: Path, event_id: str) -> Optional[dict]:
+    """The record of the card posted as `event_id` that nobody settled, past its time or replaced too; else None."""
+    path = ledger_path(workspace)
+    for entry in (_read(path).get(str(event_id or "")), (_load(path).get("retired") or {}).get(str(event_id or ""))):
+        if isinstance(entry, dict) and entry.get("why") != "settled":
+            return entry
+    return None
 
 
 def live(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Optional[dict]:
