@@ -325,7 +325,7 @@ def test_tasks_with_no_media_are_acked_before_a_siblings_media_is_fetched():
         events = _round_events(m)
         media = f"[{m.MEDIA_MARKER_TAG}:mxc://example.org/slow]"
         batch = [dict(_served("task-a1"), channel_id="!n:x"),
-                 dict(_served("task-a2", f"look {media}"), channel_id="!m:x"),
+                 dict(_served("task-a2", f"{media} look"), channel_id="!m:x"),
                  dict(_served("task-a3"), channel_id="!n:x")]
         fates = {m._served_key(t): None for t in batch}
         m._take_served_round(batch, set(), [], fates, [])
@@ -386,7 +386,7 @@ def test_a_follow_up_never_overtakes_a_photo_in_its_own_conversation():
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
         _round_events(m)
-        photo = f"photo [{m.MEDIA_MARKER_TAG}:mxc://example.org/p]"
+        photo = f"[{m.MEDIA_MARKER_TAG}:mxc://example.org/p] photo"
         batch = [dict(_served("task-o1", photo), channel_id="!r:x"),
                  dict(_served("task-o2", "what is in it?"), channel_id="!r:x"),
                  dict(_served("task-o3", "hi"), channel_id="!q:x")]
@@ -398,7 +398,7 @@ def test_a_task_in_another_conversation_still_queues_before_the_photo():
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
         _round_events(m)
-        photo = f"photo [{m.MEDIA_MARKER_TAG}:mxc://example.org/p]"
+        photo = f"[{m.MEDIA_MARKER_TAG}:mxc://example.org/p] photo"
         batch = [dict(_served("task-x1", photo), channel_id="!r:x"),
                  dict(_served("task-x2", "hello"), channel_id="!q:x")]
         assert _written_order(m, batch) == ["task-x2", "task-x1"]

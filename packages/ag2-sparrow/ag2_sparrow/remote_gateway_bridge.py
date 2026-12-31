@@ -7507,11 +7507,46 @@ _last_task_beat_at = 0.0
 _QUESTION_IDENTITY = ("question_id", "expected_revision")
 
 
-def _vault_handled(text: str, sender_tier: str) -> str:
+# Fields and text openings the server sets only on a task it builds itself, never on a person's message.
+_SERVER_BUILT_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook", "automation_event", "summon", "hook",
+                        "hook_id", "fire_id", "caused_by", "card_click", "hitl_action", "hitl_click", "asked_by",
+                        "source_agent")
+_SERVER_BUILT_TEXT = re.compile(
+    r"\s*\[[\w. ]{1,20} (?:answer to your room question|approval outcome|outcome of the Action"
+    r"|answer on the screen|Desktop remote action)", re.I)
+
+
+# The mention path adds these to a person's own message; unlike _NOT_A_NEW_MESSAGE (which keeps edits
+# out and mentions out), they do not count against it there.
+_MENTION_PATH_FIELDS = ("agent_trigger", "agent_trigger_id", "playbook")
+
+
+def _event_task(task: dict) -> bool:
+    """Whether the task is a trigger's, whatever its event type looks like: room.mention is a person's message."""
+    return task.get("event_type") not in (None, "", "room.mention")
+
+
+def _command_in_own_words_only(task: dict) -> bool:
+    """Whether a command in this task's text is never acted on: only a task that is positively a
+    person's own message (no event type but room.mention, a message interaction, no server mark) is."""
+    if _event_task(task):
+        return True
+    mention = task.get("event_type") == "room.mention"
+    if task.get("interaction_type") not in (None, "", "message", *(("system_event",) if mention else ())):
+        return True
+    if any(task.get(k) not in (None, "", False, {}, []) for k in _SERVER_BUILT_FIELDS
+           if not (mention and k in _MENTION_PATH_FIELDS)):
+        return True
+    return bool(_SERVER_BUILT_TEXT.match(str(task.get("task") or "")))
+
+
+def _vault_handled(text: str, sender_tier: str, in_place: bool = False, store: bool = True) -> str:
     """`text` with each `vault set KEY VALUE` handled once: intercepted and stored for the owner,
-    redacted for anyone else or when interception fails; never neither. Quoted text is redacted."""
+    redacted for anyone else or when interception fails; never neither. Quoted text is redacted.
+    `in_place`: nothing is stored, and only the command's own line or string is removed.
+    `store=False`: the owner's text is cleaned as at its first serve, and nothing is stored."""
     quoted, own = _quoted_block_cleaned(text)
-    return quoted + _own_words_vault_handled(own, sender_tier)
+    return quoted + _own_words_vault_handled(own, sender_tier, in_place, store)
 
 
 def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
@@ -7523,16 +7558,18 @@ def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
     begin, end, record, _label = reply
     cleaned = {k: redact(v) if isinstance(v, str) else v for k, v in record.items()}
     block = text[begin:end] if cleaned == record else json.dumps(cleaned, ensure_ascii=False)
-    return redact(text[:begin]) + block + text[end:start], text[start:]
+    return redact(text[:begin]) + block + redact(text[end:start]), text[start:]
 
 
-def _own_words_vault_handled(text: str, sender_tier: str) -> str:
+def _own_words_vault_handled(text: str, sender_tier: str, in_place: bool = False, store: bool = True) -> str:
+    if in_place:
+        return vault_set_grammar.redact_commands_in_place(text)
     intercept_fn, redact_fn = _vault_intercept_fns()
     fallback = redact_fn or _local_redact_vault_set
     if sender_tier != "owner" or intercept_fn is None:
         return fallback(text)
     try:
-        result = intercept_fn(text)
+        result = intercept_fn(text) if store else intercept_fn(text, store=False)
     except Exception as e:  # noqa: BLE001 — a broken interceptor still redacts
         _log(f"[vault] intercept errored ({diagnostics.describe(e)}) — redacted, NOT stored")
         return fallback(text)
@@ -7569,21 +7606,27 @@ def _sender_tier(task: dict) -> str:
     return _sender_tier_and_collaborator(task)[0]
 
 
-def _redact_quoted(value, found: set):
+def _redact_quoted(value, found: set, redact=None):
     """`value` with every string in it, dict keys included, redacted: the vault grammar, which only
     redacts here and never intercepts or stores, then the signature scanner. Adds what it found."""
     if isinstance(value, str):
-        unvaulted = (_vault_intercept_fns()[1] or _local_redact_vault_set)(value)
+        unvaulted = (redact or _vault_intercept_fns()[1] or _local_redact_vault_set)(value)
         if unvaulted != value:
             found.add("vault command")
         r = filter_chat_secrets(unvaulted)
         found.update(r.secret_types)
         return r.text
     if isinstance(value, dict):
-        return {_redact_quoted(k, found): _redact_quoted(v, found) for k, v in value.items()}
+        return {_redact_quoted(k, found, redact): _redact_quoted(v, found, redact) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_redact_quoted(v, found) for v in value]
+        return [_redact_quoted(v, found, redact) for v in value]
     return value
+
+
+def _redacted_wake(wake: dict, found: set) -> dict:
+    """`wake` with each of its texts redacted by itself, so that one answer never costs another or the request."""
+    return _redact_quoted(wake, found, lambda text: vault_set_grammar.redact_vault_commands(
+        text, placeholder=vault_set_grammar.IN_ANSWER))
 
 
 def _redacted_question(question) -> "tuple[dict | None, tuple]":
@@ -8336,35 +8379,49 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     return ("Photo attached" if str(kind) == "m.image" else "File attached"), path, ref
 
 
-def _has_media_marker(text: str) -> bool:
-    """Read up to the last "]" only: past it an opening is looked at for nothing."""
-    return bool(MEDIA_MARKER_RE.search(text, 0, text.rfind("]") + 1))
+def _media_markers(body: str, is_event: bool = False):
+    """Where media markers are followed: (tail_at, reply, own row, replied row, markers left as text).
+    Only the row of markers that starts the message's own text, or the quoted record's `body`, counts;
+    an event task follows none. tail_at is None when a quoted block is malformed."""
+    if not body:
+        return 0, None, [], [], 0
+    tail_at, reply = local_task_protocol.quoted_block_spans(body)
+    if tail_at is None:
+        return None, None, [], [], 0
+    texts = [body[tail_at:]] + ([reply[2]["body"]] if reply is not None else [])
+    rows = [[] if is_event else local_task_protocol.leading_markers(t, MEDIA_MARKER_RE, after_prefix=not i)
+            for i, t in enumerate(texts)]
+    # Counted only up to the last "]": past it an opening is looked at for nothing.
+    total = sum(len(MEDIA_MARKER_RE.findall(t, 0, t.rfind("]") + 1)) for t in texts)
+    return tail_at, reply, rows[0], rows[1] if reply is not None else [], total - sum(map(len, rows))
 
 
-def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
-    """Download every media marker in `body` (up to MAX_MEDIA_PER_TASK) to a local
-    file and rewrite each to `[File attached: <path>]` (`[Photo attached: …]` for an
-    image). A marker inside the broker's quoted reply-context record is the replied-to
-    message's: it is fetched the same way, rewritten in place to
+def _maybe_fetch_media(body: str, _refs_out: "list | None" = None, task_id: str = "", is_event: bool = False) -> str:
+    """Download the row of media markers that starts `body`'s own text (up to MAX_MEDIA_PER_TASK)
+    to a local file and rewrite each to `[File attached: <path>]` (`[Photo attached: …]` for an
+    image). The broker's quoted reply-context record is the replied-to message's: when its `body`
+    starts with markers they are fetched the same way, rewritten in place to
     `[… attached (from replied-to message): <path>]` (the record re-encoded, so it stays
     well-formed quoted data) and listed after the message's own. A marker that cannot
-    be fetched is left as it was (drop-in safe).
+    be fetched, or sits anywhere else, is left as it was (drop-in safe).
 
     When `_refs_out` is provided, each fetched file's `AttachmentRef`
     (interaction-model 4D, step 1.5) is appended to it — so _write_task can stamp
     structured `attachments:` headers alongside the legacy body lines."""
-    if not body or not _has_media_marker(body):
-        return body
-    # Only the message itself and the quoted record's `body` are scanned; every other
-    # quoted field stays inert. Each attempt, failed or not, spends one budget slot.
-    tail_at, reply = local_task_protocol.quoted_block_spans(body)
+    tail_at, reply, own_row, replied_row, left = _media_markers(body, is_event)
     if tail_at is None:
         # A malformed quoted block: no part of it can be told from the sender's own text, so nothing is fetched.
-        _log("malformed reply-context block — no media fetched")
+        if MEDIA_MARKER_RE.search(body, 0, body.rfind("]") + 1):
+            _log("malformed quoted block — no media fetched")
         return body
+    if left:
+        _log(f"media marker(s) not followed: {task_id}, {left} marker(s), {'event task' if is_event else 'not at the start'}")
+    if not own_row and not replied_row:
+        return body
+    # Every other quoted field stays inert. Each attempt, failed or not, spends one budget slot.
     budget = [MAX_MEDIA_PER_TASK]
 
-    def resolve(segment: str, quoted: bool, refs: list) -> str:
+    def resolve(segment: str, row: list, quoted: bool, refs: list) -> str:
         def one(m: "re.Match") -> str:
             if budget[0] <= 0:
                 return m.group(0)
@@ -8378,19 +8435,20 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             label, path, ref = got
             refs.append(ref)
             return f"[{label} (from replied-to message): {path}]" if quoted else f"[{label}: {path}]"
-        # Replacement as a FUNCTION so backslashes/`\g<>` in the path can never be
-        # interpreted as re.sub group references.
-        closed = segment.rfind("]") + 1
-        return MEDIA_MARKER_RE.sub(one, segment[:closed]) + segment[closed:]
+        out, at = [], 0
+        for m in row:
+            out.append(segment[at:m.start()] + one(m))
+            at = m.end()
+        return "".join(out) + segment[at:]
 
     own_refs: list = []
     replied_refs: list = []
     del _MEDIA_NOTES[:]
-    tail = resolve(body[tail_at:], False, own_refs)    # the message's own first
+    tail = resolve(body[tail_at:], own_row, False, own_refs)    # the message's own first
     head = body[:tail_at]
     if reply is not None:
         start, end, record, _label = reply
-        quoted = resolve(record["body"], True, replied_refs)
+        quoted = resolve(record["body"], replied_row, True, replied_refs)
         if quoted != record["body"]:
             record = {**record, "body": quoted}
             head = body[:start] + json.dumps(record, ensure_ascii=False) + body[end:tail_at]
@@ -8811,11 +8869,12 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
     intake_owner = (_intake_owner(sender_tier, None if hold else proof)
                     if run is None else (intake_owner or ""))
+    wake_answer = None                          # added after the request's own text is cleaned
     if run is not None:
         tid = run                               # a run its generation's ack owed a publication
         task = {**task, "id": tid}
         if woken and isinstance(task.get("wake"), dict):
-            task = {**task, "task": task_attempts.render_wake(str(task.get("task") or ""), task["wake"])}
+            wake_answer = task["wake"]
         else:
             woken = None
     elif _ATTEMPTS is not None:
@@ -8829,7 +8888,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             return tid, True                    # recorded durably; its ack decides the generation
         task = {**task, "id": tid}
         if woken:
-            task = {**task, "task": task_attempts.render_wake(str(task.get("task") or ""), task["wake"])}
+            wake_answer = task["wake"]
             _log(f"wake for {tid}: episode {woken} queued as a new turn")
     dest = TASKS_DIR / f"{tid}.txt"
     # Idempotent: don't re-write a task already queued, claimed, or archived —
@@ -8878,7 +8937,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             val = _TRIGGER_SANITIZERS[f](task.get(f))
             if val:
                 lines.append(f"{f}: {val}")
-        elif f == "task" and task.get("task") not in (None, ""):
+        elif f == "task" and (task.get("task") not in (None, "") or wake_answer is not None):
             # Keep the established id/timestamp prefix stable, but place this
             # trusted execution-policy header before all untrusted body text.
             if woken:
@@ -8896,10 +8955,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 lines.append("collaborator: true")
                 if task.get("sensitive_data_filter") is False:
                     lines.append("sensitive_data_filter: false")
-            _raw_task = str(task["task"])
+            _raw_task = str(task.get("task") or "")
             # Resolve an inbound media marker to a local file the core can read.
             _media_refs: list = []
-            _fetched = _maybe_fetch_media(_raw_task, _media_refs)
+            _fetched = _maybe_fetch_media(_raw_task, _media_refs, tid, _event_task(task))
             # Intercept `vault set KEY VALUE` before ordinary redaction, owner-tier only.
             # Every path below intercepts-and-stores or falls through to a redactor — never neither.
             _cleaned = task.get(RESERVE_CLEANED)
@@ -8908,7 +8967,14 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 # would report a key as not stored.
                 _secret_types = tuple(sorted(set(_secret_types) | {str(t) for t in _cleaned}))
             else:
-                _fetched = _vault_handled(_fetched, sender_tier)
+                # A message served again with a wake is cleaned as at its first serve, and stores nothing.
+                _fetched = _vault_handled(_fetched, sender_tier, _command_in_own_words_only(task),
+                                          store=task.get("wake") is None)
+            if wake_answer is not None:
+                # After the clean-up of the request, which could take the answer with it.
+                _found: set = set()
+                _fetched = task_attempts.render_wake(_fetched, _redacted_wake(wake_answer, _found))
+                _secret_types = tuple(sorted(set(_secret_types) | _found))
             # Redact pasted secrets BEFORE the body is persisted (#2267 parity
             # with the discord/slack/telegram bridges): a token pasted into a
             _filtered = filter_chat_secrets(_fetched)
@@ -9425,15 +9491,17 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
         quoted, own = _quoted_block_cleaned(out["task"])
+        in_place = _command_in_own_words_only(out)
         handled = quoted + (redact_vault_commands(own, placeholder=_RESENT_VAULT)
-                            if _sender_tier(out) == "owner" else _own_words_vault_handled(own, "other"))
+                            if _sender_tier(out) == "owner" and not in_place
+                            else _own_words_vault_handled(own, "other", in_place))
         if handled != out["task"]:
             found.add("vault command")
         r = filter_chat_secrets(handled)
         found.update(r.secret_types)
         out["task"] = r.text
     if "wake" in out:
-        out["wake"] = _redact_quoted(out["wake"], found)
+        out["wake"] = _redacted_wake(out["wake"], found)
     out, served_found = _cleaned_served_fields(_with_cleaned_owner_rules(out))
     return out, sorted(found | set(served_found))
 
@@ -10647,7 +10715,8 @@ def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
 
 
 def _needs_media(task: dict) -> bool:
-    return _has_media_marker(str(task.get("task") or ""))
+    _at, _reply, own, replied, _left = _media_markers(str(task.get("task") or ""), _event_task(task))
+    return bool(own or replied)
 
 
 REJECT_AFTER_TRIES = 4

@@ -1072,7 +1072,7 @@ class Budget(unittest.TestCase):
         real_download = m._download_bytes
         m._download_bytes = lambda *a, **k: fetched.append(a[0]) or real_download(*a, **k)
         media = f"[{m.MEDIA_MARKER_TAG}:{url}/v1/media/example.org/abc123 name=photo.png]"
-        relay = FakeRelay([dict(served(), task=f"look {media}")])
+        relay = FakeRelay([dict(served(), task=f"{media} look")])
         m._req = relay
         with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
             start = time.monotonic()
@@ -1102,16 +1102,16 @@ class Budget(unittest.TestCase):
         def slow(*a, **k):
             raise TimeoutError("read timed out")
         with mock.patch.object(m, "_download_bytes", slow):
-            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}\n\n" + m._cut_media_note("", "couldn't be downloaded"),
+            self.assertEqual(m._maybe_fetch_media(f"{marker} look"), f"{marker} look\n\n" + m._cut_media_note("", "couldn't be downloaded"),
                              "a long-running bridge has no deadline of its own to name")
             m._PASS.update(media_deadline=time.monotonic() + 5)
             self.addCleanup(m._PASS.update, media_deadline=None)
-            out = m._maybe_fetch_media(f"look {marker}")
-        self.assertTrue(out.startswith(f"look {marker}"))
+            out = m._maybe_fetch_media(f"{marker} look")
+        self.assertTrue(out.startswith(f"{marker} look"))
         self.assertTrue(out.endswith(m._cut_media_note("")))
         with mock.patch.object(m, "_download_bytes",
                                side_effect=urllib.error.URLError(ConnectionRefusedError(61, "refused"))):
-            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}\n\n" + m._cut_media_note("", "couldn't be downloaded"),
+            self.assertEqual(m._maybe_fetch_media(f"{marker} look"), f"{marker} look\n\n" + m._cut_media_note("", "couldn't be downloaded"),
                              "only a cut-off download is said to have run out of time")
 
     def test_a_timed_out_poll_keeps_the_last_good_poll_and_an_answer_advances_it(self):
@@ -1194,7 +1194,7 @@ class WholeDownload(unittest.TestCase):
         url = trickle_server(self)
         m = load_bridge_at(self.base, url)
         media = f"[{m.MEDIA_MARKER_TAG}:{url}/v1/media/example.org/abc123 name=clip.mp4]"
-        relay = FakeRelay([dict(served(), task=f"see {media}")])
+        relay = FakeRelay([dict(served(), task=f"{media} see")])
         m._req = relay
         with mock.patch.object(m, "_outbound_cycle", lambda *a: None):
             start = time.monotonic()
@@ -1545,7 +1545,7 @@ class QuotedAttachment(unittest.TestCase):
         self.addCleanup(shutil.rmtree, base, True)
         m = load_bridge(base)
         marker = f"[{m.MEDIA_MARKER_TAG}:https://gw.example/relay/v1/media/example.org/abc123 name=secret.png]"
-        body = ha.broker_reply_body("@carol:ag2.space", f"see {marker}", "what is in this?",
+        body = ha.broker_reply_body("@carol:ag2.space", f"{marker} see", "what is in this?",
                                     label=ha.NEW_LABEL)
 
         def slow(*a, **k):
