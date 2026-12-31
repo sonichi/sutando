@@ -17,11 +17,15 @@ import time
 SCRIPT = Path(__file__).resolve().parent / "tmux-pane-keys.sh"
 # One bounded operation (5 s + 1 s TERM grace), the guard's start-up and polling, with margin.
 TIMEOUT_S = 22
+# Windows, as the script: its server starts a shell and an interpreter for each claim, slow on first use.
+WINDOWS_SEND_S = 15
 BUSY = 75
 UNCERTAIN = 125
 # Exit of a fenced action: 0 sent, 1 predicate false (the ticket ends .orphaned, nothing sent),
 # UNCERTAIN for a ticket neither sent nor orphaned, BUSY for another sender.
 WITHHELD = 1
+# Windows, a fenced action only: the pane's screen could not be read, so nothing was sent. A key send says WITHHELD.
+UNREADABLE = 76
 # The script's own orphan command, substituted by the script for the ticket it claimed.
 ORPHAN = "$ORPHAN"
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -39,19 +43,43 @@ except ImportError:
 ACCOUNT_ANSWER = "--account-answer"
 SCREEN_ENV = "TMUX_PANE_KEYS_SCREEN_GUARD"
 REQUIRE_ENV = "TMUX_PANE_KEYS_SCREEN_REQUIRED"
+WINDOWS = sys.platform == "win32"
+# One question to the server; on Windows the program's first start alone can take longer than 2 s.
+ASK_S = 5 if WINDOWS else 2
+TIMEOUT_S = WINDOWS_SEND_S + 12 if WINDOWS else TIMEOUT_S
+# Windows only: "<pid> <creation time>" of the guard, which the script cannot read from ps there.
+GUARD_ENV = "SUTANDO_PANE_KEYS_GUARD"
+
+
+def _entry(socket):
+    """How a guarded send starts: the script, or on Windows this module run directly, since a
+    native command line does not carry every key (a quote after a backslash) intact to Git Bash."""
+    if WINDOWS:
+        return [sys.executable, str(Path(__file__).resolve()), "run", str(socket)]
+    return ["bash", str(SCRIPT)]
+
+
+def _bash():
+    if sys.platform != "win32":
+        return "bash"
+    try:
+        from .host_bash import bash_exe    # the vendored package layout
+    except ImportError:
+        from host_bash import bash_exe     # the repo's src/ on sys.path
+    return bash_exe()
 
 
 def argv(socket, target, *keys, tmux="tmux", expected_pid=None):
     """The guarded send; the script takes this interpreter explicitly, never a repo helper."""
     expected = [] if expected_pid is None else ["--expected-pid", str(int(expected_pid))]
-    return ["bash", str(SCRIPT), "--tmux", str(tmux), "--python", sys.executable, "-S", str(socket),
+    return [*_entry(socket), "--tmux", str(tmux), "--python", sys.executable, "-S", str(socket),
             "-t", target, *expected, "--", *keys]
 
 
 def fence_argv(socket, target_pane, predicate_format, action_cmd, tmux="tmux"):
     """The guarded fenced action: the script builds fenced(target_pane, predicate_format, action_cmd)
     with its own ORPHAN and runs it through the ticket claim, so a false predicate sends nothing."""
-    return ["bash", str(SCRIPT), "--tmux", str(tmux), "--python", sys.executable, "-S", str(socket),
+    return [*_entry(socket), "--tmux", str(tmux), "--python", sys.executable, "-S", str(socket),
             "-t", target_pane, "--fence", predicate_format, action_cmd]
 
 
@@ -60,7 +88,7 @@ def fence_keys_argv(socket, target_pane, predicate_format, *keys, tmux="tmux", a
     holds for it, in one server command; a false predicate sends nothing. `account_answer`: this is
     the verified answer to the account screen, whose own predicate requires that screen drawn."""
     flag = [ACCOUNT_ANSWER] if account_answer else []
-    return ["bash", str(SCRIPT), "--tmux", str(tmux), "--python", sys.executable, "-S", str(socket),
+    return [*_entry(socket), "--tmux", str(tmux), "--python", sys.executable, "-S", str(socket),
             "-t", target_pane, *flag, "--fence-keys", predicate_format, "--", *keys]
 
 
@@ -124,7 +152,7 @@ def prepare_guard(socket):
         prepared = Path(tempfile.mkdtemp(prefix=guard.name + ".", dir=guard.absolute().parent))
         (prepared / "mutex").touch()
         try:
-            if sys.platform == "win32":
+            if WINDOWS:
                 # A symlink needs a privilege there; a rename never replaces an existing directory.
                 os.rename(prepared, guard)
             else:
@@ -353,12 +381,15 @@ def _typist(socket, args, now=None):
     try:
         r = subprocess.run([_value_after(head, "--tmux", "tmux"), "-u", "-S", str(socket), "display-message", "-p",
                             "-t", _value_after(head, "-t"), "#{pane_id} #{pane_pid} #{%s}" % TYPIST_OPTION],
-                           capture_output=True, text=True, timeout=2)
+                           capture_output=True, text=True, timeout=ASK_S)
     except subprocess.TimeoutExpired:
         return None
     except (OSError, subprocess.SubprocessError):
-        return "", False, ""
+        # Git Bash can start a path Python cannot, so there the question counts as unanswered.
+        return None if WINDOWS else ("", False, "")
     shown = (r.stdout or "").strip() if r.returncode == 0 else ""
+    if WINDOWS and not re.match(r"%\d+ \d+(?: |$)", shown):
+        return None     # psmux gives up on a slow server by itself, with an exit code or with nothing
     lease = TYPIST_RE.match(shown)
     if lease and lease.group(3) not in (None, lease.group(1)):
         lease = None
@@ -379,7 +410,8 @@ def _pane_run(socket, args):
 
     def run(*command):
         try:
-            r = subprocess.run([tmux, "-u", "-S", str(socket), *command], capture_output=True, text=True, timeout=2)
+            r = subprocess.run([tmux, "-u", "-S", str(socket), *command], capture_output=True, encoding="utf-8",
+                               errors="replace", timeout=ASK_S)
         except (OSError, subprocess.SubprocessError):
             return None
         return r.stdout if r.returncode == 0 else None
@@ -579,6 +611,11 @@ def _run_guarded(socket, args):
     if guard is None:
         print("tmux-pane-keys: an account answer is one fenced Enter; nothing sent", file=sys.stderr)
         return 2
+    if WINDOWS:
+        args = windows_keys(args)
+        if any(c in str(a) for a in args for c in "\r\n"):
+            print("tmux-pane-keys: a line break would end the server's command; nothing sent", file=sys.stderr)
+            return 2
     with prepare_guard(socket).open("ab") as mutex:
         rc = acquire_guard(socket, mutex.fileno())
         if rc:
@@ -594,13 +631,37 @@ def _run_guarded(socket, args):
             rc = _wait_for_person(socket, list(args)) if _types(list(args)) else 0
             if rc:
                 return rc
+            if WINDOWS:
+                # The native server cannot search a pane, so the screen is read here and the script told nothing.
+                allowed = windows_screen_check(socket, args, guard)
+                if allowed is UNREAD:
+                    print("tmux-pane-keys: the pane could not be read; nothing sent", file=sys.stderr)
+                    return WITHHELD if _sends_keys(list(args)) else UNREADABLE
+                if allowed is False:
+                    print("tmux-pane-keys: what the pane shows rules this send out; nothing sent", file=sys.stderr)
+                    return WITHHELD
+                if allowed:
+                    guard = ("", "")
             begin_guard(socket, work / "ticket")
             with (work / "stdout").open("wb") as out, (work / "stderr").open("wb") as err:
-                result = subprocess.run(["bash", str(SCRIPT), "--guarded", str(work), *args],
-                                        stdout=out, stderr=err, close_fds=True,
-                                        env={**os.environ, SCREEN_ENV: guard[0], REQUIRE_ENV: guard[1]})
+                env, guarded = {**os.environ, SCREEN_ENV: guard[0], REQUIRE_ENV: guard[1]}, list(args)
+                result = None
+                if WINDOWS:
+                    started = _windows_started(os.getpid())
+                    env[GUARD_ENV] = "%d %d" % (os.getpid(), started)
+                    # By file, for the same reason _entry skips the shell: the script reads work/args.
+                    (work / "args").write_bytes("".join(a + "\0" for a in guarded).encode("utf-8"))
+                    # A plain key send goes to the multiplexer from here (windows_direct_send);
+                    # anything else, and anything it declines, is the script's, as before.
+                    result = windows_direct_send(work, guarded, os.getpid(), started, out, err)
+                    guarded = []
+                if result is None:
+                    result = subprocess.run([_bash(), str(SCRIPT), "--guarded", str(work), *guarded],
+                                            stdout=out, stderr=err, close_fds=True, env=env)
             rc = result.returncode
-            claimed = (work / "ticket.claimed").exists()
+            if WINDOWS and rc == 0 and _psmux_failed((work / "stdout").read_bytes(), _sends_keys(list(args))):
+                rc = 1
+            claimed = (work / "ticket.claimed").exists() and not (work / "ticket.orphaned").exists()
             if rc == 0 and not claimed:
                 rc = 1 if (work / "ticket").exists() or (work / "ticket.orphaned").exists() else UNCERTAIN
                 print("tmux-pane-keys: tmux did not send the keys (ticket unclaimed, or pane held in a mode);"
@@ -619,8 +680,245 @@ def _run_guarded(socket, args):
                 shutil.rmtree(work, ignore_errors=True)
 
 
+RESHAPED_WORD_RE = re.compile(r"0[xX][0-9a-fA-F]+(\\?;)?|-[A-Za-z]=.+", re.S)
+# A fence's "this row is drawn" term; psmux answers an absent row with nothing, which is not 0 either.
+DRAWN_ROW_RE = re.compile(r"#\{!=:#\{C/r:((?:\\.|[^\\{}])*)\},0\}")
+
+
+def _psmux_failed(said, keys):
+    """psmux reports a failed command only as text. Keys that were sent print nothing; an action may."""
+    return bool(said) if keys else any(line.startswith(b"ERROR") for line in said.splitlines())
+
+
+def windows_keys(args):
+    """The arguments with literal text such as 0x0d or -x=1 in two words: psmux turns a word of the first form into
+    the character it numbers and drops the '=' of the second, even after -l. It types a send's words without a space."""
+    args = list(args)
+    at = args.index("--") + 1 if "--" in args else len(args)
+    keys = args[at:]
+    end, literal = 0, False
+    while end < len(keys) and keys[end][:1] == "-" and keys[end] not in ("-", "--"):
+        literal = literal or "l" in keys[end]
+        end += 2 if keys[end][-1] == "N" else 1     # -N takes a count
+    marked = keys[end:end + 1] == ["--"]
+    text = keys[end + marked:]
+    words = [w for k in text for w in ([k[0], k[1:]] if RESHAPED_WORD_RE.fullmatch(k) else [k])]
+    return args if not literal or words == text else args[:at] + keys[:end] + ["--"] + words
+
+
+def windows_screen_check(socket, args, guard):
+    """screen_guard's two conditions and the rows a fence requires, decided from a capture of the target
+    pane taken just before the send: psmux's #{C/r:} search cannot tell an absent row. True when the send
+    may go, UNREAD when the pane could not be read, None when `--tmux` is not a native program (the script
+    and that program then apply the conditions)."""
+    args = list(args)
+    head = args[:args.index("--")] if "--" in args else args
+    fence = _value_after(head, "--fence-keys") or _value_after(head, "--fence")
+    rows = DRAWN_ROW_RE.findall(fence.replace(ACCOUNT_SCREEN_SHOWN, ""))
+    if not (guard[0] or guard[1] or rows):
+        return True
+    def option(name, default=""):
+        return head[head.index(name) + 1] if name in head[:-1] else default
+    tmux_bin = shutil.which(option("--tmux", "tmux"))
+    if not tmux_bin or not tmux_bin.lower().endswith(".exe"):
+        return None
+    try:
+        shot = subprocess.run([tmux_bin, "-u", "-S", str(socket), "capture-pane", "-p", "-t", option("-t")],
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return UNREAD
+    if shot.returncode != 0 or not shot.stdout.strip():
+        return UNREAD
+    drawn = [row.rstrip() for row in shot.stdout.splitlines()]
+    if not all(any(re.search(want, row) for row in drawn) for want in rows):
+        return False
+    shown = any(re.search(title, row) for row in drawn for title in ACCOUNT_SCREEN_TITLES)
+    return shown if guard[1] else not (guard[0] and shown)
+
+
+def _windows_started(pid):
+    """Creation time (FILETIME ticks) of a running Windows process; 0 when it is gone or exited."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    handle = kernel.OpenProcess(0x1000 | 0x00100000, False, int(pid))
+    if not handle:
+        return 0
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(wintypes.HANDLE(handle), *[ctypes.byref(t) for t in times]):
+            return 0
+        # WAIT_TIMEOUT: still running. A handle held elsewhere keeps an exited pid openable.
+        if kernel.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0x102:
+            return 0
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
+DIRECT_ENV = "SUTANDO_PANE_KEYS_DIRECT"
+
+
+def _ps_quote(value):
+    """A PowerShell single-quoted word, the script's rule: an embedded quote, curly ones too, is doubled."""
+    return "'" + re.sub("(['\u2018-\u201b])", r"\1\1", str(value)) + "'"
+
+
+def _native_spelling(path):
+    """`cygpath -m` for a path that is already native: forward slashes. None for an MSYS-style
+    path (/tmp/x), which only Git Bash can translate."""
+    path = str(path)
+    if not path or path.startswith("/"):
+        return None
+    return path.replace("\\", "/")
+
+
+def windows_send_plan(work, args, guard_pid, started):
+    """What the script's `--guarded` step would hand the multiplexer for a PLAIN key send on
+    Windows, built without Git Bash: {"tmux", "argv", "send", "target", "timeout", "expected_pid"},
+    where argv is the multiplexer's whole command line after the binary. None when this is not
+    such a send (a fenced action, an argument the script would refuse, a socket or interpreter
+    only Git Bash can spell, a `tmux` that is not a native program): the script then runs it.
+
+    This mirrors src/tmux-pane-keys.sh line for line: the same option parsing, the same claim
+    and orphan commands for the server's shell, the same quoting and the same fence around
+    send-keys. tests/tmux-pane-keys-windows-direct.test.py holds the two to the same argv."""
+    tmux_bin, sock, target, timeout, py, expected, keys = "tmux", "", "", str(WINDOWS_SEND_S), "", "", []
+    it = iter(list(args))
+    for arg in it:
+        try:
+            if arg == "--tmux":
+                tmux_bin = next(it)
+            elif arg == "--python":
+                py = next(it)
+            elif arg == "-S":
+                sock = next(it)
+            elif arg == "-t":
+                target = next(it)
+            elif arg == "--expected-pid":
+                expected = next(it)
+            elif arg == "--timeout":
+                timeout = next(it)
+            elif arg == "--":
+                keys = list(it)
+            else:
+                return None            # --fence, --fence-keys, or an argument the script refuses
+        except StopIteration:
+            return None
+    if not (tmux_bin and sock and target and keys and py):
+        return None
+    if not re.fullmatch(r"[0-9]*", expected) or not re.fullmatch(r"[0-9]+", timeout) or int(timeout) <= 0:
+        return None
+    if not started or any("\0" in a or "\n" in a or "\r" in a for a in (target, *keys)):
+        return None
+    resolved = shutil.which(tmux_bin)
+    if not resolved or not resolved.lower().endswith(".exe"):
+        return None
+    here = _native_spelling(Path(__file__).resolve().parent)
+    sock, work, py = _native_spelling(sock), _native_spelling(work), _native_spelling(py)
+    if not (here and sock and work and py):
+        return None
+    # PowerShell leaves no exit code when it cannot start the program: that must not read as success.
+    claimer = "$global:LASTEXITCODE = 1; & %s %s" % (_ps_quote(py), _ps_quote(here + "/tmux_pane_keys.py"))
+    orphan = "%s orphan %s; exit $LASTEXITCODE" % (claimer, _ps_quote(work))
+    claim = "%s claim %s %d %d; exit $LASTEXITCODE" % (claimer, _ps_quote(work), int(guard_pid), int(started))
+    send_keys = "send-keys -t " + tmux_quote(target)
+    for key in keys:
+        if key.endswith("\\;"):
+            key = key[:-2] + ";"
+        elif key.endswith(";"):
+            key = key[:-1]
+        send_keys += " " + tmux_quote(key)
+    run_orphan = tmux_quote("run-shell " + tmux_quote(orphan))
+    if expected:
+        safe = "#{&&:#{==:#{pane_pid},%s},#{==:#{pane_in_mode},0}}" % expected
+        send = "copy-mode -q -t %s ; if-shell -F -t %s %s %s %s" % (
+            tmux_quote(target), tmux_quote(target), tmux_quote(safe), tmux_quote(send_keys), run_orphan)
+    else:
+        send = "copy-mode -q -t %s ; if-shell -F -t %s '#{pane_in_mode}' %s %s" % (
+            tmux_quote(target), tmux_quote(target), run_orphan, tmux_quote(send_keys))
+    return {"tmux": resolved, "argv": ["-u", "-S", sock, "if-shell", "-t", target, claim, send],
+            "send": send, "target": target, "timeout": int(timeout), "expected_pid": expected}
+
+
+def windows_direct_send(work, args, guard_pid, started, out, err):
+    """Run a plain key send's one multiplexer command from this process: what the script's
+    `--guarded` step does, without starting Git Bash and its two dozen subshells (seconds per
+    send on Windows). Returns a result with .returncode, or None when the script must run it
+    (not Windows, switched off with SUTANDO_PANE_KEYS_DIRECT=0, or not a plain send).
+
+    The guard is untouched: the same ticket, the same server-side claim that orphans the ticket
+    when this process is gone, the same fence on the pane's pid and mode, the same time limit."""
+    if not WINDOWS or os.environ.get(DIRECT_ENV, "1") == "0":
+        return None
+    try:
+        plan = windows_send_plan(work, args, guard_pid, started)
+    except (OSError, ValueError):
+        plan = None
+    if plan is None:
+        return None
+    work = Path(work)
+    (work / "cmd").write_bytes((plan["send"] + "\n").encode("utf-8"))
+    rc = 0
+    with (work / "out").open("wb") as tmux_out, (work / "err").open("wb") as tmux_err:
+        try:
+            proc = subprocess.Popen([plan["tmux"], *plan["argv"]], stdin=subprocess.DEVNULL,
+                                    stdout=tmux_out, stderr=tmux_err, close_fds=True)
+        except OSError:
+            return None                 # nothing was sent: the script gets the same send
+        try:
+            rc = proc.wait(timeout=plan["timeout"])
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            (work / "timed-out").touch()
+            err.write(("tmux-pane-keys: if-shell to %s timed out after %ds\n"
+                       % (plan["target"], plan["timeout"])).encode("utf-8"))
+            rc = 124
+    if plan["expected_pid"] and rc == 0 and (work / "ticket.orphaned").exists():
+        rc = 1
+    out.write((work / "out").read_bytes())
+    err.write((work / "err").read_bytes())
+    out.flush()
+    err.flush()
+    return subprocess.CompletedProcess([plan["tmux"], *plan["argv"]], rc)
+
+
+def windows_claim(work, pid, started):
+    """The server-side claim where the server's shell is not POSIX: take the one-time ticket, then
+    orphan it unless the guard still runs as the same process. 0 only for a claim that may send."""
+    work = Path(work)
+    try:
+        os.rename(work / "ticket", work / "ticket.claimed")
+    except OSError:
+        return 1
+    if int(started) and _windows_started(pid) == int(started):
+        return 0
+    windows_orphan(work)
+    return 1
+
+
+def windows_orphan(work):
+    work = Path(work)
+    if not (work / "ticket.claimed").exists():
+        return 1
+    try:
+        os.rename(work / "ticket.claimed", work / "ticket.orphaned")
+    except OSError:
+        (work / "ticket.orphaned").touch()      # held open by another program: still never read as sent
+    return 0
+
+
 def _main():
     action, socket, *args = sys.argv[1:]
+    # Windows server-side steps: `socket` is the send's work directory here.
+    if action == "claim":
+        return windows_claim(socket, *args)
+    if action == "orphan":
+        return windows_orphan(socket)
     try:
         if action == "run":
             rc = run_guarded(socket, args)

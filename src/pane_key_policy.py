@@ -41,6 +41,11 @@ def key_needs_guard(key: str) -> bool:
     s = str(key)
     if _CONTROL.search(s):
         return True
+    # tmux reads one last ';' as the end of the command, so `Enter;` is Enter.
+    return _confirms(s) or (len(s) > 1 and s.endswith(";") and _confirms(s[:-1]))
+
+
+def _confirms(s: str) -> bool:
     modified = False
     while True:
         if len(s) > 1 and s[0] == "^":

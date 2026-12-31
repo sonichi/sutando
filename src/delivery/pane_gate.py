@@ -50,6 +50,7 @@ from typing import Callable, List, Optional, Tuple
 
 _SRC = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_SRC))
+from host_bash import bash_exe  # noqa: E402
 from cli_wedge import (PROVIDER_LIMIT_PATTERNS, FrameAbnormal, capture_pane,  # noqa: E402
                        core_target, frame_abnormal, frame_working, needs_login_line, normalize,
                        state_id)
@@ -1052,7 +1053,7 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
     `read_back`: Enter only while Claude Code's composer holds exactly `line`, else it is taken out again."""
     if runtime not in ADAPTERS:
         raise ValueError(f"unknown runtime {runtime!r} (expected one of {sorted(ADAPTERS)})")
-    argv = ["bash", str(script), session, line, "--runtime", runtime]
+    argv = [bash_exe(), str(script), session, line, "--runtime", runtime]
     if socket_path:
         argv += ["--socket", socket_path]
     if refuse_if_pending:
@@ -1071,7 +1072,7 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv += ["--expected-pid", str(expected_pid)]
     if dry_run:
         argv.append("--dry-run")
-    proc = runner(argv, capture_output=True, text=True, timeout=60)
+    proc = runner(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     code = int(getattr(proc, "returncode", 1))
     message = ((getattr(proc, "stderr", "") or "") + (getattr(proc, "stdout", "") or "")).strip()
     return Outcome(EXIT_STATUS.get(code, "failed"), code, message)
@@ -1380,4 +1381,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":     # its code page may lack what a draft holds, and then nothing is printed
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(main())

@@ -114,6 +114,8 @@ MAP = {
     # the tmux tri-state probe and the guarded pane-key send with its two shell scripts
     "src/tmux_probe.py": "tmux_probe.py",
     "src/tmux_pane_keys.py": "tmux_pane_keys.py",
+    # the shell tmux_pane_keys spawns: Git for Windows bash by path, `bash` elsewhere
+    "src/host_bash.py": "host_bash.py",
     "src/pane_key_policy.py": "pane_key_policy.py",
     # what typing /model into Claude Code relies on, shared with the core's model-switch skill
     "src/claude_model_switch.py": "claude_model_switch.py",
