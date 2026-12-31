@@ -737,6 +737,37 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     return body, dict(card, **{CONTROLS: marker})
 
 
+# What a quota or signed-out card says once that is over. Its message is edited to these words, so the card and
+# its buttons are gone from it and it waits on the owner no longer.
+LIMIT_OVER = "The usage limit is over. Sutando has continued its work."
+SIGNED_IN_AGAIN = "Sutando is signed in again and has continued its work."
+
+
+def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, execute=None) -> tuple:
+    """(what `settle` prints, its exit code): the card at `event`, in the owner's checked DM, says the limit
+    (`signed_out`: the sign-out) is over in place of its buttons, and no button of it acts again."""
+    words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
+    try:
+        core = core if core is not None else _core(ws)
+        lane = str(core.get("instance") or "")
+        room = _owner_dm(ws, core)
+        if not room:
+            return {"status": "failed", "why": "the owner's DM is not known"}, 1
+        execute = execute if execute is not None else _execute(ws, lane or None)
+        answer = execute("room.message.edit", {"event_id": event, "body": f"Account: {words}"},
+                         operation_id=f"account-card:over:{ac.send_key(room, event, lambda: 0.0)}", room_id=room)
+    except Exception as e:  # noqa: BLE001 - not edited: the card stays as it was
+        return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
+    if not isinstance(answer, dict) or answer.get("is_error") or not ac._event_id(answer):
+        code = str(answer.get("code") or answer.get("error") or "") if isinstance(answer, dict) else ""
+        return {"status": "failed", "why": f"room.message.edit did not edit the card{f' ({code})' if code else ''}"}, 1
+    try:
+        issued_cards.settle(ws, event)
+    except OSError:
+        pass        # edited: only the ledger still lists it, until a newer card or its own time retires it
+    return {"status": "posted", "event_id": event, "edited": True}, 0
+
+
 def notice_card(state: str, status: str, words: str) -> tuple:
     return ac.build(NOTE_ID, state, title="Account", avatar_=ac.avatar(initial="A"), status=status,
                     text=words, body=words)
@@ -2289,6 +2320,9 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     s.add_argument("--retry", action="store_true", help="add a Retry button (the quota card)")
     s.add_argument("--print", action="store_true")
     s.add_argument("--signed-out", action="store_true", help="the core's login was refused: say so first")
+    st = sub.add_parser("settle", help="a quota or signed-out card whose limit or sign-out is over")
+    st.add_argument("--event", required=True)
+    st.add_argument("--signed-out", action="store_true")
     r = sub.add_parser("reply")
     r.add_argument("--task-file", required=True)
     w = sub.add_parser("switch")
@@ -2318,6 +2352,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         ws = Path(resolve_workspace())
     if args.cmd == "post":
         return cmd_post(ws, args, core=core, execute=execute, run=run, codex_read=codex_read)
+    if args.cmd == "settle":
+        return _emit(*settle_card(ws, args.event, args.signed_out, core=core, execute=execute))
     if args.cmd == "reply":
         return cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run, codex_read=codex_read)
     if args.cmd == "switch":

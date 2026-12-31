@@ -4174,5 +4174,40 @@ class SelfRunCoreStore(unittest.TestCase):
             self.assertIsNone(acc.external_store_dir(None, self.data))
 
 
+class LimitOver(Base):
+    """A quota or signed-out card waits on the owner until its own message changes: `settle` edits it."""
+    RUNTIME = "claude"
+
+    def test_the_cards_own_message_says_the_limit_is_over_and_its_buttons_act_no_more(self):
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "Sutando has reached its usage limit"])
+        self.assertEqual((rc, out["status"]), (0, "posted"))
+        card = self.fake.cards()[0]
+        self.assertEqual((card["state"], card[acc.CONTROLS].get("limit")), ("pending", True))
+        self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
+        rc, done = self.run_(["settle", "--event", out["event_id"]])
+        self.assertEqual((rc, done), (0, {"status": "posted", "event_id": out["event_id"], "edited": True}))
+        action, arguments, operation, room = self.fake.calls[-1]
+        # An edit with words alone: the card is gone from the message, which is what takes it out of the bar.
+        self.assertEqual((action, room, arguments),
+                         ("room.message.edit", DM, {"event_id": out["event_id"], "body": f"Account: {acc.LIMIT_OVER}"}))
+        self.assertIsNone(acc.issued_cards.live(self.ws, out["event_id"]))
+        self.run_(["settle", "--event", out["event_id"]])
+        self.assertEqual(self.fake.calls[-1][2], operation)         # a retry is the same operation
+
+    def test_a_signed_out_card_says_it_is_signed_in_again(self):
+        rc, out = self.run_(["post", "--owner-dm", "--signed-out"])
+        self.assertEqual(self.fake.cards()[0]["state"], "pending")
+        rc, done = self.run_(["settle", "--event", out["event_id"], "--signed-out"])
+        self.assertEqual((rc, self.fake.calls[-1][1]["body"]), (0, f"Account: {acc.SIGNED_IN_AGAIN}"))
+
+    def test_an_edit_the_platform_refuses_changes_nothing_and_says_so(self):
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit"])
+        self.fake.execute = lambda *a, **k: {"is_error": True, "code": "FORBIDDEN"}
+        rc, done = self.run_(["settle", "--event", out["event_id"]])
+        self.assertEqual((rc, done["status"]), (1, "failed"))
+        self.assertIn("FORBIDDEN", done["why"])
+        self.assertIsNotNone(acc.issued_cards.live(self.ws, out["event_id"]))
+
+
 if __name__ == "__main__":
     unittest.main()

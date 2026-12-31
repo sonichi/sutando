@@ -9,6 +9,8 @@ message is carded once. A new episode starts after the limit cleared (a turn tha
 gone, or the reset time given has passed) and came back; the same reset time on the same account is the
 same limit, gone from the screen only while a turn ran against it.
 The episode lives in `<workspace>/state/core-quota-card.json`, so a restart does not send it again.
+Once the episode is over, each card posted for it is changed in place to say so (the sender's `settle`): a card
+waits on the owner until its own message changes, and a newer card under it does not end that.
 
 The card is sent by a command the adapter injects (the account card's `post --owner-dm --lead`), which
 posts it to the owner's checked DM only. A card that could not be posted is tried again no sooner
@@ -32,6 +34,7 @@ FILE = ("state", "core-quota-card.json")
 RETRY_S = 60.0
 CARDED_KEEP = 100   # the owner messages already answered with the card, this episode
 ROOMED_KEEP = 200   # the room messages already told the limit, this episode
+EVENTS_KEEP = 20    # the cards posted this episode, to change in place once it is over
 SEND_TIMEOUT_S = 90.0
 AGAIN_TRIES = 5     # a follow-up card that failed is tried again, RETRY_S doubling this many times, then at that pace
 
@@ -250,7 +253,22 @@ def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print
         if not isinstance(out, dict) or out.get("status") != "posted":
             log("quota card not posted:", str((out or {}).get("why") or "no answer")[:200])
             return False
+        return str(out.get("event_id") or "") or True
+
+    def settle(event: str, signed_out: bool = False) -> bool:
+        """The limit (or sign-out) the card at `event` told of is over: its message says so in place."""
+        cmd = [*argv, "--workspace", str(workspace), "settle", "--event", event, *(["--signed-out"] if signed_out else [])]
+        try:
+            r = run(cmd, capture_output=True, text=True, timeout=SEND_TIMEOUT_S, stdin=subprocess.DEVNULL)
+            out = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError) as e:
+            log("quota card not settled:", type(e).__name__)
+            return False
+        if not isinstance(out, dict) or out.get("status") != "posted":
+            log("quota card not settled:", str((out or {}).get("why") or "no answer")[:200])
+            return False
         return True
+    send.settle = settle
     return send
 
 
@@ -329,16 +347,43 @@ class QuotaNotice:
         a turn runs into the same limit again, so what was told is kept under `last` for that one."""
         rec = self.load()
         if not rec.get("since"):
+            last = rec.get("last")
+            # Kept for a turn that might run into the same limit: once its reset has passed, it is over too.
+            if isinstance(last, dict) and last.get("reset_at") is not None and self.now() >= float(last["reset_at"]):
+                self.save({})
+                self.retire(last)
             return ""
-        self.save({"last": rec} if by_screen and rec.get("reset_at") is not None else {})
+        keep = by_screen and rec.get("reset_at") is not None
+        self.save({"last": rec} if keep else {})
+        if not keep:
+            self.retire(rec)
         self.health("ok")
         return "quota-cleared"
 
-    def _send(self, rec: dict) -> bool:
+    def retire(self, rec: dict) -> None:
+        """The episode `rec` told of is over: each card posted for it says so in place of its buttons, so it
+        waits on the owner no longer. Tried once; a card that cannot be changed stays as it is."""
+        settle = getattr(self.send, "settle", None)
+        events = [e for e in rec.get("events") or [] if isinstance(e, str) and e]
+        if settle is None or rec.get("via") != "card":
+            return
+        for event in events:
+            try:
+                settle(event, signed_out=(rec.get("why") or "quota") == SIGNED_OUT)
+            except Exception as e:  # noqa: BLE001 - a card that cannot be changed never stops the core's adapter
+                self.log("quota card not settled:", type(e).__name__)
+
+    def _send(self, rec: dict):
+        """What the sender answered: the posted card's event id where it gives one, else whether it was posted."""
         why = rec.get("why") or "quota"
         text = words(self.name, str(rec.get("reset") or ""), why, bool(rec.get("credits")), str(rec.get("note") or ""),
                      bool(rec.get("switched")))
-        return bool(self.send(text, signed_out=True) if why == SIGNED_OUT else self.send(text))
+        return self.send(text, signed_out=True) if why == SIGNED_OUT else self.send(text)
+
+    @staticmethod
+    def _with_event(rec: dict, posted) -> dict:
+        events = [e for e in rec.get("events") or [] if isinstance(e, str)]
+        return dict(rec, events=(events + [posted])[-EVENTS_KEEP:]) if isinstance(posted, str) and posted else rec
 
     def hit(self, reset: str = "", reset_at=None, tasks: Sequence[str] = (), why: str = "quota",
             credits: bool = False, note: str = "", switched: bool = False) -> str:
@@ -346,17 +391,23 @@ class QuotaNotice:
         (tried again later), or '' (told already this episode, or tried too recently). `tasks`: the
         owner's messages now waiting on the limit; each gets the card once ('quota-card-again')."""
         rec, at = self.load(), self.now()
+        over = []                        # earlier episodes this one ends: their cards wait on the owner no longer
         if rec.get("name") and rec.get("name") != self.name:
-            rec = {}                     # another runtime's limit (the core switched): this one is new
+            over, rec = over + [rec], {}     # another runtime's limit (the core switched): this one is new
         if rec.get("since") and (rec.get("why") or "quota") != why:
-            rec = {}                     # signed out after a limit, or the other way: a new episode
+            over, rec = over + [rec], {}     # signed out after a limit, or the other way: a new episode
         until = rec.get("reset_at")
         if rec.get("told") and until is not None and at >= float(until) and not self._same(rec, reset_at):
-            rec = {}                     # the earlier limit reset and this is a new one
+            over, rec = over + [rec], {}     # the earlier limit reset and this is a new one
         last = rec.get("last")
         if isinstance(last, dict) and last.get("since") and last.get("name") == self.name and last.get("why") == why \
                 and self._same(last, reset_at):
             rec = last                   # a turn ran against the limit already told
+        elif isinstance(last, dict):
+            over.append(last)
+            rec = {k: v for k, v in rec.items() if k != "last"}
+        for ended in over:
+            self.retire(ended)
         if not rec.get("since"):
             rec = {"since": at}
             on = self._on()
@@ -394,7 +445,8 @@ class QuotaNotice:
         if not posted:
             return "quota-not-posted"
         # The messages waiting now are answered by this card.
-        self.save(dict(rec, told=True, via="card", carded=[str(t) for t in tasks if t][-CARDED_KEEP:]))
+        self.save(dict(self._with_event(rec, posted), told=True, via="card",
+                       carded=[str(t) for t in tasks if t][-CARDED_KEEP:]))
         return "quota-card"
 
     def tell_rooms(self, rec: dict) -> dict:
@@ -437,6 +489,7 @@ class QuotaNotice:
             self.log("quota card not sent:", type(e).__name__)
             posted = False
         if posted:
+            self.save(self._with_event(done, posted))
             return "quota-card-again"
         # A confirmed failure: the messages stay uncarded and are tried again, ever later up to a ceiling.
         tries = min(int(failed.get("n") or 0) + 1, AGAIN_TRIES)

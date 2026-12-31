@@ -653,5 +653,118 @@ class MonitorSteps(Base):
                              "signed-out-card-failed (RuntimeError)")
 
 
+class CardsOver(Base):
+    """A card that told of a limit or a sign-out waits on the owner until its own message is changed: a
+    newer card under it does not take it out of the app's "needs you" bar. So each is settled in place."""
+
+    def setUp(self):
+        super().setUp()
+        self.settled, self.can_settle = [], True
+
+        def send(text, signed_out=False):
+            self.cards.append(text)
+            return f"$card{len(self.cards)}" if self.posted else False
+
+        def settle(event, signed_out=False):
+            self.settled.append((event, signed_out))
+            return self.can_settle
+        send.settle = settle
+        self.send = send
+
+    def test_a_limit_that_clears_settles_its_card(self):
+        q = self.notice()
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertEqual(self.record()["events"], ["$card1"])
+        self.assertEqual(self.settled, [])
+        self.assertEqual(q.cleared(by_screen=True), "quota-cleared")
+        self.assertEqual(self.settled, [("$card1", False)])
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", False)])        # once
+
+    def test_every_card_of_the_episode_is_settled(self):
+        q = self.notice()
+        q.hit(tasks=["task-1"])
+        self.assertEqual(q.hit(tasks=["task-1", "task-2"]), "quota-card-again")
+        q.cleared()
+        self.assertEqual(self.settled, [("$card1", False), ("$card2", False)])
+
+    def test_a_signed_out_card_is_settled_as_one(self):
+        q = self.notice()
+        self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", True)])
+
+    def test_a_limit_that_returns_is_a_new_pending_card(self):
+        q = self.notice()
+        q.hit()
+        q.cleared()
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertEqual((len(self.cards), self.record()["events"]), (2, ["$card2"]))
+        self.assertEqual(self.settled, [("$card1", False)])        # the new one waits
+
+    def test_a_card_kept_for_a_turn_against_the_same_limit_waits_until_its_reset(self):
+        q, reset = self.notice(), self.now[0] + 3600
+        q.hit("3pm", reset)
+        q.cleared(by_screen=True)                   # only the limit screen is gone
+        self.assertEqual(self.settled, [])
+        self.assertEqual(q.hit("3pm", reset), "")   # the same limit again: the card stands
+        q.cleared(by_screen=True)
+        self.now[0] = reset + 1
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", False)])
+        self.assertEqual(self.record(), {})
+
+    def test_another_limit_ends_the_one_kept_and_the_one_told(self):
+        q, reset = self.notice(), self.now[0] + 3600
+        q.hit("3pm", reset)
+        q.cleared(by_screen=True)
+        self.assertEqual(q.hit("9pm", reset + 6 * 3600), "quota-card")     # not the limit kept: that one is over
+        self.assertEqual(self.settled, [("$card1", False)])
+        self.now[0] += 120
+        self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
+        self.assertEqual(self.settled, [("$card1", False), ("$card2", False)])
+
+    def test_a_card_that_cannot_be_settled_or_was_never_posted_stops_nothing(self):
+        q = self.notice()
+        q.hit()
+        self.can_settle = False
+        self.assertEqual(q.cleared(), "quota-cleared")
+        self.posted = False
+        q.hit()
+        q.yield_to_notice()                         # told by the caller's own notice: there is no card
+        q.cleared()
+        self.assertEqual(self.settled, [("$card1", False)])
+
+        def broken(event, signed_out=False):
+            raise RuntimeError("no room")
+        self.posted, self.send.settle = True, broken
+        self.now[0] += 120
+        q.hit()
+        self.assertEqual(q.cleared(), "quota-cleared")
+
+    def test_a_sender_with_no_way_to_settle_is_as_before(self):
+        self.send = Base.send.__get__(self)
+        q = self.notice()
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertNotIn("events", self.record())
+        self.assertEqual(q.cleared(), "quota-cleared")
+
+    def test_the_injected_command_settles_the_card_by_its_event(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout='{"status": "posted", "event_id": "$e", "edited": true}\n', returncode=0)
+        send = cqn.card_sender(["py", "card.py"], self.ws, log=lambda *a: None, run=run)
+        self.assertEqual(send("words"), "$e")
+        self.assertTrue(send.settle("$e"))
+        self.assertTrue(send.settle("$e", signed_out=True))
+        head = ["py", "card.py", "--workspace", str(self.ws), "settle", "--event", "$e"]
+        self.assertEqual(calls[1:], [head, head + ["--signed-out"]])
+        failed = cqn.card_sender(["x"], self.ws, log=lambda *a: None,
+                                 run=lambda cmd, **kw: mock.Mock(stdout='{"status": "failed"}', returncode=1))
+        self.assertFalse(failed.settle("$e"))
+
+
 if __name__ == "__main__":
     unittest.main()
