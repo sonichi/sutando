@@ -8,7 +8,9 @@ Run: python3 tests/late-date-check.test.py
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import subprocess
@@ -79,6 +81,11 @@ class Rule(unittest.TestCase):
         self.assertEqual(self.late("Done by 11 AM PT."), [])
         self.assertEqual(len(self.late("Done by 11:30 AM PT.")), 1)
         self.assertEqual(self.late("Done by 11:30 AM UTC."), [])
+
+    def test_without_zone_data_the_computers_own_zone_counts(self):
+        with mock.patch.dict(sys.modules, {"zoneinfo": None}):
+            at = late_date.when("11:30 AM PT", dt.datetime(2026, 12, 31, 9, tzinfo=UTC))
+        self.assertEqual((at.hour, at.minute, at.tzinfo), (11, 30, UTC))
 
     def test_a_january_date_in_december_is_next_year(self):
         at = late_date.when("Jan 5, noon", dt.datetime(2026, 12, 31, 12, tzinfo=UTC))
@@ -268,6 +275,30 @@ class Callers(_Ws):
     def test_another_sender_gets_exit_4_then_0(self):
         args = [sys.executable, str(SKILL / "scripts" / "late_date_gate.py"), "ask", "--where", "!r:hs"]
         self.assertEqual([self.child(args, FAR).returncode for _ in range(2)], [4, 0])
+
+    def main(self, args, text=""):
+        """The command in this process: its exit code, what it printed, and what it said on stderr."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("workspace_default.resolve_workspace", return_value=self.ws), \
+                mock.patch.object(sys, "stdin", io.StringIO(text)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return gate.main(args), out.getvalue(), err.getvalue()
+
+    def test_each_command_answers_as_its_callers_expect(self):
+        code, out, err = self.main(["ask", "--where", "a"], FAR)
+        self.assertEqual((code, out), (4, ""))
+        self.assertIn("start it now", err)
+        self.assertEqual(self.main(["ask", "--where", "a"], FAR), (0, "", ""))
+        self.assertIn("core: 1 asked (1 unchanged)", self.main(["report", "--days", "1"])[1])
+        other = self.send(arguments={"body": FAR + " And more."})
+        code, out, _ = self.main(["hook"], json.dumps(other))
+        self.assertEqual((code, json.loads(out)["hookSpecificOutput"]["permissionDecision"]), (0, "deny"))
+        for text in (json.dumps(other), "not json"):
+            self.assertEqual(self.main(["hook"], text), (0, "", ""))
+
+    def test_markers_that_cannot_be_read_hold_no_result(self):
+        with mock.patch.object(gate, "_skipped", side_effect=RuntimeError("no markers")):
+            self.assertEqual(gate.check(self.ws / "results" / "task-4.txt", FAR, self.ws), ("", FAR))
 
 
 if __name__ == "__main__":
