@@ -42,12 +42,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
-import file_lock, local_task_protocol, result_markers, result_publish, team_result_guard  # noqa: E401,E402
+import ag2space_links, file_lock, local_task_protocol, result_markers, result_publish, team_result_guard  # noqa: E401,E402
 from delivery import disposal, task_dispatch  # noqa: E402
 
 PUBLISHER = REPO / "src" / "result_publish.py"
@@ -150,7 +150,7 @@ def stamped(note: str, mention: dict, task_text: str) -> str:
             note, found = _ROOM_NAME.subn(lambda _: quoted, note, count=1)
             note = note if found else f"{note} {quoted}"
     if mention["room"] and mention["event"]:
-        link = "https://matrix.to/#/" + "/".join(quote(mention[k], safe="") for k in ("room", "event"))
+        link = ag2space_links.room_link(mention["room"], mention["event"])
         note = f"{' '.join(_ANY_LINK.sub('', note).split())} {link}"
     return note
 

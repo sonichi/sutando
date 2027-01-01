@@ -143,6 +143,11 @@ class Clean(unittest.TestCase):
             "Suggested reply: \"Yes.\"\n")
 
 
+def room_link(room, event):
+    import ag2space_links
+    return ag2space_links.room_link(room, event)
+
+
 def notes_as_written(case):
     """Publish and batching tests compare whole notes; the link stamp is tested on its own."""
     patch = mock.patch.object(on, "stamped", lambda note, mention, text: note)
@@ -368,7 +373,7 @@ class Run(unittest.TestCase):
                               env=isolated_child_env(), cwd=str(REPO))
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "sent"), proc.stderr)
         self.assertEqual(result.read_text(),
-                         f"Mention notice: Alice is addressing you. {link(OTHER, '$n1')}\n")
+                         f"Mention notice: Alice is addressing you. {room_link(OTHER, '$n1')}\n")
 
 
 class ReviewFixes(unittest.TestCase):
@@ -479,7 +484,7 @@ class RoomAnswer(unittest.TestCase):
         text = room_message(extra="room_name: Design\n")
         note = "Ann mentioned you in \u00abElsewhere\u00bb: hi. https://matrix.to/#/%21x%3Ay/%24z"
         self.assertEqual(on.stamped(note, on.mention_of(text), text),
-                         "Ann mentioned you in \u00abDesign\u00bb: hi. " + link(ROOM, "$m1"))
+                         "Ann mentioned you in \u00abDesign\u00bb: hi. " + room_link(ROOM, "$m1"))
 
 
 if __name__ == "__main__":
