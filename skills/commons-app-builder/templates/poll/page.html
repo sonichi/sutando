@@ -62,6 +62,7 @@
 <div class="commentRow">
   <input id="comment" placeholder="Add a comment (optional)" aria-label="Comment" autocomplete="off">
   <button type="button" id="saveComment" hidden>Save comment</button>
+  <p id="commentNote" class="sub" style="grid-column:1/-1;margin:0">A comment is saved together with your vote. Type it here, then press an answer above.</p>
 </div>
 <script>
 (async () => {
@@ -298,6 +299,7 @@
     const typed = $('comment').value.trim();
     const saved = (myRow && myRow.cells.Comment) || '';
     btn.hidden = !(consentKnown && myRow);
+    $('commentNote').hidden = !btn.hidden;
     btn.disabled = busy || !typed || typed === saved;
   };
 
