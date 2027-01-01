@@ -61,7 +61,7 @@ from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 import pane_composer  # noqa: E402
 from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
                            SGR_STRIP, TIP_ROW, PromptLine, _SGR, _prompt_glyph, after_prompt,
-                           composer_boxed, composer_frame_visible, composer_text, frame_plain,
+                           composer_boxed, composer_frame_visible, composer_text, frame_plain, without_spent_resets,
                            pending_text, prompt_line, self_contained)
 from quota_availability import provider_allows_now  # noqa: E402
 from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
@@ -515,10 +515,12 @@ def _is_wrapped_footer(rows: List[str], folder: Optional[str]) -> bool:
     if not dot or not _FOOTER_MODEL.fullmatch(model):
         return False
     folder, home = os.path.normpath(folder), os.path.normpath(os.path.expanduser("~"))
-    names = [folder] + (["~" + folder[len(home):]] if folder == home or folder.startswith(home + os.sep) else [])
+    inside = os.path.normcase(folder + os.sep).startswith(os.path.normcase(home + os.sep))
+    names = [folder] + (["~" + folder[len(home):]] if inside else [])
 
     def bare(text: str) -> str:
-        return "".join(text.split()).replace(os.sep, "/")
+        # Windows takes a path in any case and either slash; elsewhere normcase changes nothing.
+        return os.path.normcase("".join(text.split()))
     return any(bare("".join(rows)) == bare(f"{model}·{name}") for name in names)
 
 
@@ -534,6 +536,7 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     v = verdict or classify_pane(capture, adapter, workspace, socket, session)
     if v.state != "pending" or v.pending not in adapter.automation_leftovers:
         return None
+    capture = without_spent_resets(capture)     # the rest of the styling tells a draft from the frame
     if dialog_below(capture, adapter):
         return None
     if composer_boxed(capture, adapter):
