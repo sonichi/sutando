@@ -70,9 +70,9 @@ describe('the close of a goodbye after a refused tool', () => {
 		c.win.speechSent(5_000);
 		c.advance(3_500);
 		c.win.turnEnded();
-		c.advance(7_999);
+		c.advance(8_499); // sent at 3 s, 5 s long, and half a second more
 		assert.equal(c.closedAt(), undefined, 'the client is still playing it');
-		c.advance(8_250);
+		c.advance(8_750);
 		assert.notEqual(c.closedAt(), undefined);
 	});
 

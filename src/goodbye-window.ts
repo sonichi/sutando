@@ -14,6 +14,8 @@ export const LATE_TRANSCRIPT_MS = 5_000;
 export const REFUSAL_ANSWER_WAIT_MS = 6_000;
 /** How long after that first refusal the close waits, at most, for speech the client is still playing: it arrives faster than it plays, and the close stops it. */
 export const ANSWER_PLAY_WAIT_MS = 14_000;
+/** Added to the speech's own length: it starts to play a little after it is sent. */
+export const PLAY_MARGIN_MS = 500;
 
 export interface GoodbyeWindow {
 	/** A tool was refused in the window: the close waits for the answer to it (the next turn's end), within the cap. */
@@ -80,7 +82,7 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 		holdClose(now) {
 			if (refusedAt === undefined) return false;
 			const waiting = (handing > 0 || (owed && !answered)) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS;
-			return waiting || (owed && now < Math.min(playedAt, refusedAt + ANSWER_PLAY_WAIT_MS));
+			return waiting || (owed && now < Math.min(playedAt + PLAY_MARGIN_MS, refusedAt + ANSWER_PLAY_WAIT_MS));
 		},
 		goodbye() {
 			const held = open ? { refusedAt, answered, handing, owed, undelivered } : undefined;
