@@ -65,6 +65,7 @@ from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_wedge  # noqa: E402
+from host_bash import bash_exe  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 import quota_availability as qa  # noqa: E402
 from claude_account import account_digest, account_fingerprint, oauth_account  # noqa: E402,F401
@@ -636,7 +637,7 @@ def _resolve_seat(repo) -> tuple:
     import subprocess
     from session_config_hooks import kill_group
     try:
-        proc = subprocess.Popen(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
+        proc = subprocess.Popen([bash_exe(), "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, start_new_session=True)
     except (OSError, subprocess.SubprocessError):
@@ -2816,10 +2817,10 @@ def _relaunch(workspace: Path, launcher: Optional[str], model: Optional[str], sw
         if not ok:
             _tell_owner(workspace, 'I could not restart the worker, so it is still paused. Send "retry now" to try again.')
         return ok
-    first = rc(["bash", launcher, "--restart"])
+    first = rc([bash_exe(), launcher, "--restart"])
     ok = first == 0 if not model else first in (0, HOLD_EXIT)
     if ok and model:
-        ok = bool(switch_entry) and rc(["bash", switch_entry, model]) == 0
+        ok = bool(switch_entry) and rc([bash_exe(), switch_entry, model]) == 0
     if not ok:
         _tell_owner(workspace, f"I could not restart the core{' on ' + model if model else ''}, so it is "
                     "still paused. Pick a model in the core-model card under Agent Settings, Runtime, "
@@ -2904,7 +2905,7 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
             ok, reply = False, "I could not switch the model from here; use the core-model card under Agent Settings."
         else:
             # Admitted above: a crash from here on reports this reply interrupted, never runs it again.
-            run = subprocess.run(["bash", switch_cmd, model, "--offline"], capture_output=True, text=True, timeout=60)
+            run = subprocess.run([bash_exe(), switch_cmd, model, "--offline"], capture_output=True, text=True, timeout=60)
             ok = run.returncode == 0
             reply = (f"Switched the core to {model}. It is starting now and will answer your waiting messages."
                      if ok else f"I could not switch the core to {model}; it stays paused. Try the core-model card under Agent Settings.")

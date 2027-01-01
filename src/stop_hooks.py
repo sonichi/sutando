@@ -15,6 +15,9 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from host_bash import bash_exe  # noqa: E402
+
 FIELD = "on_stop_requested"
 SUFFIXES = (".py", ".sh")
 OFFER_SECONDS = 10.0
@@ -27,7 +30,7 @@ def offer(handlers: Iterable[Tuple[str, Path]], args: list, python: str,
         suffix = Path(script).suffix
         if suffix not in SUFFIXES:
             continue
-        argv = [python, str(script), *args] if suffix == ".py" else ["bash", str(script), *args]
+        argv = [python, str(script), *args] if suffix == ".py" else [bash_exe(), str(script), *args]
         try:
             if run(argv, stdin=subprocess.DEVNULL, timeout=timeout).returncode == 0:
                 return name

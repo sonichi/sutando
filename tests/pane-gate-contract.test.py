@@ -9,11 +9,13 @@ import contextlib
 import importlib.util
 import io
 import json
+import ntpath
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -274,6 +276,18 @@ class CodexSingleLineComposer(unittest.TestCase):
         self.assertEqual(pg.composer_text(f"› {text}\n{self.FOOTER}\n", pg.CODEX), text)
 
 
+def as_psmux(pane):
+    """`pane` as psmux 3.4 writes it: a row's first character and every change of style open with a reset, and the row
+    ends in one."""
+    rows = []
+    for cells in pg.pane_composer.styled_cells(pane.rstrip("\n") + "\n\n"):
+        row, last = "", None
+        for ch, style in cells or [("", pg.pane_composer.Style())]:
+            row, last = row + ("" if style == last else "\x1b[0" + style.codes().replace("\x1b[", ";").replace("m", "") + "m") + ch, style
+        rows.append(row + "\x1b[0m" * bool(cells))
+    return "\n".join(rows) + "\n"
+
+
 class CodexBoxedComposer(unittest.TestCase):
     """Codex 0.179 draws its composer between two rules, with the model footer and a hint row
     under the lower one. Rows are the CLI's own, with the path shortened."""
@@ -311,6 +325,38 @@ class CodexBoxedComposer(unittest.TestCase):
                 self.assertIsNone(pg.composer_text(pane, pg.CODEX))
                 self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
 
+    def test_a_screen_says_the_same_where_every_row_ends_in_a_reset(self):
+        # psmux 3.4 writes one after each captured row, an empty one too, and one before a plain row's text.
+        def closed(pane):
+            return "".join(("" if "\x1b" in row else "\x1b[0m") + f"{row}\x1b[0m\n" for row in pane.rstrip("\n").split("\n") + ["", ""])
+        grey = "  \x1b[38;5;243mgpt-5 · my notes\x1b[39m"
+        panes = {"typed": self.pane("/startup"), "a warning below": self.pane("/startup", below=(self.FOOTER, self.WARNING)),
+                 "a full footer": self.pane("/startup", below=(self.FULL_FOOTER, "  \x1b[38;5;151mwd\x1b[39m · \x1b[38;5;111msay hi\x1b[39m")),
+                 "a hint": self.pane("\x1b[2mAsk Codex to do anything\x1b[0m"), "two rows": self.pane("/startup", "  more"),
+                 "cut, with a row like a footer": f"{self.RULE}\n\x1b[39m› /startup\n{grey}\n",
+                 "a grey second row": f"\x1b[38;5;243m› \n  notes\x1b[39m\n{self.FOOTER}\n"}
+        for on in ("1", "3", "4", "4:3", "21", "44", "48;5;17", "1;31", "38;5;1;1"):
+            ends = f"\x1b[{on}mwords\x1b[39m\x1b[0m\nmore"      # this reset ends something, so it stays
+            self.assertEqual(pg.without_spent_resets(ends), ends)
+        for colour in ("38;5;1", "38;5;4", "38;2;1;7;40", "38:5:1", "38:2::1:7:40"):     # its numbers are no bold or background
+            self.assertEqual(pg.without_spent_resets(f"\x1b[{colour}mwords\x1b[39m\x1b[0m more"), f"\x1b[{colour}mwords\x1b[39m more")
+        link = "\x1b]8;;https://example.com\x07a"   # not a style: stays as it is
+        self.assertEqual(pg.without_spent_resets(link), link)
+        self.assertEqual(pg.without_spent_resets("\x1b[0;38;5;151ma\x1b[0;1mb\x1b[0mc\x1b[0m"), "\x1b[38;5;151ma\x1b[0;1mb\x1b[0mc")
+        plain = "─" * 80
+        for name in ("typed", "a full footer"):
+            panes[f"{name}, a plain rule"] = panes[name].replace(self.RULE, plain)
+        read = {}
+        for name, pane in panes.items():
+            with self.subTest(name):
+                read[name] = pg.automation_leftover(pane, pg.CODEX)
+                self.assertEqual(pg.automation_leftover(closed(pane), pg.CODEX), read[name])
+                self.assertEqual(pg.automation_leftover(as_psmux(pane), pg.CODEX), read[name])
+                self.assertEqual(pg.composer_text(pg.without_spent_resets(as_psmux(pane)), pg.CODEX), pg.composer_text(pane, pg.CODEX))
+                self.assertEqual(pg.composer_text(pg.without_spent_resets(closed(pane)), pg.CODEX), pg.composer_text(pane, pg.CODEX))
+                self.assertEqual(pg.without_spent_resets(pane), pane)
+        self.assertEqual({name for name, text in read.items() if text}, {"typed", "a warning below", "typed, a plain rule"})
+
     def test_a_rejected_startup_in_the_box_is_a_leftover_and_nothing_else_is(self):
         for below in ((self.FOOTER, self.WARNING), (self.FOOTER, self.HINTS), (self.FOOTER,)):
             self.assertEqual(pg.automation_leftover(self.pane("/startup", below=below), pg.CODEX), "/startup", below)
@@ -331,6 +377,52 @@ class CodexBoxedComposer(unittest.TestCase):
         for name, pane in cases.items():
             with self.subTest(name):
                 self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
+
+    def test_a_wrapped_footer_is_the_model_and_the_folder_alone(self):
+        def footer(*rows):
+            return tuple(f"  \x1b[38;5;151m{row}\x1b[39m" for row in rows)
+        home = os.path.expanduser("~")
+        folder = home + "/Library/Application Support/space.ag2.desktop/engine/sutando"
+        model = "gpt-5.6-codex high · "
+        # Wrapped at the blank, and in the middle of a word too long for the row.
+        at_blank = footer(model + "~/Library/Application", "Support/space.ag2.desktop/engine/sutando")
+        in_word = footer(model + "/" + "d" * (76 - len(model)), "d" * 20 + "/wd")
+        long = "/" + "d" * (76 - len(model) + 20) + "/wd"
+        wide = footer(model + "~/Library/Application Support/space.ag2.desktop/engine/sutando")
+        for name, below, cwd in (("at a blank", at_blank, folder), ("in a word", in_word, long), ("a wide window", wide, folder)):
+            with self.subTest(name):
+                self.assertEqual(pg.automation_leftover(self.pane("/startup", below=below), pg.CODEX, cwd=cwd), "/startup")
+        with mock.patch.object(pg, "os", SimpleNamespace(path=ntpath, sep="\\")), \
+                mock.patch.dict(os.environ, {"USERPROFILE": "C:\\Users\\Me"}):
+            shown = ("GPT-5.6-codex high · ~\\Sutando", "App\\Engine")
+            for cwd, taken in (("C:/Users/Me/Sutando App/Engine", True), ("c:/users/me/sutando app/engine", True),
+                               ("/c/Users/Me/Sutando App/Engine", False), ("C:/Users/Me/Sutando App", False)):
+                with self.subTest("a Windows folder", cwd=cwd):
+                    self.assertEqual(pg._is_wrapped_footer(list(shown), cwd), taken)
+        asks = ("Continue? [y/n]", "Trust this folder?", "Support/space.ag2.desktop/engine/sutando [y/n]")
+        refused = {ask: (self.pane("/startup", below=footer(model + "~/Library/Application", ask)), folder) for ask in asks}
+        srv = "/srv/" + "a" * 50
+        short = footer(model + srv, "Trust this folder? · " + srv)
+        asked = footer(model + "/srv/project-alpha1  Trust this folder? · /srv/project-", "alpha1")
+        before = footer("gpt-5.6-codex high  Trust the folder that is named here? · /srv/project-", "alpha1")
+        press = footer("gpt-5.6 Press Enter · " + srv[:52], srv[52:] + "b" * 9)
+        refused.update({
+            "a question on the first row": (self.pane("/startup", below=asked), "/srv/project-alpha1"),
+            "a short prompt in place of a setting": (self.pane("/startup", below=press), srv + "b" * 9),
+            "a question before the folder": (self.pane("/startup", below=before), "/srv/project-alpha1"),
+            "a question that repeats the folder": (self.pane("/startup", below=short), srv),
+            "a draft": (self.pane("/startup now", below=at_blank), folder), "a longer draft": (self.pane("/startup", "  more", below=at_blank), folder),
+            "another folder": (self.pane("/startup", below=at_blank), folder + "/x"), "the end of the folder": (self.pane("/startup", below=at_blank), "/sutando"),
+            "no folder": (self.pane("/startup", below=at_blank), None), "an empty one": (self.pane("/startup", below=at_blank), ""),
+            "a relative one": (self.pane("/startup", below=at_blank), "sutando"),
+            "a question after the folder": (self.pane("/startup", below=(*at_blank, "  Continue? [y/n]")), folder)})
+        for name, (pane, cwd) in refused.items():
+            with self.subTest(name):
+                self.assertIsNone(pg.automation_leftover(pane, pg.CODEX, cwd=cwd))
+        with mock.patch.object(sys, "stdin", io.StringIO(self.pane("/startup", below=at_blank))), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pg.main(["leftover", "--runtime", "codex", "--cwd", folder]), 0)
+        self.assertEqual(output.getvalue(), "/startup\n")
 
     def test_a_box_that_is_cut_or_has_something_else_under_it_is_not_read(self):
         cases = {"no rule above": self.pane(self.PROMPT, top="  text"),
@@ -1125,7 +1217,7 @@ class DeliverDelegates(unittest.TestCase):
                              skip_if_queued="watcher", runner=run)
             self.assertEqual(len(calls), 1, "deliver must make exactly one call: the sender")
             argv = calls[0]
-            self.assertEqual(argv[:4], ["bash", str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
+            self.assertEqual(argv[:4], [pg.bash_exe(), str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
             self.assertEqual(argv[argv.index("--runtime") + 1], "codex")
             self.assertIn("--refuse-if-pending", argv)
             self.assertEqual(argv[argv.index("--skip-if-queued") + 1], "watcher")
@@ -1133,12 +1225,14 @@ class DeliverDelegates(unittest.TestCase):
             self.assertEqual((out.status, out.code, out.message), (status, code, f"rc {code}"))
 
     def test_dry_run_forwards_only_the_flags_it_was_given(self):
-        calls = []
+        calls, seen = [], {}
 
         def run(argv, **kw):
             calls.append(argv)
+            seen.update(kw)
             return SimpleNamespace(returncode=0, stdout="would send: hello\n", stderr="")
         out = pg.deliver("hello", "core", "claude", dry_run=True, runner=run)
+        self.assertEqual(seen.get("encoding"), "utf-8", "the sender hands on what this file prints, in UTF-8")
         argv = calls[0]
         self.assertIn("--dry-run", argv)
         for absent in ("--socket", "--refuse-if-pending", "--skip-if-queued"):
@@ -1188,6 +1282,8 @@ class EndToEndThroughTheRealScript(unittest.TestCase):
         return pg.deliver("hello", "probe", "codex", f"{self.tmp.name}/s.sock", refuse_if_pending=True,
                           runner=lambda argv, **k: subprocess.run(argv, env=env, **k), **kw)
 
+    # There the key sender starts tmux without a shell, and a script can't stand in for it.
+    @unittest.skipIf(sys.platform == "win32", "on Windows tmux-pane-keys-psmux-live covers this in a real pane")
     def test_dim_placeholder_sends_and_typed_text_refuses(self):
         out = self._run(CODEX_DIM_IDLE)
         self.assertEqual((out.status, out.code), ("sent", 0), out.message)
@@ -1218,6 +1314,18 @@ class AutomationLeftoverIsExactlyAutomationText(unittest.TestCase):
         self.assertEqual((v.state, v.pending), ("pending", "/startup"))
         self.assertEqual(pg.automation_leftover(REJECTED_STARTUP, pg.CODEX), "/startup")
         self.assertTrue(pg.blocks_dispatch(v, pg.CODEX))
+
+    def test_a_leftover_is_known_where_every_row_ends_in_a_code(self):
+        # As psmux 3.4 gave it back: a reset before and after a row's text, and on an empty row.
+        self.assertEqual(pg.automation_leftover("\x1b[0;1m›\x1b[0m /startup\x1b[0m\n\x1b[0m\n\x1b[0m  gpt-5 · 90% left\x1b[0m\n\x1b[0m\n",
+                                                pg.CODEX), "/startup")
+
+        def closed(capture):
+            return "".join(f"{row}\x1b[0m\n" for row in capture.rstrip("\n").split("\n") + ["", ""])
+        self.assertEqual(pg.automation_leftover(closed(REJECTED_STARTUP), pg.CODEX), "/startup")
+        self.assertEqual(pg.automation_leftover(as_psmux(REJECTED_STARTUP), pg.CODEX), "/startup")
+        for more in ("m /startup now\n", "m /startup\n  and the rest\n"):
+            self.assertIsNone(pg.automation_leftover(closed(REJECTED_STARTUP.replace("m /startup\n", more)), pg.CODEX), more)
 
     def test_every_other_composer_is_left_alone(self):
         cases = {
@@ -1383,7 +1491,7 @@ class CliInProcess(unittest.TestCase):
 
     def test_deliver_dry_run_reaches_the_sender_with_the_flag_and_reports_on_stdout(self):
         rc, out, err, argv = self._deliver_via_main(["core", "hello", "--runtime", "codex", "--dry-run"], 0)
-        self.assertEqual(argv[:4], ["bash", str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
+        self.assertEqual(argv[:4], [pg.bash_exe(), str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
         self.assertEqual(argv[argv.index("--runtime") + 1], "codex")
         self.assertIn("--dry-run", argv)
         self.assertNotIn("--socket", argv)
@@ -2008,6 +2116,36 @@ class MayKey(unittest.TestCase):
             self.assertEqual(out.getvalue().strip(), said)
 
 
+class CodexBelow(unittest.TestCase):
+    """Rows as Codex 0.167's footer.rs draws them, with the box empty and with a line in it."""
+
+    def test_a_key_hint_that_changes_with_the_typing_is_no_change(self):
+        for empty, typed in (("← for agents · ? for shortcuts", ""), ("← for agents · ? for shortcuts", "tab to queue message"),
+                             ("? for shortcuts    ⚠ 2 warnings · f2 to view", "tab to queue    ⚠ 2 warnings · f2 to view"),
+                             ("? for shortcuts · Plan mode (⇧tab to cycle)", "Plan mode (⇧tab to cycle)"),
+                             ("gpt-5 · ~/x · ← for agents", "gpt-5 · ~/x"), ("← for agents", "⌃q to queue message"),
+                             ("? for shortcuts", "ctrl + q to queue message")):
+            self.assertEqual(pg.codex_below("\n" + empty), pg.codex_below("\n" + typed), (empty, typed))
+
+    def test_a_row_full_of_plus_signs_takes_no_time(self):
+        for row in ("a+" * 2000, "+" * 4000, "a + " * 2000 + "b", ("a+" * 50 + "b   ") * 40):
+            began = time.process_time()
+            self.assertEqual(pg.codex_below(row), row.rstrip())
+            self.assertLess(time.process_time() - began, 1, row[:8])
+
+    def test_every_other_row_still_counts(self):
+        for row in ("Press Enter to continue", "1. Ask for shortcuts again", "⚠ 1 warning", "press ? for shortcuts and more"):
+            self.assertEqual(pg.codex_below("gpt-5\n" + row), "gpt-5\n" + row)
+
+    def test_the_command_leaves_claudes_rows_alone(self):
+        for runtime, said in (("codex", "\n"), ("claude", "? for shortcuts\n")):
+            glyph = pg.ADAPTERS[runtime].glyph
+            with mock.patch.object(pg, "_read_stdin", return_value=glyph + " x\n  ? for shortcuts\n"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pg.main(["after", "--runtime", runtime]), 0)
+            self.assertEqual(out.getvalue(), said)
+
+
 class DialogBelow(unittest.TestCase):
     """What stands under the input box: its own chrome may change as it likes, a dialog may not be there."""
 
@@ -2063,6 +2201,16 @@ class DialogBelow(unittest.TestCase):
         for head in ("↑ 3 more", "⏺ main", "⏺ main menu"):
             for below in (f"  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"{bypass}\n\n  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"  {head}\n  ◯ Delete\n{bypass}\n"):
                 self.assertIn("'◯ Delete", pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), "choices, not helpers: no two spaces before a description")
+
+    def test_the_task_watch_mods_own_waiting_row_does_not_hold_up_its_line(self):
+        source = (REPO / "src/agent/claude/task-watch-mod/hooks/register.ts").read_text()
+        for tail in ("waiting — type anything to resume", "waiting — type once more to resume"):
+            self.assertIn(tail, source)
+        for row in ("1 task waiting — type anything to resume", "12 tasks waiting — type anything to resume", "3 waiting — type once more to resume"):
+            below = f"  ⚠ task-watch: {row}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+            self.assertIsNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), row)
+        for row in ("⚠ task-watch: 1 task waiting — type anything to resume · Delete it?", "⚠ other-mod: 1 task waiting — type anything to resume"):
+            self.assertIsNotNone(pg.unknown_below(self.BOX + f"  {row}\n", pg.CLAUDE, 100), row)
 
     # Notes and hints Claude Code 2.1.353 has in its own text for the rows below its box.
     NOTES = (REPO / "tests/fixtures/claude-below-box-notes.txt").read_text().splitlines()

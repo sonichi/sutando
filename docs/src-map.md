@@ -168,6 +168,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`health_snapshot.py`** — Health snapshot — one read-only answer per agent (core and workers) from existing state files.
 - **`holder_lock.py`** — One-process exclusion per work root: a flock held for the owner's life, and a record of who holds it.
 - **`hook_transcript_path.sh`** — Shared resolver for a Claude Code hook's transcript path.
+- **`host_bash.py`** — The bash a native process may spawn.
 - **`http-body-limit.ts`** — Shared request-body cap for the two HTTP surfaces that accept a vision frame: the web-client's /vision/frame proxy and the voice-agent's vision control server.
 - **`inbox-resolve.sh`** — Inbox-entry resolver — sourceable so a test can invoke it in isolation.
 - **`ingress_identity.py`** — Provider-event ingress admission — the shared policy behind Slice 3.
@@ -190,16 +191,19 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`limit_wording.py`** — The words a CLI uses to name a usage limit ("session", "weekly", "5-hour", "Fable"), as regex text shared by every reader of a refused turn or a limit banner.
 - **`line-lock.sh`** — Sourced: one automated line at a time per session, from its first byte to its Enter.
 - **`live-agent-runtime.ts`** — LiveAgentRuntime — step 5a-2 of the interaction-planes refactor.
+- **`live-transcript.ts`** — Live call transcript files used for recording subtitles and pause/resume gating.
 - **`local_api_gate.py`** — The one gate for the loopback HTTP services' privileged routes.
 - **`local_record.py`** — Local JSON records: one object per file under a directory, each written whole in one rename and read back only when its file name is a safe single path segment that the record itself names.
 - **`local_services.sh`** — Local HTTP service helpers shared by startup.sh and the Codex core launcher, so a core started without startup.sh still serves the local agent API.
 - **`local_task_protocol.py`** — Local Task Protocol — read-side reference implementation.
 - **`local_time.ts`** — The owner's wall clock for the `local_time:` task header; mirrors local_task_protocol.local_time_value (ISO-8601 with offset, then the IANA zone).
+- **`lock_holder.py`** — Hold a file lock for a shell that cannot hand its own open file to this interpreter (Windows).
 - **`loop_completion.py`** — Host-specific proof that a proactive-loop pass completed.
 - **`macos-notify.sh`** — Post one macOS notification, only when the owner opted in (notifications.macos).
 - **`meeting-dictation.ts`** — Meeting mode on bodhi's dictation (transcription) mode: while a meeting runs the voice model is quiesced, each final transcript line is appended to the day's meeting note, and an exit phrase returns the session to agent mode.
 - **`meeting-input-hold.ts`** — In meeting mode bodhi runs the session in transcription mode: the voice model must not speak.
 - **`meeting-tools.ts`** — Meeting tools — Google Meet, phone call, and meeting ID lookup.
+- **`meeting-transcriber.ts`** — How meeting mode's note-taking connection signs in to Gemini.
 - **`mention_gate.py`** — Owner @-mention ingestion trigger: shared policy for whether a message that tags the OWNER counts as a mention of the bot.
 - **`message_chunking.py`** — Shared message chunking — one fence-aware chunker for every outbound surface.
 - **`migrate-plists-to-logs-dir.sh`** — Migrate ~/Library/LaunchAgents/com.sutando.*.plist StandardOutPath / StandardErrorPath entries from /Desktop/sutando/src/*.log to /Desktop/sutando/logs/*.log, matching PR #251's runtime-artifacts refactor.
@@ -243,6 +247,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`proactive_dispatch_gate.py`** — Whether a proactive message about a task may still be sent, asked right before the send.
 - **`proactive_recovery.py`** — Restart recovery for proactively delivered result files.
 - **`proactive_routing.py`** — Channel routing for proactive owner-notification messages.
+- **`process_incarnation.py`** — `<pid>:<start time>` of a running process: the identity the Codex notifier, observer and recovery compare, so a reused pid is never mistaken for the core they saw.
 - **`process_pins.py`** — Process-side restart pins: which running pids must NOT be restarted, and why.
 - **`progress_route.py`** — Where a task-progress update may be delivered: one provider-neutral verdict.
 - **`progress_stream.py`** — Progress-streaming helpers for the messaging bridges (issue: Hermes-style streaming tool output, 2026-06-05).
@@ -390,6 +395,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`voice-agent-config.ts`** — Voice agent tuned-prompt configuration — step 5a-1 of the interaction-planes refactor (LiveAgentRuntime extraction, slice 1).
 - **`voice-agent-state.ts`** — `agent.state` v1 protocol provider + lifecycle snapshot publisher (design 1a′; impl plan WS1 Step 12, amendments R8/A9/A10/S3/Z3).
 - **`voice-agent.ts`** — Sutando — Voice Interface
+- **`voice-answering-tools.ts`** — What the relay agent's turn check is told about the voice model's own tool calls: which tools answer a turn outright, and which act on this computer and report how it went.
 - **`voice-audio-health-persist.ts`** — voice-audio-health-persist — worker_threads sqlite writer for the P7 voice_audio_health table (D7.1; §D7.0b round-4 #3: node:sqlite is synchronous, so timer-scheduled writes on the voice event loop can still block audio behind disk latency or busy_timeout — the writes live in a worker thread instead, and the main thread only try-enqueues).
 - **`voice-audio-health.ts`** — voice-audio-health — P7 D7.1 engine-side audio-progress ledger (Tranche A interim).
 - **`voice-config-switch.ts`** — Voice tool: switch voice-agent's model + googleSearch preset at runtime.
@@ -405,6 +411,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`voice-mode-resolver.ts`** — Unified base-mode resolver for the voice agent (issue #1410, supersedes partial fixes #1412 + #1413).
 - **`voice-offline-notice.ts`** — Which voice-offline categories the owner has already been told about, kept in the workspace so the notice is owed once per outage, not once per voice-agent process.
 - **`voice-recovery-config.ts`** — Env settings for bodhi's upstream recovery: whether active-silence recovery is armed and after how many health ticks, and when a stuck dial is replaced.
+- **`voice-return.ts`** — What the voice agent does when a person comes back to a conversation that goes on.
 - **`voice-session-end.ts`** — When the user hangs up, the core gets a task about that call: when it ran, how it ended, and what was said.
 - **`voice-session-log.ts`** — The voice library's `log` option: its lines without the words it quotes: the user's (`text="…"` in the input-transcription line), both transcripts of a shadow-STT divergence, and the instruction text after "Reinforcing directives: ".
 - **`voice-task-status-writer.ts`** — Writes the relay agent's task table out for the status page, the way bodhi's history stores write the conversation: the table lives in memory and calls back after each change; this writes asynchronously, one write at a time, coalescing changes that arrive while a write is in flight (the last state wins).
@@ -413,11 +420,13 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`watched_tasks.py`** — Which tasks are of a message that was only read (a room watched quietly), also when their files are gone.
 - **`watcher-rearm-session-hint.sh`** — SessionStart(compact|resume) hook: when no ready session-role watcher holds this session's inbox, inject the exact command that re-arms it.
 - **`watcher_identity.py`** — Watcher identity: is a process THE task watcher, and which inbox does it read?
+- **`watcher_native_pid.py`** — Bind a Windows watcher's native process identity to its Bash sentinel.
 - **`watcher_rearm.py`** — Which inbox a Claude session owes a task watcher, and the Monitor command that re-arms it.
 - **`watcher_sentinel.sh`** — Ownership protocol for state/watch-tasks-stream.pid — the ONE writer contract.
 - **`web-client.ts`** — Web Audio Client for Sutando
 - **`web-voice-transport.ts`** — web-voice-transport — the framework-agnostic browser voice-client CORE.
 - **`wedge_probes.py`** — Watcher and standby wedge signatures for the shared wedge detector: pure probes that publish nothing.
+- **`window-rows.sh`** — Sourced: a taller tmux window while one line is typed and confirmed.
 - **`work-request-check.ts`** — The relay agent's text-model decisions.
 - **`work-request-rules.ts`** — The relay agent's default check on a `work` request: local rules, no model call.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?
@@ -441,6 +450,9 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core-runtime-record.sh`** — Called only after the adapter confirms its named core is present.
 - **`core-window.sh`** — Core-window policy shared by the runtime launchers: a restart or heal replaces only the core's own window, so sibling windows in the session (gateway lanes, monitor) keep running.
 - **`graceful-restart.sh`** — Graceful core-restart orchestrator.
+- **`host-posix-tools.sh`** — ps, pgrep, pkill and fswatch under Git Bash, which has only a ps without -o; nothing elsewhere.
+- **`host-proc.sh`** — Process and path queries for scripts that may run under Git Bash on Windows, where a native process is not in the shell's own process list.
+- **`host-ps.sh`** — host-ps.sh <ps arguments> | --argv <pid>: what a native Windows program cannot ask about an MSYS pid itself.
 - **`launch-path.sh`** — Launch-PATH policy shared by the runtime launchers and health-check's restart env: the engine-owned directories a core launch needs that a launchd job's PATH lacks.
 - **`restart-guard.sh`** — Shared policy for both runtime launchers: a `--restart` issued from inside the core session kill-sessions the very agent running the command.
 - **`restart-lock.sh`** — The graceful-restart lock's guard: every read-then-change of that lock, by the orchestrator or a launcher, runs whole under one kernel lock, which the kernel frees if the process dies.
@@ -449,6 +461,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`stop-core.sh`** — src/agent/stop-core.sh — stop ONLY the core CLI tmux session (sonichi#2401).
 - **`task-event-handler-lookup.sh`** — Reads the task-event handler declared in a small JSON config file.
 - **`tmux-socket-guard.sh`** — Preconditions on the core's tmux socket, checked by the dispatcher before any launcher runs.
+- **`windows_fswatch.py`** — windows_fswatch.py -- the native half of the Windows `fswatch` in host-posix-tools.sh.
 
 ## `src/agent/agy/`
 

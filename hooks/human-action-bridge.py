@@ -41,7 +41,6 @@ tests/human-action-bridge.test.py): SUTANDO_HA_DIR (action-store dir),
 SUTANDO_HA_CARD_DIR (card dir), SUTANDO_HA_TIMEOUT (seconds, default 120),
 SUTANDO_HA_POLL (seconds, default 2).
 """
-import fcntl
 import hashlib
 import json
 import os
@@ -49,6 +48,12 @@ import sys
 import time
 import uuid
 from pathlib import Path
+
+try:
+    import fcntl
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))  # lint-workspace-resolution: allow-repo-root
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 TOOL = "AskUserQuestion"
 
@@ -105,6 +110,8 @@ def _atomic_write(path: Path, payload: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+    if os.name == "nt":  # a directory cannot be opened to fsync it
+        return
     dfd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(dfd)

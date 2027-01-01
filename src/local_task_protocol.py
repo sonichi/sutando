@@ -294,6 +294,8 @@ KNOWN_HEADER_KEYS = (
     "agent_chain_run",
     # `agent` when the platform says that a bot sent the message. Bridge-written above task:.
     "sender_kind",
+    # The app the message was sent from and, beside `web`, its browser, as the server knows them. Bridge-written above task:.
+    "sent_from", "sent_browser",
 )
 _KNOWN_KEY_SET = frozenset(KNOWN_HEADER_KEYS)
 # Only the task-mid writer may declare its layout; a task-last file carrying it
@@ -438,36 +440,99 @@ def task_body(text: str) -> str:
 
 # The product's two spellings in the broker's markers; either opens or closes a block.
 _MARKER_PRODUCTS = ("AG2 Space", "s.space")
+# Every block the server puts before a person's own words, in the order it writes them (a rank per kind).
+# Room metadata and the reply context are JSON records; the others are quoted text up to their closing line.
+_BLOCK_RANK = {"room metadata": 0, "reply context": 1, "page context": 2, "private side chat": 2,
+               "edit request": 3, "edit request refused": 3}
 _QUOTED_BLOCK = re.compile(
-    r"\[(?:AG2 Space|s\.space) (reply context|room metadata);([^\]\n]*)\]\s*")
+    r"\[(?:" + "|".join(map(re.escape, _MARKER_PRODUCTS)) + r") ("
+    + "|".join(sorted(_BLOCK_RANK, key=len, reverse=True)) + r")(?:;([^\]\n]*))?\]\s*")
 _JSON_DECODER = json.JSONDecoder()
+# The fixed paragraph after a private side chat's block: it starts and ends with these sentences.
+_SIDE_CHAT_RULE = "This is a private conversation between you and your owner about that page."
+_SIDE_CHAT_END = "about this conversation."
 # The sender prefix the server puts before a message.
 SENDER_PREFIX_RE = re.compile(r"\A\[AG2Space\s[^\]]+\]\s*")
+
+
+def _closing_line(closer: "re.Pattern", text: str, start: int) -> "re.Match | None":
+    """The first match of `closer` from `start` after white space and outside a double-quoted JSON string."""
+    inside = escaped = False
+    at = start
+    for found in closer.finditer(text, start):
+        for ch in text[at:found.start()]:  # the state is carried on, so the text is read once
+            if ch == '"' and not escaped:
+                inside = not inside
+            escaped = inside and not escaped and ch == "\\"
+        at = found.start()
+        if not inside and text[at - 1].isspace():
+            return found
+    return None
+
+
+def _skip_block(text: str, m: "re.Match") -> "tuple[int, dict | None, int] | None":
+    """(where the text after the block starts, its record when it has one, where that record ends)
+    for the block `m` opens; None when it is malformed."""
+    kind = m.group(1)
+    record, end = None, m.end()
+    if not kind.startswith("edit request"):
+        try:
+            record, end = _JSON_DECODER.raw_decode(text, m.end())
+        except (ValueError, RecursionError):  # nested too deep to read is malformed too
+            return None
+        if not isinstance(record, dict):
+            return None
+    closer = re.compile(r"\[End (?:" + "|".join(map(re.escape, _MARKER_PRODUCTS)) + ") " + kind + r"\]")
+    if kind in ("room metadata", "reply context"):
+        found = closer.match(text, len(text) - len(text[end:].lstrip()))
+    else:
+        # What the block quotes may look like its closing line.
+        found = _closing_line(closer, text, end)
+    if found is None:
+        return None
+    rest = text[found.end():].lstrip()
+    if kind == "private side chat" and rest.startswith(_SIDE_CHAT_RULE):
+        stop = rest.find(_SIDE_CHAT_END)
+        rest = rest[stop + len(_SIDE_CHAT_END):].lstrip() if stop >= 0 else rest
+    return len(text) - len(rest), record, end
 
 
 def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, str] | None]":
     """(where the message after the broker's quoted blocks starts, the reply-context
     record's (start, end, decoded record, label) or None); (None, None) when a block is malformed."""
-    pos, reply = len(text) - len(text.lstrip()), None
-    for kind in ("room metadata", "reply context"):
-        m = _QUOTED_BLOCK.match(text, pos)
-        if m is None or m.group(1) != kind:
-            continue
-        try:
-            record, end = _JSON_DECODER.raw_decode(text, m.end())
-        except (ValueError, RecursionError):  # nested too deep to read is malformed too
-            return None, None
-        tail = len(text) - len(text[end:].lstrip())
-        closer = next((f"[End {p} {kind}]" for p in _MARKER_PRODUCTS
-                       if text.startswith(f"[End {p} {kind}]", tail)), None)
-        if not isinstance(record, dict) or closer is None:
-            return None, None
-        pos = len(text) - len(text[tail + len(closer):].lstrip())
+    pos, reply, rank, seen = len(text) - len(text.lstrip()), None, -1, set()
+    while (m := _QUOTED_BLOCK.match(text, pos)) is not None:
+        kind = m.group(1)
+        if _BLOCK_RANK[kind] <= rank or (kind.startswith("edit request") and "page context" not in seen):
+            break
+        done = _skip_block(text, m)
+        if done is not None and kind == "reply context" and not (
+                isinstance(done[1].get("sender"), str) and isinstance(done[1].get("body"), str)):
+            done = None
+        if done is None:
+            # An unreadable block ends the blocks: the reply before it is kept, the text from it on is the sender's.
+            return (pos, reply) if reply is not None else (None, None)
+        pos, record, end = done
+        rank = _BLOCK_RANK[kind]
+        seen.add(kind)
         if kind == "reply context":
-            if not isinstance(record.get("sender"), str) or not isinstance(record.get("body"), str):
-                return None, None
-            reply = (m.end(), end, record, m.group(2))
+            reply = (m.end(), end, record, m.group(2) or "")
     return pos, reply
+
+
+def leading_markers(text: str, marker_re: "re.Pattern", after_prefix: bool = False) -> "list[re.Match]":
+    """The row of `marker_re` matches that starts `text` (white space between them allowed),
+    after the gateway's sender prefix when `after_prefix`."""
+    found, pos = [], 0
+    if after_prefix and (p := SENDER_PREFIX_RE.match(text.lstrip())):
+        pos = len(text) - len(text.lstrip()) + p.end()
+    while True:
+        pos = len(text) - len(text[pos:].lstrip())
+        m = marker_re.match(text, pos)
+        if m is None:
+            return found
+        found.append(m)
+        pos = m.end()
 
 
 def split_reply_context(text: str) -> "tuple[dict | None, str]":

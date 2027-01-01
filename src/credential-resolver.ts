@@ -60,7 +60,7 @@
  *
  * Managed-file schema (version 1):
  *   { "version": 1, "capabilities": { "gemini-voice": { "key": "...",
- *     "generation": "cg1-…"? }, ... },
+ *     "generation": "cg1-…"?, "expireTime": RFC 3339? }, ... },
  *     "voicePreference": "managed"|"byok"?, "quarantined": bool?,
  *     "preferenceRevision": u64?, "sessionRevision": u64? }
  * `preferenceRevision`/`sessionRevision` are top-level coordination metadata
@@ -91,6 +91,8 @@ export interface ResolvedCredential {
 	 * Legacy credentials without a generation omit the field.
 	 */
 	credentialGeneration?: string;
+	/** When a managed credential expires (epoch ms), if its entry says so. */
+	expiresAtMs?: number;
 }
 
 /** Per-capability lookup order within a tier (voice falls back to text). */
@@ -110,6 +112,11 @@ const ENV_SLOTS: Record<Capability, string[]> = {
 /** Cloud-minted Gemini Live ephemeral tokens carry this prefix; only the Live API accepts them. */
 const LIVE_TOKEN_PREFIX = 'auth_tokens/';
 
+/** True for a temporary Live token, false for a permanent API key. */
+export function isLiveToken(key: string): boolean {
+	return key.startsWith(LIVE_TOKEN_PREFIX);
+}
+
 /** Env-var names per capability slot, in existing-chain order. */
 const ENV_VARS: Record<string, string> = {
 	'gemini-voice': 'GEMINI_VOICE_API_KEY',
@@ -124,7 +131,7 @@ export function managedCredentialsPath(): string {
 export type VoicePreference = 'managed' | 'byok';
 
 interface ManagedFile {
-	caps: Record<string, { key?: unknown; generation?: unknown }>;
+	caps: Record<string, { key?: unknown; generation?: unknown; expireTime?: unknown }>;
 	/** Top-level `voicePreference`; anything but the two literals ⇒ unset. */
 	voicePreference: VoicePreference | undefined;
 	/**
@@ -161,7 +168,7 @@ export function resolveCredential(
 	const managedVoiceKey = managed.caps['gemini-voice']?.key;
 	// A Live token (or its injected env copy) is spendable by the voice capability alone.
 	const spendable = (key: string): boolean =>
-		capability === 'gemini-voice' || !(key.startsWith(LIVE_TOKEN_PREFIX) || key === managedVoiceKey);
+		capability === 'gemini-voice' || !(isLiveToken(key) || key === managedVoiceKey);
 	if (preference !== 'byok' && !managed.quarantined) {
 		for (const slot of MANAGED_SLOTS[capability]) {
 			const entry = managed.caps[slot];
@@ -170,12 +177,14 @@ export function resolveCredential(
 				// S3: managed entries may carry an opaque Rust-minted `generation`.
 				// Report it verbatim; legacy entries without one omit the field.
 				const generation = entry?.generation;
+				const expiresAtMs = typeof entry?.expireTime === 'string' ? Date.parse(entry.expireTime) : NaN;
 				return {
 					key,
 					source: 'managed',
 					...(typeof generation === 'string' && generation
 						? { credentialGeneration: generation }
 						: {}),
+					...(Number.isFinite(expiresAtMs) ? { expiresAtMs } : {}),
 				};
 			}
 		}

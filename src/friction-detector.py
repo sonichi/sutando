@@ -196,6 +196,9 @@ def check_overdue_reminders():
             capture_output=True, text=True, timeout=10
         )
         if result.returncode == REMINDERS_OPT_IN_EXIT:
+            if sys.platform == "win32":
+                print("  reminders probe off: the Reminders app exists only on a Mac", file=sys.stderr)
+                return []
             print("  reminders probe off: local Reminders is opt-in (SUTANDO_ALLOW_NATIVE_PIM=1 "
                   "or native_pim_consent.py grant)", file=sys.stderr)
             return []

@@ -1,11 +1,15 @@
 """Durable untrusted fact proposals; no document writes or success acknowledgments."""
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 from window_state import _atomic, _encode
 from collection_claims import summarize
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: src/file_lock.py's FLOCK answers the flock calls
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 
 def validate_proposal(receipt_path, proposal, store_identity):

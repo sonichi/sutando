@@ -30,7 +30,7 @@
 import 'dotenv/config';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { z } from 'zod';
-import { existsSync, readFileSync, unlinkSync, mkdirSync, copyFileSync, appendFileSync, writeFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, unlinkSync, mkdirSync, copyFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { notify as platformNotify } from './platform.js';
 import { inlineTools, personalSkillSetups, personalVoiceSurface, describeVoiceTasks, voiceTaskCounts, voiceTaskStatusSnapshot, heardByUser, resultsNotYetTold } from './inline-tools.js';
 import { createClientFrameHub } from './client-frame-hub.js';
@@ -40,9 +40,11 @@ import { clearActiveArtifact } from './artifact-cache-tools.js';
 import { injectText, injectSilentContext } from './browser-tools.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
+import { liveTranscriptInUse, onLiveTranscriptReleased } from './recording-tools.js';
+import { voiceTranscriptPath,startLiveTranscript, appendLiveTranscript, removeLiveFile, removeLeftoverTranscripts } from './live-transcript.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
-import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
+import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, MEETING_NOT_STARTED_SAY, MEETING_RESTARTED_SAY, noteAudioForEntry, restoreAfterFreshConnection } from './meeting-dictation.js';
+import { transcriberSignIn } from './meeting-transcriber.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
 function assertMacOS() {
@@ -79,8 +81,10 @@ import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndE
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
+import { createVoiceReturn, type ReturnSession } from './voice-return.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer, resultsOnTheirWay } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
+import { answeringToolNames, reportActions, SCREEN_ACTION_TOOLS, type ReportAction } from './voice-answering-tools.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { WORK_CHECK_MODEL } from './work-request-check.js';
 import { relayChecksFor } from './work-request-rules.js';
@@ -373,6 +377,7 @@ if (CARTESIA_API_KEY) {
 // their own key or routing to `createGoogleGenerativeAI({apiKey:GEMINI_API_KEY})`.
 const google = createGoogleGenerativeAI({ apiKey: GEMINI_VOICE_API_KEY });
 let sessionRef: VoiceSession | null = null;
+let emptyVoiceTranscript: () => void = () => {};
 
 function ts(): string { return new Date().toISOString().slice(11, 23); }
 
@@ -394,9 +399,10 @@ function enterMeetingDictation() {
 	const seq = ++meetingEntrySeq;
 	meetingDictation?.enter().catch((err) => {
 		console.error(`${ts()} [MeetingDictation] enter failed: ${err?.message ?? err}`);
-		if (seq !== meetingEntrySeq) return;
+		if (seq !== meetingEntrySeq || !meetingActive) return;
 		noteMeetingState(false);
 		writeVoiceModeSentinel();
+		void meetingDictation?.tell(MEETING_NOT_STARTED_SAY);
 	});
 }
 // Third base mode (mirrors discord-voice PR #39: active ⊕ meeting ⊕ presenter,
@@ -454,6 +460,12 @@ function applyModeRequest() {
 }
 setInterval(applyModeRequest, 1_000);
 
+// The last process still said "meeting" when it ended, so a restart cut that meeting short.
+// The marker stays until that is said, also over further restarts.
+const MEETING_CUT_SHORT = join(WORKSPACE_DIR, 'state', 'meeting-cut-short');
+try {
+	if (readFileSync(join(WORKSPACE_DIR, 'state', 'voice-mode.txt'), 'utf-8').trim() === 'meeting') writeFileSync(MEETING_CUT_SHORT, '');
+} catch { /* no earlier process */ }
 writeVoiceModeSentinel();
 
 // =============================================================================
@@ -670,14 +682,25 @@ function resolveCurrentMode(): ModeState {
 }
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
+/** Set once the session's relay agent exists; no tool runs before that. */
+let noteInlineAction: ReportAction = () => {};
+/** The same table, with each action on this computer reporting what it did: "open Slack" is not also sent to the
+ *  core, and the rest of a longer request still is. */
+const sessionTools = reportActions(mainAgentTools, new Set([...SCREEN_ACTION_TOOLS, ...personalVoiceSurface.actionTools]), (...a) => noteInlineAction(...a), personalVoiceSurface.actionFields);
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
- *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
- *  a request the voice model routed to get_task_status still reaches the turn check. */
-const answeringTools = new Set([...personalVoiceSurface.answeringTools, 'cancel_task']);
+ *  leaves those turns alone, so "cancel that task" is never also sent to the core. */
+const answeringTools = answeringToolNames(personalVoiceSurface.answeringTools);
 
 // Injection seam for the tuned factories in voice-agent-config.ts: this
 // module owns the session-gate + mode state; the config module owns the
 // prompt strings (CLAUDE.md: prompts preserved exactly).
+const voiceReturn = createVoiceReturn({
+	conversationGoesOn: () => getRecentConversation(1) !== '',
+	mustStayQuiet: () => { const mode = resolveCurrentMode(); return mode.isMeeting || mode.isPresenter; },
+	modelIsBusy: () => resultsOnTheirWay() > 0,
+	secondsSinceLastTurn: getSecondsSinceLastTurn,
+	log: (m) => console.log(`${ts()} ${m}`),
+});
 const _configCtx: VoiceConfigContext = {
 	resolveCurrentMode,
 	isMeetingActive: () => meetingActive,
@@ -686,7 +709,7 @@ const _configCtx: VoiceConfigContext = {
 	resetSessionGates: () => { resetSessionGateState(); },
 	resetNoteViewingDebounce,
 	getRecentConversation,
-	getSecondsSinceLastTurn,
+	getSecondsAway: () => voiceReturn.secondsAway(),
 };
 
 const mainAgent: MainAgent = {
@@ -713,7 +736,7 @@ const mainAgent: MainAgent = {
 	// enable it once we find a reliable gate signal (probably after
 	// bodhi exposes a proper "user has actually spoken" signal under
 	// native audio).
-	tools: mainAgentTools,
+	tools: sessionTools,
 	googleSearch: VOICE_GOOGLE_SEARCH,
 	onEnter: async () => console.log(`${ts()} [Agent] Sutando ready`),
 	// Voice-driven close — strict version. User wants to be able to
@@ -1024,7 +1047,8 @@ async function main() {
 	});
 
 	const meetingTranscriber = new GeminiLiveTranscribeSTTProvider({
-		apiKey: GEMINI_VOICE_API_KEY,
+		...transcriberSignIn(GEMINI_VOICE_API_KEY),
+		onFatal: () => { void meetingDictation?.transcriberGaveUp(); },
 		// The exit phrase names Sutando; without the hint it transcribes as "Siddhartha"/"Sutanu".
 		customVocabulary: ['Sutando'],
 		log: (m) => console.log(`${ts()} ${m}`),
@@ -1071,6 +1095,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		whenActive: () => (sessionRef ? whenSessionActive(sessionRef) : Promise.resolve()),
 		log: (msg) => console.log(`${ts()} ${msg}`),
 	});
+	noteInlineAction = (...a) => relayAgent.noteInlineAction(...a);
+
 	setVoiceTaskEndedListener((taskId, why) => { relayAgent.endCall(taskId, why); });
 
 	// When the user hangs up, the core gets a task about that call.
@@ -1081,6 +1107,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
+			emptyVoiceTranscript();
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
@@ -1137,8 +1164,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// Frames the core does not own are offered to optional skills' handlers.
 		onClientCommand: (message) => clientFrames.dispatch(message),
 		onClientConnected: () => callEnd.clientConnected(),
+		suppressClientAutoActions: () => voiceReturn.holdsAutoGreeting(),
 		onClientDisconnected: () => {
 			callEnd.clientDisconnected();
+			voiceReturn.clientDisconnected();
 			goodbyeWindow.clientClosed();
 			// An origin belongs to the client that announced it; the next client announces its own.
 			if (getVoiceSessionOrigin()) console.log(`${ts()} [SessionOrigin] client gone — origin released`);
@@ -1267,9 +1296,22 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			writeVoiceModeSentinel();
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
+		clientConnected: () => session.clientConnected,
 	});
 	// A fresh provider connection keeps only the recent conversation: meeting dictation restores the rest.
 	restoreAfterFreshConnection(session.eventBus, meetingDictation);
+	noteAudioForEntry(session as any, meetingEntry);
+	let shuttingDown = false;
+	if (existsSync(MEETING_CUT_SHORT)) {
+		// After the first turn, so the sentence does not cut into the greeting.
+		const off = session.eventBus.subscribe('turn.end', () => {
+			off();
+			void meetingDictation?.tell(MEETING_RESTARTED_SAY, () => {
+				// Closing the session also ends a turn, one that may not have been heard.
+				if (!shuttingDown) rmSync(MEETING_CUT_SHORT, { force: true });
+			});
+		});
+	}
 
 	// P7 D7.1: install the session-layer ledger wraps (audio ingress count +
 	// ingress-RMS speech tracker, audio_health heartbeat intercept, egress
@@ -1367,7 +1409,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// updateTools is on the private transport (GeminiLiveTransport), not VoiceSession.
 	// Applied on next reconnect — restricts what Gemini sees after the next transport cycle.
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	setSessionToolUpdater((tools) => (session as any).transport?.updateTools?.(tools), mainAgentTools);
+	setSessionToolUpdater((tools) => (session as any).transport?.updateTools?.(tools), sessionTools);
 	startVisionControlServer();
 
 	// Wire voice-failure classifier: when the Gemini Live transport closes
@@ -1539,8 +1581,18 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 
 	// P7 D7.3: the transcript cursor lives in the clear helper so every clear
 	// path rebases it with the items array (G-P7-8).
-	const liveTranscriptPath = VOICE_TRANSCRIPT_PATH;
-	try { writeFileSync(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\n\n`); } catch {}
+	removeLeftoverTranscripts('voice');
+	const liveTranscriptPath = voiceTranscriptPath();
+	const liveTranscriptHeader = () => `--- Live Transcript: ${new Date().toISOString()} ---\n\n`;
+	startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	// A conversation's words leave the file when it ends, unless a subtitle recording still reads it.
+	let emptyAfterRecording = false;
+	emptyVoiceTranscript = () => {
+		if (liveTranscriptInUse()) { emptyAfterRecording = true; return; }
+		emptyAfterRecording = false;
+		startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	};
+	onLiveTranscriptReleased(() => { if (emptyAfterRecording) emptyVoiceTranscript(); });
 	// The bridge reads the live turns when the work tool runs, so a task carries the
 	// owner's verbatim words; conversation.log is only written at turn end (below).
 	// Session-scoped, not client-scoped: the next session's registration replaces it.
@@ -1553,6 +1605,9 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); speechGate.onUserSpeechStarted(e); });
 	session.eventBus.subscribe('speech.user_ended', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); speechGate.onUserSpeechEnded(e); });
 	session.eventBus.subscribe('response.first_audio', () => speechGate.onModelAudio());
+	// Timing marks: with [Tool] and [TaskBridge] lines they time a request from speech end to the spoken answer.
+	session.eventBus.subscribe('speech.user_ended', () => console.log(`${ts()} [Timing] user speech ended`));
+	session.eventBus.subscribe('response.first_audio', () => console.log(`${ts()} [Timing] first model audio`));
 	// The relay's question for the user waits only while the model is speaking.
 	session.eventBus.subscribe('response.first_audio', () => relayAsk.onModelAudio());
 	session.eventBus.subscribe('turn.end', () => relayAsk.onTurnEnd());
@@ -1581,7 +1636,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				// lifecycle entries to stop triple-encoding the same atom.
 				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
+				emptyAfterRecording = false;
+				appendLiveTranscript(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`);
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get
 				// role='user' from bodhi's sendContent/transport but their
@@ -1649,12 +1705,14 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	session.eventBus.subscribe('turn.interrupted', () => _duck('off'));
 
 	const shutdown = async () => {
+		shuttingDown = true;
 		console.log(`\n${ts()} Shutting down...`);
 		recorder.flush();
 		setVisionSession(null);
 		setSessionToolUpdater(null, []);
 		stopVisionControlServer();
 		await session.close('user_hangup');
+		removeLiveFile(liveTranscriptPath);
 		process.exit(0);
 	};
 	process.on('SIGINT', shutdown);
@@ -1748,6 +1806,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			// P7 D7.1: final ledger row for the departing epoch — written NOW
 			// (the crash-evidence rule: end-of-session-only flushes lose it).
 			audioHealth.onClientDisconnected();
+			meetingDictation?.sayingCutOff();
 			audioHealth.persistTick('final', false);
 			// Step 12/A9: client detach is a lifecycle transition (and may
 			// flip upstream backoff→idle now that no client is attached).
@@ -1782,6 +1841,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			// epoch value is minted on first heartbeat sight (nonce mapping).
 			goodbyeClientConnecting({ win: goodbyeWindow, itemsClear });
 			audioHealth.onClientConnected();
+			// The greeting's turn end says it first; this covers a greeting that stays silent.
+			setTimeout(() => { void meetingDictation?.sayUnsaid(); }, 5_000);
 			// Z3 fence: a REAL connection invalidates any pending
 			// probe/verifier idle-restore — the restore must never tear the
 			// upstream down under this client.
@@ -1797,7 +1858,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			if (/^(UPSTREAM_LOST|CONNECTING|RECONNECTING)$/.test(String(session.sessionManager.state)) && clearRouteRefusalForAttempt()) {
 				console.log(`${ts()} [VoiceFailure] client attached: region refusal cleared, its dial asks again`);
 			}
-			origConnect();
+			resetNoteViewingDebounce();
+			voiceReturn.clientConnecting(session as unknown as ReturnSession, origConnect);
 			// Step 12: immediate `agent.state` frame on every accepted real
 			// connection (after origConnect so `clientAttached` reads true),
 			// then repeats ride the upstream-transition subscription. Also

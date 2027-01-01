@@ -50,6 +50,7 @@ from typing import Callable, List, Optional, Tuple
 
 _SRC = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_SRC))
+from host_bash import bash_exe  # noqa: E402
 from cli_wedge import (PROVIDER_LIMIT_PATTERNS, FrameAbnormal, capture_pane,  # noqa: E402
                        core_target, frame_abnormal, frame_working, needs_login_line, normalize,
                        state_id)
@@ -60,7 +61,7 @@ from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 import pane_composer  # noqa: E402
 from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
                            SGR_STRIP, TIP_ROW, PromptLine, _SGR, _prompt_glyph, after_prompt,
-                           composer_boxed, composer_frame_visible, composer_text, frame_plain,
+                           composer_boxed, composer_frame_visible, composer_text, frame_plain, without_spent_resets,
                            pending_text, prompt_line, self_contained)
 from quota_availability import provider_allows_now  # noqa: E402
 from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
@@ -254,6 +255,9 @@ CLAUDE = RuntimeAdapter(
     gate_signatures=tuple(CLAUDE_GATE_SIGNATURES), spinner_turns=True,
 )
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
+# The key hints Codex draws below its box come and go with the first letter typed (0.167, 0.179), whatever keys they
+# name and wherever they stand in their row: they say nothing about a change there.
+_CODEX_HINT = re.compile(r"(?:^| · | {2,})[^\s·+]+(?: ?\+ ?[^\s·+]+)* (?:for agents|for shortcuts|to queue(?: message)?)(?= · | {2,}|$)", re.M)
 CODEX = RuntimeAdapter(
     name="codex", glyph="›", idle_ready=CODEX_IDLE,
     gate_signatures=(("session-limit", _LIMIT_TITLE),) + tuple(
@@ -437,6 +441,7 @@ _BELOW_ROWS = (
     re.compile(r"⧉\s+\S.*"),
     re.compile(r"(?:[✔✗✘⚠] ?)?(?:Update (?:installed|available)|Auto-update failed|Checking for updates|Updating"
                r"|\d+ MCP servers? \w+|\d+% until auto-compact|Context left until auto-compact)\b.*"),
+    re.compile(r"⚠ task-watch: \d+ (?:tasks? )?waiting — type (?:anything|once more) to resume"),  # the task-watch Mod's own row
     re.compile(r"tmux focus-events off · add 'set -g focus-events on' to ~/\.tmux\.conf and reattach for focus tracking"),
 )
 # What a known row may not carry, to its right either: a choice or a question. One hint of its own ends in a question mark.
@@ -499,8 +504,33 @@ def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeA
     return "unlisted" if menu_gates else None
 
 
+# The model and its settings as the footer shows them before the folder. A setting not listed here only
+# leaves the text in the box.
+_FOOTER_MODEL = re.compile(
+    r"\s*(?:gpt-|codex|o[1-9])[\w.-]*(?: (?:default|none|minimal|low|medium|high|xhigh|max|ultra))?(?: fast)?\s*", re.I)
+
+
+def _is_wrapped_footer(rows: List[str], folder: Optional[str]) -> bool:
+    """Whether `rows` (no colour), joined, are the model, "·" and `folder` (in full or under `~`), and
+    nothing else. Blanks are left out: a wrap at one drops it."""
+    if not folder or not os.path.isabs(folder):
+        return False
+    model, dot, _rest = rows[0].partition("·")
+    if not dot or not _FOOTER_MODEL.fullmatch(model):
+        return False
+    folder, home = os.path.normpath(folder), os.path.normpath(os.path.expanduser("~"))
+    inside = os.path.normcase(folder + os.sep).startswith(os.path.normcase(home + os.sep))
+    names = [folder] + (["~" + folder[len(home):]] if inside else [])
+
+    def bare(text: str) -> str:
+        # Windows takes a path in any case and either slash; elsewhere normcase changes nothing.
+        return os.path.normcase("".join(text.split()))
+    return any(bare("".join(rows)) == bare(f"{model}·{name}") for name in names)
+
+
 def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspace=None,
-                        socket=None, session=None, verdict: Optional[Verdict] = None) -> Optional[str]:
+                        socket=None, session=None, verdict: Optional[Verdict] = None,
+                        cwd: Optional[str] = None) -> Optional[str]:
     """The composer's text when it is EXACTLY one of the runtime's automation leftovers and
     nothing else, else None. Both parsers must agree: the prompt row alone misses a
     multi-line draft whose first row happens to read the same, and the composer's frame must
@@ -510,12 +540,13 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     v = verdict or classify_pane(capture, adapter, workspace, socket, session)
     if v.state != "pending" or v.pending not in adapter.automation_leftovers:
         return None
+    capture = without_spent_resets(capture)     # the rest of the styling tells a draft from the frame
     if dialog_below(capture, adapter):
         return None
     if composer_boxed(capture, adapter):
-        # A wrapped footer looks like any short question, so only the known hint row may follow it.
+        # A wrapped footer looks like any short question, unless the rows are wholly the model and the CLI's own folder.
         below = [row for row in after_prompt(capture, adapter).splitlines() if row and not BORDER_LINE.match(row)]
-        if len(below) > 1 and not pane_composer.box_hint_row(below[1]):
+        if len(below) > 1 and not pane_composer.box_hint_row(below[1]) and not _is_wrapped_footer(below, cwd):
             return None
     else:
         rows = capture.split("\n")
@@ -928,9 +959,13 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
     Claude Code is known to draw (`below` "known"; "dialog": no dialog) and the `cursor` (x, y) is in it. Else "unread",
     "empty", "part" (a beginning of `holds`), "more" (`holds` and letters behind it), "other", "ended" (the pane waits no
     more), "away" (the cursor is elsewhere) or "below"."""
+    capture, wrapped, rows = pane_composer.joined(capture, adapter, holds, width)
+    width = 0 if wrapped else width
     line, row = prompt_line(capture, adapter, width), prompt_row(capture, adapter)
     if line is None or row is None:
         return "unread", "no input box is seen", None, ""
+    if cursor is not None and row < cursor[1] <= row + rows:
+        cursor = (cursor[0], row)
     text = line.text
     if text != holds:
         state = ("other" if not holds else "empty" if not text else "more" if text.startswith(holds)
@@ -977,6 +1012,11 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
     return pane_composer.prompt_index((capture or "").splitlines(), adapter)
 
 
+def codex_below(below: str) -> str:
+    """What stands below Codex's box (after_prompt), without the key hints that change as a line is typed."""
+    return "\n".join(_CODEX_HINT.sub("", row).strip(" ·") for row in below.splitlines()).rstrip()
+
+
 def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
     """The last prompt row opens Claude Code's own input box: its glyph stands in the first column, right under a rule
     (which may carry the session's name) and over another one. A dialog takes the box's place, and its caret row
@@ -987,6 +1027,26 @@ def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> 
     at = prompt_row(capture, adapter)
     return bool(at and rows[at].startswith(adapter.glyph) and rows[at - 1].endswith("─")
                 and any(row.startswith("──") and BORDER_LINE.match(row) for row in rows[at + 1:]))
+
+
+def box_holds(capture: Optional[str], staged: str, width: int = 0, below: str = "") -> str:
+    """What Codex's input box holds next to the line `staged`: "exact", "part" (a beginning of it), "more" (it and something
+    else), "other", "empty" or "unread" (no box seen), as may_key reads it. A row under the box that did not stand in
+    `below`, the rows there before the typing, is something else too. A paste over Codex's limit shows as its length."""
+    capture = capture or ""
+    for line in (staged, "[Pasted Content %d chars]" % len(staged)):
+        if may_key(capture, CODEX, line, width, below="dialog")[0] == MAY:
+            shown, wrapped, _rows = pane_composer.joined(capture, CODEX, line, width)
+            now, before = (codex_below(text).splitlines()
+                           for text in (after_prompt(shown, CODEX, 0 if wrapped else width), below))
+            if not any(CODEX.idle_ready.search(row) for row in before):      # a starting Codex draws its box before its footer
+                last = max((i for i, row in enumerate(now) if row and not pane_composer.box_hint_row(row)), default=None)
+                if last is not None and CODEX.idle_ready.search(now[last]):
+                    now = now[:last]
+            now, before = ({re.sub(r"\d+", "#", row) for row in rows} for rows in (now, before))
+            return "more" if now - before - {""} else "exact"
+    state = may_key(capture, CODEX, staged, width, below="dialog")[0]
+    return "more" if state == "below" else state
 
 
 def what_stands(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE, width: int = 0) -> str:
@@ -1029,7 +1089,7 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
     `read_back`: Enter only while Claude Code's composer holds exactly `line`, else it is taken out again."""
     if runtime not in ADAPTERS:
         raise ValueError(f"unknown runtime {runtime!r} (expected one of {sorted(ADAPTERS)})")
-    argv = ["bash", str(script), session, line, "--runtime", runtime]
+    argv = [bash_exe(), str(script), session, line, "--runtime", runtime]
     if socket_path:
         argv += ["--socket", socket_path]
     if refuse_if_pending:
@@ -1048,7 +1108,7 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv += ["--expected-pid", str(expected_pid)]
     if dry_run:
         argv.append("--dry-run")
-    proc = runner(argv, capture_output=True, text=True, timeout=60)
+    proc = runner(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     code = int(getattr(proc, "returncode", 1))
     message = ((getattr(proc, "stderr", "") or "") + (getattr(proc, "stdout", "") or "")).strip()
     return Outcome(EXIT_STATUS.get(code, "failed"), code, message)
@@ -1166,6 +1226,12 @@ def idle_stalls(workspace) -> dict:
     return out
 
 
+def _joined(a, adapter: RuntimeAdapter) -> tuple:
+    """The capture on stdin for a command that was told the line a sender typed: its wrapped rows put together."""
+    capture, wrapped, _rows = pane_composer.joined(_read_stdin(), adapter, a.staged, a.width)
+    return capture, adapter, 0 if wrapped else a.width
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1174,7 +1240,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
-        if name == "unknown-below":
+        if name in ("pending", "after", "unknown-below"):
             p.add_argument("--staged", default="", help="the line already typed into the composer")
         if name == "classify":
             p.add_argument("--json", action="store_true")
@@ -1183,11 +1249,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             p.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
             p.add_argument("--session", default=None, help="the seat the record must vouch for")
             p.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
+    bh = sub.add_parser("box-holds", help="what Codex's input box holds next to --staged")
+    bh.add_argument("--staged", required=True)
+    bh.add_argument("--width", type=int, default=0)
+    bh.add_argument("--below", default="", help="the rows under the box before the typing")
+    bo = sub.add_parser("box-only", help="exit 0 when Codex's input box holds nothing but --staged, or what came through of it")
+    bo.add_argument("--staged", required=True)
+    bo.add_argument("--cursor-row", type=int, required=True)
     lo = sub.add_parser("leftover")
     lo.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
     lo.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
     lo.add_argument("--session", default=None, help="the seat the record must vouch for")
+    lo.add_argument("--cwd", default=None, help="the folder the CLI runs in, which a wrapped footer ends in")
     pr = sub.add_parser("prompt-row")
     pr.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     ct = sub.add_parser("composer-text")
@@ -1249,6 +1323,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "idle-ok":
         clear_idle_timeouts(a.workspace, a.seat)
         return 0
+    if a.cmd == "box-holds":
+        print(box_holds(_read_stdin(), a.staged, a.width, a.below))
+        return 0
+    if a.cmd == "box-only":
+        return 0 if pane_composer.holds_only(_read_stdin(), CODEX, a.staged, a.cursor_row) else 1
     adapter = ADAPTERS[a.runtime]
     if a.cmd == "classify":
         v = classify_pane(_read_stdin(), adapter, getattr(a, "workspace", None),
@@ -1259,7 +1338,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "pending":
         # None (no prompt line) and "" (empty composer) are opposite answers; printing
         # both as "" let a caller's `[ -n "$PENDING" ]` authorize a send. Unknown exits 3.
-        text = pending_text(_read_stdin(), adapter, getattr(a, "width", 0))
+        text = pending_text(*_joined(a, adapter))
         if text is None:
             print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
             return EXIT_UNSAFE
@@ -1279,7 +1358,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "leftover":
         # Exit 0 + the text only when the composer holds an automation leftover and nothing
         # else; any other content, or no prompt, exits 1 and must be left alone.
-        text = automation_leftover(_read_stdin(), adapter, a.workspace, a.socket, a.session)
+        text = automation_leftover(_read_stdin(), adapter, a.workspace, a.socket, a.session, cwd=a.cwd)
         if text is None:
             return 1
         print(text)
@@ -1322,7 +1401,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(v.state)
         return 0
     if a.cmd == "after":
-        print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
+        below = after_prompt(*_joined(a, adapter))
+        print(codex_below(below) if adapter is CODEX else below)
         return 0
     if a.cmd in ("dialog-below", "unknown-below"):
         text = _read_stdin()
@@ -1356,4 +1436,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":     # its code page may lack what a draft holds, and then nothing is printed
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(main())

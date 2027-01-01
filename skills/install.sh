@@ -45,6 +45,33 @@ skip_excluded() {
   fi
 }
 
+# link_dir <dir> <link>: a symlink to <dir>. Under Git Bash `ln -s` copies and a real symlink
+# needs a privilege most accounts lack, so the link there is a directory junction.
+# A drive that takes no junction leaves an empty folder behind, which the next run would skip.
+_JUNCTION='
+import _winapi, os, sys
+there = os.path.lexists(sys.argv[2])
+try:
+    _winapi.CreateJunction(*sys.argv[1:])
+except OSError:
+    if not there and os.path.isdir(sys.argv[2]): os.rmdir(sys.argv[2])
+    raise'
+link_dir() {
+  case "${OSTYPE:-}" in
+    msys*|cygwin*) "$PY" -c "$_JUNCTION" "$(cygpath -w "${1%/}")" "$(cygpath -w "$2")" ;;
+    *) ln -s "$1" "$2" ;;
+  esac
+}
+
+# links_to <link> <dir>: Git Bash spells a junction's target its own way (/f/…), so there it asks
+# whether both are the same folder.
+links_to() {
+  case "${OSTYPE:-}" in
+    msys*|cygwin*) [ "$1" -ef "$2" ] ;;
+    *) [ "$(readlink "$1")" = "$2" ] ;;
+  esac
+}
+
 link_skills() {
   local TARGET="$1" skill_dir skill_name reason
   mkdir -p "$TARGET"
@@ -58,14 +85,14 @@ link_skills() {
 
     if [ -L "$TARGET/$skill_name" ] && [ ! -e "$TARGET/$skill_name" ]; then
       rm "$TARGET/$skill_name"
-      ln -s "$skill_dir" "$TARGET/$skill_name"
+      link_dir "$skill_dir" "$TARGET/$skill_name"
       echo "  ✓ $skill_name (relinked — old symlink was broken)"
     elif [ -L "$TARGET/$skill_name" ]; then
       echo "  ↻ $skill_name (symlink exists)"
     elif [ -d "$TARGET/$skill_name" ]; then
       echo "  ⚠ $skill_name (directory exists, skipping — remove manually to reinstall)"
     else
-      ln -s "$skill_dir" "$TARGET/$skill_name"
+      link_dir "$skill_dir" "$TARGET/$skill_name"
       echo "  ✓ $skill_name"
     fi
   done
@@ -81,15 +108,15 @@ link_skills() {
       fi
       reason="$(excluded_reason "$WS_EXCLUDED" "$skill_name")"
       if [ -n "$reason" ]; then skip_excluded "$reason" "$TARGET" "$skill_name" "workspace skill, "; continue; fi
-      if [ -L "$TARGET/$skill_name" ] && [ "$(readlink "$TARGET/$skill_name")" = "${skill_dir%/}" ]; then
+      if [ -L "$TARGET/$skill_name" ] && links_to "$TARGET/$skill_name" "${skill_dir%/}"; then
         echo "  ↻ $skill_name (workspace skill, symlink exists)"
       elif [ -L "$TARGET/$skill_name" ] && [ ! -e "$TARGET/$skill_name" ]; then
-        rm "$TARGET/$skill_name"; ln -s "${skill_dir%/}" "$TARGET/$skill_name"
+        rm "$TARGET/$skill_name"; link_dir "${skill_dir%/}" "$TARGET/$skill_name"
         echo "  ✓ $skill_name (workspace skill, relinked — old symlink was broken)"
       elif [ -e "$TARGET/$skill_name" ]; then
         echo "  ⚠ $skill_name (workspace skill; target exists, skipping)"
       else
-        ln -s "${skill_dir%/}" "$TARGET/$skill_name"
+        link_dir "${skill_dir%/}" "$TARGET/$skill_name"
         echo "  ✓ $skill_name (workspace skill)"
       fi
     done

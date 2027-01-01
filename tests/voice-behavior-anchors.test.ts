@@ -25,6 +25,7 @@
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert';
+import { RETURN_SIGN_PROMPT } from '../src/voice-return.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -71,7 +72,7 @@ function ctx(overrides: Partial<{ meeting: boolean; googleSearch: boolean }> = {
 		resetSessionGates: () => {},
 		resetNoteViewingDebounce: () => {},
 		getRecentConversation: () => '',
-		getSecondsSinceLastTurn: () => null,
+		getSecondsAway: () => null,
 	};
 }
 const OVERRIDES = {
@@ -213,7 +214,7 @@ test('greeting: reconnect replay guard preserved', () => {
 	const g = cfg.buildGreeting({ ...ctx(), getRecentConversation: () => 'User: hello\nSutando: hi' });
 	assert.ok(g.startsWith('[System: The user reconnected. The block below is REPLAYED HISTORY'));
 	assert.ok(g.includes('User: hello\nSutando: hi'));
-	assert.ok(g.includes('[Now say "Welcome back" briefly — one sentence — and then stop and wait for input.]'));
+	assert.ok(g.endsWith(RETURN_SIGN_PROMPT));
 });
 
 test('source tripwire: tool-table composition line unchanged', () => {

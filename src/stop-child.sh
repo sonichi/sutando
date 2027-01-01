@@ -10,11 +10,26 @@
 # No `read`: when a signal has interrupted the caller's own, a second one in its cleanup crashes bash 3.2.
 process_mark() {
   local out
+  case "${OSTYPE:-}" in msys*|cygwin*) _process_mark_proc "$1"; return 0 ;; esac
   out="$(LC_ALL=C ps -o stat= -o lstart= -o pgid= -o command= -p "$1" -ww 2>/dev/null)" || true
   out="${out#"${out%%[![:space:]]*}"}"
   case "$out" in '') return 0 ;; Z*) echo zombie; return 0 ;; esac
   out="${out#"${out%%[[:space:]]*}"}"; out="${out#"${out%%[![:space:]]*}"}"
   printf '%s\n' "${out%"${out##*[![:space:]]}"}"
+}
+
+# Git Bash: its ps has no -o, so the same facts come from /proc, with the Windows pid.
+# The fields follow "pid (name) ": state is the 1st, process group the 3rd, start time the 20th.
+_process_mark_proc() {
+  local st cmd
+  local -a f
+  st="$(cat "/proc/$1/stat" 2>/dev/null)" || true
+  [ -n "$st" ] || return 0
+  f=(${st##*) })
+  case "${f[0]:-}" in Z*) echo zombie; return 0 ;; esac
+  cmd="$({ tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null)" || true
+  [ -n "${f[19]:-}" ] || return 0
+  printf '%s %s %s %s\n' "${f[19]}" "${f[2]}" "$(cat "/proc/$1/winpid" 2>/dev/null)" "${cmd% }"
 }
 
 # term_until_gone <pid> <mark> <tries> <pause>: for a process that is not our child, so its mark is all that

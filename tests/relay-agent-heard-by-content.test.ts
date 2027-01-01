@@ -13,7 +13,7 @@ process.env.SUTANDO_TEST_MODE = '1';
 mkdirSync(join(TMP, 'tasks'), { recursive: true });
 mkdirSync(join(TMP, 'results'), { recursive: true });
 
-const { wireDurableChannels, resultEvidence, turnSaysResult, spokenNumberForms } = await import('../src/live-agent-runtime.js');
+const { resultsOnTheirWay, wireDurableChannels, resultEvidence, turnSaysResult, spokenNumberForms } = await import('../src/live-agent-runtime.js');
 const { RelayAgent } = await import('../src/relay-agent.js');
 const { voiceTaskStore, setVoiceTaskEndedListener, voiceTaskResultText } = await import('../src/task-bridge.js');
 
@@ -89,6 +89,29 @@ describe('a returned result is heard only when the model says it', () => {
 		assert.equal(voiceTaskStore.get(id)?.delivery, 'spoken');
 		await tick(600);
 		assert.equal(notices.length, before, 'no nudge for a result that was said');
+	});
+
+	it('a returned result counts as on its way until it is said, or until its nudge is due even if nobody was there for it', async () => {
+		const ask = async (text: string, result: string) => {
+			const id = voiceTask(text);
+			submitted = { status: 'pending', taskId: id, queuedAhead: 0, watcherOnline: true };
+			const call = relay.invoke('Execute tool: work', { task: text });
+			await tick(0);
+			writeFileSync(join(TMP, 'results', `${id}.txt`), result);
+			await Promise.race([call, tick(5_000)]);
+		};
+		await until(() => resultsOnTheirWay() === 0);
+		await ask('check PR 5701', 'PR 5701 is still open.');
+		assert.equal(resultsOnTheirWay(), 1);
+		modelSays('Pull request 5701 is still open.', 't6');
+		assert.equal(resultsOnTheirWay(), 0);
+		await ask('check PR 5702', 'PR 5702 was closed.');
+		assert.equal(resultsOnTheirWay(), 1);
+		session.clientConnected = false;
+		await tick(500);
+		session.clientConnected = true;
+		assert.equal(resultsOnTheirWay(), 0, 'not said by then: it no longer keeps the assistant quiet');
+		modelSays('Pull request 5702 was closed.', 't7');
 	});
 
 	it('still unsaid after the release time: handed over again by the reconcile loop', async () => {

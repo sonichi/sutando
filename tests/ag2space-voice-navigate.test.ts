@@ -401,7 +401,7 @@ describe('navigate_ui exposure — declared only where a client can answer it', 
 		resetSessionGates: () => {},
 		resetNoteViewingDebounce: () => {},
 		getRecentConversation: () => '',
-		getSecondsSinceLastTurn: () => null,
+		getSecondsAway: () => null,
 	});
 	const OVERRIDES = { standIdentityJson: '{}', voiceContext: '', repoUrl: 'https://example.invalid', voiceAgentContext: '' };
 	const surfaceWith = (env: Record<string, string>, connection = false) => {

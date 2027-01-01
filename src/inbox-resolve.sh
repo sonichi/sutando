@@ -50,6 +50,15 @@ resolve_inbox_entry() {
 		/*) not_absolute=0 ;;
 		*) not_absolute=1 ;;
 	esac
+	case "${OSTYPE:-}" in msys*|cygwin*)
+		# Git Bash: a native resolver answers with a drive path, in either slash and maybe with a carriage return.
+		# F:/x/y is the one spelling this shell, a native program and the announcement's reader all take.
+		resolved="${resolved%$'\r'}"
+		case "$resolved" in
+			[A-Za-z]:[\\/]*) resolved="$(cygpath -m "$resolved")"; not_absolute=0 ;;
+		esac
+		;;
+	esac
 	if [ "$rc" -ne 0 ] || [ -z "$resolved" ] || [ "$not_absolute" -eq 1 ] || [ ! -f "$resolved" ]; then
 		echo "watch-tasks-stream: resolver $SUTANDO_INBOX_RESOLVER did not name an existing ABSOLUTE file for $entry (rc=$rc, first line: ${resolved:-<empty>}); not dispatching it" >&2
 		# rc 3 is the resolver's typed verdict (no payload behind the sentinel);

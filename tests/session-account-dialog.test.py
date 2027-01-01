@@ -581,6 +581,14 @@ class Engine(unittest.TestCase):
         self.assertIn("Copy to user@example\\.com \\(Acme Corp\\) and continue", pane.preds[-3])
         self.assertIn("Copy this session to user@example\\.com \\(Acme Corp\\)\\?", pane.preds[-1])
 
+    def test_on_a_screen_that_wraps_the_fourth_row_the_copy_row_is_answered_the_same_way(self):
+        pane = FakePane(org="Acme Corp", four=True)
+        drawn = pane.text
+        pane.text = lambda: word_wrap(drawn(), 70)
+        self.assertNotEqual(pane.text(), drawn())
+        self.assertEqual(pane.answer(), sag.ANSWERED)
+        self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
+
     def test_the_dont_ask_again_row_is_chosen_and_the_screen_after_it_answered(self):
         for caret in (0, 1, 2, 3):
             pane = FakePane(caret=caret, four=True)
@@ -914,7 +922,7 @@ class SendBoundary(unittest.TestCase):
         k = tmux_pane_keys
         shapes = [[s] for s in self.SPELLINGS] + [["-H", "1b"], ["-H", "0d"], ["-l", "\x1b"], ["-l", "x\r"],
                                                   ["-N", "2", "escape"], ["-K", "Escape"], ["-X", "cancel"],
-                                                  ["-Z", "x"], ["-F", "#{e|:x}"]]
+                                                  ["-F", "#{e|:x}"]]
         for keys in shapes:
             for rows, later in ((DIALOG_ROWS, None), (IDLE_ROWS, DIALOG_ROWS)):
                 self.screen(rows, later)
@@ -923,6 +931,9 @@ class SendBoundary(unittest.TestCase):
                 self.assertEqual(self.sent(), [], keys)
             self.screen(IDLE_ROWS)
             self.assertEqual(self.run_argv(k.argv(self.sock, "%3", *keys)).returncode, 0, keys)
+        self.screen(IDLE_ROWS)
+        r = self.run_argv(k.argv(self.sock, "%3", "-Z", "x"))      # no option of tmux: refused on any screen
+        self.assertEqual((r.returncode, self.sent()), (2, []), r.stderr)
 
     def test_the_key_reading_follows_tmux_and_fails_closed(self):
         from pane_key_policy import key_needs_guard, send_needs_guard
@@ -935,6 +946,11 @@ class SendBoundary(unittest.TestCase):
         self.assertFalse(send_needs_guard(["-N", "3", "BSpace"]))
         self.assertFalse(send_needs_guard(["-N3", "BSpace"]))
         self.assertFalse(send_needs_guard(["-lN", "2", "typed"]))
+        for key in ("Enter;", "Escape;", "C-m;"):   # the sender drops a last ';', as tmux does
+            self.assertTrue(send_needs_guard([key]), key)
+        for key in ("Up;", "Enter;;", ";" * 5000):
+            self.assertFalse(send_needs_guard([key]), key[:9])
+        self.assertFalse(send_needs_guard(["-l", "--", "Enter;"]))
         for args in (["-N"], ["-N", "x", "Up"], ["-Nx", "Up"], ["-l", "a\nb"], ["-R"], ["-M"], ["-c", "c", "x"],
                      ["-t", "%1", "x"], ["-", "Enter"]):
             self.assertTrue(send_needs_guard(args), args)
@@ -1663,6 +1679,31 @@ class WrappedDrawings(unittest.TestCase):
             wrapped = word_wrap(whole, width)
             self.assertEqual(wrapped == whole, goes_on, width)
             self.assertEqual(self.covered_first(wrapped, got), goes_on, width)
+
+    def test_the_dont_ask_again_row_wrapped_at_110_is_read_as_the_one_row_it_is(self):
+        ours, theirs = "me@team.example (me@team.example's Organization)", "me@personal.example's Organization"
+        for caret in (0, 1, 2, 3):
+            whole = account_screen(email="me@personal.example", org=theirs, started=ours, four=True, caret=caret)
+            wrapped = word_wrap(whole, 110)
+            self.assertNotEqual(wrapped, whole)
+            d, plain = sag.parse(wrapped), sag.parse(whole)
+            self.assertEqual((d.rows, d.caret, d.started, d.shown), (plain.rows, plain.caret, plain.started, plain.shown))
+            self.assertEqual(sag.moves(d), sag.moves(plain))
+            self.assertIsNotNone(sag.enter_fence(PANE, d, sag.target(d)), "the copy row, drawn whole, is the one chosen")
+            self.assertIsNone(sag.enter_fence(PANE, d, 3), "the wrapped row itself never gets an Enter")
+
+    def test_a_wrapped_row_with_any_other_words_or_a_selection_inside_it_is_unreadable(self):
+        whole = account_screen(email="me@personal.example", org="Home", started="me@team.example (Team)", four=True)
+        lines = word_wrap(whole, 70).splitlines()
+        at = next(i for i, ln in enumerate(lines) if "don't ask again" in ln)
+        self.assertIsNotNone(sag.parse("\n".join(lines)))
+        end = lines[at + 1]
+        for changed in (end + " now", end.replace("Home", "Work"), "❯ " + end.strip(), ""):
+            self.assertIsNone(sag.parse("\n".join([*lines[:at + 1], changed, *lines[at + 2:]])), changed)
+        self.assertIsNone(sag.parse("\n".join([*lines[:at + 1], *lines[at + 2:]])), "its end is missing")
+        self.assertIsNone(sag.parse("\n".join([*lines[:at + 2], "    One more", *lines[at + 2:]])), "a row nobody knows")
+        # Any other row stays unreadable when it is wrapped: the copy row is the one an Enter is bound to.
+        self.assertIsNone(sag.parse(word_wrap(whole, 45)))
 
     def test_a_started_as_line_whose_end_wraps_onto_the_next_line_is_unreadable(self):
         lines = account_screen(email=self.TO, started=self.LEFT).splitlines()

@@ -441,6 +441,8 @@ export class TaskWatch {
   private stopSeen = false
   // The person typed during a turn after that Stop. The engine counts only input that starts a turn (goOnForPerson).
   private askedMidTurn = false
+  // A line of theirs already waited when that turn was stopped: its own turn does not end the engine's Stop.
+  private queuedAtStop = false
   private probing = false
   private bounced = false
   private stillNoted = false
@@ -480,6 +482,7 @@ export class TaskWatch {
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
   promptSubmitted(origin: string | undefined): void {
     this.origin = origin
+    if (!this.turnRunning) this.queuedAtStop = false
     if (origin === undefined || !PERSON_ORIGINS.has(origin)) return
     if (this.turnRunning) this.askedMidTurn ||= this.paused || this.stopSeen
     else if (this.paused) this.personSpoke = true
@@ -491,7 +494,11 @@ export class TaskWatch {
     if (agentId !== undefined) return
     if (this.paused) this.lift(this.origin)
     this.turnBy = this.origin
-    if (this.origin !== undefined && PERSON_ORIGINS.has(this.origin)) this.stopSeen = this.askedMidTurn = false
+    if (this.origin !== undefined && PERSON_ORIGINS.has(this.origin)) {
+      this.askedMidTurn = this.queuedAtStop
+      this.stopSeen = this.queuedAtStop
+    }
+    this.queuedAtStop = false
     this.ownStop = false
     this.origin = undefined
     this.turnRunning = true
@@ -538,6 +545,7 @@ export class TaskWatch {
     if (how.reason === 'aborted') {
       this.stopSeen = true
       this.askedMidTurn = false         // stopped again, after what they typed
+      this.queuedAtStop = this.origin !== undefined && PERSON_ORIGINS.has(this.origin)
       detach(this.noteOwnStop())
     }
     if (this.paused && this.askedMidTurn) detach(this.goOnForPerson())

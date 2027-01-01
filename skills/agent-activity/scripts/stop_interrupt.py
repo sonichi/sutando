@@ -57,6 +57,7 @@ from file_lock import locked_file
 from local_task_protocol import RUN_SEPARATOR, iter_result_candidates, split_run_id, valid_local_task_id
 from safe_number import finite
 from skill_config import enabled as config_enabled
+from host_bash import bash_exe  # noqa: E402
 from tmux_pane_keys import fence_keys_argv
 from workspace_default import resolve_workspace
 
@@ -291,7 +292,7 @@ def _socket(run: Callable) -> str | None:
     for name in ("SUTANDO_TMUX_SOCKET", "SUTANDO_TMUX_SOCK"):
         if os.environ.get(name):
             return os.environ[name]
-    out = run(["bash", str(CONFIG_SH), "tmux-socket"])
+    out = run([bash_exe(), str(CONFIG_SH), "tmux-socket"])
     return (out.strip() or None) if out else None
 
 

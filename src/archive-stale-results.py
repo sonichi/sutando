@@ -98,8 +98,9 @@ def _windows_move(path: Path, seen: os.stat_result, target: Path) -> "str | None
     import _winapi as win
 
     try:
-        handle = win.CreateFile(_windows_name(path), win.GENERIC_READ | 0x10000,  # DELETE
-                                0, 0, win.OPEN_EXISTING, 0, 0)
+        # DELETE access, and FILE_FLAG_OPEN_REPARSE_POINT: a link is itself, so it stays and its target is not moved.
+        handle = win.CreateFile(_windows_name(path), win.GENERIC_READ | 0x10000,
+                                0, 0, win.OPEN_EXISTING, 0x00200000, 0)
     except OSError as exc:
         if exc.winerror in (32, 33):
             return STILL_OPEN

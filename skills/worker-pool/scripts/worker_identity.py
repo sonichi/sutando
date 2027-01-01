@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -47,6 +48,11 @@ END_REASONS = ("exited", "crashed", "killed", "superseded", "unknown")
 
 # `[a-z0-9][a-z0-9-]{0,31}` is the recipient-id bound; uuid4().hex is exactly 32.
 WORKER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+# A session id becomes a file name and a glob, so only the runtime's own characters pass.
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,79}\Z")
+FORK_HEAD_ROWS = 200
+MAX_COPIES = 50
 
 
 class IdentityError(Exception):
@@ -174,6 +180,85 @@ def record_session(workspace, worker_id: str, session_id: str, *, runtime: str,
         rows.append(row)
         _write(path, {"sessions": rows})
     return row
+
+
+def _transcript_file(workspace, session_id: str) -> "Path | None":
+    """This session's transcript in whichever project folder the runtime filed it, or None."""
+    if not SESSION_ID_RE.match(session_id or ""):
+        return None
+    root = Path(workspace) / ".claude-sutando" / "projects"
+    return next((f for f in sorted(root.glob(f"*/{session_id}.jsonl")) if f.is_file()), None)
+
+
+def forked_from(transcript: Path) -> str:
+    """The session this transcript was copied from, or "" when it is not a copy.
+
+    The runtime marks every copied row; the copied history leads the file, so the head answers.
+    """
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as fh:
+            for line in itertools.islice(fh, FORK_HEAD_ROWS):
+                if '"forkedFrom"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                mark = row.get("forkedFrom") if isinstance(row, dict) else None
+                if isinstance(mark, dict) and SESSION_ID_RE.match(str(mark.get("sessionId") or "")):
+                    return mark["sessionId"]
+    except OSError:
+        pass
+    return ""
+
+
+def adopt_copy(workspace, worker_id: str, session_id: str) -> dict:
+    """Record the conversation a worker was seen in when it is a copy of one it already owns.
+
+    {"session_id": the recorded id or None, "why": a reason when it was not recorded}. Every
+    copy between the two is recorded with its parent, so the lineage has no gap.
+    """
+    rows = {r["session_id"]: r for r in sessions(workspace, worker_id)}
+    chain, at = [], session_id
+    while at not in rows:
+        owner = worker_for_session(workspace, at)
+        if owner is not None:
+            return {"session_id": None, "why": f"session {at!r} belongs to worker {owner!r}"}
+        f = _transcript_file(workspace, at)
+        if f is None:
+            return {"session_id": None, "why": f"no transcript for session {at!r}"}
+        parent = forked_from(f)
+        if not parent:
+            return {"session_id": None, "why": f"session {at!r} is not a copy of this worker's conversation"}
+        chain.append((at, parent, str(f)))
+        if len(chain) > MAX_COPIES or any(parent == c[0] for c in chain):
+            return {"session_id": None, "why": f"the copies behind session {session_id!r} have no end"}
+        at = parent
+    base = rows[at]
+    where = base.get("transcript") or {}
+    for sid, parent, path in reversed(chain):
+        record_session(workspace, worker_id, sid, runtime=base.get("runtime") or "claude",
+                       relation=RELATION_FORKED, parent_session_id=parent,
+                       host=where.get("host", ""), cwd=where.get("cwd", ""), transcript_path=path)
+    return {"session_id": session_id, "why": ""}
+
+
+def resumable(workspace, worker_id: str, session_id: str) -> dict:
+    """The conversation to reopen for `session_id`: itself, else its nearest ancestor still on disk.
+
+    {"session_id", "missing": [ids passed over]}. With none on disk the answer is `session_id`
+    unchanged: the runtime refuses it, and nothing here starts an empty conversation instead.
+    """
+    rows = {r["session_id"]: r for r in sessions(workspace, worker_id)}
+    missing, at = [], session_id
+    while True:
+        if _transcript_file(workspace, at) is not None:
+            return {"session_id": at, "missing": missing}
+        parent = (rows.get(at) or {}).get("parent_session_id")
+        missing.append(at)
+        if parent not in rows or parent in missing:
+            return {"session_id": session_id, "missing": []}
+        at = parent
 
 
 def worker_for_session(workspace, session_id: str) -> "str | None":

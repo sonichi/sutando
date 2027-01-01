@@ -68,8 +68,10 @@ def seed(path):
     # A fixed `<path>.tmp` is itself shared state that races between callers.
     fd, tmp = tempfile.mkstemp(dir=parent or ".", prefix=os.path.basename(path) + ".", suffix=".tmp")
     try:
-        os.fchmod(fd, mode)
+        # The handle owns fd first, so a failure below closes it before the cleanup unlinks.
         with os.fdopen(fd, "w") as f:
+            if os.name != "nt":  # no os.fchmod there before Python 3.13
+                os.fchmod(fd, mode)
             json.dump(data, f, indent=2)
             f.write("\n")
         os.replace(tmp, path)

@@ -546,6 +546,7 @@ class CodexRecovery(unittest.TestCase):
         env = seen[0][1]
         self.assertEqual(env["SUTANDO_WORKER_RUNTIME"], "codex")
         self.assertEqual(env["SUTANDO_TASK_EVENT_HANDLER"], "")
+        self.assertEqual(env["SUTANDO_NOTIFIER_GRACE_PERIOD"], "0", "the first task is handed over at once")
         self.assertEqual(env["SUTANDO_TMUX_SOCKET"], SOCK)
 
 

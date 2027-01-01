@@ -51,6 +51,8 @@ CLAUDE = {
     "typed, the cursor in it": (GREY + "r\x1b[7mu\x1b[0mn the tests", WORDS),
     "typed, the rest suggested in grey": (GREY + "run\x1b[38;5;246m the tests\x1b[39m", "run"),
     "typed, the rest suggested dim": (PLAIN + "run\x1b[2m the tests\x1b[22m", "run"),
+    "typed, its spaces grey": (GREY + "run\x1b[38;5;248m \x1b[39mthe\x1b[38;5;248m  \x1b[39mtests", "run the  tests"),
+    "typed, its spaces grey, the rest suggested": (GREY + "run\x1b[38;5;248m \x1b[39mthe\x1b[38;5;248m tests\x1b[39m", "run the"),
     "typed in 24-bit white": (GREY + f"\x1b[38;2;255;255;255m{WORDS}\x1b[39m", WORDS),
     "a command in its colour": (PLAIN + "\x1b[38;5;153m/compact\x1b[39m", "/compact"),
     "a command in its colour, a grey mark": (GREY + "\x1b[38;5;153m/compact\x1b[39m", "/compact"),
