@@ -119,14 +119,18 @@ def self_contained(capture: str) -> str:
 
 def _typed(cells) -> "Tuple[str, bool]":
     """(the typed characters of `cells`, whether a hint stands among them). The cursor is drawn inverse: on
-    the first character of a hint it is part of that hint."""
-    text, hint = [], False
+    the first character of a hint it is part of that hint. Claude Code can leave the spaces of a typed line grey,
+    so grey spaces between two typed characters are typed."""
+    text, spaces, hint, after_typed = [], [], False, False
     for i, (ch, style) in enumerate(cells):
-        if style.hint or (style.inverse and i + 1 < len(cells) and cells[i + 1][1].hint):
-            hint = True
+        if not (style.hint or (style.inverse and i + 1 < len(cells) and cells[i + 1][1].hint)):
+            text += [*spaces, ch] if after_typed else [ch]
+            spaces, after_typed = [], True
+        elif ch == " " and after_typed:
+            spaces.append(ch)
         else:
-            text.append(ch)
-    return "".join(text), hint
+            spaces, hint, after_typed = [], True, False
+    return "".join(text), hint or bool(spaces)
 
 
 def _rows_below(rows) -> list:
