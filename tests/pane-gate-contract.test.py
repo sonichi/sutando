@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -2111,6 +2112,36 @@ class MayKey(unittest.TestCase):
             with mock.patch.object(pg, "_read_stdin", return_value=first + "\n" + text), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(pg.main(flags), code)
             self.assertEqual(out.getvalue().strip(), said)
+
+
+class CodexBelow(unittest.TestCase):
+    """Rows as Codex 0.167's footer.rs draws them, with the box empty and with a line in it."""
+
+    def test_a_key_hint_that_changes_with_the_typing_is_no_change(self):
+        for empty, typed in (("← for agents · ? for shortcuts", ""), ("← for agents · ? for shortcuts", "tab to queue message"),
+                             ("? for shortcuts    ⚠ 2 warnings · f2 to view", "tab to queue    ⚠ 2 warnings · f2 to view"),
+                             ("? for shortcuts · Plan mode (⇧tab to cycle)", "Plan mode (⇧tab to cycle)"),
+                             ("gpt-5 · ~/x · ← for agents", "gpt-5 · ~/x"), ("← for agents", "⌃q to queue message"),
+                             ("? for shortcuts", "ctrl + q to queue message")):
+            self.assertEqual(pg.codex_below("\n" + empty), pg.codex_below("\n" + typed), (empty, typed))
+
+    def test_a_row_full_of_plus_signs_takes_no_time(self):
+        for row in ("a+" * 2000, "+" * 4000, "a + " * 2000 + "b", ("a+" * 50 + "b   ") * 40):
+            began = time.process_time()
+            self.assertEqual(pg.codex_below(row), row.rstrip())
+            self.assertLess(time.process_time() - began, 1, row[:8])
+
+    def test_every_other_row_still_counts(self):
+        for row in ("Press Enter to continue", "1. Ask for shortcuts again", "⚠ 1 warning", "press ? for shortcuts and more"):
+            self.assertEqual(pg.codex_below("gpt-5\n" + row), "gpt-5\n" + row)
+
+    def test_the_command_leaves_claudes_rows_alone(self):
+        for runtime, said in (("codex", "\n"), ("claude", "? for shortcuts\n")):
+            glyph = pg.ADAPTERS[runtime].glyph
+            with mock.patch.object(pg, "_read_stdin", return_value=glyph + " x\n  ? for shortcuts\n"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pg.main(["after", "--runtime", runtime]), 0)
+            self.assertEqual(out.getvalue(), said)
 
 
 class DialogBelow(unittest.TestCase):
