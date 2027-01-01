@@ -206,7 +206,7 @@ def owner_mention_lines(result_path: str) -> list[str]:
         " to it, write exactly [no-send] to " + result_path + " and stop.",
         "2. Otherwise DM the owner: who wrote what, in which room, with a link to the message"
         " (its room and message id are in the headers above). Write that DM as your result to "
-        + result_path + ". The result goes only to the owner's DM.",
+        + result_path + ". The room gets nothing from this result; it goes only to the owner's DM.",
         "3. When a next step is appropriate, propose it for their approval with"
         " `python3 scripts/ask-owner.py \"<proposed step>\" --task-file <this task file>`"
         " (it reaches their DM, never this room). Never take that step yourself without their approval.",
