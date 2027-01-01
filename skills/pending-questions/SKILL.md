@@ -282,7 +282,9 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   the worker is retired or unknown, or there is no pool. The task carries no click token.
   Words the owner typed with the tap follow the button's label in that task's text: read them with
   the choice. Typed on a card already answered or closed, they arrive as an ordinary message that
-  says the tap did nothing more.
+  says the tap did nothing more. `clicks` also ends the click's line with them, JSON-quoted and
+  marked as the owner's words and as data; an object answer gives its `text` and `note`. Printed words go
+  through the secret filter.
 - **A pass is bounded, and holds nobody up.** One pass ends within 2 minutes
   (`PASS_DEADLINE_SEC`), a store call that never returns included, and closes at most 5 clicks
   (`MAX_CLOSES`), newest tap first; the CLI says how many it did not reach, and they are due for
