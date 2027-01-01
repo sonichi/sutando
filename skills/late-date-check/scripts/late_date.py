@@ -21,7 +21,7 @@ ZONES = {"PT": "America/Los_Angeles", "PST": "America/Los_Angeles", "PDT": "Amer
 
 CLOCK = re.compile(r"\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s?(AM|PM)\b|\b(noon|midnight)\b", re.I)
 ZONE = re.compile(r"\s*\(?(" + "|".join(ZONES) + r")\b", re.I)
-DATE = re.compile(rf"\b({_M})\b\.? (\d{{1,2}})\b", re.I)
+DATE = re.compile(rf"\b({_M})\b\.? (\d{{1,2}})\b(?:,? (20\d\d)\b)?", re.I)
 WEEKDAY = re.compile(rf"\b({_D})\b", re.I)
 _TIME = rf"(?:tomorrow|tonight|today|noon|midnight|(?:{_D})\b|(?:{_M})\b\.? \d|\d{{1,2}}(?::\d\d)?\s?(?:AM|PM))"
 DUE = re.compile(rf"\b(?:by|due|no later than)\b:?[\s*_~]*(?:around |about |latest |on |in |the )?{_TIME}", re.I)
@@ -65,9 +65,12 @@ def when(words: str, now: dt.datetime) -> Optional[dt.datetime]:
     named, weekday = DATE.search(words), WEEKDAY.search(words)
     if named:
         try:
-            day = dt.date(today.year, MONTH[named[1].lower()], int(named[2]))
-            if (today - day).days > 180:
+            day = dt.date(int(named[3] or today.year), MONTH[named[1].lower()], int(named[2]))
+            # No year written: in January, "December 28" is the one just past.
+            if not named[3] and (today - day).days > 180:
                 day = day.replace(year=today.year + 1)
+            elif not named[3] and (day - today).days > 300:
+                day = day.replace(year=today.year - 1)
         except ValueError:
             day = None
     if day is None and re.search(r"\btomorrow\b", words, re.I):
