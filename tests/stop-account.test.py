@@ -419,6 +419,78 @@ class Recovered(Stops):
                     self.assertEqual((self.works(by_screen), self.over()), ([first], [first]))
                     self.assertNotIn("stop_id", self.beat())
 
+    def told(self):
+        """(every open stop's id and the model it names, the stops listed as recovered), as the heartbeat reads them."""
+        got = cqn.open_marks(self.ws, self.t)
+        rows = [got] if got.get("stop_id") else []
+        return ([(r["stop_id"], r.get("stop_model")) for r in rows + got.get("other_stops", [])], got.get("recovered_stops", []))
+
+    def works_on(self, model, by_screen=True):
+        self.model = model
+        self.works(by_screen)
+
+    def test_a_named_models_limit_after_one_that_named_none_stays_open_when_the_first_is_over(self):
+        """One account. On Opus a limit names no model; two minutes on, Sonnet's own limit is met: Opus working again
+        is no word about Sonnet, whether or not the first limit named its model."""
+        for first in (None, "opus"):
+            for by_screen in (True, False):
+                with self.subTest(first=first, by_screen=by_screen):
+                    self.setUp()
+                    self.assertEqual(self.notice().hit("3pm", NOW + 7200, model=first), "quota-card")
+                    opus = self.stops[-1]
+                    self.t += 120
+                    self.model = "sonnet"
+                    self.assertEqual(self.notice().hit("3pm", NOW + 7200, tasks=["second"], model="sonnet"), "quota-card")
+                    sonnet = self.stops[-1]
+                    self.assertNotEqual(sonnet, opus, "a stop of its own")
+                    self.assertEqual(self.notice().hit("3pm", NOW + 7200, tasks=["second"], model="sonnet"), "", "told once")
+                    self.works_on("opus", by_screen)
+                    self.assertEqual((self.told(), self.closed), (([(sonnet, "sonnet")], [opus]), [opus]))
+                    self.works_on("sonnet", by_screen)
+                    self.assertEqual((self.told(), self.closed), (([], [sonnet, opus]), [opus, sonnet]))
+
+    def test_the_other_way_round_sonnet_working_leaves_the_first_limit_open(self):
+        self.notice().hit("3pm", NOW + 7200)
+        opus = self.stops[-1]
+        self.t, self.model = self.t + 120, "sonnet"
+        self.notice().hit("3pm", NOW + 7200, model="sonnet")
+        self.works_on("sonnet")
+        self.assertEqual(self.told(), ([(opus, None)], [self.stops[-1]]))
+
+    def test_it_holds_when_the_first_limit_had_been_seen_over_once(self):
+        """The first is kept as not yet known to be over (`last`) when the second model's limit comes."""
+        self.notice().hit("3pm", NOW + 7200)
+        opus = self.stops[-1]
+        self.notice().cleared(by_screen=True)
+        self.t, self.model = self.t + 30, "sonnet"
+        self.notice().hit("3pm", NOW + 7200, model="sonnet")
+        sonnet = self.stops[-1]
+        self.assertNotEqual(sonnet, opus)
+        self.works_on("opus")
+        self.assertEqual(self.told(), ([(sonnet, "sonnet")], [opus]))
+
+    def test_the_same_limit_named_later_or_no_longer_is_one_stop(self):
+        """Opus's limit, read with and without its name on Opus, or as the whole account's: no second card."""
+        for names in ((None, "opus", None), ("opus", None, "opus"), (None, "", None), ("", None, "")):
+            with self.subTest(names=names):
+                self.setUp()
+                for name in names:
+                    self.notice().hit("3pm", NOW + 7200, model=name)
+                    self.t += 20
+                self.assertEqual(len(self.sent), 1)
+                self.works_on("opus")
+                self.assertEqual(self.told(), ([], [self.stops[0]]))
+
+    def test_a_first_limit_whose_model_was_not_read_is_never_closed_by_the_second_ones_recovery(self):
+        self.model = ""
+        self.notice().hit("3pm", NOW + 7200)
+        first = self.stops[-1]
+        self.t, self.model = self.t + 120, "sonnet"
+        self.notice().hit("3pm", NOW + 7200, model="sonnet")
+        for model in ("opus", "sonnet"):
+            self.works_on(model)
+            self.assertIn(first, [stop for stop, _ in self.told()[0]], model)
+
     def test_a_limit_met_on_a_model_that_cannot_be_read_stays_open_and_is_never_listed(self):
         self.model = None
         first = self.stopped(model=None)

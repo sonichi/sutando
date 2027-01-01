@@ -429,8 +429,12 @@ class QuotaNotice:
 
     def _other_limit(self, rec: dict, on: str, of: Optional[str]) -> bool:
         """Whether a limit of account `on` on `of` (a model's family, "" every model, None not known) is known
-        to be another than the one `rec` tells of."""
-        return self._other_account(rec, on) or (of is not None and rec.get("of") is not None and of != rec["of"])
+        to be another than the one `rec` tells of. One that named no model is known by the one it was met on
+        (`ran`): another model's own limit is not it, and the whole account's may be."""
+        if self._other_account(rec, on) or of is None:
+            return self._other_account(rec, on)
+        told = rec.get("of")
+        return of != told if told is not None else bool(of and rec.get("ran") and of != rec["ran"])
 
     def _over(self, rec: dict, on: str, model: str) -> bool:
         """Whether a core working on account `on` and `model` proves the stop `rec` tells of is over: the runtime
