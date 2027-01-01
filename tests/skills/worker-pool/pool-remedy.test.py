@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "skills/worker-pool/scripts"))
 
 import pool_remedy as rem  # noqa: E402
+from hitl.manager import ON_SHARED_CARD  # noqa: E402
 
 sup, sw, ps, wi = rem.sup, rem.sw, rem.ps, rem.wi
 SOCK = "/recorded/app/run/tmux.sock"
@@ -761,7 +762,9 @@ class TheSweepOnALoggedOutWorker(Base):
         rc, again = self._run("--sweep")
         self.assertEqual((rc, again["decisions"][self.wid], again["cards"], again["auth_expired"]),
                          (0, ps.NOTHING, {}, [self.wid]))
-        self.assertEqual(len(rem.wc.manager_for(self.ws).active()), 1)
+        active = rem.wc.manager_for(self.ws).active()
+        self.assertEqual([r.id for r in active if r.subject["source"] == rem.wc.SOURCE], [req.id])
+        self.assertEqual(len([r for r in active if not r.subject.get(ON_SHARED_CARD)]), 1, "one card for the owner")
 
     def test_a_pane_that_moves_on_to_another_wedge_retires_the_login_card(self):
         """One decision per (episode, kind): the acknowledged login card neither
