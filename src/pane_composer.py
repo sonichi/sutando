@@ -352,6 +352,7 @@ def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
     cells[at] = _behind_glyph(cells[at], glyph)
     hinted = [any(hint for ch, hint in row if ch.strip()) for row in cells[at:at + len(block)]]
     held = "".join(ch for ch, _hint in cells[at]).rstrip()
+    lead = 0        # Claude Code starts a row with the blank behind an exactly full one, and does not show it
     for i, row in enumerate(block[1:], 1):
         rest = line[len(held):].lstrip(" ") if line.startswith(held) else ""
         gap, body = len(line) - len(held) - len(rest), row[2:]
@@ -359,15 +360,16 @@ def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
             if not (body and all(hint for ch, hint in cells[at + i] if ch.strip())):
                 held += " \u23ce " + body      # somebody's row below ours
             continue
-        word, room = _columns(_CODEX_PIECE.match(rest)[0] if codex else rest.split(" ")[0]), full - _columns(block[i - 1]) - gap
+        word, room = _columns(_CODEX_PIECE.match(rest)[0] if codex else rest.split(" ")[0]), full - lead - _columns(block[i - 1]) - gap
         # Claude Code may move a word down that would have ended at the very edge; one longer than a row only to save a cut.
         fits = word < room + codex or not codex and word > full - 2 and gap and (word - room - 1) // (full - 2) < (word - 1) // (full - 2)
         # Elsewhere a word is cut only where the row is full.
-        early = not gap and _columns(block[i - 1] + rest[:1]) <= full and not (codex and _CODEX_BREAKS.fullmatch(held[-1:] + rest[:1]))
+        early = not gap and _columns(block[i - 1] + rest[:1]) <= full - lead and not (codex and _CODEX_BREAKS.fullmatch(held[-1:] + rest[:1]))
         if (hinted[i - 1] or hinted[i] or width <= 0 or fits or early or not (rest and body and row.startswith("  "))
                 or not (rest.startswith(body) or body.startswith(rest))):
             return asis
         held += " " * gap + body
+        lead = int(not codex and gap > 0 and _columns(block[i - 1]) + lead == full)
     taken = len(block) - 1
     if taken or spare:
         rows = self_contained(capture).split("\n")
