@@ -108,6 +108,10 @@ What closes a stop, for the engine and for a reader:
 - The core is confirmed working on the account and the model that stopped. A stop that names a model
   needs that model to be in use. A limit that names no model (every Codex limit, and a Claude "usage
   limit") needs the model it was met on; that model is kept by the engine and not sent.
+- A limit that names no model, met on another model while a stop of the account is open, may be that stop's
+  or another: no second card is sent, and the stop stays open, under the same id and marks, until every model
+  it was met on is confirmed working. `recovered_stops` lists it only then. The whole account's limit covers
+  every model and still ends on any.
 - A reset time closes nothing, whether it has passed or not. It is only a reason to look again.
 - An account or a model that cannot be read now closes no stop.
 - A stop whose account could not be read when it started has no proof of its end, and neither has a limit

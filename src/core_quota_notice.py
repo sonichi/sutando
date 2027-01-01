@@ -447,8 +447,45 @@ class QuotaNotice:
             return False
         if (rec.get("why") or "quota") == SIGNED_OUT or rec.get("of") == "":
             return True
+        return bool(model) and model in self._met(rec)
+
+    @staticmethod
+    def _met(rec: dict) -> list:
+        """The models whose work is the proof that `rec` is over, its own first: each must have worked. More than one
+        only where limits that named no model were met on others (`unsure`). Empty: nothing proves it."""
         known = rec.get("of") or rec.get("ran")
-        return bool(known) and model == known
+        return [known, *(m for m in rec.get("unsure") or [] if m != known)] if known else []
+
+    def _unsure(self, rec: dict, others: list) -> dict:
+        """`rec`, told of a limit that named no model, with the model it was met on kept where no open stop of this
+        account waits for that one: it may be the limit already told or another, so no second card is sent and
+        `rec` stays until that model has worked too. The whole account's limit covers every model."""
+        model = self._model()
+        if not (model and self._met(rec)) \
+                or any(model in self._met(r) for r in (rec, *others) if r.get("on") == rec.get("on")):
+            return rec
+        return dict(rec, unsure=[*(rec.get("unsure") or []), model])
+
+    def _rest(self, rec: dict, model: str) -> Optional[dict]:
+        """What is left of `rec`, still open, now that `model` is proven to work; None when that was all of it.
+        Its marks stay as the card was sent."""
+        left = [m for m in self._met(rec) if m != model]
+        if not (left and _carded(rec)):
+            return None
+        gone = ("back", "by", "unsure") + (() if rec.get("of") == left[0] else ("of", "ran"))
+        out = {k: v for k, v in rec.items() if k not in gone}
+        return {**out, **({} if out.get("of") else {"ran": left[0]}), **({"unsure": left[1:]} if left[1:] else {})}
+
+    @staticmethod
+    def _confirmed(rec: dict, by_screen: bool, model: str, at: float) -> bool:
+        """Whether this reading is the proof `cleared` asks for: with `by_screen`, the second one on that model."""
+        return not by_screen or (at - float(rec.get("back") or at) >= CONFIRM_S and rec.get("by", model) == model)
+
+    @staticmethod
+    def _seen(rec: dict, model: str, at: float) -> dict:
+        """`rec` with its first reading of a recovery, which counts for the model it was made on."""
+        same = rec.get("back") and rec.get("by", model) == model
+        return dict(rec, back=rec["back"] if same else at, **({"by": model} if rec.get("unsure") else {}))
 
     def _end(self, rec: dict) -> bool:
         """Close the episode `rec`, which is over (`_over`, `_signed_in`). A stop whose card was posted is first
@@ -475,7 +512,7 @@ class QuotaNotice:
     @staticmethod
     def _put_aside(rec: dict, others: list) -> list:
         """`others` with `rec`, a stop still open, first. None is dropped, however many there are."""
-        return [{k: v for k, v in rec.items() if k not in ("back", "last", "others")}, *others]
+        return [{k: v for k, v in rec.items() if k not in ("back", "by", "last", "others")}, *others]
 
     def _still_open(self, others: list, by_screen: bool, on: str, model: str, at: float) -> list:
         """`others` without those this recovery ends, by the proof `cleared` asks for."""
@@ -483,8 +520,10 @@ class QuotaNotice:
         for rec in others:
             if not self._over(rec, on, model):
                 left.append({k: v for k, v in rec.items() if k != "back"})
-            elif by_screen and at - float(rec.get("back") or at) < CONFIRM_S:
-                left.append(dict(rec, back=rec.get("back") or at))
+            elif not self._confirmed(rec, by_screen, model, at):
+                left.append(self._seen(rec, model, at))
+            elif (rest := self._rest(rec, model)) is not None:
+                left.append(rest)
             elif not self._end(rec):
                 left.append(rec)
         return left
@@ -565,25 +604,30 @@ class QuotaNotice:
         if others != kept:
             rec = dict(rec, others=others)
             self.save(rec if others else {k: v for k, v in rec.items() if k != "others"})
-        return self._cleared(rec, others, by_screen, at)
+        return self._cleared(rec, others, by_screen, at, model)
 
-    def _cleared(self, rec: dict, others: list, by_screen: bool, at: float) -> str:
+    def _cleared(self, rec: dict, others: list, by_screen: bool, at: float, model: str = "") -> str:
         """`cleared` for the record's own episode; `others` stay as they are."""
         aside = {"others": others} if others else {}
         rec = {k: v for k, v in rec.items() if k != "others"}
         if not rec.get("since"):
             last = rec.get("last")
-            if isinstance(last, dict) and (not by_screen or at - float(last.get("back") or at) >= CONFIRM_S):
-                if self._end(last):
+            if isinstance(last, dict) and self._confirmed(last, by_screen, model, at):
+                rest = self._rest(last, model)
+                if rest is not None:
+                    self.save({"others": self._put_aside(rest, others)})
+                elif self._end(last):
                     self.save(aside)
-            elif isinstance(last, dict) and last.get("back") is None:
-                self.save({"last": dict(last, back=at), **aside})
+            elif isinstance(last, dict) and self._seen(last, model, at) != last:
+                self.save({"last": self._seen(last, model, at), **aside})
             else:
                 self.settle_owed()
             return ""
-        if not by_screen and not self._end(rec):
+        rest = None if by_screen else self._rest(rec, model)
+        if not by_screen and rest is None and not self._end(rec):
             return ""           # its cards could not be noted as owed: the episode ends on a later pass
-        self.save({"last": dict(rec, back=at), **aside} if by_screen else aside)
+        self.save({"last": self._seen(rec, model, at), **aside} if by_screen else
+                  {"others": self._put_aside(rest, others)} if rest is not None else aside)
         self.health("ok")
         return "quota-cleared"
 
@@ -785,6 +829,8 @@ class QuotaNotice:
             rec.update(self._marks(on, rec.get("of")))
         elif not rec.get("stop") and not rec.get("events"):
             rec = dict(rec, stop=new_stop_id())     # told before stops had ids and still on: one from now on
+        if of is None:
+            rec = self._unsure(rec, others)
         if others:
             rec["others"] = others
         rec["name"] = self.name

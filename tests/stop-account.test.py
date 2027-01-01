@@ -491,6 +491,89 @@ class Recovered(Stops):
             self.works_on(model)
             self.assertIn(first, [stop for stop, _ in self.told()[0]], model)
 
+    def test_a_limit_that_names_no_model_met_on_a_second_one_keeps_the_one_stop_until_both_work(self):
+        """Opus's limit, then one on Sonnet that names no model: it may be the same or Sonnet's own. One card, and
+        neither model working alone says it is over, in either order."""
+        for first in (None, "opus"):
+            for by_screen in (True, False):
+                for order in (("opus", "sonnet"), ("sonnet", "opus")):
+                    with self.subTest(first=first, by_screen=by_screen, order=order):
+                        self.setUp()
+                        self.notice().hit("3pm", NOW + 7200, model=first)
+                        stop = self.stops[-1]
+                        self.t, self.model = self.t + 120, "sonnet"
+                        self.assertEqual(self.notice().hit("3pm", NOW + 7200), "", "no second card")
+                        self.works_on(order[0], by_screen)
+                        self.assertEqual((self.told(), self.closed), (([(stop, first)], []), []), "named as its card is")
+                        self.works_on(order[1], by_screen)
+                        self.assertEqual((self.told(), self.closed), (([], [stop]), [stop]))
+
+    def met(self, *limits):
+        """Each (model in use, the model its limit names), two minutes apart; the stop of each card."""
+        for self.model, named in limits:
+            self.notice().hit("3pm", NOW + 7200, model=named)
+            self.t += 120
+        return list(self.stops)
+
+    def test_every_model_it_was_met_on_must_have_worked(self):
+        [stop] = self.met(("opus", "opus"), ("sonnet", None), ("fable", None))
+        for model in ("sonnet", "opus"):
+            self.works_on(model)
+            self.assertEqual(self.told(), ([(stop, "opus")], []), model)
+        self.works_on("fable")
+        self.assertEqual(self.told(), ([], [stop]))
+
+    def test_two_screen_readings_on_two_models_confirm_neither(self):
+        [stop] = self.met(("opus", None), ("sonnet", None))
+        for self.model, wait in (("opus", cqn.CONFIRM_S + 1), ("sonnet", 1), ("sonnet", 1)):
+            self.notice().cleared(by_screen=True)
+            self.t += wait
+        self.works_on("opus")
+        self.assertEqual(self.told(), ([(stop, None)], []), "sonnet was read twice within two seconds: not yet proof")
+        self.works_on("sonnet")
+        self.assertEqual(self.told(), ([], [stop]))
+
+    def test_a_limit_without_a_name_on_a_model_whose_own_stop_is_open_is_that_ones(self):
+        sonnet, opus = self.met(("sonnet", "sonnet"), ("opus", "opus"), ("sonnet", None))
+        self.works_on("opus")
+        self.assertEqual(self.told(), ([(sonnet, "sonnet")], [opus]))
+
+    def test_another_accounts_stop_on_that_model_does_not_stand_in_for_it(self):
+        self.on = B
+        self.met(("sonnet", "sonnet"))
+        self.on = A
+        other, first = self.met(("opus", "opus"), ("sonnet", None))
+        self.works_on("opus")
+        self.assertEqual(sorted(self.told()[0]), sorted([(first, "opus"), (other, "sonnet")]))
+        self.works_on("sonnet")
+        self.assertEqual(self.told(), ([(other, "sonnet")], [first]))
+
+    def test_a_stop_whose_card_was_never_sent_is_not_kept_for_another_model(self):
+        for by_screen in (True, False):
+            with self.subTest(by_screen=by_screen):
+                self.setUp()
+                self.notice().save({"since": NOW, "stop": "stop_1", "on": A, "ran": "opus", "name": "Claude Code",
+                                    "why": "quota", "told": True, "via": "notice"})
+                self.works_on("sonnet", by_screen)
+                self.assertEqual(self.notice().load(), {})
+
+    def test_met_again_on_a_model_that_cannot_be_read_it_is_the_one_told(self):
+        [stop] = self.met(("opus", "opus"), ("", None))
+        self.works_on("opus")
+        self.assertEqual(self.told(), ([], [stop]))
+
+    def test_the_whole_accounts_limit_is_over_on_any_model_also_when_met_again_without_a_name(self):
+        self.notice().hit("3pm", NOW + 7200, model="")
+        self.t, self.model = self.t + 120, "sonnet"
+        self.notice().hit("3pm", NOW + 7200)
+        self.works_on("opus")
+        self.assertEqual(self.told(), ([], [self.stops[0]]))
+        self.met(("opus", ""), ("sonnet", None))
+        for self.model in ("opus", "sonnet"):
+            self.notice().cleared(by_screen=True)
+            self.t += cqn.CONFIRM_S + 1
+        self.assertEqual(self.told()[0], [], "two readings on whatever models")
+
     def test_a_limit_met_on_a_model_that_cannot_be_read_stays_open_and_is_never_listed(self):
         self.model = None
         first = self.stopped(model=None)
