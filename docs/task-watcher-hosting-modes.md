@@ -159,14 +159,15 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   anything into the core terminal releases them; nothing more is sent for that hold, and nothing
   once it ends. The notice is sent at most once per hold per Mod process; a plugin reload or
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
-  still resent). `session.stop` is hooked from `session.start`, and only from `STOP_EVENT_VERSION` on: an
-  engine without the event would not load a Mod that names it at the top.
+  still resent). `session.stop` is heard through the group `session.*` and counts from
+  `STOP_EVENT_VERSION` on: an engine without the event refuses a Mod that names it, wherever it does so.
 - **A turn that ended by itself is no Stop.** The engine can refuse input with the same words after a turn it
-  ended on an error. Where the last turn ended as `error` and no `session.stop` was heard, the Mod types the
+  ended on an error. Where the last turn ended as `error` and no Stop stands, the Mod types the
   held announcement once, through the shared sender; nothing more is typed until a turn has answered again.
   If that does not help, or the turn was `aborted` with no Stop heard, the owner's notice says that the turn was
-  cut off and that nobody was seen pressing Esc or Stop. On an older engine every such refusal counts as a
-  person's Stop, as before. The trail records how the last turn ended and whether a Stop was heard.
+  cut off and that nobody was seen pressing Esc or Stop. On an older engine, and after a reload until a turn
+  of the person's or an accepted submit shows that no earlier Stop stands, every such refusal counts as a person's
+  Stop, as before. The trail records how the last turn ended and whether a Stop was heard.
 - **A Stop of our own is no person's.** `stop_interrupt.py` (agent-activity) presses Escape for a cancelled
   task and then types the next announcement itself, which ends the engine's Stop as a person's input does,
   so the hold above is over in seconds. If that line can't be typed, the hold stays, and the owner is told

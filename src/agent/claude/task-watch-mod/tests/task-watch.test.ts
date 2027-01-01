@@ -104,6 +104,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
   const refuse = (n: number) => { rejects = n }
+  const drop = (n: number) => { drops = n }
   const state = { screen: opts.screen, marks: [] as Record<string, unknown>[] }
   const hang = () => opts.hookCallsHang === true && hook.on
   const host: Host = {
@@ -228,7 +229,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   }
   const w: TaskWatch = new TaskWatch(host, REPO)
   const done = w.run()
-  return { w, done, host, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, refuse, state, delays, typed }
+  return { w, done, host, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, refuse, drop, state, delays, typed }
 }
 
 test('pure: version floor, repo root, task lines, line split, backoff', () => {
@@ -2775,6 +2776,49 @@ test('a turn cut off as aborted with no Stop heard: nothing is typed, and the no
   expect(h.publishes[0].join(' ')).toContain('I saw nobody press Esc or Stop')
 })
 
+test('a Stop that comes after the turn died, before the line is typed, still holds', async () => {
+  const h = setup({ dropSubmits: 1 })
+  h.w.hearsStops = true
+  await h.clock.advance(0)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'a long job')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  h.w.turnIdle(undefined, { reason: 'error', answer: '' })
+  void h.w.flush()
+  await h.clock.advance(1_000)
+  expect(h.trail.some((l) => l.includes('the last turn ended as error; a Stop pressed since: no'))).toBe(true)
+  h.w.stopPressed('user, terminal')
+  await h.clock.advance(3_600_000)
+  expect(h.typed).toEqual([])
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0].join(' ')).toContain('(Esc or Stop)')
+})
+
+test('just loaded, a Stop from before may stand: nothing is typed until a turn of the person or an accepted submit shows that none does', async () => {
+  for (const first of ['nothing', 'cron', 'person', 'submit']) {
+    const h = setup({ dropSubmits: first === 'submit' ? 0 : 1 })
+    h.w.hearsStops = true
+    await h.clock.advance(0)
+    if (first === 'submit') {
+      h.children[0].out('TASK_FILE: task-0.txt\nQUEUE: 0 pending after this\n')
+      await h.clock.advance(5_000)
+      expect(h.submitted.length).toBe(1)
+      h.w.turnIdle(undefined, { reason: 'completed', answer: 'done' })
+      h.drop(1)
+    }
+    if (first === 'cron') h.w.promptSubmitted('scheduled-trigger')
+    if (first === 'person') h.w.promptSubmitted('composer')
+    h.w.turnStart(undefined, 'a job')
+    h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await h.clock.advance(1_000)
+    h.w.turnIdle(undefined, { reason: 'error', answer: '' })
+    void h.w.flush()
+    await h.clock.advance(60_000)
+    expect([first, h.typed.length]).toEqual([first, first === 'person' || first === 'submit' ? 1 : 0])
+  }
+})
+
 test('a line that waited at a real Stop, whose own turn then dies: the Stop still counts as heard, and the notice says so', async () => {
   const h = setup({ dropSubmits: 1, senderExits: [null] })
   h.w.hearsStops = true
@@ -2883,17 +2927,15 @@ test('through the real entry point: a session refused for another account tells 
 })
 
 for (const [version, word] of [['2.1.354', 'yes'], ['2.1.353', 'not known']]) {
-  test(`through the real entry point: a Stop pressed on Claude Code ${version} is ${word === 'yes' ? 'heard' : 'not asked about'}`, async ($, on) => {
+  test(`through the real entry point, in a first session and in a second: a Stop pressed on Claude Code ${version} is ${word === 'yes' ? 'heard' : 'not asked about'}`, async ($, on) => {
     const clock = mock.clock(on)
     const trail: string[] = []
-    const watcher = fakeChild()
+    const watchers: ReturnType<typeof fakeChild>[] = []
     const said = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+    // By the group, as the Mod does: the harness may be older than the event.
+    on('session.*', (_, e, next) => (String(next.event) === 'session.stop' ? { isTurnRunning: true } : next(e as never)) as never)
     on('session.start', (_, e) => ({ cwd: e.cwd }))
-    try {
-      on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
-    } catch {
-      return // The harness runs on an engine without the event: nothing to hear.
-    }
+    on('session.end', () => ({ sessionId: 's1' } as never))
     on('session.version', () => ({ value: { version, base: version } }))
     on('ui.log', () => ({ value: undefined }))
     on('ui.status', () => ({ value: undefined }))
@@ -2912,20 +2954,30 @@ for (const [version, word] of [['2.1.354', 'yes'], ['2.1.353', 'not known']]) {
       return said('')
     })
     on('process.spawn', async function* () {
+      const w = fakeChild()
+      watchers.push(w)
       for (;;) {
-        const r = await watcher.child.next()
+        const r = await w.child.next()
         if (r.done) return r.value
         yield r.value
       }
     })
     on('prompt.submit', () => ({ drop: STOP_DROP }))
-    await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
-    await $.turn.start({ turnId: 't1', text: 'work' } as never)
-    watcher.out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
-    await clock.advance(2_000)
-    await $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' } as never)
-    await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 1, isAborted: false } as never)
-    await clock.advance(30_000)
-    expect(trail.join('\n')).toContain(`the last turn ended as error; a Stop pressed since: ${word}`)
+    const stop = ($.session as never as { stop?: (e: unknown) => Promise<unknown> }).stop
+    for (const n of [1, 2]) {
+      trail.length = 0
+      await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+      await clock.advance(1_000)
+      expect(watchers.length).toBe(n)
+      await $.turn.start({ turnId: `t${n}`, text: 'work' } as never)
+      watchers[n - 1].out(`TASK_FILE: task-${n}.txt\nQUEUE: 0 pending after this\n`)
+      await clock.advance(2_000)
+      if (stop) await stop({ isTurnRunning: true, source: 'user', via: 'terminal' })
+      await $.turn.complete({ turnId: `t${n}`, reason: 'error', answer: '', durationMs: 1, isAborted: false } as never)
+      await clock.advance(30_000)
+      expect(trail.join('\n')).toContain(`the last turn ended as error; a Stop pressed since: ${stop ? word : 'not known'}`)
+      await $.session.end({ reason: 'other' } as never)
+      await clock.advance(1_000)
+    }
   })
 }

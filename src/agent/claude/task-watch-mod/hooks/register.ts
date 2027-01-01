@@ -458,9 +458,10 @@ export class TaskWatch {
   private stillNoted = false
   // The turn that ended last was stopped by our own Escape (noteOwnStop), not by the person.
   private ownStop = false
-  // Whether this engine tells of a person's Stop (session.stop), and whether one came since the person's last turn.
+  // Whether this engine tells of a person's Stop (session.stop), and whether one stands.
+  // `undefined`: not known, one from before this module loaded may still stand.
   hearsStops = false
-  private stopHeard = false
+  private stopHeard: boolean | undefined = undefined
   // How the last main turn ended, in the engine's word.
   private lastEnd: unknown = undefined
   // Typed after a turn that ended by itself: each task once, and nothing more until a turn has answered again.
@@ -507,13 +508,14 @@ export class TaskWatch {
   }
 
   /** The engine's `session.stop`: somebody, or an app, pressed Stop. */
-  stopPressed(): void {
+  stopPressed(from = ''): void {
     this.stopHeard = true
+    this.note(`a Stop was pressed${from && ` (${from})`}`)
   }
 
   /** The last turn died of an error and no Stop was heard. False where the engine can't tell: then the hold stays a person's. */
   private endedByItself(): boolean {
-    return this.hearsStops && !this.stopHeard && this.lastEnd === 'error'
+    return this.hearsStops && this.stopHeard === false && this.lastEnd === 'error'
   }
 
   // turn.start and turn.complete also fire for each subagent's loop, with its `agentId`; only the main
@@ -525,7 +527,7 @@ export class TaskWatch {
     if (this.origin !== undefined && PERSON_ORIGINS.has(this.origin)) {
       this.askedMidTurn = this.queuedAtStop
       this.stopSeen = this.queuedAtStop
-      this.stopHeard &&= this.queuedAtStop
+      if (!this.queuedAtStop) this.stopHeard = false
     }
     this.queuedAtStop = false
     this.ownStop = false
@@ -744,7 +746,7 @@ export class TaskWatch {
     this.personSpoke = false
     this.stillNoted = false
     this.note(`a Stop stands (${why}): holding announcements, no submit until the person sends input`)
-    this.note(`the last turn ended as ${String(this.lastEnd)}; a Stop pressed since: ${this.hearsStops ? (this.stopHeard ? 'yes' : 'no') : 'not known'}`)
+    this.note(`the last turn ended as ${String(this.lastEnd)}; a Stop pressed since: ${!this.hearsStops || this.stopHeard === undefined ? 'not known' : this.stopHeard ? 'yes' : 'no'}`)
     this.showWaiting()
     if (this.askedMidTurn && !this.turnRunning) detach(this.goOnForPerson())
     else if (this.endedByItself() && !this.turnRunning) detach(this.goOnForPerson(true))
@@ -938,7 +940,7 @@ export class TaskWatch {
   private holdWords(n: number, worker: string): string {
     if (this.ownStop) return ownStopNotice(n, worker)
     const cut = this.lastEnd === 'error' || this.lastEnd === 'aborted'
-    return this.hearsStops && !this.stopHeard && cut ? cutOffHoldNotice(n, worker) : holdNotice(n)
+    return this.hearsStops && this.stopHeard === false && cut ? cutOffHoldNotice(n, worker) : holdNotice(n)
   }
 
   /**
@@ -1510,6 +1512,7 @@ export class TaskWatch {
             if (this.stopped) return
             if (seen === 'ours' || (seen === 'other' && this.doubted === text)) {
               this.started()
+              if (seen === 'ours') this.stopHeard ??= false     // taken under no Stop from before this module loaded
               this.doubted = null
               this.note(seen === 'ours' ? `submit #${id} confirmed: a main turn started with it` : `submit #${id} taken as delivered: a second main turn started with other text`)
               continue
@@ -1760,17 +1763,7 @@ export const register: Register = (on) => {
     const noticeS = Number(await $.env.get('SUTANDO_TASK_WATCH_HOLD_NOTICE_S'))
     const w = new TaskWatch(host, repo, SUBMIT_TIMEOUT_MS, TURN_START_WAIT_MS, noticeS > 0 ? noticeS * 1000 : HOLD_NOTICE_MS)
     watch = w
-    if (versionAtLeast(have, STOP_EVENT_VERSION)) {
-      try {
-        on('session.stop', async (_$, e, next) => {
-          watch?.stopPressed()
-          return next(e)
-        })
-        w.hearsStops = true
-      } catch {
-        // Without the event a refusal counts as a person's Stop.
-      }
-    }
+    w.hearsStops = versionAtLeast(have, STOP_EVENT_VERSION)
     detach(w.run().finally(() => { w.stopped = true }))
     return started
   })
@@ -1810,8 +1803,14 @@ export const register: Register = (on) => {
     return withTaskContext(result, () => w.midTurn(e.agentId, next.signal))
   }).catch(($, e, next) => next(e)) // A hook that fails or overruns: next replays the tool's own result, untouched.
 
-  // session.stop is hooked in session.start, once the version is known: an engine without that event (2.1.322 has
-  // none) would not load a module that names it here.
+  // By the group, never by name: an engine that does not know session.stop (2.1.322) would refuse the whole module.
+  on('session.*', async (_$, e, next) => {
+    if (String(next.event) === 'session.stop') {
+      const by = e as { source?: unknown; via?: unknown }
+      watch?.stopPressed([by.source, by.via].filter((x) => typeof x === 'string').join(', '))
+    }
+    return next(e as never) as never
+  })
 
   on('session.end', async ($, e, next) => {
     watch?.end(String(e.reason))
