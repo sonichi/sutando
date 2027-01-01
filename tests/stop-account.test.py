@@ -466,18 +466,88 @@ class Recovered(Stops):
         for self.on in (B, A, ""):
             self.assertEqual((self.works(), self.works(False), self.open(), self.over()), ([], [], [self.stops[0]], None))
 
-    def test_a_stop_made_by_older_code_closes_on_its_own_account_alone_and_is_listed(self):
-        """As a version before left it: the account kept, no model, no mark of this rule."""
-        for why, by_screen in ((None, True), (None, False), (cqn.SIGNED_OUT, True)):
-            with self.subTest(why=why, by_screen=by_screen):
+    def older(self, **how):
+        """A stop as an earlier engine left it: its account and what the limit said, not the model it was met on."""
+        first = self.stopped(**how)
+        q = self.notice()
+        q.save({k: v for k, v in q.load().items() if k not in ("v", "ran")})
+        return first
+
+    def test_a_stop_made_by_older_code_closes_on_the_account_and_scope_it_names(self):
+        for how, works in (({"model": ""}, ("sonnet",)), ({"model": "Opus"}, ("opus",)), ({"why": cqn.SIGNED_OUT, "reset": None}, ("sonnet",)),
+                           ({"model": None}, ())):
+            for by_screen in (True, False):
+                with self.subTest(how=how, by_screen=by_screen):
+                    self.setUp()
+                    first = self.older(**how)
+                    for self.on, self.model in ((B, "opus"), *([(A, "sonnet")] if "sonnet" not in works else []),
+                                                *([(A, "opus")] if not works else [])):
+                        self.assertEqual((self.works(by_screen), self.open(), self.over()), ([], [first], None))
+                    for self.model in works:
+                        self.on = A
+                        self.assertEqual((self.works(by_screen), self.open(), self.over()), ([first], [None], [first]))
+
+    def owe(self, *rows):
+        """Closing edits an earlier engine noted and could not send."""
+        self.notice()._keep_owed([{"tries": 1, "next": self.t + 60, **r} for r in rows])
+
+    def test_a_close_an_earlier_engine_noted_without_proof_is_held_and_its_stop_is_open_again(self):
+        for signed_out in (False, True):
+            with self.subTest(signed_out=signed_out):
                 self.setUp()
-                first = self.stopped(**({"why": why, "reset": None} if why else {"model": None}))
-                q = self.notice()
-                q.save({k: v for k, v in q.load().items() if k not in ("v", "of", "ran")})
-                self.on = B
-                self.assertEqual((self.works(by_screen), self.open(), self.over()), ([], [first], None), "only B works")
-                self.on, self.model = A, "sonnet"
-                self.assertEqual((self.works(by_screen), self.open(), self.over()), ([first], [None], [first]))
+                stop = "stop_00112233445566aa"
+                self.owe({"stop": stop, "event": "$old", "signed_out": signed_out, "item": {"id": "hitl_1"}},
+                         {"event": "$older", "signed_out": signed_out, "sent": self.t - 60})     # of the card ledger alone
+                self.t += 600
+                self.notice().settle_owed()
+                self.notice().settle_owed(now=True)
+                for self.on in (B, A, ""):
+                    self.assertEqual((self.works(), self.works(False)), ([], []))
+                    got = self.beat()
+                    self.assertEqual((got["stop_id"], got["original_event_id"], got.get("recovered_stops")), (stop, "$old", None))
+                self.assertEqual([r["why"] for r in self.notice().load()["others"]], [cqn.SIGNED_OUT if signed_out else "quota"])
+                self.on = A
+                self.assertEqual(self.notice().hit("3pm", self.t + 60, model=""), "quota-card", "a known account's stop is its own")
+                self.assertEqual(self.open(), [self.stops[-1], stop])
+                self.assertEqual(self.works(), [self.stops[-1]])
+                self.assertEqual([r["event"] for r in self.notice()._owed()], ["$older"], "kept, never sent")
+
+    def test_a_close_an_earlier_engine_noted_on_proof_is_asked_until_done(self):
+        stop = "stop_00112233445566aa"
+        self.owe({"stop": stop, "event": "$old", "signed_out": False})
+        self.notice()._note_recovered(stop)
+        with patch.object(self.send, "settle", return_value=None):
+            self.t += 600
+            self.notice().cleared()
+        self.t += cqn.RECOVERED_S + 1           # no longer listed: that it was proven is kept with it
+        self.notice().settle_owed()
+        self.assertEqual((self.closed, self.open(), self.notice()._owed()), ([stop], [None], []))
+
+    def test_an_unproven_close_waits_while_its_proof_or_the_record_cannot_be_used(self):
+        stop = "stop_00112233445566aa"
+        self.owe({"stop": stop, "event": "$old", "signed_out": False})
+        self.t += 600
+        with patch.object(cqn, "recovered_stops", side_effect=OSError):
+            self.notice().cleared()
+        with patch.object(cqn.QuotaNotice, "save", return_value=False):
+            self.notice().cleared()
+        self.assertEqual((self.closed, [r["stop"] for r in self.notice()._owed()]), ([], [stop]))
+        self.notice().cleared()
+        with patch.object(cqn.QuotaNotice, "_keep_owed", return_value=False):
+            self.notice().cleared()
+        self.owe({"stop": stop, "event": "$old", "signed_out": False})     # the note outlived the record's write
+        self.notice().cleared()
+        self.assertEqual((self.closed, self.open(), self.notice()._owed()), ([], [stop], []), "open once")
+
+    def test_held_closes_never_push_out_a_proven_one(self):
+        first = self.stopped(model="")
+        with patch.object(self.send, "settle", return_value=None):
+            self.works()
+        q = self.notice()
+        q._keep_owed([*q._owed(), *({"event": f"$old{n}", "signed_out": False} for n in range(cqn.OWED_KEEP))])
+        self.t += 3600
+        self.notice().settle_owed()
+        self.assertEqual(self.closed, [first])
 
     def test_another_account_or_model_working_lists_nothing(self):
         self.stopped(model="Fable")

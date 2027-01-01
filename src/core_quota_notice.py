@@ -297,10 +297,6 @@ def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print
     return send
 
 
-# A card owed its closing words by an engine that still closed cards without a stop is asked this long.
-OLD_KEEP_S = 8 * 86400
-
-
 def new_stop_id() -> str:
     """A new id for one limit or sign-out. Drawn at random, not from the clock or the cause: two stops may
     share both, in one core or across an owner's agents. The record keeps it from before the first send."""
@@ -439,7 +435,7 @@ class QuotaNotice:
         """Whether a core working on account `on` and `model` proves the stop `rec` tells of is over: the runtime
         and the account that stopped work again, on the model the limit was on (`of`), or, where the limit named
         none, on the one it was met on (`ran`). A stop whose account was not read has no proof, nor has one
-        that knows neither model. Its reset time shows nothing. A stop made by older code is held to the same."""
+        whose record says neither which models it is on nor the one it was met on. Its reset time shows nothing. A stop made by older code is held to the same."""
         if rec.get("name") and rec["name"] != self.name:
             return False
         if not rec.get("on") or rec["on"] != on:
@@ -447,8 +443,7 @@ class QuotaNotice:
         if (rec.get("why") or "quota") == SIGNED_OUT or rec.get("of") == "":
             return True
         known = rec.get("of") or rec.get("ran")
-        # A stop made before the model was kept has its account alone for proof.
-        return model == known if known or rec.get("v") else True
+        return bool(known) and model == known
 
     def _end(self, rec: dict) -> bool:
         """Close the episode `rec`, which is over (`_over`, `_signed_in`). A stop whose card was posted is first
@@ -548,6 +543,7 @@ class QuotaNotice:
         such reading at least CONFIRM_S after the first, with no limit seen between. Nothing ends it
         but these calls: no clock, no reset time, no reading that is missing or old.
         A stop this recovery does not end (`_over`: another account or model works) is put aside, still open."""
+        self._reopen_owed()
         rec, at = self.load(), self.now()
         kept, last = _others(rec), rec.get("last")
         if not (kept or rec.get("since") or isinstance(last, dict)):
@@ -603,11 +599,42 @@ class QuotaNotice:
     def _keep_owed(self, rows: list) -> bool:
         from local_record import write_whole
         try:
+            # Too many: the held ones go first, they are never asked.
+            rows = sorted(rows, key=lambda r: bool(r.get("proven")))
             write_whole(self.owed_path, {"owed": rows[-OWED_KEEP:]})
             return True
         except OSError as e:
             self.log("quota cards owed not kept:", type(e).__name__)
             return False
+
+    def _proven(self, rows: list) -> Optional[list]:
+        """`rows` owed, each that was noted on proof marked `proven`: an earlier engine noted some without any, and
+        what it left of its proof is its list of recovered stops. None when that cannot be read now."""
+        if all(r.get("proven") for r in rows):
+            return rows
+        try:
+            over = {stop for stop, _ in recovered_stops(self.workspace, self.now())}
+        except OSError:
+            return None
+        return [dict(r, proven=True) if r.get("stop") in over else r for r in rows]
+
+    def _reopen_owed(self) -> None:
+        """A stop an earlier engine noted as over without proof is open again in the record, so the heartbeat names
+        it and its card stays. What it was of is not in the note, so nothing closes it."""
+        owed = self._owed()
+        rows = self._proven(owed) if owed else None
+        wrong = [r for r in rows or [] if r.get("stop") and not r.get("proven")]
+        if not wrong:
+            return
+        rec = self.load()
+        last = rec.get("last") if isinstance(rec.get("last"), dict) else {}
+        named = {r.get("stop") for r in (rec, last, *_others(rec))}
+        again = [{"since": self.now(), "stop": r["stop"], "why": SIGNED_OUT if r.get("signed_out") else "quota", "told": True,
+                  "via": "card", "events": [r["event"]] if r["event"] else [],
+                  **({"items": {r["event"]: r["item"]}} if r.get("item") else {})} for r in wrong if r["stop"] not in named]
+        # The record first: a stop is never in neither.
+        if self.save(dict(rec, others=[*_others(rec), *again])):
+            self._keep_owed([r for r in rows if r not in wrong])
 
     def retire(self, rec: dict) -> bool:
         """The episode `rec` told of is over: its card says so in place of its buttons, so it waits on the
@@ -628,12 +655,12 @@ class QuotaNotice:
         if stop:
             # A card whose answer never came back has no event here; its stop still names its item.
             first = next((e for e in events if isinstance(items.get(e), dict)), events[0] if events else "")
-            rows = [{"stop": stop, "event": first, "signed_out": signed_out,
+            rows = [{"stop": stop, "event": first, "signed_out": signed_out, "proven": True,
                      **({"item": items[first]} if isinstance(items.get(first), dict) else {})}]
             rows = [] if any(r.get("stop") == stop for r in owed) else rows
         else:
-            known = {r["event"] for r in owed}
-            rows = [{"event": e, "signed_out": signed_out, **({"item": items[e]} if isinstance(items.get(e), dict) else {})}
+            known = {r["event"] for r in owed if r.get("proven")}
+            rows = [{"event": e, "signed_out": signed_out, "proven": True, **({"item": items[e]} if isinstance(items.get(e), dict) else {})}
                     for e in events if e not in known]
         if rows and not self._keep_owed(owed + rows):
             return False
@@ -642,15 +669,15 @@ class QuotaNotice:
 
     def settle_owed(self, now: bool = False) -> None:
         """Ask each owed card to say it is over. One that carries an item, or stands for a stop, is asked
-        until that is done, at RETRY_S doubling, and an old card for OLD_KEEP_S; another is dropped once
-        refused, or after AGAIN_TRIES."""
+        until that is done, at RETRY_S doubling; another is dropped once refused, or after AGAIN_TRIES. One an
+        earlier engine noted without proof (`_proven`) is held: never asked."""
         settle = getattr(self.send, "settle", None)
-        owed = self._owed() if settle is not None else None
+        owed = self._proven(self._owed() or []) if settle is not None else None
         if not owed:
             return
         at, left, asked = self.now(), [], False
         for row in owed:
-            if not now and at < float(row.get("next") or 0):
+            if not row.get("proven") or (not now and at < float(row.get("next") or 0)):
                 left.append(row)
                 continue
             asked = True
@@ -661,7 +688,7 @@ class QuotaNotice:
                 self.log("quota card not settled:", type(e).__name__)
                 done = None
             tries = int(row.get("tries") or 0) + 1
-            kept = row.get("item") or row.get("stop") or at - float(row.get("sent") or 0) <= OLD_KEEP_S
+            kept = row.get("item") or row.get("stop")
             if done is True or (not kept and (done is False or tries >= AGAIN_TRIES)):
                 continue
             left.append(dict(row, tries=tries, next=at + RETRY_S * 2 ** min(tries - 1, AGAIN_TRIES)))
@@ -702,6 +729,7 @@ class QuotaNotice:
         `model`: the one whose own limit it is, "" for the whole account's, None when that is not known.
         The limit or sign-out of another account, or another model's limit, is a stop of its own; the one told
         stays open."""
+        self._reopen_owed()
         self.settle_owed()
         rec, at = self.load(), self.now()
         # Just after a switch the limit may still be the previous account's: whose it is is not known.
@@ -742,7 +770,7 @@ class QuotaNotice:
         if not rec.get("since"):
             # One id for this limit or sign-out, from its first sight to its end: every card, retry and
             # close of it names this and nothing else, so a later one of the same cause is never touched.
-            rec = {"since": at, "stop": new_stop_id(), "v": 2}
+            rec = {"since": at, "stop": new_stop_id()}
             if on:
                 rec["on"] = on
             if of is not None and why != SIGNED_OUT:

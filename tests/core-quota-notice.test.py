@@ -1052,6 +1052,15 @@ class CardsOver(Base):
             q.cleared()
         self.assertEqual((len(self.settled), self.owed()), (cqn.AGAIN_TRIES, []))
 
+    def test_a_held_note_of_an_earlier_engine_does_not_stop_a_proven_close_of_the_same_card(self):
+        q = self.notice()
+        q.hit()
+        q._keep_owed([{"event": "$card1", "signed_out": False}])
+        q.settle_owed(now=True)
+        self.assertEqual(self.settled, [])
+        q.cleared()
+        self.assertEqual(self.settled, [("$card1", False)])
+
     def test_cards_that_cannot_be_noted_as_owed_keep_the_episode_open(self):
         q = self.notice()
         q.hit()
