@@ -378,7 +378,6 @@ class AnswerGoesToItsAsker(_Room):
             "id: task-x1\nsource: ag2space\nhitl_click: true\ntask_layout: mid\ntask: Approve\nreply_to_event: $card-x\n"
             "access_tier: owner\n")
         with self.session(None), mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_TEST_MODE": "1"}), \
-                mock.patch.object(reader, "_adapter", return_value=(room_db, "")), \
                 mock.patch.object(result_publish, "read_stdin", return_value="[no-send]\ncommitment: none\n"):
             self.assertEqual(result_publish.main(["x", str(self.ws / "results" / "task-x1.txt")]), 0)
         self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)

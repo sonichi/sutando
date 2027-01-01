@@ -642,13 +642,14 @@ def _ack_pressed_card(path: Path) -> None:
         import pending_questions_reader as questions
         import task_archive as archive
         import workspace_default
+        from skill_roots import declared
         ws = workspace_default.resolve_workspace(migrate=False)
         found = (archive.find_task_file(path.parent.parent / "tasks", path.stem)
                  or protocol.find_archived_task(path.parent.parent / "tasks", path.stem))
         headers = protocol.parse_task_headers_by_layout(found.read_text(encoding="utf-8")).headers if found else {}
         if headers.get("hitl_click") != "true" or not headers.get("reply_to_event"):
             return
-        done, message = questions.ack_event(ws, headers["reply_to_event"])
+        done, message = questions.ack_event(ws, headers["reply_to_event"], declared(questions.DECLARATION, ws))
     except Exception:  # noqa: BLE001 - the result is out; an unclosed card is offered again as before
         return
     if done:
