@@ -212,6 +212,12 @@ def _sutando_quota_state_reader():
 _SUTANDO_QUOTA_STATE_READER = _sutando_quota_state_reader()
 
 
+def _SUTANDO_APP_SEND_PLAYBOOK():
+    """True when this checkout has the playbook a commons.app_send task resolves to."""
+    import agent_triggers
+    return agent_triggers.resolve_playbook("commons.app_send", None, _REPO / "skills") is not None
+
+
 def _SUTANDO_QUOTA_READING_CHECK(basis):
     """The account reading rebuilt now for the folder's account and switch generation a reading was taken
     for, or None: what is sent is this, never the captured reading."""

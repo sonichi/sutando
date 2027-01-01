@@ -6249,6 +6249,20 @@ QUOTA_SCOPED_LANES_KEY = "weekly_scoped"
 _quota_scoped_refused_until = 0.0
 
 
+# app_send.v1: announced only when the host says this install can answer a commons.app_send task.
+APP_SEND_CAPABILITY = "app_send.v1"
+_APP_SEND_PLAYBOOK = globals().get("_SUTANDO_APP_SEND_PLAYBOOK")
+
+
+def _app_send_ready() -> bool:
+    if not callable(_APP_SEND_PLAYBOOK):
+        return False
+    try:
+        return _APP_SEND_PLAYBOOK() is True
+    except Exception:  # noqa: BLE001 -- a broken host check is no capability
+        return False
+
+
 # Why there is no quota block (quota_state.v1), sent in its place; a broker that refuses it gets none.
 _QUOTA_STATE_READER = globals().get("_SUTANDO_QUOTA_STATE_READER")
 QUOTA_STATE_CAPABILITY = "quota_state.v1"
@@ -6468,6 +6482,8 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
             "capabilities": ["task-ack", "heartbeat", "result-skip-markers",
                              "core-status", "team-collaborator", *_declared_contracts()],
         }
+        if _app_send_ready():
+            payload["capabilities"].append(APP_SEND_CAPABILITY)
         installed = installed_package.version()
         if installed is not None:
             payload["installed_version"] = installed

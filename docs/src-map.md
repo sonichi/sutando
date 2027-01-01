@@ -376,6 +376,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`toml_fallback.py`** — A strict TOML reader for interpreters older than 3.11, which have no tomllib.
 - **`transcript_pending.py`** — The Bash call a Claude Code session is waiting on, from its own transcripts.
 - **`tried_time.py`** — How long a message has been tried: the one rule for every sender that gives a message up after some time.
+- **`trigger_result.py`** — The one writer of an AgentTrigger playbook's result: quotes the note, skips a repeat, publishes.
 - **`turn-start.sh`** — UserPromptSubmit hook: a new turn is starting, so re-arm the Stop reminder.
 - **`turn_ledger.py`** — The turn ledger — a record that the agent's turn produced an outbound message.
 - **`undelivered_quarantine.py`** — Naming and moves for `results/undelivered/` — the delivery quarantine.

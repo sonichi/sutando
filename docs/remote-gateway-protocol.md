@@ -181,7 +181,7 @@ trusted pre-body headers. The core runs `skills/<playbook>/SKILL.md` only for an
 allowed playbook (a skill whose `manifest.json` sets `"playbook": true`; a
 registry id needs the same opt-in), else the registry default for the event under
 that rule (`room.joined` → `room-onboard`; `commons.summon` → `summon`;
-`commons.app_request` → `app-request`; `email.received` → `email`; `onboarding.welcome` and
+`commons.app_request` → `app-request`; `commons.app_send` → `app-send`; `email.received` → `email`; `onboarding.welcome` and
 `onboarding.step` → `guided-setup`; `room.mention` → `reply`, today's answer),
 else, for a room message whose mention facts say it addresses neither the agent nor its owner
 (`mentions_you: false`, as a watched room delivers), the `room-watch` playbook, or, for a room message
@@ -195,6 +195,21 @@ the inviter in `user_id` (its `access_tier` is the inviter's) and has no
 `source_message_id`, so its result posts top level. A broker that sends no
 `event_type` keeps today's task: the self-describing body still reads as a
 system event.
+A `commons.app_send` task (`source: commons_app`, `access_tier: guest`, in the owner's DM, no
+`source_message_id`) has a one-line text: `app_send ` and one JSON object with the keys `v` (the number 1),
+`app`, `page`, `room`, `link`, `allowed_by`, `allowed_at` (ISO 8601 UTC) and `text`, all strings except `v`;
+`page` and `room` may be empty, the others may not. The line is ASCII and square brackets are written as
+`[` so the line holds no markers. Its `agent_trigger_id` is new for every send, holds only letters,
+digits and `. _ : @ ! | = +` `/` `-`, and has at most 256 characters. Example:
+
+```
+app_send {"v":1,"app":"Lunch","page":"Orders","room":"Team","link":"https://s.space/…","allowed_by":"@kim:s.space","allowed_at":"2026-12-30T12:45:00Z","text":"Two orders\nfor today"}
+```
+
+The `app-send` playbook reads exactly this (one object, version 1, these keys, nothing after it);
+a body the script can't read gets a fixed sentence. The host announces `app_send.v1` in the heartbeat's
+`capabilities` only when that playbook is installed.
+
 An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a
 `onboarding.step` task); it is passed as one compact JSON `onboarding:` header above the
 body only when `run_id` is a non-empty string, else dropped whole.
@@ -471,7 +486,8 @@ body: {
   "inflight": <int>,            // tasks currently claimed but not yet resulted
   "capabilities": ["task-ack", "heartbeat", "result-skip-markers", "core-status",
                    "team-collaborator", "voice-outcome-v1"
-                   /* , "watch-observe-v1" where the read-only playbook is installed */]
+                   /* , "watch-observe-v1" where the read-only playbook is installed */
+                   /* , "app_send.v1" where the `app-send` playbook is installed */]
 }
 ```
 

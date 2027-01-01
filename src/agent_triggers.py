@@ -51,6 +51,7 @@ EVENT_PLAYBOOKS = {
     "room.joined": "room-onboard",
     "commons.summon": "summon",
     "commons.app_request": "app-request",
+    "commons.app_send": "app-send",
     "email.received": "email",
     "onboarding.welcome": "guided-setup",
     "onboarding.step": "guided-setup",
