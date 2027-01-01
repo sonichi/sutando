@@ -91,6 +91,15 @@ class Rule(unittest.TestCase):
         at = late_date.when("Jan 5, noon", dt.datetime(2026, 12, 31, 12, tzinfo=UTC))
         self.assertEqual((at.year, at.month, at.day, at.hour), (2027, 1, 5, 12))
 
+    def test_a_written_year_counts_and_else_the_nearest_one(self):
+        new_year = dt.datetime(2027, 1, 1, 17, tzinfo=UTC)
+        for words, year in (("January 1, 2099", 2099), ("Jan 1 2099", 2099), ("December 28, 2026", 2026),
+                            ("December 28", 2026), ("January 1", 2027), ("June 30", 2027)):
+            with self.subTest(words=words):
+                self.assertEqual(late_date.when(words, new_year).year, year)
+        self.assertTrue(self.late(FAR, new_year))
+        self.assertFalse(self.late("The draft is due December 28.", new_year))
+
     def test_no_text_breaks_it(self):
         for text in ("", "by Feb 30, 5 PM", "by " * 5000, "due 99 PM", "\x00by Friday"):
             self.late(text)
