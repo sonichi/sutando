@@ -260,6 +260,11 @@ def prompt_line(capture: str, adapter, width: int = 0) -> Optional[PromptLine]:
     return PromptLine(text.rstrip(), hint)
 
 
+def unstyled(text: str) -> str:
+    """`text` without its colours."""
+    return _SGR.sub("", text)
+
+
 def pending_text(capture: str, adapter, width: int = 0) -> Optional[str]:
     """Text typed at the current prompt; "" when the composer is empty; None when no prompt is seen."""
     line = prompt_line(capture, adapter, width)
@@ -293,6 +298,28 @@ def _box_rows(shown, at: int, adapter) -> Optional[int]:
     end = next((i for i in range(at + 1, len(shown)) if not shown[i] or footer(shown[i])), len(shown))
     menu = _CODEX_CHOICE.match(shown[at]) and any(_NUMBERED_ROW.match(row) for row in shown[at + 1:end])
     return end if not menu and footer(next((row for row in shown[end:] if row), "")) else None
+
+
+def typed_below(capture: str, adapter) -> bool:
+    """Whether something typed stands in the input box below its first row, which may itself be empty."""
+    rows = capture.split("\n")
+    at = prompt_index(rows, adapter)
+    try:
+        cells = [[(ch, style.hint) for ch, style in row] for row in styled_cells(capture)]
+    except ValueError:      # a code no terminal writes
+        return False
+    if at is None:
+        return False
+    shown = ["".join(ch for ch, _hint in row).rstrip() for row in cells]
+    end = _box_rows(shown, at, adapter)
+    ruled = at > 0 and shown[at - 1].startswith("\u2500\u2500")
+    if adapter.composer_requires_single_line and not ruled and shown[at].strip() == _prompt_glyph(rows[at], adapter):
+        # An empty Codex box shows its hint. Without it a draft starts with empty rows; only the last block can be the footer.
+        last = max((i for i in range(at + 1, len(shown)) if shown[i]), default=at)
+        end = next((i + 1 for i in range(last, at, -1) if not shown[i]), at + 1)
+        if last > at and not (adapter.idle_ready.search(shown[end]) or _BOX_NOTE_IN.search(shown[end])):
+            end = last + 1
+    return end is not None and any(ch.strip() and not hint for row in cells[at + 1:end] for ch, hint in row)
 
 
 def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
@@ -360,7 +387,10 @@ def holds_only(capture: str, adapter, line: str, cursor_row: int) -> bool:
     end = None if at is None else _box_rows(shown, at, adapter)
     if end is None or not at <= cursor_row <= end:
         return False
-    held = "".join(shown[at:end]).split(_prompt_glyph(rows[at], adapter), 1)[1]
+    first = shown[at].split(_prompt_glyph(rows[at], adapter), 1)[1]
+    if not first.strip():       # a typed line starts in the first row: below an empty one stands a person's draft
+        return False
+    held = first + "".join(shown[at + 1:end])
     held, whole = "".join(held.split()), "".join(line.split())
     if not held or whole.startswith(held):
         return bool(held)
@@ -411,6 +441,7 @@ _BOX_NOTE = (r"(?:tab to queue(?: message)?|← for agents|\? for shortcuts|esc 
              r"|⚠ \d+ warnings?(?: · f2 to view)?|\d+% context left)")
 #: The row Codex draws under its model footer, whole: key hints and status notes, nothing else.
 _BOX_HINT_ROW = re.compile(rf"^\s*{_BOX_NOTE}(?:\s+(?:· )?{_BOX_NOTE})*\s*$")
+_BOX_NOTE_IN = re.compile(rf"^\s*{_BOX_NOTE}|\(⇧tab to cycle\)")
 _BOX_WRAPPED = re.compile(r"^(?:\x1b\[[0-9;]*m)*  \x1b\[38;[0-9;:]+m\S")
 
 

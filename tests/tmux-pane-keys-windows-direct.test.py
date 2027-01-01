@@ -265,12 +265,14 @@ class WholeSend(unittest.TestCase):
         self.sock = os.path.join(self._td.name, "s")
         self.sent = []
 
-    def send(self, *args, screen="$ \n", shown=0, said=b"", guard_runs=True, direct=True):
+    def send(self, *args, screen="$ \n", shown=0, said=b"", guard_runs=True, direct=True, later=None):
+        screens = [screen, screen if later is None else later]
+
         def program(argv, **_kwargs):
             if "--guarded" in argv:         # the script, for what the direct way declines
                 return deliver(Path(argv[argv.index("--guarded") + 1]))
-            asked = "display-message" in argv
-            return subprocess.CompletedProcess(argv, 0 if asked else shown, "%1 42 \n" if asked else screen, "")
+            asked = "display-message" in argv and "capture-pane" not in argv
+            return subprocess.CompletedProcess(argv, 0 if asked else shown, "%1 42 \n" if asked else screens.pop(0), "")
 
         def deliver(work, *_rest):
             typed = (work / "args").read_bytes().decode("utf-8").split("\0")[:-1]
@@ -304,6 +306,48 @@ class WholeSend(unittest.TestCase):
         self.assertEqual(self.send("--", "Enter", shown=1), keys.WITHHELD)
         self.assertEqual(self.send("--fence", "#{==:1,1}", "send-keys -t %1 Enter", shown=1), keys.UNREADABLE)
         self.assertEqual(self.sent, [])
+
+    def asks(self, holds):
+        """What the sender's own look gives it: the question whether the box holds `holds`."""
+        out = subprocess.run([sys.executable, str(REPO / "src/delivery/pane_gate.py"), "may-key", "--runtime", "codex", f"--holds={holds}",
+                              "--below", "dialog"], input="%1 42 0 0 0\n", capture_output=True, text=True).stdout
+        return ["--look-again", out.split()[2]]
+
+    def test_the_screen_is_looked_at_again_right_before_the_key(self):
+        account, foot = "$ \n\nThis session belongs to another account\n", "\n\n  gpt-5 · ~/x\n"
+        ours, asked = "7 0\n› hello" + foot, self.asks("hello")
+        for args, now, later, code in ((["--", "Enter"], "$ \n", account, keys.WITHHELD), (["--", "Enter"], "$ \n", "\n\n", keys.WITHHELD),
+                                       ([*asked, "--", "Enter"], ours, ours, 0),
+                                       ([*asked, "--", "Enter"], ours, "3 1\n  Select\n› 1. Yes\n  2. No\n", keys.WITHHELD),
+                                       ([*asked, "--", "Enter"], ours, "7 3\n› hello" + foot, keys.WITHHELD),
+                                       ([*asked, "--", "Enter"], ours, "\n", keys.WITHHELD), ([*asked, "--", "Enter"], ours, "x\n› hello" + foot, keys.WITHHELD),
+                                       ([*self.asks(""), "--", "-l", "--", "hi"], ours, None, keys.WITHHELD),
+                                       (["--look-again", "e30=", "--", "Enter"], ours, None, keys.WITHHELD)):
+            for direct in (True, False):
+                with self.subTest(args=args, later=later, direct=direct):
+                    self.sent.clear()
+                    self.assertEqual(self.send(*args, screen=now, later=later, direct=direct), code)
+                    self.assertEqual(self.sent, [] if code else [["Enter"]])
+
+    def test_an_action_whose_last_look_got_no_answer_says_so(self):
+        self.assertEqual(self.send("--fence", "#{==:1,1}", "send-keys -t %1 Enter", later=""), keys.UNREADABLE)
+        self.assertEqual(self.sent, [])
+
+    def test_a_last_look_that_cannot_be_read_lets_nothing_go(self):
+        work = Path(self._td.name)
+        self.assertTrue(keys._last_look(work), "none was asked for")
+        for asked in ("", "[1]", "{}"):
+            (work / "look").write_text(asked)
+            self.assertFalse(keys._last_look(work), asked)
+        (work / "look").unlink()
+        (work / "look").mkdir()
+        self.assertFalse(keys._last_look(work))
+
+    def test_the_question_is_read_before_the_keys_only(self):
+        keyed = ["-t", "%1", "--", "-l", "--look-again", "x"]
+        self.assertEqual(keys._look_again(keyed), (keyed, None))
+        self.assertEqual(keys._look_again(["-t", "%1", "--look-again", "ab", "--fence", "1", "kill-pane"]),
+                         (["-t", "%1", "--fence", "1", "kill-pane"], "ab"))
 
     def test_a_failure_the_multiplexer_only_prints_is_not_a_delivery(self):
         self.assertNotEqual(self.send("--", "Up", said=b"can't find pane: %1\n"), 0)
@@ -435,6 +479,7 @@ class ScreenCheck(unittest.TestCase):
             with mock.patch.object(keys.shutil, "which", return_value=found), \
                     mock.patch.object(keys.subprocess, "run", side_effect=AssertionError("captured")):
                 self.assertIsNone(keys.windows_screen_check("sock", [*self.BASE, "--", "Enter"], ("x", "")))
+                self.assertIs(keys.windows_screen_check("sock", [*self.BASE, "--", "Enter"], ("", ""), "asked"), keys.UNREAD)
 
     def test_the_capture_reads_the_sends_own_target_on_its_socket(self):
         _allowed, run = self.check([*self.BASE, "--", "Enter"], self.PLAIN)

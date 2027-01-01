@@ -16,6 +16,21 @@ chmod +x "$T/bin/tmux"; export TMUX_LOG="$T/log"
 SEND="bash $HERE/scripts/tmux-send-line.sh"; fails=0
 ok(){ echo "  ok   $1"; }; fail(){ echo "  FAIL $1 — $2"; fails=$((fails+1)); }
 run(){ : > "$TMUX_LOG"; rm -f "$TMUX_LOG.n"; PATH="$T/bin:$PATH" $SEND "$@" > "$T/out" 2> "$T/err"; echo $?; }
+# On Windows no key goes to a session whose account isn't on record, so the made-up one gets a record in a workspace of its own.
+W="$(cygpath -m "$T" 2>/dev/null || echo "$T")"; export SUTANDO_TEST_MODE=1 SUTANDO_WORKSPACE="$W/ws"; mkdir -p "$T/ws/state" "$T/seat"
+echo '{"oauthAccount": {"accountUuid": "u", "emailAddress": "one@example.com"}}' > "$T/seat/.claude.json"
+"$(bash "$HERE/scripts/sutando-config.sh" python-bin)" - "$(cygpath -m "$HERE" 2>/dev/null || echo "$HERE")" "$W" <<'PY' || fail "the account record" "not written"
+import sys
+sys.path.insert(0, sys.argv[1] + "/src")
+import core_limit_hold as hold
+from pathlib import Path
+ws, seat = Path(sys.argv[2], "ws"), sys.argv[2] + "/seat"
+hold.record_launch_account(ws, hold.account_fingerprint(seat), seat="probe", config_dir=seat)
+sys.exit(hold.main(["on-launch-account", "--session", "probe"]))
+PY
+# There, no line is typed either where no prompt of the program is seen, whatever the flags say.
+NOPROMPT=""; case "${OSTYPE:-}" in msys*|cygwin*) NOPROMPT=7 ;; esac
+refused(){ [ -n "$NOPROMPT" ] && [ "$rc" = "$NOPROMPT" ] && ! grep -q send-keys "$TMUX_LOG"; }
 # --- shim leg (always runs): policy and failure paths through the PATH shim, which the resolver finds first
 cat > "$T/bin/tmux" <<'SH'
 #!/usr/bin/env bash
@@ -119,9 +134,10 @@ done
 start=$SECONDS; rc=$(fk PANEKEYS_LITERAL_RC=125 TMUX_HANG_LATER_CAPTURE=1 TMUX_PANE_TEXT="$STOPPED_PANE" -- --refuse-if-pending --require-stopped)
 [ "$rc" = 125 ] && [ "$(bspaces)" = 0 ] && [ $((SECONDS - start)) -lt 20 ] && ok "U6 a server that does not answer the re-read → bounded, nothing touched, 125" || fail "U6" "rc=$rc bs=$(bspaces) took $((SECONDS - start))s"
 rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT='────\n❯ co\n────\n' TMUX_PANE_TEXT_AFTER='────\n❯ co\n────\n' --)
+[ "$rc" = "${NOPROMPT:+5}" ] && rc=1
 [ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U4 text already in the composer is never cleared, even a prefix of the line" || fail "U4" "rc=$rc bs=$(bspaces)"
 rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT='some build output\n' TMUX_PANE_TEXT_AFTER='some build output\n❯ cont\n' --)
-[ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U5 a pane with no prompt line before the write is never cleared" || fail "U5" "rc=$rc bs=$(bspaces)"
+{ [ "$rc" = 1 ] || refused; } && [ "$(bspaces)" = 0 ] && ok "U5 a pane with no prompt line before the write is never cleared" || fail "U5" "rc=$rc bs=$(bspaces)"
 rc=$(TMUX_PANE_TEXT="$LIMIT_MENU" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 11 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS3 Claude Code's limit menu → refused, nothing typed into it" || fail "RS3" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='────\n❯ \n────\n' run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 8 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS4 an idle prompt is not stopped → 8" || fail "RS4" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-limit); [ "$rc" = 8 ] && ok "RS5 --require-limit alone still refuses the stopped line" || fail "RS5" "rc=$rc"
@@ -137,7 +153,7 @@ rc=$(TMUX_PANE_TEXT='some build output\nno prompt glyph anywhere\n' run probe x 
 rc=$(TMUX_PANE_TEXT='────\n❯ \n────\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q send-keys "$TMUX_LOG" && ok "S9 control: a genuinely EMPTY composer still sends (S8 is not a blanket refusal)" || fail "S9 empty composer regressed" "rc=$rc $(cat "$T/err")"
 # S10: the guard is opt-in. WITHOUT --refuse-if-pending an unreadable pane still delivers --
 # a shell or pager pane never has a CLI prompt, and R1 below delivers to exactly that.
-rc=$(TMUX_PANE_TEXT='some build output\nno prompt glyph anywhere\n' run probe x --socket "$T/s.sock"); [ "$rc" = 0 ] && grep -q send-keys "$TMUX_LOG" && ok "S10 no guard requested → unknown pane still sends (refusal is opt-in)" || fail "S10 unknown refused without the flag" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='some build output\nno prompt glyph anywhere\n' run probe x --socket "$T/s.sock"); { refused || { [ "$rc" = 0 ] && grep -q send-keys "$TMUX_LOG"; }; } && ok "S10 no guard requested → unknown pane still sends (refusal is opt-in)" || fail "S10 unknown refused without the flag" "rc=$rc $(cat "$T/err")"
 # --- per-runtime prompt glyph: Codex draws › and a DIM placeholder on the empty composer
 rc=$(TMUX_PANE_TEXT='\033[1m›\033[0m \033[2mImprove documentation in @filename\033[0m\n' TMUX_PANE_TEXT_AFTER='› hello\n' run probe hello --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "capture-pane -e -p" "$TMUX_LOG" && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C1 codex: dim placeholder is NOT pending → sent (pane read with -e)" || fail "C1 codex placeholder" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='\033[1m›\033[0m half typed\n' run probe x --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && grep -q "half typed" "$T/err" && ok "C2 codex: typed text after › → 5, quoted, nothing sent" || fail "C2 codex pending" "rc=$rc $(cat "$T/err")"
@@ -147,7 +163,7 @@ rc=$(TMUX_PANE_TEXT='  Select Model and Effort\n› 4. gpt-5.5 (current)  Proven
 # prompt cannot be found is unknown, and a wrong-runtime glyph carrying text is more suspicious,
 # not less. The glyph IS still per-runtime -- C4b pins that without the flag.
 rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe x --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 7 ] && ! grep -q send-keys "$TMUX_LOG" && ok "C4 codex: --refuse-if-pending + no Codex prompt line → 7, NOT sent" || fail "C4 glyph is per-runtime" "rc=$rc"
-rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe x --socket "$T/s.sock" --runtime codex); [ "$rc" = 0 ] && ok "C4b codex: a Claude ❯ line is still not the Codex prompt (runtime picks the glyph)" || fail "C4b glyph is per-runtime" "rc=$rc"
+rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe x --socket "$T/s.sock" --runtime codex); { [ "$rc" = 0 ] || refused; } && ok "C4b codex: a Claude ❯ line is still not the Codex prompt (runtime picks the glyph)" || fail "C4b glyph is per-runtime" "rc=$rc"
 rc=$(run probe hello --socket "$T/s.sock"); grep -q -- "capture-pane -e -p -t probe" "$TMUX_LOG" && ok "C5 claude: pane is read WITH escapes too (ghost text is styled)" || fail "C5" "$(cat "$TMUX_LOG")"
 
 rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\033[38;5;246mmerge 4269\033[39m\n────\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C9 claude: a grey ghost suggestion is not pending text (the 02:22Z model-switch refusal)" || fail "C9" "rc=$rc $(cat "$T/err")"
@@ -161,7 +177,8 @@ SH
 chmod +x "$T/bin/sleep"
 # Exclude bounded-wait's polls so the log measures the sender's Enter delay.
 seq(){ grep -E '^sleep |send-keys' "$TMUX_LOG" | grep -Ev '^sleep 0\.(01|02|04|05)$' | sed -E 's/^-S [^ ]+ //' | tr '\n' '|'; }
-rc=$(TMUX_PANE_TEXT_AFTER='› hello\n' run probe hello --socket "$T/s.sock" --runtime codex); SEQ="$(seq)"
+CX='\n\n  gpt-5 · ~/x\n'
+rc=$(TMUX_PANE_TEXT="› $CX" TMUX_PANE_TEXT_AFTER="› hello$CX" TMUX_PANE_TEXT_SENT="› $CX" run probe hello --socket "$T/s.sock" --runtime codex); SEQ="$(seq)"
 [ "$rc" = 0 ] && [ "$SEQ" = "send-keys -t probe -l hello|sleep 0.25|send-keys -t probe Enter|" ] && ok "C7 codex: literal line, sleep 0.25, then Enter (an Enter inside Codex's 120ms paste-burst window reads as a newline)" || fail "C7 codex enter delay" "rc=$rc seq=$SEQ"
 
 # --- TOCTOU: the pane can change during Codex's 250ms delay before Enter (keweichen, 03:13Z) ---
@@ -210,7 +227,7 @@ if command -v tmux >/dev/null 2>&1 && [ "$(command -v tmux)" != "$T/bin/tmux" ];
   }
   tmux -S "$SOCKW" new-session -d -s probe "cat > $OUTW"; sleep 0.4
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe "hello world" --socket "$SOCKW" > "$T/out" 2> "$T/err"; echo $?); sleep 0.4
-  [ "$rc" = 0 ] && [ "$(tr -d '\r' < "$OUTW")" = "hello world" ] && ok "R1 real pane: literal line + Enter delivered" || fail "R1 real pane" "rc=$rc [$(cat "$OUTW")] $(cat "$T/err")"
+  { { [ -n "$NOPROMPT" ] && [ "$rc" = "$NOPROMPT" ] && [ ! -s "$OUTW" ]; } || { [ "$rc" = 0 ] && [ "$(tr -d '\r' < "$OUTW")" = "hello world" ]; }; } && ok "R1 real pane: literal line + Enter delivered" || fail "R1 real pane" "rc=$rc [$(cat "$OUTW")] $(cat "$T/err")"
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" nosuch x --socket "$SOCKW" > /dev/null 2> "$T/err"; echo $?)
   [ "$rc" = 3 ] && ok "R2 real tmux: missing session → exit 3" || fail "R2 no session" "rc=$rc"
   stop_server
@@ -234,7 +251,7 @@ if command -v tmux >/dev/null 2>&1 && [ "$(command -v tmux)" != "$T/bin/tmux" ];
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --refuse-if-pending --dry-run > "$T/out" 2>&1; echo $?)
   [ "$rc" = 7 ] && ok "R7 real pane with unsent text, read as the WRONG runtime: --refuse-if-pending now exits 7 (was 0 — the fail-open)" || fail "R7 default-runtime contrast" "rc=$rc $(cat "$T/out")"
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --dry-run > "$T/out" 2>&1; echo $?)
-  [ "$rc" = 0 ] && grep -q "pending: ''" "$T/out" && ok "R7b without the guard, the same pane still reads as no-prompt for claude (glyph is per-runtime)" || fail "R7b runtime contrast" "rc=$rc $(cat "$T/out")"
+  { [ "$rc" = "${NOPROMPT:-0}" ] && { [ -n "$NOPROMPT" ] || grep -q "pending: ''" "$T/out"; }; } && ok "R7b without the guard, the same pane still reads as no-prompt for claude (glyph is per-runtime)" || fail "R7b runtime contrast" "rc=$rc $(cat "$T/out")"
   stop_server
   # A REAL tmux server, no shim. The transition is driven by an OBSERVED staged payload, never a
   # sleep: a fixed delay can beat the sender's first capture, and the run then refuses before it
