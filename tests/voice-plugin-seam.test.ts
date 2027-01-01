@@ -136,8 +136,8 @@ const TSX_CLI = (() => {
 	try { return createRequire(join(REPO_ROOT, 'package.json')).resolve('tsx/cli'); } catch { return null; }
 })();
 
-// The repo's own skills load too: mac-quick-actions offers make_folder, on a Mac only. Each run is told its platform.
-for (const [platform, own] of [['darwin', ['make_folder']], ['linux', []]] as const) test(`a manifest skill's voiceSurface() reaches the voice prompt and stays off the shared tool tables (${platform})`, t => {
+// The repo's own skills load too: mac-quick-actions offers focus_window and make_folder, on a Mac only. Each run is told its platform.
+for (const [platform, own] of [['darwin', ['focus_window', 'make_folder']], ['linux', []]] as const) test(`a manifest skill's voiceSurface() reaches the voice prompt and stays off the shared tool tables (${platform})`, t => {
 	if (!TSX_CLI || !existsSync(TSX_CLI)) return t.skip('tsx binary not present (no node_modules)');
 	const base = mkdtempSync(join(tmpdir(), 'voice-surface-'));
 	try {
@@ -155,7 +155,7 @@ for (const [platform, own] of [['darwin', ['make_folder']], ['linux', []]] as co
 			`const base = { resolveCurrentMode: () => ({ mode: 'active' }), isMeetingActive: () => false, googleSearch: false, resetSessionGates() {}, resetNoteViewingDebounce() {}, getRecentConversation: () => '', getSecondsAway: () => null };\n` +
 			`const plain = cfg.buildInstructions(base);\n` +
 			`const withSurface = cfg.buildInstructions({ ...base, voiceSurface: it.personalVoiceSurface });\n` +
-			`console.log('__OUT__' + JSON.stringify({ shared: it.inlineTools.some(t => ['fake_move', 'make_folder'].includes(t.name)), surfaceTools: it.personalVoiceSurface.tools.map(t => t.name), plainHas: /FAKE|fake_move/.test(plain), lines: withSurface.split('\\n').filter(l => /FAKE|fake_move/.test(l)) }));\n`);
+			`console.log('__OUT__' + JSON.stringify({ shared: it.inlineTools.some(t => ['fake_move', 'focus_window', 'make_folder'].includes(t.name)), surfaceTools: it.personalVoiceSurface.tools.map(t => t.name), plainHas: /FAKE|fake_move/.test(plain), lines: withSurface.split('\\n').filter(l => /FAKE|fake_move/.test(l)) }));\n`);
 		const out = execFileSync(process.execPath, [TSX_CLI, driver], {
 			cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
 			env: {
