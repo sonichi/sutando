@@ -334,6 +334,11 @@ class AnswerGoesToItsAsker(_Room):
             self.assertNotIn(answered, [c["ask_id"] for c in got])
             self.assertFalse([c for c in got if c["question"].startswith("Open for") and str(w) not in c["question"]])
 
+    def test_open_cards_of_an_unreadable_store_are_none(self):
+        with mock.patch.object(cards, "open_cards", side_effect=OSError("disk")), \
+                mock.patch.object(reader, "_adapter", return_value=(room_db, "")):
+            self.assertEqual(reader.open_cards(self.ws), [])
+
     def test_another_sessions_answer_is_named_but_not_handed_out_or_owed(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
         before = self.m.get(card).subject
