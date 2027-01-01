@@ -410,9 +410,11 @@ EDIT_NOTE = (
     "changes, or with `[no-send]` when nothing material changed; if you have not, answer this version.")
 # Only on an owner task stamped with ui_origin: the ui_* tools take that handle.
 UI_ORIGIN_NOTE = (
-    "Your owner is looking at S.space in a window. To open, show or go to something there (Settings, "
-    "Add agent, Add room, a room or message), use s-space ui_request with the ui_origin above; never "
-    "the local computer's settings.")
+    "Your owner is looking at S.space in a window. Before you open something there (Settings, Add agent, "
+    "Add room, a room or message) or say where it is, call s-space ui_describe with the ui_origin above: "
+    "its kind is web, desktop or mobile, and its intents are what that window can open. Open those with "
+    "ui_request; if it lists none, as on a phone, post a link instead, and don't name menus of the web "
+    "app as if they were on the phone. Never open the local computer's settings for it.")
 
 
 RESULTS_DIR = _result_dir()

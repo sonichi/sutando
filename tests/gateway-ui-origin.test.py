@@ -118,6 +118,12 @@ class OwnerHintFollowsTheHandle(_Base):
         self.assertLess(text.index("access_tier:"), text.index(rgb.UI_ORIGIN_NOTE))
         self.assertIn("ui_request", rgb.UI_ORIGIN_NOTE)
 
+    def test_the_hint_asks_what_the_window_is_before_opening(self):
+        note = rgb.UI_ORIGIN_NOTE
+        self.assertLess(note.index("ui_describe"), note.index("ui_request"))
+        self.assertIn("if it lists none, as on a phone, post a link instead", note)
+        self.assertIn("Never open the local computer's settings", note)
+
     def test_no_or_malformed_handle_gets_no_hint(self):
         self.assertNotIn(rgb.UI_ORIGIN_NOTE, self.write("uo-nohint"))
         self.assertNotIn(rgb.UI_ORIGIN_NOTE, self.write("uo-badhint", ui_origin="a b"))
