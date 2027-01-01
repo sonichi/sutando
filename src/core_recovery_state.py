@@ -112,6 +112,9 @@ _SHAPES = {"incident": re.compile(r"inc_[0-9a-f]{8}"), "account": re.compile(r"a
 #: What the record says of the stop whose card is open (core_quota_notice.open_marks).
 STOP_FIELDS = ("stop_id", "stop_account", "stop_model", "original_event_id", "other_stops", "other_stops_cut")
 MAX_OTHER_STOPS = 4
+#: The stops proven over lately (core_quota_notice.recovered_stops); it stands with or without an open stop.
+RECOVERED = "recovered_stops"
+MAX_RECOVERED_STOPS = 20
 MAX_INT = 2 ** 53
 # A model switch names an opaque row token (runtime_models.record), never a model or a label.
 _MODEL_KEY = re.compile(r"o[0-9a-f]{12}")
@@ -172,6 +175,12 @@ def coerce(record: Any) -> Optional[dict]:
         cut = (_int(record.get("other_stops_cut")) or 0) + len(others) - len(rows)
         if cut:
             out["other_stops_cut"] = min(cut, MAX_INT)
+    over = record.get(RECOVERED)
+    if isinstance(over, list):
+        still = {out.get("stop_id"), *(r["stop_id"] for r in out.get("other_stops") or [])}
+        ids = [s for s in over if isinstance(s, str) and _SHAPES["stop_id"].fullmatch(s) and s not in still]
+        if ids:
+            out[RECOVERED] = list(dict.fromkeys(ids))[:MAX_RECOVERED_STOPS]
     if record.get("runtime") in RUNTIMES:
         out["runtime"] = record["runtime"]
     if record.get("reason") in REASONS and out["state"] in REASON_STATES and out.get("runtime") != "codex":
@@ -196,7 +205,7 @@ def coerce(record: Any) -> Optional[dict]:
     return {k: out[k] for k in _ORDER if k in out}
 
 
-_ORDER = ("v", "incident", "stop_id", "stop_account", "stop_model", "original_event_id", "other_stops", "other_stops_cut", "account_now", "state", "reason", "since", "reset_at", "runtime", "model", "account",
+_ORDER = ("v", "incident", "stop_id", "stop_account", "stop_model", "original_event_id", "other_stops", "other_stops_cut", "recovered_stops", "account_now", "state", "reason", "since", "reset_at", "runtime", "model", "account",
           "waiting_tasks", "restarts_10m", "actions", "switch_models", "model_labels", "switch_runtimes", "menu")
 #: A label is the runtime's own words for a choice: printable, bounded, never a purchase.
 _LABEL_MAX = 80
@@ -339,7 +348,7 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
     record: dict = {"v": VERSION, "incident": _incident(state, since, hold, hold_active),
                     "state": state, "since": since}
     # Whatever the state: a stop stays open until recovery is confirmed.
-    record.update({k: v for k, v in (stop or {}).items() if k in STOP_FIELDS})
+    record.update({k: v for k, v in (stop or {}).items() if k in (*STOP_FIELDS, RECOVERED)})
     if account_now:
         record["account_now"] = account_now
     # Read from this tick's screen only, so it goes when the screen does.
@@ -561,22 +570,22 @@ def gather(workspace: Path, supervisor: Optional[dict], *, now: float, runtime: 
         restarts_10m=None if launches is None else len(launches), runtimes_available=runtimes_on_host(),
         crash_since=crash_loop_start(workspace, now) if launches else None,
         models_offered=[e["key"] for e in offered], model_labels=[e["label"] for e in offered],
-        stop=_open_stop(workspace), account_now=stop_account.label(
+        stop=_open_stop(workspace, now), account_now=stop_account.label(
             workspace, runtime or "claude", stop_account.codex_digest() if runtime == "codex" else account))
 
 
-def _open_stop(workspace: Path) -> dict:
-    """What is known of the open stop (STOP_FIELDS), copied from the notice that minted its id. A notice
+def _open_stop(workspace: Path, now: Optional[float] = None) -> dict:
+    """What is known of the open stop (STOP_FIELDS) and of those recovered, copied from the notice that minted its id. A notice
     that cannot be read keeps what was last reported; with no id to keep it raises, since a record without
     the id would read as closed."""
     import core_quota_notice
     try:
-        return core_quota_notice.open_marks(workspace)
+        return core_quota_notice.open_marks(workspace, now)
     except core_quota_notice.StopUnread:
         kept = read(workspace, max_age_s=None) or {}
         if kept.get("stop_id") is None:
             raise
-        return {k: kept[k] for k in STOP_FIELDS if k in kept}
+        return {k: kept[k] for k in (*STOP_FIELDS, RECOVERED) if k in kept}
 
 
 def _offered(workspace: Path, runtime: Optional[str], model: Optional[str], hold: Optional[dict]) -> list:

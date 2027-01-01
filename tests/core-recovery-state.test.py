@@ -742,7 +742,8 @@ class Contract(unittest.TestCase):
         got = derive({"state": "idle-ready"}, runtime="claude", model="opus", waiting_tasks=0, restarts_10m=0,
                      stop={"stop_id": "stop_0123456789abcdef", "stop_account": "sacc_7d20c4e91b5f", "stop_model": "fable",
                            "original_event_id": "$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE",
-                           "other_stops": [{"stop_id": "stop_fedcba9876543210", "stop_account": "sacc_e1839a60d4c7"}]},
+                           "other_stops": [{"stop_id": "stop_fedcba9876543210", "stop_account": "sacc_e1839a60d4c7"}],
+                           "recovered_stops": ["stop_00112233445566aa"]},
                      account_now="sacc_e1839a60d4c7")
         self.assertEqual(got, want)
 

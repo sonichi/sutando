@@ -147,9 +147,7 @@ class OnTheStop(Base):
                          (sa.label(self.ws, "codex", A), sa.label(self.ws, "codex", B)))
 
 
-class WhatCloses(Base):
-    """A recovery closes the stop of the account and the model that work again, and no other."""
-
+class Stops(Base):
     def stopped(self, reset=NOW + 7200, **how):
         self.assertEqual(self.notice().hit("3pm" if reset else "", reset, **how), "quota-card")
         return self.stops[-1]
@@ -164,6 +162,10 @@ class WhatCloses(Base):
     def open(self):
         rec = self.record()
         return [rec.get("stop_id"), *(r["stop_id"] for r in rec.get("other_stops") or [])]
+
+
+class WhatCloses(Stops):
+    """A recovery closes the stop of the account and the model that work again, and no other."""
 
     def test_the_same_account_after_a_restart_closes_it_once_confirmed(self):
         first = self.stopped(model="")
@@ -381,6 +383,126 @@ class WhatCloses(Base):
         self.assertEqual(self.works(), [first])
 
 
+class Recovered(Stops):
+    """`recovered_stops` in the heartbeat: the stops proven over, as the monitor writes them and the bridge reads them."""
+
+    def beat(self):
+        """The recovery block the next heartbeat carries."""
+        with patch.object(crs.core_limit_hold, "launch_identity", return_value=("opus", self.on)):
+            crs.publish(self.ws, crs.gather(self.ws, {"state": "idle-ready"}, now=self.t, runtime="claude"), self.t)
+        got = crs.read(self.ws, max_age_s=None)
+        open_now = [got.get("stop_id"), *(r["stop_id"] for r in got.get("other_stops") or [])]
+        self.assertFalse(set(open_now) & set(got.get("recovered_stops") or []), "never in both")
+        return got
+
+    def over(self):
+        return self.beat().get("recovered_stops")
+
+    def test_a_recovery_is_listed_once_confirmed_and_repeated_for_a_day_across_restarts(self):
+        for how in ({"model": ""}, {"model": "Fable"}, {"why": cqn.SIGNED_OUT, "reset": None}):
+            with self.subTest(how=how):
+                self.setUp()
+                first = self.stopped(**how)
+                self.model = "fable"
+                self.notice().cleared(by_screen=True)
+                self.assertIsNone(self.over(), "seen working once")
+                self.t += cqn.CONFIRM_S
+                self.notice().cleared(by_screen=True)
+                since = self.t
+                for self.t in (since, since + 3600, since + cqn.RECOVERED_S - 1):
+                    self.notice().cleared(by_screen=True)       # a new notice each time: nothing is kept in memory
+                    self.assertEqual(self.over(), [first])
+                self.assertNotIn("stop_id", self.beat())
+                self.t = since + cqn.RECOVERED_S
+                self.assertIsNone(self.over())
+
+    def test_a_turn_answered_proves_it_at_once_and_an_own_limit_proves_a_sign_in(self):
+        first = self.stopped(model="")
+        self.notice().cleared()
+        self.assertEqual(self.over(), [first])
+        second = self.stopped(reset=None, why=cqn.SIGNED_OUT)
+        self.stopped(model="")
+        self.assertEqual(self.over(), [second, first])
+
+    def test_a_stop_of_an_account_not_read_or_a_limit_that_names_no_model_is_never_listed(self):
+        for on, how in (("", {"model": ""}), ("", {"why": cqn.SIGNED_OUT, "reset": None}), (A, {}), (A, {"model": None})):
+            for by_screen in (True, False):
+                with self.subTest(on=on, how=how, by_screen=by_screen):
+                    self.setUp()
+                    self.on = on
+                    first = self.stopped(**how)
+                    self.on = A
+                    self.assertEqual(self.works(by_screen), [first], "its own card closes as before")
+                    self.assertIsNone(self.over())
+                    self.assertNotIn("stop_id", self.beat())
+
+    def test_another_account_or_model_working_lists_nothing(self):
+        self.stopped(model="Fable")
+        self.works()
+        self.on = B
+        self.works()
+        self.assertIsNone(self.over())
+
+    def test_a_stop_kept_open_beside_others_is_listed_when_its_own_account_works(self):
+        first = self.stopped(model="")
+        self.on = B
+        second = self.stopped(model="")
+        self.on = A
+        self.works()
+        self.assertEqual((self.beat()["stop_id"], self.over()), (second, [first]))
+
+    def test_the_same_account_stopped_again_is_a_new_stop_and_the_old_one_stays_listed(self):
+        first = self.stopped(model="")
+        self.works()
+        second = self.stopped(model="")
+        self.assertNotEqual(first, second)
+        self.assertEqual((self.beat()["stop_id"], self.over()), (second, [first]))
+
+    def test_an_open_stop_the_heartbeat_cannot_name_is_not_listed_either(self):
+        for on in "abcdef":
+            self.on = on * 16
+            self.stopped(model="")
+        self.assertTrue(self.notice()._note_recovered(self.stops[0]))
+        self.assertEqual((self.over(), self.beat()["other_stops_cut"]), (None, 1))
+
+    def test_the_newest_stay_when_there_are_too_many(self):
+        for _ in range(cqn.RECOVERED_KEEP + 2):
+            self.stopped(model="")
+            self.notice().cleared()
+            self.t += 60
+        self.assertEqual((cqn.RECOVERED_KEEP, crs.MAX_RECOVERED_STOPS), (20, 20))
+        self.assertEqual(self.over(), self.stops[:-21:-1])
+
+    def test_a_recovery_that_cannot_be_kept_leaves_the_stop_open_until_it_can(self):
+        first = self.stopped(model="")
+        import local_record
+        real = local_record.write_whole
+
+        def full(path, value):
+            if path.name == cqn.RECOVERED_FILE[-1]:
+                raise OSError("full")
+            return real(path, value)
+        with patch.object(local_record, "write_whole", side_effect=full):
+            self.assertEqual(self.works(), [])
+        self.assertEqual((self.beat()["stop_id"], self.over()), (first, None))
+        self.assertEqual((self.works(), self.over()), ([first], [first]))
+
+    def test_a_list_or_a_notice_that_cannot_be_read_claims_nothing_new(self):
+        first = self.stopped(model="")
+        self.notice().cleared()
+        second = self.stopped(model="")
+        self.beat()
+        self.ws.joinpath(*cqn.FILE).write_text("{")
+        self.assertEqual((self.beat()["stop_id"], self.over()), (second, [first]), "as last reported")
+        self.ws.joinpath(*cqn.FILE).unlink()
+        self.assertEqual(self.over(), [first])
+        for bad in ("{", "[]", "{}", '{"recovered": 3}', '{"recovered": [["stop_0123456789abcdef"], 4, [5, 6], ["x", "y"]]}'):
+            self.ws.joinpath(*cqn.RECOVERED_FILE).write_text(bad)
+            self.assertIsNone(self.over(), bad)
+        with patch.object(cqn, "recovered_stops", side_effect=PermissionError):
+            self.assertIsNone(self.over())
+
+
 class WhoSaysIt(Base):
     """What each caller of the notice tells it of the account and the model."""
 
@@ -418,6 +540,28 @@ class TheRecord(Base):
             self.assertNotIn(key, crs.coerce({**good, key: bad}), bad)
         self.assertEqual(crs.coerce({k: v for k, v in good.items() if k != "stop_id"}),
                          {"v": 1, "state": "idle", "account_now": "sacc_e1839a60d4c7"})
+
+    def test_the_recovered_stops_keep_their_shape_and_stand_alone(self):
+        one, two = "stop_0123456789abcdef", "stop_fedcba9876543210"
+        rec = {"v": 1, "state": "idle", "recovered_stops": [one, two]}
+        self.assertEqual(crs.coerce(rec), rec)
+        self.assertEqual(crs.coerce({**rec, "recovered_stops": [one, one, "x", 3, two + "0"]})["recovered_stops"], [one])
+        self.assertEqual(crs.coerce({**rec, "stop_id": one})["recovered_stops"], [two])
+        self.assertNotIn("recovered_stops", crs.coerce({**rec, "stop_id": one, "other_stops": [{"stop_id": two}]}))
+        for bad in ([], "x", None, {"a": 1}):
+            self.assertNotIn("recovered_stops", crs.coerce({**rec, "recovered_stops": bad}), bad)
+
+    def test_the_fullest_record_still_fits_what_a_reader_takes(self):
+        ids = [f"stop_{i:016x}" for i in range(40)]
+        row = {"stop_account": "sacc_7d20c4e91b5f", "stop_model": "sonnet"}
+        rec = {"v": 1, "incident": "inc_fda5776a", "stop_id": ids[0], **row, "original_event_id": "$" + "a" * 254,
+               "other_stops": [{"stop_id": i, **row} for i in ids[1:9]], "recovered_stops": ids[9:], "account_now": "sacc_7d20c4e91b5f",
+               "state": "paused_limit", "since": 2 ** 53, "reset_at": 2 ** 53, "runtime": "claude", "model": "default",
+               "account": "acct_0a1b2c", "waiting_tasks": 2 ** 53, "restarts_10m": 2 ** 53, "actions": ["refresh_options"] * 8,
+               "switch_models": ["o4b876be2aaa6"] * 6, "model_labels": ["x" * 80] * 8, "switch_runtimes": ["codex"], "menu": ["y" * 80] * 8}
+        crs.publish(self.ws, rec, self.t)
+        got = crs.read(self.ws, max_age_s=None)
+        self.assertEqual((len(got["recovered_stops"]), len(got["other_stops"])), (20, 4))
 
     def test_the_other_stops_keep_their_shape_and_their_bound(self):
         one = {"stop_id": "stop_0123456789abcdef", "stop_account": "sacc_7d20c4e91b5f", "stop_model": "fable"}

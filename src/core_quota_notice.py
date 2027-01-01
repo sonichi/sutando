@@ -39,6 +39,10 @@ EVENTS_KEEP = 20    # the cards posted this episode, to change in place once it 
 # The cards of episodes that are over and not yet changed in place: asked again, across restarts, until done.
 OWED_FILE = ("state", "core-quota-card-owed.json")
 OWED_KEEP = 50
+# The stops proven over, kept this long for the heartbeat to repeat: a reader never takes an absent one for over.
+RECOVERED_FILE = ("state", "core-quota-recovered.json")
+RECOVERED_KEEP = 20
+RECOVERED_S = 24 * 3600.0
 OTHERS_TOLD = 4     # how many other open stops the heartbeat names beside the newest; the record keeps all
 SEND_TIMEOUT_S = 90.0
 AGAIN_TRIES = 5     # a follow-up card that failed is tried again, RETRY_S doubling this many times, then at that pace
@@ -352,31 +356,56 @@ def open_stop(workspace) -> Optional[str]:
 STOP_MARKS = ("stop_account", "stop_model")
 
 
-def open_marks(workspace) -> dict:
+def recovered_stops(workspace, now: Optional[float] = None) -> list:
+    """The stops proven over in the last RECOVERED_S, newest first, as [id, when]. An unreadable list raises OSError."""
+    try:
+        rows = json.loads(Path(workspace).joinpath(*RECOVERED_FILE).read_text(encoding="utf-8"))["recovered"]
+    except (FileNotFoundError, ValueError, TypeError, KeyError):
+        return []
+    at, kept = time.time() if now is None else now, []
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, list) and len(row) == 2 and isinstance(row[0], str) and isinstance(row[1], (int, float)) \
+                and at - row[1] < RECOVERED_S:
+            kept.append(row)
+    return kept[:RECOVERED_KEEP]
+
+
+def _recovered_told(workspace, now: Optional[float], still: set) -> dict:
+    """`recovered_stops` for the heartbeat, without any stop `still` open; {} when there is none to tell."""
+    try:
+        ids = [stop for stop, _ in recovered_stops(workspace, now) if stop not in still]
+    except OSError:
+        return {}
+    return {"recovered_stops": ids} if ids else {}
+
+
+def open_marks(workspace, now: Optional[float] = None) -> dict:
     """The newest stop whose card is still open: its `stop_id`, its first card's `original_event_id`, and its
     `stop_account` and `stop_model`, each only when known; {} for none. `other_stops`: the rest, newest
-    first, each without its event, and `other_stops_cut` how many more are open than it names. A stop stays while a recovery is seen but not yet confirmed (kept under
-    `last`), and goes once it is over."""
+    first, each without its event, and `other_stops_cut` how many more are open than it names.
+    A stop stays while a recovery is seen but not yet confirmed (kept under `last`), and goes once it is
+    over. `recovered_stops`, with or without an open stop: those proven over lately."""
     path = Path(workspace).joinpath(*FILE)
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}
+        return _recovered_told(workspace, now, set())
     except (OSError, ValueError) as e:
         raise StopUnread(type(e).__name__) from e
     if not isinstance(rec, dict):
         raise StopUnread("not an object")
     newest = rec["last"] if not rec.get("since") and isinstance(rec.get("last"), dict) else rec
     stops = [r for r in (newest, *_others(rec)) if _carded(r) and isinstance(r.get("stop"), str)]
+    over = _recovered_told(workspace, now, {r["stop"] for r in stops})
     if not stops:
-        return {}
+        return over
     rec, rest = stops[0], [{"stop_id": r["stop"], **_marks_of(r)} for r in stops[1:]]
     events = rec.get("events") if isinstance(rec.get("events"), list) else []
     # Only the newest EVENTS_KEEP are kept, so a full list may have lost the first.
     first = events[0] if events and len(events) < EVENTS_KEEP and isinstance(events[0], str) else None
     return {"stop_id": rec["stop"], **({"original_event_id": first} if first else {}),
             **_marks_of(rec), **({"other_stops": rest[:OTHERS_TOLD]} if rest else {}),
-            **({"other_stops_cut": len(rest) - OTHERS_TOLD} if len(rest) > OTHERS_TOLD else {})}
+            **({"other_stops_cut": len(rest) - OTHERS_TOLD} if len(rest) > OTHERS_TOLD else {}), **over}
 
 
 def _marks_of(rec: dict) -> dict:
@@ -442,6 +471,25 @@ class QuotaNotice:
         return (not rec.get("name") or rec["name"] == self.name) and (not rec.get("on") or rec["on"] == on) \
             and (not rec.get("of") or rec["of"] == model)
 
+    def _end(self, rec: dict) -> bool:
+        """Close the episode `rec`, which is over (`_over`, `_signed_in`). Its stop is first noted as recovered, for
+        the heartbeat, when that is proven: its account was known and, for a limit, which models it was on. False
+        when a note could not be kept: the caller keeps the episode and comes again."""
+        proven = _carded(rec) and isinstance(rec.get("stop"), str) and rec.get("on") \
+            and ((rec.get("why") or "quota") == SIGNED_OUT or rec.get("of") is not None)
+        return (not proven or self._note_recovered(rec["stop"])) and self.retire(rec)
+
+    def _note_recovered(self, stop: str) -> bool:
+        from local_record import write_whole
+        at = self.now()
+        try:
+            rows = [r for r in recovered_stops(self.workspace, at) if r[0] != stop]
+            write_whole(self.workspace.joinpath(*RECOVERED_FILE), {"recovered": [[stop, at], *rows][:RECOVERED_KEEP]})
+            return True
+        except OSError as e:
+            self.log("recovered stop not kept:", type(e).__name__)
+            return False
+
     def _signed_in(self, rec: dict, on: str, why: str) -> bool:
         """Whether a limit (`why`) hit on account `on` shows the sign-out `rec` tells of is over."""
         return why != SIGNED_OUT and rec.get("why") == SIGNED_OUT and self._over(rec, on, "")
@@ -459,7 +507,7 @@ class QuotaNotice:
                 left.append({k: v for k, v in rec.items() if k != "back"})
             elif by_screen and at - float(rec.get("back") or at) < CONFIRM_S:
                 left.append(dict(rec, back=rec.get("back") or at))
-            elif not self.retire(rec):
+            elif not self._end(rec):
                 left.append(rec)
         return left
 
@@ -547,7 +595,7 @@ class QuotaNotice:
         if not rec.get("since"):
             last = rec.get("last")
             if isinstance(last, dict) and (not by_screen or at - float(last.get("back") or at) >= CONFIRM_S):
-                if self.retire(last) and self.retire_old(at if not by_screen else float(last["back"])):
+                if self._end(last) and self.retire_old(at if not by_screen else float(last["back"])):
                     self.save(aside)
             elif isinstance(last, dict) and last.get("back") is None:
                 self.save({"last": dict(last, back=at), **aside})
@@ -561,7 +609,7 @@ class QuotaNotice:
                     elif self.retire_old(back if by_screen else at):
                         self.save(aside)
             return ""
-        if not by_screen and not (self.retire(rec) and self.retire_old(at)):
+        if not by_screen and not (self._end(rec) and self.retire_old(at)):
             return ""           # its cards could not be noted as owed: the episode ends on a later pass
         self.save({"last": dict(rec, back=at), **aside} if by_screen else aside)
         self.health("ok")
@@ -752,7 +800,7 @@ class QuotaNotice:
                 rec = back               # that account or model is stopped again: the same stop
         for r in aside:
             others = self._put_aside(r, others)
-        if not all([self.retire(ended) for ended in over if ended not in aside]):
+        if not all([self._end(ended) for ended in over if ended not in aside]):
             return "quota-not-posted"    # its close is not on disk: the record stays, and this comes again
         if not rec.get("since"):
             # One id for this limit or sign-out, from its first sight to its end: every card, retry and
