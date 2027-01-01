@@ -76,6 +76,20 @@ class Gate(_Ws):
         self.assertEqual(refusal, "")
         self.assertIn("no card here", "".join(c.args[0] for c in err.write.call_args_list))
 
+    def test_a_passed_reply_names_the_senders_cards_that_were_open_when_the_owner_wrote(self):
+        import pending_questions_reader as reader
+        p = self.task("task-31", "timestamp: 2026-12-02T10:00:00Z\n" + OWNER_DM)
+        at = 1796205600.0
+        mine = [{"ask_id": "ask-old", "question": "Ship it?", "asked_at": at - 60},
+                {"ask_id": "ask-new", "question": "And this?", "asked_at": at + 60}]
+        for cards, body, names in ((mine, "Done.\nowner-ask: none\n", True), ([], "Done.\nowner-ask: none\n", False),
+                                   (mine, "Done.\n", False), (mine, "[no-send]\n", False)):
+            with mock.patch.object(reader, "open_cards", return_value=cards), mock.patch("sys.stderr") as err:
+                self.check(p, body)
+            said = "".join(c.args[0] for c in err.write.call_args_list)
+            self.assertEqual("resolve ask-old --answered --how chat" in said, names, body)
+            self.assertNotIn("ask-new", said, "asked after the owner wrote, so not answered by it")
+
     def test_malformed_missing_or_repeated_lines_are_refused(self):
         p = self.task("task-4")
         for body in ("x\nowner-ask: maybe\n", "x\nowner-ask: card\n", "x\nowner-ask: none-possible\n",

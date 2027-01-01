@@ -583,6 +583,10 @@ def held_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     return cards.held_clicks(Path(workspace), manager, now, caller)
 
 
+def open_cards(workspace: Path, manager=None, caller=None) -> list:
+    return cards.open_cards(Path(workspace), manager, caller)
+
+
 def unhanded_clicks(workspace: Path, manager=None, caller=None) -> list:
     return cards.unhanded_clicks(Path(workspace), manager, caller)
 

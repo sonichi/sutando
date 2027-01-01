@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -92,10 +93,24 @@ def _proactive_to_owner(name: str, text: str) -> bool:
                    for a in result_markers.parse_markers(text).actions)
 
 
+def _note_open_cards(headers: dict, workspace: Path) -> None:
+    """Name the sender's cards that were open when the owner wrote, each with the command that closes it."""
+    import pending_questions_reader as reader  # noqa: PLC0415
+    try:
+        wrote = datetime.fromisoformat(headers["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return
+    for c in reader.open_cards(workspace):
+        if c["asked_at"] < wrote:
+            _note(f"your card is still open: {c['question'][:80]!r}. Did the owner just answer it in words? Then: "
+                  f"python3 src/pending_questions_reader.py resolve {c['ask_id']} --answered --how chat")
+
+
 def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     """(refusal or "", the body to publish)."""
     path = Path(path)
     stripped = VALID.sub("", text)
+    reply_to = None
     try:
         if not _enabled() or _skipped(text):
             return "", stripped
@@ -107,6 +122,7 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
             task_id, headers = _task_headers(path, _workspace(workspace))
             if headers is None or not _owner_dm(headers):
                 return "", stripped
+            reply_to = headers
         accepted = set(_config("OWNER_ASK_ACCEPTED").split())
     except Exception as exc:  # noqa: BLE001 — an unreadable task must not hold a result
         _note(f"task unreadable ({type(exc).__name__}: {exc}); not checked")
@@ -123,4 +139,6 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
         return f"{task_id}: `owner-ask: {kind}` is not accepted here (accepted: {' '.join(sorted(accepted))})", text
     if kind == "none-possible":
         _note(f"{task_id}: no card or link possible: {values[0].split(None, 1)[1]}")
+    if reply_to is not None:
+        _note_open_cards(reply_to, _workspace(workspace))
     return "", stripped

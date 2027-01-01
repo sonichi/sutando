@@ -251,6 +251,16 @@ def answered_cards(manager) -> list:
     return out
 
 
+def open_cards(workspace: Path, manager=None, caller: Optional[str] = None) -> list:
+    """[{ask_id, question, asked_at}]: this session's own cards nobody has answered, oldest first. Local and read-only."""
+    from hitl.schema import STATUS_PENDING  # noqa: PLC0415
+    caller = caller or session_asker()
+    return [{"ask_id": (r.subject or {}).get("ask_id") or r.guard, "question": r.message.split("\n", 1)[0],
+             "asked_at": r.created_at}
+            for r in sorted((manager or manager_for(workspace)).active(), key=lambda r: r.created_at)
+            if r.runtime == CARD_RUNTIME and r.status == STATUS_PENDING and (r.subject or {}).get("asker") == caller]
+
+
 def cards_of(manager, ask_id: str) -> tuple:
     """(every card of this question, live or archived, oldest first; ids of records that would not
     load, skipped so one bad record hides no other question). Read-only."""

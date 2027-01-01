@@ -563,6 +563,15 @@ def _norm_title(text: str) -> str:
     return " ".join(neutralize_markers(text or "").split())[:120].casefold()
 
 
+def open_cards(workspace, adapter=None) -> list:
+    """This session's own unanswered cards, [{ask_id, question, asked_at}]; [] when no store can tell."""
+    mod, _ = _adapter(adapter)
+    try:
+        return list(mod.open_cards(Path(workspace))) if hasattr(mod, "open_cards") else []
+    except Exception:  # noqa: BLE001 — a reminder never fails its caller
+        return []
+
+
 def open_duplicate(workspace, question: str, adapter=None) -> Optional[dict]:
     """The open item whose title is this question's (whitespace and case aside), or None —
     also None when the store cannot be read: an unread store proves no duplicate."""

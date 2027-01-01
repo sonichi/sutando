@@ -286,13 +286,17 @@ class AnswerGoesToItsAsker(_Room):
                "SUTANDO_WORKER_ACT_AS_CORE": "1"} if worker else {}
         return mock.patch.dict("os.environ", env)
 
-    def ask_and_answer(self, worker, question):
+    def ask_card(self, worker, question):
         with self.session(worker):
             out = room_db.ask_owner(question, urgency="durable", workspace=self.ws, host=RDBT.HOST,
                                     store=self.store, default_action="do it", options=[("Hold", "wait")])
         self.assertEqual(out.get("card_outcome"), "stored", out.get("card_error"))
-        click(self.m, out["card"], "approve")
         return out["ask_id"], out["card"]
+
+    def ask_and_answer(self, worker, question):
+        ask_id, card = self.ask_card(worker, question)
+        click(self.m, card, "approve")
+        return ask_id, card
 
     def cli(self, worker, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -318,6 +322,17 @@ class AnswerGoesToItsAsker(_Room):
                 self.assertEqual((self.chosen(first), self.chosen(second)), ([], []))
                 for ask_id, card in ((a, card_a), (b, card_b)):
                     self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
+
+    def test_open_cards_are_this_sessions_own_unanswered_ones(self):
+        for w in (self.W1, None):
+            self.ask_card(w, f"Open for {w}?")
+        answered, _ = self.ask_and_answer(self.W1, "Answered?")
+        for w in (self.W1, None):
+            with self.session(w):
+                got = reader.open_cards(self.ws, ADAPTER)
+            self.assertIn(f"Open for {w}?", [c["question"] for c in got])
+            self.assertNotIn(answered, [c["ask_id"] for c in got])
+            self.assertFalse([c for c in got if c["question"].startswith("Open for") and str(w) not in c["question"]])
 
     def test_another_sessions_answer_is_named_but_not_handed_out_or_owed(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
