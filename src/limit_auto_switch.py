@@ -150,6 +150,9 @@ def _family(text: Optional[str]) -> str:
     return m.group(1).lower() if m else ""
 
 
+family = _family
+
+
 def _is(model: str, other: Optional[str]) -> bool:
     """Whether two names may mean one model: the same id, or one family where either names no version."""
     model, other = model.lower().replace("[1m]", ""), (other or "").lower().replace("[1m]", "")

@@ -149,6 +149,10 @@ def archive_health(store_root: Path, now: Optional[float] = None) -> Optional[Di
             "projection_failed": [p.stem for p in live if _projection_failed_on_disk(p)]}
 
 
+#: `subject` flag of a requirement another card shows with others: it is never posted itself.
+ON_SHARED_CARD = "on_shared_card"
+
+
 def _failed(revision: int, ledger: Dict) -> bool:
     return ledger.get("failed_revision") == revision and ledger.get("revision", 0) < revision
 
@@ -565,6 +569,8 @@ class HitlManager:
         """`needs_projection` for a record already read, with its ledger."""
         if req.decided_by == POLICY_DECIDER:
             return False  # a policy answer is a record, never a card
+        if (req.subject or {}).get(ON_SHARED_CARD):
+            return False  # the owner reads it on the card it is shown on
         if ledger.get("failed_revision") == req.revision:
             return False  # given up on this revision; a later one is tried afresh
         return ledger.get("revision", 0) < req.revision

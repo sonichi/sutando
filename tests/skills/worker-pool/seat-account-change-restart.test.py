@@ -211,8 +211,12 @@ class Seat(unittest.TestCase):
             M.main()
         self.logged = getattr(self, "logged", "") + err.getvalue()
 
-    def cards(self):
+    def records(self):
         return M._hitl_manager(self.out).active()
+
+    def cards(self):
+        """What the owner sees: a worker's limit record is shown on the shared card (worker_limit_card)."""
+        return [r for r in self.records() if not (r.subject or {}).get("on_shared_card")]
 
     def notes(self):
         return sorted(p.read_text() for p in (self.ws / "results").glob("proactive-pool-retry-*.txt"))
@@ -254,7 +258,7 @@ class SignedInToAnotherAccount(Seat):
         self.assertFalse(sup.is_paused(self.ws, WID))
 
         self.tick()  # the restarted seat's pane: idle on the new account
-        self.assertEqual(self.cards(), [], "the card closed by itself")
+        self.assertEqual(self.records(), [], "the card closed by itself")
         self.assertIsNone(self.hold(), "the hold is lifted")
         self.tick()
         self.assertEqual(len(self.asked), 1, "restarted once")

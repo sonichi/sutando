@@ -29,6 +29,7 @@ from hitl import recovery, renotify, tui_gate
 from hitl.projector import NOTICE_FIELD, WIRE_FIELD, project_pass
 from hitl.schema import STATUS_RESOLVED, HumanRequirement, StaleRequirementError
 import core_limit_hold
+import worker_limit_card
 
 OTHER_SESSION, OTHER_SEAT = "sutando-worker-0c1d2e3f", "worker Two (0c1d2e3f)"
 IDLE = "❯ \n"
@@ -40,6 +41,10 @@ class Harness(S.Base):
     def setUp(self):
         super().setUp()
         self.sent = []
+        # A worker's own card, as it is shown when the shared one (worker-limit-card.test.py) can't be.
+        own = mock.patch.object(worker_limit_card, "raise_member", lambda m, ws, req, *a: m.create(req))
+        own.start()
+        self.addCleanup(own.stop)
 
     def sender(self, payload):
         self.sent.append(payload)

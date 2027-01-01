@@ -36,6 +36,7 @@ spec = u.spec_from_file_location("ciw_limit_episode", SRC / "core-input-watch.py
 M = u.module_from_spec(spec)
 spec.loader.exec_module(M)
 
+import worker_limit_card  # noqa: E402
 from hitl import renotify, tui_gate  # noqa: E402
 from hitl.manager import HitlManager, HitlStore  # noqa: E402
 
@@ -51,6 +52,11 @@ CODEX_UNBLOCK = ("It continues when the limit resets. To unblock it sooner, open
                  "sutando-worker-1) and run `codex login` to switch to another account.")
 _FOOTER = ("────────\n❯ \n────────\n"
            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents")
+
+
+def _records(manager):
+    """The workers' own open limit records, without the card the owner reads (worker_limit_card)."""
+    return [r for r in manager.active() if r.subject.get("source") != worker_limit_card.SOURCE]
 
 
 def _refused(task, resets="3pm"):
@@ -96,7 +102,7 @@ class OneCardPerEpisode(unittest.TestCase):
 
     def _active(self):
         # A fresh manager per read: what a restarted watcher would load from disk.
-        return M._hitl_manager(self.out).active()
+        return _records(M._hitl_manager(self.out))
 
     def test_repaints_and_refused_deliveries_keep_one_card_until_work_runs(self):
         sig = _tick(self.out, _refused("task-1") + _FOOTER)
@@ -322,12 +328,12 @@ class PoolAndMonitorShareOneCard(_PoolSeat):
         watched = M.escalate(m, "blocked-human", "d", "session-limit", _MENU, name,
                              seat="worker comm", runtime="claude")
         self.assertEqual(watched.id, pool_card.id)
-        self.assertEqual(len(m.active()), 1)
+        self.assertEqual(len(_records(m)), 1)
 
     def test_a_limit_menu_with_choices_is_still_the_one_card(self):
         for pool_first in (True, False):
             with self.subTest(pool_first=pool_first):
-                for r in self.m.active():
+                for r in _records(self.m):
                     self.m.resolve(r.id)
                 first = self._pool_card(_WEEKLY_MENU) if pool_first else None
                 watched = M.escalate(self.m, "blocked-human", "d", "selection", _WEEKLY_MENU,
@@ -336,7 +342,7 @@ class PoolAndMonitorShareOneCard(_PoolSeat):
                 self.assertEqual([a.kind for a in watched.actions], ["open_terminal"])
                 pooled = first or self._pool_card(_WEEKLY_MENU)
                 self.assertEqual(watched.id, pooled.id)
-                self.assertEqual(len(self.m.active()), 1)
+                self.assertEqual(len(_records(self.m)), 1)
 
 
 class PoolSweepKeepsTheEpisode(_PoolSeat):
@@ -352,7 +358,7 @@ class PoolSweepKeepsTheEpisode(_PoolSeat):
                      _refused("task-1") + _refused("task-2", resets="3:59pm") + _FOOTER,
                      _MENU):
             self.assertEqual(self._sweep(pane), [], pane)
-            self.assertEqual([r.id for r in self.m.active()], [card.id])
+            self.assertEqual([r.id for r in _records(self.m)], [card.id])
         again = self._pool_card(_refused("task-2") + _MENU)
         self.assertEqual(again.id, card.id)
 
@@ -365,7 +371,7 @@ class PoolSweepKeepsTheEpisode(_PoolSeat):
     def test_an_unread_pane_keeps_it(self):
         card = self._pool_card()
         self.assertEqual(self._sweep(""), [])
-        self.assertEqual([r.id for r in self.m.active()], [card.id])
+        self.assertEqual([r.id for r in _records(self.m)], [card.id])
 
     def test_other_pool_cards_still_close_on_the_sweep(self):
         card = self._pool_card("  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n"
@@ -455,7 +461,7 @@ class PersistedSweepKeepsTheEpisode(unittest.TestCase):
                 "!room", clock=lambda: self.now)
 
     def card_ids(self):
-        return [r.id for r in self.manager().active()]
+        return [r.id for r in _records(self.manager())]
 
     def alerts(self):
         return sum(p.get("op") == "message" and "needs your attention" in p["body"] for p in self.sent)
@@ -469,7 +475,7 @@ class PersistedSweepKeepsTheEpisode(unittest.TestCase):
             self.sweep()
         self.watch()
         self.sweep()
-        [card] = self.manager().active()
+        [card] = _records(self.manager())
         self.assertTrue(tui_gate.limit_card(card))
         expected = (self.wc.SOURCE if not seat_first and
                     self.sup.classify_pane_text(pane) != self.sup.ps.PANE_LIMIT else "tui")

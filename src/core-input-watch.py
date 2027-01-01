@@ -1547,12 +1547,13 @@ def host_reports(state, kind, states=(), kinds=()):
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
-             workspace=None, account=None, history=None, command=None, note=""):
+             workspace=None, account=None, history=None, command=None, note="", pane=None):
     """Raise ONE requirement per episode. The Manager dedups on
     (runtime, kind, device) + guard, so the prompt IS the episode key: the same
     prompt returns the same record, a different one mints a new card. A usage
     limit is keyed on the session instead, whatever its screen shows.
-    With `workspace`, the card carries recovery buttons for its session (core or seat).
+    With `workspace`, the card carries recovery buttons for its session (core or seat),
+    and a worker's usage limit is shown on the card it shares with the other workers at it.
 
     Returns the requirement, or None when nothing could be raised.
     """
@@ -1593,7 +1594,11 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
             req = _name_seat(req, session, seat)
-        got = manager.create(req)
+        if limit and seat and workspace is not None and session.startswith(recovery_actions.WORKER_SESSION):
+            import worker_limit_card
+            got = worker_limit_card.raise_member(manager, workspace, req, seat, prompt, pane)
+        else:
+            got = manager.create(req)
         if got.id == req.id:
             if kind == sag.KIND and workspace is not None:
                 sag.note(workspace, (account or {}).get("ref") or "", seat or sag.CORE, "carded",
@@ -1660,6 +1665,9 @@ def resolve_escalations(manager, session, pane=None, runtime=None, workspace=Non
                 continue
             manager.resolve(r.id)   # returns blocked task ids, not a verdict
             done.append(r.id)
+        if done:
+            import worker_limit_card
+            worker_limit_card.sync(manager)
         return done
     except Exception as exc:  # noqa: BLE001
         print(f"hitl resolve failed: {exc}", file=_sys.stderr)
@@ -1680,6 +1688,15 @@ def _awaiting_recovery(workspace, req):
     return recovery_actions.awaiting_executor(workspace, req)
 
 
+def shared_limit_step(manager, workspace):
+    """worker_limit_card.step, apart from this session's own taps: its failure must not keep those from running."""
+    try:
+        import worker_limit_card
+        worker_limit_card.step(manager, workspace)
+    except Exception as exc:  # noqa: BLE001
+        print(f"shared limit card failed: {exc}", file=_sys.stderr)
+
+
 def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=True, retry_cmd=None, script=None):
     """Run each accepted recovery tap on this session's cards; the core's monitor also keeps the
     paused card. Returns the keys owed once the pane is idle, or None. Never fatal."""
@@ -1687,6 +1704,7 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         return None
     try:
         import recovery_actions
+        shared_limit_step(manager, workspace)
         pending = recovery_actions.has_pending(workspace)
         brain = recovery_actions.session_env(socket, session, "CLAUDE_CONFIG_DIR") if seat and pending else None
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,
@@ -2428,7 +2446,7 @@ def main():
                     hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
                     queued=queued, runtime=runtime, workspace=workspace, account=account_card,
                     history=lambda: capture_history(a.socket, a.session),
-                    command=lambda: hook_commands(a.socket, a.session, state_dir), note=auto_memo.get("note", ""))
+                    command=lambda: hook_commands(a.socket, a.session, state_dir), note=auto_memo.get("note", ""), pane=pane)
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
