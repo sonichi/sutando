@@ -13,11 +13,17 @@ Escape — which is never typed automatically. So:
   presses it, and only if the pane still shows the frame the card was raised for.
 Every subprocess is a stub answered by argv; the hitl store is a scratch one.
 """
+import argparse
+import contextlib
 import importlib.util
+import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 from pathlib import Path
 
@@ -469,6 +475,102 @@ class NoSession(Tmux):
         return Done(1, "", self.err)
 
 
+class StoppedTmux(Tmux):
+    """The worker's session answers with `pane` until `alive` is switched off; then tmux has no such session."""
+
+    alive = True
+
+    def __call__(self, argv, **kw):
+        if self.alive:
+            return super().__call__(argv, **kw)
+        self.calls.append(list(argv))
+        return Done(1, "", f"can't find session: {NAME}")
+
+
+class TheSweepClosesAStoppedWorkersCards(unittest.TestCase):
+    """Through `pool_remedy._sweep` itself, which remembers the problem of a worker it no longer sees."""
+
+    def setUp(self):
+        self.ws, self.now = pool(), 10_000.0
+        self.args = argparse.Namespace(workspace=str(self.ws), repo=str(REPO), recipient=None, resume=False,
+                                       dry_run=False)
+        (self.ws / "tasks").mkdir()
+        (self.ws / "results").mkdir()
+        (self.ws / "deliveries" / WID).mkdir(parents=True)
+        self.owe(True)
+
+    def owe(self, owed):
+        for f in (self.ws / "deliveries" / WID / "task-9.txt", self.ws / "tasks" / "task-9.txt"):
+            f.write_text("id: task-9\ntask: x\n") if owed else f.unlink()
+
+    def sweep(self, tmux):
+        beat = sup.pb.beat_path(self.ws, "watcher", WID)
+        sup.pb.touch(beat)
+        os.utime(beat, (self.now, self.now))
+        tick, apply, nothing = sup.tick, rem.apply, lambda *a, **k: {}
+        with contextlib.ExitStack() as s:
+            for target, name, new in (
+                    (sup, "tick", lambda ws, now, **k: tick(ws, now, runner=tmux, **k)),
+                    (rem, "apply", lambda ws, repo, d, **k: apply(ws, repo, d, runner=tmux, spawn=never_spawn, **k)),
+                    (rem, "ensure_supervisors", nothing), (rem, "ensure_input_watches", nothing),
+                    (rem, "account_move_step", nothing), (subprocess, "run", tmux),
+                    (rem.time, "time", lambda: self.now)):
+                s.enter_context(mock.patch.object(target, name, new))
+            s.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(rem._sweep(self.args, runner=tmux), 0)
+        self.now += 300
+
+    def cards(self):
+        return [(r.subject or {}).get("wedge") for r in manager(self.ws).active()]
+
+    def until_carded(self, tmux):
+        for _ in range(6):
+            self.sweep(tmux)
+            if self.cards():
+                return self.cards()
+        return []
+
+    def stop(self, tmux):
+        tmux.alive = False
+        sup.set_paused(self.ws, WID, True)
+        wi.end_incarnation(self.ws, WID, wi.incarnations(self.ws, WID)[-1]["incarnation_id"], "killed")
+        self.owe(False)
+
+    def come_back(self, tmux):
+        tmux.alive = True
+        sup.set_paused(self.ws, WID, False)
+        wi.start_incarnation(self.ws, WID, "s1", tmux_socket=SOCK, tmux_session=NAME)
+        self.owe(True)
+
+    def test_each_card_closes_and_the_same_problem_is_carded_again(self):
+        for pane, which in (("logged-out", LOGIN), ("gate", HUMAN), ("abnormal", CAUSE)):
+            with self.subTest(card=which):
+                self.setUp()
+                tmux = StoppedTmux(PANES[pane])
+                self.assertEqual(self.until_carded(tmux), [which])
+                first = manager(self.ws).active()[0].id
+                self.sweep(tmux)
+                self.assertEqual(self.cards(), [which], "a worker the sweep sees keeps its card")
+                self.assertIn(WID, sup.load_state(self.ws).workers)
+                self.stop(tmux)
+                self.sweep(tmux)
+                self.assertEqual(self.cards(), [])
+                self.assertEqual(manager(self.ws).get(first).status, "cancelled")
+                self.assertNotIn(WID, sup.load_state(self.ws).workers, "what it remembered went with the card")
+                self.come_back(tmux)
+                self.assertEqual(self.until_carded(tmux), [which], "the same problem on its next session")
+                self.assertNotEqual(manager(self.ws).active()[0].id, first)
+
+    def test_a_stopped_worker_that_owes_work_keeps_its_card_and_what_is_remembered(self):
+        tmux = StoppedTmux(PANES["logged-out"])
+        self.assertEqual(self.until_carded(tmux), [LOGIN])
+        self.stop(tmux)
+        self.owe(True)
+        self.sweep(tmux)
+        self.assertEqual(self.cards(), [LOGIN])
+        self.assertIn(WID, sup.load_state(self.ws).workers)
+
+
 class AWorkerWithNoSessionLeft(unittest.TestCase):
     """Nobody can clear these cards from a pane: the session they quote is gone."""
 
@@ -488,6 +590,23 @@ class AWorkerWithNoSessionLeft(unittest.TestCase):
                                        guard=tui_gate.limit_guard(session))
         self.assertEqual(req.kind, "core-blocked")
         return manager(self.ws).create(req)
+
+    def menu_card(self, session=NAME):
+        from hitl import tui_gate
+        req = tui_gate.requirement_for("blocked-human", "permission", PANES["gate"], session, "awaiting user: permission",
+                                       "blocked", runtime="claude")
+        self.assertEqual(req.kind, "permission")
+        return manager(self.ws).create(req)
+
+    def test_the_monitors_card_for_an_ordinary_menu_closes_too(self):
+        from hitl.schema import Action, HumanRequirement
+        menu = self.menu_card()
+        hook = manager(self.ws).create(HumanRequirement(
+            kind="permission", runtime="claude", message="may I", guard="hook:1", device={"id": NAME, "name": NAME},
+            subject={"session": NAME, "tool": "Bash"}, actions=[Action("allow", "allow_once", "Allow")]))
+        self.end_run()
+        self.assertEqual(self.sweep(), [menu.id])
+        self.assertEqual(manager(self.ws).get(hook.id).status, "pending", "not the monitor's card: its own writer closes it")
 
     def owe(self):
         inbox = self.ws / "deliveries" / WID
