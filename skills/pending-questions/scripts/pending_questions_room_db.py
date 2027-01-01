@@ -323,7 +323,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
     at = answer.get("at")
     when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
         if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
-    words = " ".join(str(answer.get("words") or "").split())
+    from chat_redaction import redact_chat_body  # noqa: PLC0415
+    words = " ".join(redact_chat_body(str(answer.get("words") or "")).split())
     note = ""
     if words:
         note = f' — "{words}"' if store_room and answer.get("room") == store_room else f" — {NOTE_IN_DM}"
