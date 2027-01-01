@@ -354,6 +354,16 @@ def _stand_back(memo: Dict, workspace: Path, session: str, pane: Optional[str], 
     return MOVED if mine and not change.get("continued") else WAITS if change.get("quiet") else None
 
 
+def _last_turn(pane: Optional[str]) -> tuple:
+    """(the line that began the newest turn on the screen, "" when it is out of view, whether that turn was answered
+    with no limit standing at its end). A command is no turn."""
+    from delivery.pane_gate import limit_standing, signed_in_since
+    lines = model_menu.transcript(pane or "")
+    at = max((i for i, ln in enumerate(lines) if (m := _TYPED.match(ln)) and m.group(1)[0] != "/"), default=-1)
+    turn = "\n".join(lines[at + 1:])
+    return lines[at].strip() if at >= 0 else "", bool(turn.strip()) and not limit_standing(turn, "claude") and signed_in_since(turn, "claude")
+
+
 def _told(workspace: Path, session: str, now: float) -> None:
     """The owner heard how this session's switch ended: a monitor that starts later has nothing to add."""
     row = spent(workspace, session, now)
@@ -376,7 +386,7 @@ def cut_short(workspace: Path, session: str, seat: Optional[str], pane: Optional
     switch, after the menu took the refusal off the screen, so that no card follows. The owner is told once that the
     session waits, while the last thing typed there is still that monitor's own /model. Nothing is typed or switched."""
     row = spent(workspace, session, now)
-    if not row or row.get("told") or row.get("result") not in UNDER_WAY + (SWITCHED,):
+    if not row or row.get("told") or row.get("unsent") or row.get("result") not in UNDER_WAY + (SWITCHED,):
         return False
     (typed, was_set), to = _last_typed(pane), str(row.get("to") or "")
     ours = {ASKED: ("/model",), HELD: ("/model", f"/model {to}"), UNAVAILABLE: ("/model", f"/model {to}")}.get(row["result"], (f"/model {to}",))
@@ -409,7 +419,8 @@ def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: O
     memo.update(settled=tries >= TRIES, tries=tries, again=now + RETRY_S, note=f"I could not {what} by myself yet: {why}.")
     if not memo.get("mine"):
         _keep(workspace, session, {"at": now, "seat": seat or "", "unavailable": _avoid(memo, had), **(had or {}), "tries": tries,
-                                   "from": memo.get("limited") or memo.get("current"), "result": HELD, "told": _told_before(memo, had)}, now)
+                                   "from": memo.get("limited") or memo.get("current"), "result": HELD, "told": _told_before(memo, had),
+                                   "unsent": not had or bool(had.get("unsent"))}, now)     # no /model of ours to tell about
         return HELD
     change = account_change(workspace, session, seat, now)
     if change.get("waits"):
@@ -459,6 +470,7 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
             memo["settled"] = True
             return FAILED       # unrecorded, it could repeat
         memo["before"] = look()
+        memo.setdefault("turn", _last_turn(memo["before"]))
         try:
             _mark_opened(_state_dir(workspace), session)
         except OSError:
@@ -500,7 +512,8 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         return NONE
     if got["rows"] is None:
         unknown = quoted(got["why"])
-        said = _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now, again=True)
+        said = _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now,
+                        again=got["closed"] is not False)       # a menu that stays open is never idle again: said now
         return MOVED if said == MOVED else READ
     memo.update(rows=runtime_models.entries_of(got["rows"]), read_at=now + time.monotonic() - began)
     if not seat:
@@ -613,6 +626,13 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
             return SPENT
     if now < memo.get("again", 0):
         return WAITS if memo.get("unread") else None
+    if memo.get("mine") and ready and (not memo.get("asked_at") or "rows" in memo):
+        turn = _last_turn(pane)
+        if turn[1] and turn != memo.get("turn"):
+            memo["settled"] = True      # it works again on the model it has: there is no limit to move it for
+            memo.pop("note", None)
+            _keep(workspace, session, had, now)
+            return NONE
     if "rows" not in memo:
         if not memo.get("asked_at") and not ready:
             return None

@@ -495,6 +495,7 @@ class Free(Base):
         self.assertEqual(self.one(memo, run, pane=PICKER, ready=False, look=lambda: marked(PICKER, self.steps)), las.READ)
         self.assertEqual((self.keys, run.switches), (["Down"] * 6 + ["Escape"] * model_menu.CLOSES, []), "its Escape does not land: bounded, no switch")
         self.assertIn("the menu did not close", memo["note"])
+        self.assertEqual((memo["settled"], any("the menu did not close" in p.read_text() for p in self.lines())), (True, True), "said at once: it is never idle again")
 
     def test_with_the_ledger_unwritable_no_menu_is_opened(self):
         with mock.patch.object(las, "_write", side_effect=OSError("read-only")):
@@ -620,6 +621,15 @@ class Free(Base):
         self.assertTrue(any(p.read_text().startswith("Worker one hit its Fable limit, and the automatic switch") and
                             "In Worker one's terminal, " in p.read_text() for p in self.lines()))
         self.assertEqual(len(self.lines()), 4)
+
+    def test_a_monitor_that_never_typed_anything_leaves_no_word_about_it(self):
+        idle = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n" + BOX     # the owner's own, from earlier
+        for tries in (1, 2):
+            run, memo = Runner(ask=5), {}
+            for i in range(tries):
+                self.assertEqual(self.step(memo, run, now=1000.0 + i * las.RETRY_S), las.HELD)
+            self.assertFalse(las.cut_short(self.ws, "sutando-core", None, idle, 1100.0))
+        self.assertEqual(self.lines(), [])
 
     def test_a_monitor_that_stops_between_two_tries_leaves_word_for_the_next(self):
         run, memo = Runner(rc=5), {}
@@ -1239,6 +1249,8 @@ class Answer(unittest.TestCase):
         self.assertEqual(las._last_typed(self.live(self.ANSWER)), ("/model", False), "not what stands in the box")
 
     def test_a_queued_turn_that_starts_under_the_answer_does_not_hide_it(self):
+        for command in ("❯ /fast\n  ⎿  Fast mode ON\n", "❯ /fast\n  ⎿  Fast mode ON\n\n" + self.QUEUED):
+            self.assertEqual(model_menu.answer(self.live(self.ANSWER + command), self.live()), "", "the list was read before that command")
         for rest in ("", "  ⎿  You've hit your Fable limit\n\n", "\n✻ Pondering… (0s)\n", "⏺ Hi.\n❯ more\n"):
             got, keys = self.read(self.live(), self.live(self.ANSWER + self.QUEUED + rest))
             self.assertEqual((len(got["rows"]), got["kept"], keys), (5, True, ROUND), rest)
@@ -1246,6 +1258,35 @@ class Answer(unittest.TestCase):
         old = "⏺ Done.\n" + self.ANSWER + "❯ go on\n⏺ Done.\n"
         self.assertEqual(model_menu.answer(old + BOX, old + BOX), "")
         self.assertEqual(model_menu.answer(old + "❯ and on\n" + BOX, old + BOX), "")
+
+    def test_a_session_that_works_again_is_left_on_its_model(self):
+        """Answered since, however it came about: no second look, no switch, no word, and nothing counted against the next limit."""
+        odd, worked = PICKER.replace("Fastest for", "Swiftest for"), self.QUEUED + "⏺ Done, all of it.\n\n✻ Worked for 5s\n\n"
+        refused = self.QUEUED + "  ⎿  You've hit your Fable limit · resets Jan 3 at 1am\n\n"
+        for menu, later, newer, stops in ((odd, 40, worked, True), (odd, 600, worked, True), (PICKER, 1, worked, True),
+                                          (odd, 40, worked + "❯ /cost\n  ⎿  $1\n\n", True), (odd, 40, worked + refused, False),
+                                          (PICKER, 1, refused, False), (odd, 40, "", False)):
+            with self.subTest(read=menu is PICKER, later=later, newer=newer[-60:]):
+                base, run, memo = Base(), Runner(), {}
+                base.setUp()
+                self.addCleanup(base.doCleanups)
+                after = self.live(self.ANSWER + newer)
+                self.assertEqual(base.one(memo, run, look=lambda: self.live()), las.ASKED)
+                look = lambda: after if base.shut else marked(menu, base.steps)  # noqa: E731
+                self.assertEqual(base.one(memo, run, pane=menu, look=look), las.READ)
+                did = base.one(memo, run, prompt=None, pane=after, now=1000.0 + later, look=lambda: after)
+                if stops:
+                    self.assertEqual((did, memo["settled"], len(run.asked), run.switches, base.lines()), (las.NONE, True, 1, [], []))
+                    self.assertIsNone(las.spent(base.ws, "sutando-core", 1000.0 + later))
+                else:
+                    self.assertIn(did, (las.ASKED, las.SWITCHED))
+        # A turn that was on the screen from the start, its limit told only under the box, is not work done since.
+        base, run, memo = Base(), Runner(), {}
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        stood = full("❯ go on\n⏺ I stop here.\n\n" + BOX)
+        self.assertEqual([base.one(memo, run, look=lambda: stood), base.one(memo, run, pane=odd, look=lambda: KEPT if base.shut else marked(odd, base.steps)),
+                          base.one(memo, run, pane=stood, now=1040.0)], [las.ASKED, las.READ, las.ASKED])
 
     def test_an_unread_menu_is_read_again_later_and_the_switch_still_happens(self):
         base = Base()

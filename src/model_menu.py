@@ -39,11 +39,11 @@ def transcript(pane: str) -> List[str]:
 
 def _newer_turn(text: str, before: str) -> int:
     """Where a turn that began after the last `/model` in `text` starts, its end when there is none. One whose first
-    typed line was in view `before` is no newer than that screen."""
+    typed line was in view `before` is no newer than that screen, and a command is no turn: it may change what is free."""
     at = text.rfind("❯ /model")
     turn = _TURN.search(text, at + 1) if at >= 0 else None
     typed = _TYPED.search(text, turn.start()) if turn else None
-    return turn.start() if typed and typed.group().rstrip() not in before else len(text)
+    return turn.start() if typed and typed.group()[2:3] != "/" and typed.group().rstrip() not in before else len(text)
 
 
 def _answers(pane: str, before: Optional[str] = None) -> Tuple[List[str], str]:
