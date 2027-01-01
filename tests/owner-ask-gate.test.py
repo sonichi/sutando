@@ -80,8 +80,8 @@ class Gate(_Ws):
         import pending_questions_reader as reader
         p = self.task("task-31", "timestamp: 2026-12-02T10:00:00Z\n" + OWNER_DM)
         at = 1796205600.0
-        mine = [{"ask_id": "ask-old", "question": "Ship it?", "asked_at": at - 60},
-                {"ask_id": "ask-new", "question": "And this?", "asked_at": at + 60}]
+        mine = [{"ask_id": "ask-old", "question": "Ship it?", "asked_at": at - 60, "pressed": False},
+                {"ask_id": "ask-new", "question": "And this?", "asked_at": at + 60, "pressed": False}]
         for on, cards, body, names in (("on", mine, "Done.\nowner-ask: none\n", True), ("on", [], "Done.\nowner-ask: none\n", False),
                                        ("on", mine, "Done.\n", False), ("on", mine, "[no-send]\n", False),
                                        ("off", mine, "Done.\n", True)):
@@ -90,6 +90,20 @@ class Gate(_Ws):
             said = "".join(c.args[0] for c in err.write.call_args_list)
             self.assertEqual("resolve ask-old --answered --how chat" in said, names, body)
             self.assertNotIn("ask-new", said, "asked after the owner wrote, so not answered by it")
+
+    def test_a_pressed_card_nobody_picked_up_is_named_with_its_ack(self):
+        import pending_questions_reader as reader
+        cards = [{"ask_id": "ask-words", "question": "A?", "asked_at": 1.0, "pressed": False},
+                 {"ask_id": "ask-press", "question": "B?", "asked_at": 2.0, "pressed": True}]
+        stamp = "timestamp: 2026-12-02T10:00:00Z\n"
+        for tid, head, body, words in (("task-41", stamp, "Done.\nowner-ask: none\n", True),
+                                       ("task-42", stamp + "hitl_click: true\n", "[no-send]\n", False)):
+            p = self.task(tid, head + OWNER_DM)
+            with mock.patch.object(reader, "open_cards", return_value=cards), mock.patch("sys.stderr") as err:
+                self.assertEqual(self.check(p, body)[0], "")
+            said = "".join(c.args[0] for c in err.write.call_args_list)
+            self.assertIn("ack ask-press --acted", said)
+            self.assertEqual("ask-words" in said, words)
 
     def test_malformed_missing_or_repeated_lines_are_refused(self):
         p = self.task("task-4")

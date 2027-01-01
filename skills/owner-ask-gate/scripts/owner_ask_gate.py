@@ -101,9 +101,13 @@ def _note_open_cards(headers: dict, workspace: Path) -> None:
         wrote = datetime.fromisoformat(headers["timestamp"].replace("Z", "+00:00")).timestamp()
     except (KeyError, ValueError):
         return
-    for c in [c for c in reader.open_cards(workspace) if c["asked_at"] < wrote][-NOTED_CARDS:]:
-        _note(f"your card is still open: {c['question'][:80]!r}. Did the owner just answer it in words? Then: "
-              f"python3 src/pending_questions_reader.py resolve {c['ask_id']} --answered --how chat")
+    by_press = headers.get("hitl_click") == "true"      # a press answers no other card in words
+    cards = [c for c in reader.open_cards(workspace) if c["asked_at"] < wrote and (c["pressed"] or not by_press)]
+    for c in cards[-NOTED_CARDS:]:
+        asks, ends = (("The owner pressed it. Have you acted on it?", "ack {} --acted") if c["pressed"] else
+                      ("Did the owner just answer it in words?", "resolve {} --answered --how chat"))
+        _note(f"your card is still open: {c['question'][:80]!r}. {asks} Then: "
+              f"python3 src/pending_questions_reader.py {ends.format(c['ask_id'])}")
 
 
 def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
@@ -113,7 +117,8 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
         try:
             ws = _workspace(workspace)
             _, headers = _task_headers(Path(path), ws)
-            if headers is not None and _owner_dm(headers) and not _skipped(text):
+            press = (headers or {}).get("hitl_click") == "true"
+            if headers and _owner_dm({**headers, "hitl_click": ""}) and (press or not _skipped(text)):
                 _note_open_cards(headers, ws)
         except Exception:  # noqa: BLE001 — a reminder never holds a result
             pass
