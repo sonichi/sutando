@@ -649,32 +649,48 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		assert.deepEqual(seen, [undefined]);
 	});
 
-	it('a screen action that never finishes does not hold the turn check', async () => {
+	it('a screen action that never finishes does not hold the turn check for good, and its turn is not sent', async () => {
 		const seen: unknown[] = [];
-		const relay = new RelayAgent({ store: createVoiceTaskStore(), actionWaitMs: 5, submit: async () => ({}), classify: async (i) => { seen.push(i.actions); return { action: 'none' }; } });
+		const logged: string[] = [];
+		const relay = new RelayAgent({ store: createVoiceTaskStore(), actionWaitMs: 5, log: (m) => logged.push(m), submit: async () => ({}), classify: async (i) => { seen.push(i.actions); return { action: 'none' }; } });
 		relay.noteInlineAction('scroll', '{}', new Promise(() => {}));
 		relay.onUserTurn('scroll down');
 		await tick(30);
-		assert.deepEqual(seen, [[{ name: 'scroll', args: '{}', outcome: 'not done: still running' }]]);
+		assert.deepEqual(seen, [], 'nothing is decided about a turn whose action may still be done');
+		assert.ok(logged.some((m) => /turn not sent by the turn check/.test(m)));
+		relay.onUserTurn('what is the weather');
+		await tick(30);
+		assert.deepEqual(seen, [undefined], 'the next turn is checked, without the old action');
 	});
 
-	it('an action still running when the wait ends is told as not done, so its part still goes to the core', async () => {
-		const seen: Array<Array<{ outcome: string }> | undefined> = [];
+	it('an action that succeeds after the wait ended is not done a second time by the core', async () => {
+		const seen: unknown[] = [];
 		const submitted: string[] = [];
-		const store = createVoiceTaskStore();
+		let done: (outcome: string) => void = () => {};
 		const relay = new RelayAgent({
-			store, actionWaitMs: 5,
+			store: createVoiceTaskStore(), actionWaitMs: 5,
 			classify: (async (i: { utterance: string; actions?: Array<{ outcome: string }> }) => {
 				seen.push(i.actions);
 				return i.actions?.every((a) => !/^(failed|not done)/.test(a.outcome)) ? { action: 'none' } : { action: 'work', task: i.utterance };
 			}) as never,
 			submit: async (args) => { submitted.push(String(args.task)); return { status: 'pending', taskId: 'task-s1', queuedAhead: 0, watcherOnline: true, message: 'm' }; },
 		});
-		relay.noteInlineAction('type_text', '{"text":"hello"}', new Promise<string>(() => {}));
+		relay.noteInlineAction('type_text', '{"text":"hello"}', new Promise<string>((r) => { done = r; }));
 		relay.onUserTurn('type hello');
 		await tick(40);
-		assert.deepEqual(seen, [[{ name: 'type_text', args: '{"text":"hello"}', outcome: 'not done: still running' }]]);
-		assert.deepEqual(submitted, ['type hello']);
+		done('typed');
+		await tick(40);
+		assert.deepEqual(seen, [], 'the check never told anyone the typing was not done');
+		assert.deepEqual(submitted, [], 'so the core is not asked to type it again');
+	});
+
+	it('an action slower than a moment but inside the wait is told with its real outcome', async () => {
+		const seen: unknown[] = [];
+		const relay = new RelayAgent({ store: createVoiceTaskStore(), actionWaitMs: 200, submit: async () => ({}), classify: async (i) => { seen.push(i.actions); return { action: 'none' }; } });
+		relay.noteInlineAction('type_text', '{"text":"hello"}', new Promise<string>((r) => setTimeout(() => r('typed'), 20)));
+		relay.onUserTurn('type hello');
+		await tick(80);
+		assert.deepEqual(seen, [[{ name: 'type_text', args: '{"text":"hello"}', outcome: 'typed' }]]);
 	});
 
 	it('an unread action from before the turn checked last is not told to a later turn', async () => {

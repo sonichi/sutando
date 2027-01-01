@@ -536,8 +536,8 @@ export const OPEN_TASK_WINDOW_MS = 30 * 60_000;
 
 /** An action this long before a turn ended is not part of it: a turn's transcript can trail its tool call by several seconds. */
 export const ACTION_WINDOW_MS = 30_000;
-/** How long the turn check waits for a running action to say how it went. */
-export const ACTION_WAIT_MS = 3_000;
+/** How long the turn check waits for a running action to say how it went: longer than any screen action's own limit. Past it the turn is not sent. */
+export const ACTION_WAIT_MS = 20_000;
 /** How many times one turn is checked again for actions that started during its check. */
 export const ACTION_PASSES = 3;
 
@@ -640,8 +640,12 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				const actions: InlineAction[] = [];
 				let verdict: Awaited<ReturnType<TurnClassifier>> | undefined;
 				let passes = 0;
+				let running = false;
 				do {
-					actions.push(...await this.takeActions(taken[0].at, since));
+					const read = await this.takeActions(taken[0].at, since);
+					// Its part may still be done: nothing tells what is left, and asking the core could do it twice.
+					if ((running = read.some((a) => a.outcome === STILL_RUNNING))) break;
+					actions.push(...read);
 					let answered = true;
 					const next = await this.deps.classify!({
 						utterance: taken.map((x) => x.text).join(' '),
@@ -656,6 +660,10 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				} while (++passes < ACTION_PASSES && this.actions.length && !this.turns.length && this.lastTakenAt <= since);
 				// Past the last pass the verdict stands without the newest actions: the core may repeat one, and no later turn is told of them.
 				if (passes >= ACTION_PASSES && !this.turns.length) this.actions = [];
+				if (running || !verdict) {
+					this.deps.log?.('[RelayAgent] turn not sent by the turn check: an action on this computer had not finished');
+					continue;
+				}
 				if (this.lastTakenAt > since) continue; // the voice model's own call came in while the check ran
 				await this.actOnTurn(verdict, taken[0].origin, taken.map((x) => x.text).join(' '));
 			}
