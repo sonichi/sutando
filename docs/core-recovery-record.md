@@ -106,18 +106,21 @@ to match a stop.
 What closes a stop, for the engine and for a reader:
 
 - The core is confirmed working on the account and the model that stopped. A stop that names a model
-  needs that model to be in use.
+  needs that model to be in use. A limit that names no model (every Codex limit, and a Claude "usage
+  limit") needs the model it was met on; that model is kept by the engine and not sent.
 - A reset time closes nothing, whether it has passed or not. It is only a reason to look again.
-- An account or a model that cannot be read now closes no stop that names one. A stop that never had an
-  account, an old record's too, closes on any confirmed recovery of its runtime.
+- An account or a model that cannot be read now closes no stop.
+- A stop whose account could not be read when it started has no proof of its end, and neither has a limit
+  that names no model and was met on a model that could not be read. Such a stop stays open, with its
+  card, and is never listed as recovered.
+- A card and its stop end together: whenever the engine closes a card, that stop is in `recovered_stops`.
+  The one exception is a stop made by an engine older than this rule, which closes as it did then.
 - A sign-out closes once the account that was signed out is confirmed working, or runs into a limit. Another
   account's sign-in leaves it open.
 
 `recovered_stops` is the only place that says a stop is over. Each id is repeated for 24 hours after its
-recovery, also across a restart of the engine, and never while that stop is still open, named or not. Two
-kinds of stop are never listed, though the engine closes its own card for them: one whose account could
-not be read, and a limit whose text does not say which models it is on. A stop past the newest 20 is not
-listed any more. The next stop of the same account has a new id.
+recovery, also across a restart of the engine, and never while that stop is still open, named or not. A
+stop past the newest 20 is not listed any more. The next stop of the same account has a new id.
 
 A stop that is named nowhere is unknown, never over: close nothing for being absent. A changed `stop_id`
 says nothing of the earlier stop either. The engine itself keeps every open stop.

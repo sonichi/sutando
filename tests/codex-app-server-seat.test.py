@@ -1859,7 +1859,8 @@ class QuotaCard(SeatCase):
         def send(text):
             self.cards.append(text)
             return posted
-        return core_quota_notice.QuotaNotice(self.ws, "Codex", send, log=lambda *a: None, now=lambda: self.now[0])
+        return core_quota_notice.QuotaNotice(self.ws, "Codex", send, log=lambda *a: None, now=lambda: self.now[0],
+                                             signin=lambda: "a" * 16)
 
     def test_a_limit_sends_one_card_with_the_reset_and_a_second_limit_sends_none(self):
         self.task("task-1.txt")

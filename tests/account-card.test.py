@@ -4492,7 +4492,7 @@ class LimitOver(Base):
 
         def monitor():              # a fresh one holds nothing in memory
             return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None, run=run),
-                                   log=lambda *a: None, now=lambda: clock[0])
+                                   log=lambda *a: None, now=lambda: clock[0], signin=lambda: "a" * 16, model=lambda: "opus")
         (self.ws / "state").mkdir(exist_ok=True)
         self.assertEqual(monitor().hit(), "quota-card")
         item = self.fake.calls[0][1]["extra_content"][HITL]
@@ -4586,7 +4586,7 @@ class OneStop(LimitOver):
         import core_quota_notice as cqn
         return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None,
                                                                          run=self.run_card),
-                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude")
+                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude", signin=lambda: "a" * 16, model=lambda: "opus")
 
     def room(self):
         from hitl import projector
@@ -5093,7 +5093,7 @@ class OneStop(LimitOver):
         import core_quota_notice as cqn
         return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None,
                                                                          run=self.run_card, item=False),
-                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude")
+                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude", signin=lambda: "a" * 16, model=lambda: "opus")
 
     def test_cards_sent_without_the_item_keep_their_stop_here_and_all_close(self):
         import core_quota_notice as cqn

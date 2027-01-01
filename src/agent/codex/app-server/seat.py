@@ -351,6 +351,9 @@ class Seat:
         self.backoff_s, self.turn_timeout, self.interrupt_grace = backoff_s, turn_timeout, interrupt_grace
         self.context, self.clock = context, clock
         self.quota = quota  # the core's quota notice; a worker's seat has none
+        if quota is not None and getattr(quota, "model", None) is None:
+            # A Codex limit names no model: the stop is over once a turn completes on the model it was met on.
+            quota.model = lambda: getattr(self, "turn_sent_model", "") or self.model or "default"
         # The last `account/rateLimits/updated` snapshot, and the current turn's error when it said out of usage.
         self.rate_limits: dict = {}
         self.turn_limit: Optional[dict] = None

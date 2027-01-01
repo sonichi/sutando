@@ -616,11 +616,12 @@ class OpenStop(unittest.TestCase):
         self.ws, self.t, self.cqn = Path(tmp.name), NOW, cqn
         self.posts = True
 
-        def send(text, signed_out=False, stop="", follow=False):
+        def send(text, signed_out=False, stop="", follow=False, **marks):
             return {"event": "$card", "item": {"id": stop}} if self.posts else False
         send.stops = True
         send.settle = lambda event, signed_out=False, item=None, stop="": True
-        self.notice = cqn.QuotaNotice(self.ws, "Claude", send, log=lambda *a: None, now=lambda: self.t)
+        self.notice = cqn.QuotaNotice(self.ws, "Claude", send, log=lambda *a: None, now=lambda: self.t,
+                                      signin=lambda: "a" * 16, model=lambda: "opus")
         self.file = self.ws / "state" / "core-quota-card.json"
 
     def tick(self, state="idle-ready"):

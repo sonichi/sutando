@@ -448,11 +448,12 @@ class QuotaNotice:
             return ""
 
     def _model(self) -> str:
-        """The family of the model in use, "" when it is not known."""
+        """The model in use: its family, or its own name where it has none; "" when it is not known."""
         try:
-            return _family(self.model() if self.model else "")
+            name = self.model() if self.model else ""
         except Exception:  # noqa: BLE001 - unread: not known
             return ""
+        return _family(name) or " ".join(str(name or "").lower().split())[:64]
 
     @staticmethod
     def _other_account(rec: dict, on: str) -> bool:
@@ -465,18 +466,25 @@ class QuotaNotice:
         return self._other_account(rec, on) or (of is not None and rec.get("of") is not None and of != rec["of"])
 
     def _over(self, rec: dict, on: str, model: str) -> bool:
-        """Whether a core working on account `on` and `model` shows the stop `rec` tells of is over: the runtime,
-        the account and the model that stopped work again. Its reset time shows nothing, nor does an account or
-        a model that cannot be read, of a stop that names one."""
-        return (not rec.get("name") or rec["name"] == self.name) and (not rec.get("on") or rec["on"] == on) \
-            and (not rec.get("of") or rec["of"] == model)
+        """Whether a core working on account `on` and `model` proves the stop `rec` tells of is over: the runtime
+        and the account that stopped work again, on the model the limit was on (`of`), or, where the limit named
+        none, on the one it was met on (`ran`). A stop whose account was not read has no proof, nor has one
+        that knows neither model. Its reset time shows nothing."""
+        if rec.get("name") and rec["name"] != self.name:
+            return False
+        if not rec.get("v"):    # made before a stop kept its proof: over as it was then, and never listed
+            return (not rec.get("on") or rec["on"] == on) and (not rec.get("of") or rec["of"] == model)
+        if not rec.get("on") or rec["on"] != on:
+            return False
+        if (rec.get("why") or "quota") == SIGNED_OUT or rec.get("of") == "":
+            return True
+        return model == (rec.get("of") or rec.get("ran"))
 
     def _end(self, rec: dict) -> bool:
-        """Close the episode `rec`, which is over (`_over`, `_signed_in`). Its stop is first noted as recovered, for
-        the heartbeat, when that is proven: its account was known and, for a limit, which models it was on. False
-        when a note could not be kept: the caller keeps the episode and comes again."""
-        proven = _carded(rec) and isinstance(rec.get("stop"), str) and rec.get("on") \
-            and ((rec.get("why") or "quota") == SIGNED_OUT or rec.get("of") is not None)
+        """Close the episode `rec`, which is over (`_over`, `_signed_in`). A stop whose card was posted is first
+        noted as recovered, for the heartbeat, so that card and note go together. False when the note could not
+        be kept: the caller keeps the episode and comes again."""
+        proven = _carded(rec) and isinstance(rec.get("stop"), str) and rec.get("v") and rec.get("on")
         return (not proven or self._note_recovered(rec["stop"])) and self.retire(rec)
 
     def _note_recovered(self, stop: str) -> bool:
@@ -794,7 +802,8 @@ class QuotaNotice:
         aside = [r for r in over if _carded(r) and not self._signed_in(r, on, why)]
         if not rec.get("since"):
             back = next((r for r in others if r.get("name") == self.name and (r.get("why") or "quota") == why
-                         and not self._other_limit(r, on, of) and (why != SIGNED_OUT or (r.get("on") or "") == on)), None)
+                         and not self._other_limit(r, on, of)
+                         and ((r.get("on") or "") == on or (not on and why != SIGNED_OUT))), None)
             if back is not None:
                 others.remove(back)
                 rec = back               # that account or model is stopped again: the same stop
@@ -805,11 +814,13 @@ class QuotaNotice:
         if not rec.get("since"):
             # One id for this limit or sign-out, from its first sight to its end: every card, retry and
             # close of it names this and nothing else, so a later one of the same cause is never touched.
-            rec = {"since": at, "stop": new_stop_id()}
+            rec = {"since": at, "stop": new_stop_id(), "v": 2}
             if on:
                 rec["on"] = on
             if of is not None and why != SIGNED_OUT:
                 rec["of"] = of
+            elif why != SIGNED_OUT and self._model():
+                rec["ran"] = self._model()     # the limit names no model: the one it was met on
             rec.update(self._marks(on, rec.get("of")))
         elif not rec.get("stop") and not rec.get("events"):
             rec = dict(rec, stop=new_stop_id())     # told before stops had ids and still on: one from now on

@@ -132,12 +132,19 @@ class OnTheStop(Base):
     def test_an_old_record_without_the_fields_is_read_and_closed_as_before(self):
         q = self.notice()
         q.hit("3pm", NOW + 7200, model="Fable")
-        old = {k: v for k, v in q.load().items() if k not in ("on", "of", *cqn.STOP_MARKS)}
+        old = {k: v for k, v in q.load().items() if k not in ("v", "on", "of", *cqn.STOP_MARKS)}
         q.save(old)
         self.assertEqual([k for k in cqn.STOP_MARKS if k in self.record()], [])
         q.hit("3pm", NOW + 7200, tasks=["task-2"])
         self.assertEqual(self.sent[-1], ("", ""), "nothing is made up for it")
         self.assertEqual((q.cleared(), q.load()), ("quota-cleared", {}))
+        self.assertEqual(cqn.recovered_stops(self.ws, self.t), [], "closed as it was made, and never listed")
+        q.hit("3pm", NOW + 7200, model="")
+        q.save({k: v for k, v in q.load().items() if k != "v"})
+        self.on = B
+        self.assertEqual((q.cleared(), cqn.open_stop(self.ws)), ("quota-cleared", self.stops[-1]), "its account is kept to")
+        self.on = A
+        self.assertEqual((q.cleared(), q.load(), cqn.recovered_stops(self.ws, self.t)), ("", {}, []))
 
     def test_a_codex_core_names_its_own_account(self):
         self.notice(kind="codex").hit("3pm", NOW + 7200)
@@ -235,19 +242,23 @@ class WhatCloses(Stops):
         self.model = "haiku"
         self.assertEqual(self.works(), [first])
 
-    def test_an_account_that_cannot_be_read_now_closes_only_a_stop_that_never_had_one(self):
+    def test_an_account_that_cannot_be_read_now_proves_nothing(self):
         first = self.stopped(model="")
         self.on = ""
         self.assertEqual((self.works(), self.open()), ([], [first]))
         self.on = A
         self.assertEqual(self.works(), [first])
-        self.on = ""
-        second = self.stopped(model="")
-        self.assertEqual(self.works(), [first, second])
-        self.on = A
-        third = self.stopped(model="")
-        self.on, self.t = "", NOW + 7200
-        self.assertEqual((self.works(), self.open()), ([first, second], [third]), "its reset time says nothing")
+
+    def test_another_runtime_working_closes_nothing(self):
+        first = self.stopped(model="")
+        codex = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.t,
+                                signin=lambda: A, model=lambda: "opus")
+        codex.cleared()
+        self.assertEqual((self.closed, self.open()), ([], [first]))
+        self.assertEqual(codex.hit(), "quota-card")
+        self.assertEqual((self.closed, self.open()), ([], [self.stops[1], first]))
+        self.notice().cleared()
+        self.assertEqual((self.closed, self.open()), ([first], [self.stops[1]]))
 
     def test_the_account_read_between_two_readings_decides_the_second(self):
         first = self.stopped(model="")
@@ -297,23 +308,6 @@ class WhatCloses(Stops):
                 self.on = on
                 second = self.stopped(reset=None, why=cqn.SIGNED_OUT)
                 self.assertEqual((self.open(), self.closed), ([second, first], []))
-
-    def test_a_sign_out_of_nobody_known_closes_on_any_sign_in(self):
-        self.on = ""
-        first = self.stopped(reset=None, why=cqn.SIGNED_OUT)
-        self.on = B
-        self.assertEqual((self.works(), self.open()), ([first], [None]))
-
-    def test_another_runtime_working_closes_nothing_even_of_an_unknown_account(self):
-        self.on = ""
-        first = self.stopped(model="")
-        claude, codex = self.notice, cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.t)
-        codex.cleared()
-        self.assertEqual((self.closed, self.open()), ([], [first]))
-        self.assertEqual(codex.hit(), "quota-card")
-        self.assertEqual((self.closed, self.open()), ([], [self.stops[1], first]))
-        claude().cleared()
-        self.assertEqual((self.closed, self.open()), ([first], [self.stops[1]]))
 
     def test_two_accounts_stopped_are_two_stops_and_each_closes_by_itself(self):
         first = self.stopped(model="")
@@ -424,17 +418,59 @@ class Recovered(Stops):
         self.stopped(model="")
         self.assertEqual(self.over(), [second, first])
 
-    def test_a_stop_of_an_account_not_read_or_a_limit_that_names_no_model_is_never_listed(self):
-        for on, how in (("", {"model": ""}), ("", {"why": cqn.SIGNED_OUT, "reset": None}), (A, {}), (A, {"model": None})):
+    def test_a_limit_that_names_no_model_is_over_on_the_model_it_was_met_on(self):
+        """Every Codex limit, and a Claude "usage limit": closed and listed together, or neither."""
+        for name, ran, other in (("Claude Code", "claude-opus-5-6[1m]", "sonnet"), ("Codex", "gpt-made-up-5", "gpt-made-up-mini"),
+                                 ("Codex", "default", "gpt-made-up-5")):
             for by_screen in (True, False):
-                with self.subTest(on=on, how=how, by_screen=by_screen):
+                with self.subTest(name=name, ran=ran, by_screen=by_screen):
                     self.setUp()
-                    self.on = on
-                    first = self.stopped(**how)
-                    self.on = A
-                    self.assertEqual(self.works(by_screen), [first], "its own card closes as before")
-                    self.assertIsNone(self.over())
+                    q = lambda: cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.t,  # noqa: E731
+                                                signin=lambda: self.on, model=lambda: self.model, kind="codex" if name == "Codex" else "claude")
+                    self.notice, self.model = q, ran
+                    first = self.stopped(**({} if name == "Codex" else {"model": None}))
+                    self.assertNotIn("stop_model", self.beat(), "nobody said the limit is that model's own")
+                    for self.on, self.model in ((A, other), (B, ran), (A, ""), ("", ran)):
+                        self.assertEqual((self.works(by_screen), self.beat()["stop_id"], self.over()), ([], first, None))
+                    self.on, self.model = A, ran
+                    self.assertEqual((self.works(by_screen), self.over()), ([first], [first]))
                     self.assertNotIn("stop_id", self.beat())
+
+    def test_a_limit_met_on_a_model_that_cannot_be_read_stays_open_and_is_never_listed(self):
+        self.model = None
+        first = self.stopped(model=None)
+        self.model = "opus"
+        self.assertEqual((self.works(), self.works(False), self.beat()["stop_id"], self.over()), ([], [], first, None))
+
+    def test_a_stop_of_an_account_not_read_stays_open_after_any_recovery_and_is_never_listed(self):
+        for how in ({"model": ""}, {"model": "Fable"}, {"model": None}, {"why": cqn.SIGNED_OUT, "reset": None}, {"switched": True}):
+            with self.subTest(how=how):
+                self.setUp()
+                self.on = "" if "switched" not in how else A
+                first = self.stopped(**how)
+                self.model = "fable"
+                for self.on in (A, B, ""):
+                    self.assertEqual((self.works(), self.works(False)), ([], []))
+                    self.assertEqual((self.beat()["stop_id"], self.over()), (first, None))
+
+    def test_an_unproven_stop_stays_named_through_another_recovery_a_restart_and_a_day(self):
+        """A reader may take the open list for complete when `other_stops_cut` is absent: so it must be."""
+        self.on = ""
+        first = self.stopped(model="")
+        self.on = B
+        self.assertEqual((self.works(), self.open()), ([], [first]), "another account works")
+        self.on = A
+        second = self.stopped(model="")
+        self.assertEqual(self.open(), [second, first], "a known account's limit is never taken for it")
+        self.assertEqual((self.works(), self.over()), ([second], [second]), "the other account's recovery")
+        for self.t in (self.t, self.t + cqn.RECOVERED_S + 1, self.t + 30 * 86400):
+            self.works()                    # every reading is a notice made anew, as after a restart
+            got = self.beat()
+            self.assertEqual((got["stop_id"], got.get("other_stops"), got.get("other_stops_cut")), (first, None, None))
+        third = self.stopped(model="")
+        self.assertEqual((self.open(), self.closed), ([third, first], [second]))
+        self.on = ""
+        self.assertEqual(self.notice().hit("3pm", self.t + 60, model=""), "", "an unread account's limit is the one told")
 
     def test_another_account_or_model_working_lists_nothing(self):
         self.stopped(model="Fable")

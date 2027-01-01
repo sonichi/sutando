@@ -60,7 +60,9 @@ class Base(unittest.TestCase):
         return self.posted
 
     def notice(self, name="Codex"):
-        return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0])
+        # An account and a model that can be read: without them a stop has no proof of its end, and stays.
+        return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0],
+                               signin=lambda: "a" * 16, model=lambda: "opus")
 
     def record(self):
         return json.loads((self.ws / "state" / "core-quota-card.json").read_text())
@@ -195,7 +197,8 @@ class Episode(Base):
     def test_the_same_reset_on_another_account_or_runtime_or_after_a_sign_out_is_a_new_card(self):
         on, reset = ["a"], self.now[0] + 3000
         def on_account(name="Claude Code"):
-            return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0])
+            return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0],
+                                   model=lambda: "opus")
         q = on_account()
         self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
         q.cleared(by_screen=True)
@@ -211,8 +214,8 @@ class Episode(Base):
                             signin=mock.Mock(side_effect=RuntimeError))
         q.cleared(by_screen=True)
         self.assertEqual(q.hit("8:30 AM", reset), "", "a reader that raises stops nothing")
-        q.cleared()                             # a turn that answered ended it for good
-        self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
+        q.cleared()                             # a turn was answered, but on whose account is not known
+        self.assertEqual(q.hit("8:30 AM", reset), "", "a stop of an account never read stays the one told")
 
     def test_a_reset_time_that_passed_ends_nothing_and_is_not_told_on(self):
         q = self.notice()
@@ -718,7 +721,7 @@ class CardsOver(Base):
         super().setUp()
         self.settled, self.can_settle, self.items, self.with_item, self.stops, self.sent = [], True, [], False, [], []
 
-        def send(text, signed_out=False, stop="", follow=False):
+        def send(text, signed_out=False, stop="", follow=False, **marks):
             self.cards.append(text)
             self.sent.append((stop, follow))
             event = f"$card{len(self.cards)}"
@@ -942,7 +945,8 @@ class CardsOver(Base):
 
     def test_past_its_reset_another_accounts_limit_is_a_new_stop(self):
         on = ["a"]
-        q = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0])
+        q = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0],
+                            model=lambda: "gpt-made-up")
         q.hit("3pm", self.now[0] + 600)
         self.now[0] += 700
         self.assertEqual(q.hit(), "")

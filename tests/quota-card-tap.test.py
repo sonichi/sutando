@@ -54,7 +54,8 @@ class QuotaCard:
         (self.ws / "results").mkdir(exist_ok=True)
         self.reset_at = time.time() + 6 * 3600
         send = cqn.card_sender([sys.executable, str(suite.SCRIPT)], self.ws, lambda *a: None, run=self.inproc)
-        self.quota = cqn.QuotaNotice(self.ws, "Claude Code", send, log=lambda *a: None)
+        self.quota = cqn.QuotaNotice(self.ws, "Claude Code", send, log=lambda *a: None,
+                                     signin=lambda: "a" * 16, model=lambda: "opus")
         # The pair is approved already, so a "Use" switches at once; the question has its own test below.
         self.assertTrue(acc.signins.signin_moves.approve_pair(self.ws, "bob@work.io", "alice@example.com", "Acme"))
 

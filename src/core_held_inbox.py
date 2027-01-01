@@ -77,7 +77,8 @@ class HeldInbox:
         self.quota = quota if quota is not None else core_quota_notice.QuotaNotice(
             self.ws, "Claude Code", core_quota_notice.card_sender([sys.executable, str(script)], self.ws, log),
             log, runtime="claude",
-            signin=lambda: core_limit_hold.account_fingerprint(core_limit_hold.launch_folder(self.ws)))
+            signin=lambda: core_limit_hold.account_fingerprint(core_limit_hold.launch_folder(self.ws)),
+            model=lambda: core_limit_hold.launch_identity(self.ws)[0])
         if intercept is None:
             import switch_card_intercept
             intercept = lambda p: switch_card_intercept.intercept(p, self.ws, self.ws / "results", self.repo)  # noqa: E731
