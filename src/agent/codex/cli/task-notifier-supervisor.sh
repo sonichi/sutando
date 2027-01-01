@@ -196,7 +196,7 @@ read_watcher_stamps() {
 }
 
 # run_notifier_once's look at the role. Windows: every ROLE_POLL, and at once when a watcher stamped itself,
-# since a session watcher waits only 15 s for the standby to leave. Elsewhere: each time it is asked.
+# since a session watcher waits only 45 s for the standby to leave. Elsewhere: each time it is asked.
 session_watcher_took_over() {
   local verdict
   if [ -n "$ROLE_STATE_DIR" ]; then

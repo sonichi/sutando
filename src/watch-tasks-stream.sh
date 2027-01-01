@@ -1579,7 +1579,10 @@ fi
 # The standby is the supervisor's to stop (its session also hosts the supervisor,
 # the only re-arm); sweep once it is gone, but never wait on it forever.
 if [ "$WATCHER_ROLE" = "session" ]; then
-  STANDBY_DEADLINE=$(( $(date +%s) + ${SUTANDO_STANDBY_STOP_TIMEOUT:-15} ))
+  # Windows: noticing this watcher and stopping the notifier takes the supervisor up to about 20 s on a busy PC.
+  STANDBY_WAIT=15; sutando_host_windows && STANDBY_WAIT=45
+  STANDBY_WAIT="${SUTANDO_STANDBY_STOP_TIMEOUT:-$STANDBY_WAIT}"
+  STANDBY_DEADLINE=$(( $(date +%s) + STANDBY_WAIT ))
   standby="unknown"
   while [ "$(date +%s)" -lt "$STANDBY_DEADLINE" ]; do
     standby="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/watcher_identity.py" standby-present --inbox "$TASKS_DIR_ABS" 2>/dev/null)" || standby="unknown"
@@ -1588,7 +1591,7 @@ if [ "$WATCHER_ROLE" = "session" ]; then
     sleep 0.5
   done
   if [ "$standby" != "no" ]; then
-    echo "watch-tasks-stream: standby watcher still present after ${SUTANDO_STANDBY_STOP_TIMEOUT:-15}s; sweeping anyway" >&2
+    echo "watch-tasks-stream: standby watcher still present after ${STANDBY_WAIT}s; sweeping anyway" >&2
   fi
   # Buffered task events belong to the sorted backlog, not arrival-order replay.
   # Preserve config events; dispatch still reads the config at each decision.

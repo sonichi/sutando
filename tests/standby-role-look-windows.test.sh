@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # While the standby is active, how often the supervisor asks whether a session watcher took over. Each
-# question costs about a second of CPU on Windows, and a session watcher waits only 15 s for the standby.
+# question costs about a second of CPU on Windows, and a session watcher waits only 45 s for the standby.
 # Run: bash tests/standby-role-look-windows.test.sh
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -40,4 +40,11 @@ minute; check "elsewhere: asked each time" 30 "$(asked)"
 want=""; case "$OSTYPE" in msys*|cygwin*) want=set ;; esac
 got="$(. "$REPO/src/agent/codex/cli/task-notifier-supervisor.sh"; echo "${ROLE_STATE_DIR:+set}")"
 check "the state folder is known exactly on Windows" "$want" "$got"
+
+# How long the session watcher waits for the standby to leave, by the watcher's own lines.
+wait_lines="$(sed -n '/^  STANDBY_WAIT=/p' "$REPO/src/watch-tasks-stream.sh")"
+waits() { (host="$1"; sutando_host_windows() { return "$host"; }; SUTANDO_STANDBY_STOP_TIMEOUT="$2"; eval "$wait_lines"; echo "$STANDBY_WAIT"); }
+check "Windows: the session watcher waits 45 s" 45 "$(waits 0 "")"
+check "elsewhere: 15 s" 15 "$(waits 1 "")"
+check "the setting wins on both" "7 7" "$(waits 0 7) $(waits 1 7)"
 exit "$fail"
