@@ -119,6 +119,8 @@ export interface TurnInput {
 	openTasks?: OpenTask[];
 	/** What the voice model already did on this computer for this turn, with each tool's own outcome. */
 	actions?: InlineAction[];
+	/** Called when the `none` returned stands for no answer: the call failed, timed out or was unreadable. */
+	onNoAnswer?: () => void;
 }
 
 export type TurnClassifier = (input: TurnInput, signal?: AbortSignal) => Promise<TurnVerdict>;
@@ -127,7 +129,8 @@ export type TurnClassifier = (input: TurnInput, signal?: AbortSignal) => Promise
 const ACTION_RULES: readonly string[] = [
 	'- The assistant can also act on this computer. What it did just before or during this turn is listed below. Never ask the core to do a listed action that worked. If the listed actions that worked are all the user asked for, decide none.',
 	'- If the user also asked for something the listed actions did not do, decide work, and write only that remaining part, complete and self-contained.',
-	'- A listed action whose outcome starts with "failed" or "not done" did not do its part, also when it is still running or its result is unknown: that part is still to be done, unless the assistant is asking the user about it.',
+	'- A listed action whose outcome starts with "failed" or "not done" did not do its part, also when it is still running or its result is unknown: that part is still to be done, unless the assistant is asking the user about it or a later listed action did it.',
+	'- A listed action whose outcome starts with "left to the user" is final: that part is neither done nor work for the core.',
 ];
 
 /** @param extraRules rule lines from the voice surface: what the voice model answers itself (a skill's tools), so the core is not asked too. */
@@ -168,15 +171,21 @@ export function turnClassifierPrompt(i: TurnInput, extraRules: readonly string[]
 
 /** Anything unclear is `none`: the voice model's own `work` call still covers the turn. */
 export function parseTurnVerdict(text: string, openTasks: OpenTask[] = []): TurnVerdict {
+	return readTurnVerdict(text, openTasks) ?? { action: 'none' };
+}
+
+/** The decision the reply holds; null when it holds none that can be read. */
+function readTurnVerdict(text: string, openTasks: OpenTask[] = []): TurnVerdict | null {
 	const m = /\{[\s\S]*\}/.exec(text);
-	if (!m) return { action: 'none' };
+	if (!m) return null;
 	try {
 		const d = JSON.parse(m[0]) as { action?: unknown; task?: unknown; question?: unknown; of?: unknown };
 		if (d.action === 'work' && typeof d.task === 'string' && d.task.trim()) return { action: 'work', task: d.task.trim() };
 		if (d.action === 'ask' && typeof d.question === 'string' && d.question.trim()) return { action: 'ask', question: d.question.trim() };
 		if (d.action === 'duplicate' && typeof d.of === 'string' && openTasks.some((t) => t.id === d.of)) return { action: 'duplicate', of: d.of };
+		if (d.action === 'none') return { action: 'none' };
 	} catch { /* not JSON */ }
-	return { action: 'none' };
+	return null;
 }
 
 /** Where a check prompt's instructions end and the turn being judged begins. */
@@ -245,14 +254,15 @@ export function createGeminiTurnClassifier(opts: { apiKey: () => string | undefi
 	const model = opts.model ?? WORK_CHECK_MODEL;
 	return async (input, signal) => {
 		const apiKey = opts.apiKey();
-		if (!apiKey) return { action: 'none' };
+		const noAnswer = (): TurnVerdict => { input.onNoAnswer?.(); return { action: 'none' }; };
+		if (!apiKey) return noAnswer();
 		const t0 = Date.now();
 		const ask = (rules?: readonly string[]) => geminiJson({ apiKey, model, timeoutMs: opts.timeoutMs ?? WORK_CHECK_TIMEOUT_MS, prompt: turnClassifierPrompt(input, rules), signal, log: opts.log, what: 'turn check' });
 		let r = await ask(opts.extraRules);
 		// Still filtered: once more without the surface's rules, so a real request is still caught.
 		if (r.text === null && r.blocked && opts.extraRules?.length) r = await ask();
-		if (r.text === null) return { action: 'none' };
-		const verdict = parseTurnVerdict(r.text, input.openTasks);
+		if (r.text === null) return noAnswer();
+		const verdict = readTurnVerdict(r.text, input.openTasks) ?? noAnswer();
 		opts.log?.(`[RelayAgent] turn check: ${verdict.action}${verdict.action === 'work' ? ` (${textSize(verdict.task)})` : verdict.action === 'ask' ? ` (${textSize(verdict.question)})` : verdict.action === 'duplicate' ? ` of ${verdict.of}` : ''} in ${Date.now() - t0}ms`);
 		return verdict;
 	};

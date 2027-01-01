@@ -89,5 +89,9 @@ describe('where the tool is offered', () => {
 	it('names every tool it offers as answering the turn, so the turn check does not also send it to the core', () => {
 		const surface = voiceSurface();
 		assert.deepEqual(surface.actionTools, (surface.tools ?? []).map(t => t.name));
+		for (const t of surface.tools ?? []) {
+			const declared = Object.keys((t.parameters as unknown as { shape: object }).shape).sort();
+			assert.deepEqual([...surface.actionFields?.[t.name] ?? []].sort(), declared, t.name);
+		}
 	});
 });

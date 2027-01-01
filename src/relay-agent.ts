@@ -638,16 +638,20 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				this.lastTurnAt = taken[taken.length - 1].at;
 				if (this.lastTakenAt > since) { this.actions = []; continue; } // the voice model took it itself
 				const actions: InlineAction[] = [];
-				let verdict: Awaited<ReturnType<TurnClassifier>>;
+				let verdict: Awaited<ReturnType<TurnClassifier>> | undefined;
 				let passes = 0;
 				do {
 					actions.push(...await this.takeActions(taken[0].at, since));
-					verdict = await this.deps.classify!({
+					let answered = true;
+					const next = await this.deps.classify!({
 						utterance: taken.map((x) => x.text).join(' '),
 						recentConversation: this.deps.recentConversation?.() ?? '',
 						openTasks: this.openTasks(),
 						...(actions.length ? { actions } : {}),
-					}).catch(() => ({ action: 'none' as const }));
+						onNoAnswer: () => { answered = false; },
+					}).catch(() => { answered = false; return { action: 'none' as const }; });
+					// A later look that got no answer does not undo what an earlier one found.
+					if (answered || !verdict) verdict = next;
 					// An action that started during the check changes what is left: look again. A turn waiting behind this one may own it.
 				} while (++passes < ACTION_PASSES && this.actions.length && !this.turns.length && this.lastTakenAt <= since);
 				// Past the last pass the verdict stands without the newest actions: the core may repeat one, and no later turn is told of them.

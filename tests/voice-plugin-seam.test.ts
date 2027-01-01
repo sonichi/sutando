@@ -123,6 +123,11 @@ describe('collectVoiceSurface', () => {
 		assert.deepEqual(merged.actionTools, ['focus_window']);
 	});
 
+	it('collects the safe argument names of the action tools', () => {
+		const merged = collectVoiceSurface([() => ({ actionFields: { focus_window: ['title'] } }), () => ({})]);
+		assert.deepEqual(merged.actionFields, { focus_window: ['title'] });
+	});
+
 	it('collects the rules a skill gives the turn check', () => {
 		const merged = collectVoiceSurface([
 			() => ({ turnCheckRules: ['- none: room questions', ''] }),

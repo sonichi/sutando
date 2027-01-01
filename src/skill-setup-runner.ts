@@ -39,6 +39,8 @@ export interface VoiceSurfaceContribution {
 	answeringTools?: string[];
 	/** Tools that act on this computer: the turn check is told what each did and sends the core only the rest. */
 	actionTools?: string[];
+	/** Per action tool, the argument names whose values are safe to tell the turn check. */
+	actionFields?: Record<string, readonly string[]>;
 	/** Rule lines for the relay agent's turn check: what the voice model answers itself and the core is never asked. */
 	turnCheckRules?: string[];
 }
@@ -54,6 +56,7 @@ export function collectVoiceSurface(
 	const contextFns: Array<() => string[]> = [];
 	const answeringTools: string[] = [];
 	const actionTools: string[] = [];
+	const actionFields: Record<string, readonly string[]> = {};
 	const turnCheckRules: string[] = [];
 	for (const hook of hooks) {
 		try {
@@ -64,6 +67,7 @@ export function collectVoiceSurface(
 			if (typeof c.contextLines === 'function') contextFns.push(c.contextLines);
 			if (Array.isArray(c.answeringTools)) answeringTools.push(...c.answeringTools.filter(n => typeof n === 'string' && n));
 			if (Array.isArray(c.actionTools)) actionTools.push(...c.actionTools.filter(n => typeof n === 'string' && n));
+			Object.assign(actionFields, c.actionFields);
 			if (Array.isArray(c.turnCheckRules)) turnCheckRules.push(...c.turnCheckRules.filter(l => typeof l === 'string' && l));
 		} catch (err) {
 			log('[voice-surface] hook threw:', err instanceof Error ? err.message : err);
@@ -81,7 +85,7 @@ export function collectVoiceSurface(
 		}
 		return out;
 	};
-	return { tools, promptRules, contextLines, answeringTools, actionTools, turnCheckRules };
+	return { tools, promptRules, contextLines, answeringTools, actionTools, actionFields, turnCheckRules };
 }
 
 function isThenable(v: unknown): v is PromiseLike<unknown> {

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { FOCUS_WINDOW_JXA, chooseWindow, focusWindow, focusWindowArgs, parseFocusWindowOutput, type OsascriptRunner } from '../skills/mac-quick-actions/window.js';
 import { createFocusWindowTool } from '../skills/mac-quick-actions/tools.js';
+import { actionOutcome } from '../src/voice-answering-tools.js';
 
 const WINDOWS = [
 	{ app: 'Google Chrome', title: 'Budget 2027 - Google Sheets' },
@@ -68,6 +69,48 @@ describe('the lookup script', () => {
 	});
 });
 
+/** Runs the whole script against a fake System Events. A window list may reorder once one is un-minimized. */
+function runScript(o: { trusted?: boolean; apps: Array<{ name: string; windows: string[] | null; minimized?: string }>; wanted: string }) {
+	const raised: string[] = [];
+	const procs = o.apps.map((a) => {
+		let order = a.windows ?? [];
+		let minimized = a.minimized;
+		// A window is addressed by position, as a JXA specifier is: what it names can change.
+		const at = (j: number) => ({
+			name: () => order[j],
+			attributes: { byName: () => ({
+				get value() { return () => order[j] === minimized; },
+				set value(_v: unknown) { order = [minimized!, ...order.filter((t) => t !== minimized)]; minimized = undefined; },
+			}) },
+			actions: { byName: () => ({ perform: () => { raised.push(order[j]); } }) },
+		});
+		const list = () => { if (!a.windows) throw new Error('not allowed assistive access'); return order.map((_t, j) => at(j)); };
+		const windows = new Proxy(list, { get: (_t, j) => at(Number(j)) });
+		return { name: () => a.name, windows };
+	});
+	const $ = { AXIsProcessTrusted: () => o.trusted ?? true };
+	const ObjC = { import: () => {}, bindFunction: () => {} };
+	const Application = () => ({ applicationProcesses: { whose: () => () => procs } });
+	const run = runInNewContext(`${FOCUS_WINDOW_JXA}; run`, { $, ObjC, Application }) as (argv: string[]) => string;
+	return { result: parseFocusWindowOutput(run([o.wanted, ''])), raised };
+}
+
+describe('the lookup script against a fake System Events', () => {
+	it('without the Accessibility permission it says so, not that the window is missing', () => {
+		const apps = [{ name: 'Numbers', windows: ['Budget'] }];
+		assert.equal(runScript({ trusted: false, apps, wanted: 'Budget' }).result.status, 'not_trusted');
+		assert.equal(runScript({ apps: [{ name: 'Numbers', windows: null }, { name: 'Notes', windows: null }], wanted: 'Budget' }).result.status, 'not_trusted');
+		assert.equal(runScript({ apps: [{ name: 'Numbers', windows: null }, ...apps], wanted: 'Budget' }).result.status, 'raised');
+		assert.equal(runScript({ apps, wanted: 'spotify' }).result.status, 'not_found');
+	});
+
+	it('raises the window it chose even when un-minimizing reorders the list', () => {
+		const r = runScript({ apps: [{ name: 'Terminal', windows: ['logs', 'build'], minimized: 'build' }], wanted: 'build' });
+		assert.equal(r.result.status, 'raised');
+		assert.deepEqual(r.raised, ['build']);
+	});
+});
+
 describe('the tool, with a fake accessibility layer', () => {
 	const fake = (stdout: string, error?: string): { run: OsascriptRunner; calls: string[][] } => {
 		const calls: string[][] = [];
@@ -84,6 +127,24 @@ describe('the tool, with a fake accessibility layer', () => {
 		const f = fake('', 'execution error: System Events got an error: osascript is not allowed assistive access. (-1719)');
 		const r = await createFocusWindowTool(f.run).execute({ title: 'Budget' }, {} as never) as { status?: string; error?: string };
 		assert.ok(r.status === 'setup_required' || /focus_window/.test(r.error ?? ''), JSON.stringify(r));
+	});
+
+	it('a missing Accessibility permission comes back with the setup step, and does not count as done', { skip: process.platform !== 'darwin' }, async () => {
+		const r = await createFocusWindowTool(fake('{"status":"not_trusted"}').run).execute({ title: 'Budget' }, {} as never) as { status?: string; error?: string };
+		assert.match(r.error ?? '', /Privacy & Security → Accessibility/);
+		assert.equal(actionOutcome({ status: r.status }), 'not done: not_trusted');
+		assert.equal(actionOutcome(r), 'failed: permission needed');
+	});
+
+	it('logs the sizes of the spoken title and app, never the words', { skip: process.platform !== 'darwin' }, async () => {
+		const lines: string[] = [];
+		const real = console.log;
+		console.log = (m: string) => { lines.push(String(m)); };
+		try {
+			await createFocusWindowTool(fake('{"status":"not_found","scanned":3}').run).execute({ title: 'Secret plan', app: 'Notes' }, {} as never);
+		} finally { console.log = real; }
+		assert.match(lines.join('\n'), /focus_window title=11 characters in=5 characters → not_found/);
+		assert.doesNotMatch(lines.join('\n'), /Secret|Notes/);
 	});
 
 	it('an ambiguous lookup is returned as is, so the model asks which one', { skip: process.platform !== 'darwin' }, async () => {

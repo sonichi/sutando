@@ -46,7 +46,7 @@ export function chooseWindow(windows: Array<{ app: string; title: string }>, wan
 	return { status: 'match', index: best[0] };
 }
 
-export type FocusWindowStatus = 'raised' | 'ambiguous' | 'not_found' | 'failed';
+export type FocusWindowStatus = 'raised' | 'ambiguous' | 'not_found' | 'not_trusted' | 'failed';
 
 export interface FocusWindowResult {
 	status: FocusWindowStatus;
@@ -67,26 +67,40 @@ function run(argv) {
 	var appOnly = String(argv[1] || '').trim().toLowerCase();
 	var out = function (o) { o.ms = Date.now() - t0; return JSON.stringify(o); };
 	if (!wanted) return out({ status: 'failed', error: 'no window name given' });
+	ObjC.import('ApplicationServices');
+	ObjC.bindFunction('AXIsProcessTrusted', ['bool', []]);
+	if (!$.AXIsProcessTrusted()) return out({ status: 'not_trusted' });
 	var se = Application('System Events');
 	var procs = se.applicationProcesses.whose({ backgroundOnly: false })();
 	var found = [];
+	var asked = 0, refused = 0;
 	for (var i = 0; i < procs.length; i++) {
 		var name = '';
 		try { name = procs[i].name(); } catch (e) { continue; }
 		if (appOnly && name.toLowerCase() !== appOnly) continue;
 		var wins = [];
-		try { wins = procs[i].windows(); } catch (e) { continue; }
+		asked++;
+		try { wins = procs[i].windows(); } catch (e) { refused++; continue; }
 		for (var j = 0; j < wins.length; j++) {
 			var title = '';
 			try { title = wins[j].name() || ''; } catch (e) { /* untitled */ }
 			found.push({ app: name, title: title, proc: i, win: j });
 		}
 	}
+	if (asked && refused === asked) return out({ status: 'not_trusted' });
 	var pick = chooseWindow(found, wanted);
 	if (pick.status !== 'match') { pick.scanned = found.length; return out(pick); }
 	var hit = found[pick.index];
 	var win = procs[hit.proc].windows[hit.win];
-	try { if (win.attributes.byName('AXMinimized').value()) win.attributes.byName('AXMinimized').value = false; } catch (e) { /* not minimizable */ }
+	var restored = false;
+	try { if (win.attributes.byName('AXMinimized').value()) { win.attributes.byName('AXMinimized').value = false; restored = true; } } catch (e) { /* not minimizable */ }
+	// Windows are addressed by position, and un-minimizing can reorder them: find it again by title.
+	if (restored && hit.title) {
+		var again = procs[hit.proc].windows();
+		for (var k = 0; k < again.length; k++) {
+			try { if (again[k].name() === hit.title) { win = again[k]; break; } } catch (e) { /* untitled */ }
+		}
+	}
 	win.actions.byName('AXRaise').perform();
 	procs[hit.proc].frontmost = true;
 	return out({ status: 'raised', app: hit.app, title: hit.title, scanned: found.length });

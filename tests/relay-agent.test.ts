@@ -583,6 +583,48 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		assert.deepEqual(submitted, []);
 	});
 
+	/** First look finds work; an action starts during it, so there is a second look that answers `second`. */
+	const secondLook = async (second: (i: { onNoAnswer?: () => void }) => { action: 'none' }) => {
+		let asked = 0;
+		const { relay, submitted } = agent((async (i: { onNoAnswer?: () => void }) => {
+			if (++asked > 1) return second(i);
+			relay.noteInlineAction('scroll', '{"direction":"down"}', Promise.resolve('scrolled'));
+			return { action: 'work', task: 'summarize the page' };
+		}) as never);
+		relay.onUserTurn('scroll down and summarize the page');
+		await tick(20);
+		assert.equal(asked, 2, 'looked again');
+		return submitted;
+	};
+
+	it('a second look with no answer keeps what the first look found; a real none replaces it', async () => {
+		assert.deepEqual(await secondLook((i) => { i.onNoAnswer?.(); return { action: 'none' }; }), ['summarize the page']);
+		assert.deepEqual(await secondLook(() => { throw new Error('boom'); }), ['summarize the page']);
+		assert.deepEqual(await secondLook(() => ({ action: 'none' })), []);
+	});
+
+	it('the classifier says when its none is no answer: failed, cut off or unreadable, and not for a real none', async () => {
+		const { createGeminiTurnClassifier } = await import('../src/work-request-check.js');
+		const realFetch = globalThis.fetch;
+		const noAnswers = async (reply: () => Promise<Response>, key: string | undefined = 'k') => {
+			globalThis.fetch = reply as typeof fetch;
+			let n = 0;
+			assert.deepEqual(await createGeminiTurnClassifier({ apiKey: () => key })({ utterance: 'u', recentConversation: '', onNoAnswer: () => { n++; } }), { action: 'none' });
+			return n;
+		};
+		const says = (text: string) => async () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }));
+		try {
+			assert.equal(await noAnswers(says('{"action":"none"}')), 0, 'a real none');
+			assert.equal(await noAnswers(async () => { throw new Error('timeout'); }), 1, 'failed call');
+			assert.equal(await noAnswers(says('{"action":"')), 1, 'cut off');
+			assert.equal(await noAnswers(says('{not json}')), 1, 'unreadable');
+			assert.equal(await noAnswers(says('{"action":"work"}')), 1, 'work with no task');
+			assert.equal(await noAnswers(says('{"action":"none"}'), ''), 1, 'no key');
+		} finally {
+			globalThis.fetch = realFetch;
+		}
+	});
+
 	it('an action is told to one turn only, and never to one it came long before', async () => {
 		const { relay, seen } = seenActions();
 		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
@@ -676,6 +718,9 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		// A miss that is not worded "failed" is named by the rule the model reads.
 		const missed = turnClassifierPrompt({ utterance: 'click Send', recentConversation: '', actions: [{ name: 'click_control', args: '{"name":"Send"}', outcome: 'not done: no_window' }] });
 		assert.match(missed, /outcome starts with "failed" or "not done" did not do its part, also when it is still running or its result is unknown/);
+		assert.match(missed, /or a later listed action did it\./);
+		assert.match(missed, /outcome starts with "left to the user" is final: that part is neither done nor work for the core\./);
+		assert.doesNotMatch(plain, /left to the user/);
 		assert.match((checkRequestBody(missed) as typeof body).contents[0].parts[0].text, /click_control \{"name":"Send"\}: not done: no_window/);
 	});
 

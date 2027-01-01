@@ -6,6 +6,7 @@ import type { ToolDefinition } from 'bodhi-realtime-agent';
 import type { VoiceSurfaceContribution } from '../../src/skill-setup-runner.js';
 import { isMacOS, macOSOnlyError } from '../../src/platform.js';
 import { keystrokeOutcome } from '../../src/osascript-setup-hint.js';
+import { textSize } from '../../src/text-size.js';
 import { makeFolder, type Place } from './actions.js';
 import { focusWindow, type OsascriptRunner } from './window.js';
 
@@ -49,7 +50,10 @@ export function createFocusWindowTool(run?: OsascriptRunner): ToolDefinition {
 			const { title, app = '' } = args as { title: string; app?: string };
 			if (!isMacOS()) return macOSOnlyError('focus_window');
 			const r = await focusWindow(title, app, run);
-			console.log(`${ts()} [QuickActions] focus_window "${title}"${app ? ` in ${app}` : ''} → ${r.status} scanned=${r.scanned ?? '?'} ${r.ms ?? '?'}ms`);
+			console.log(`${ts()} [QuickActions] focus_window title=${textSize(title)}${app ? ` in=${textSize(app)}` : ''} → ${r.status} scanned=${r.scanned ?? '?'} ${r.ms ?? '?'}ms`);
+			if (r.status === 'not_trusted') {
+				return { ...r, error: 'Accessibility permission is off for this app. Ask the user to turn it on in System Settings → Privacy & Security → Accessibility.' };
+			}
 			if (r.status === 'failed') return keystrokeOutcome('focus_window', r.error ?? 'failed');
 			return r;
 		},
@@ -65,5 +69,6 @@ export const tools: ToolDefinition[] = [];
 export function voiceSurface(): VoiceSurfaceContribution {
 	const offered = isMacOS() ? [makeFolderTool, focusWindowTool] : [];
 	// Each one reports what it did, so the relay's turn check sends the core only what is left of the request.
-	return { tools: offered, actionTools: offered.map(t => t.name) };
+	const actionFields = { make_folder: ['folder', 'place'], focus_window: ['title', 'app'] };
+	return { tools: offered, actionTools: offered.map(t => t.name), actionFields };
 }

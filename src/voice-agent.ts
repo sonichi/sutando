@@ -686,7 +686,7 @@ const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeToo
 let noteInlineAction: ReportAction = () => {};
 /** The same table, with each action on this computer reporting what it did: "open Slack" is not also sent to the
  *  core, and the rest of a longer request still is. */
-const sessionTools = reportActions(mainAgentTools, new Set([...SCREEN_ACTION_TOOLS, ...personalVoiceSurface.actionTools]), (...a) => noteInlineAction(...a));
+const sessionTools = reportActions(mainAgentTools, new Set([...SCREEN_ACTION_TOOLS, ...personalVoiceSurface.actionTools]), (...a) => noteInlineAction(...a), personalVoiceSurface.actionFields);
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. */
 const answeringTools = answeringToolNames(personalVoiceSurface.answeringTools);
