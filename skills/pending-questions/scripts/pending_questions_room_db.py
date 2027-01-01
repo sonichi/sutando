@@ -599,6 +599,10 @@ def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     return cards.ack_click(Path(workspace), ask_id, token, manager)
 
 
+def ack_event(workspace: Path, event_id: str, manager=None, caller=None) -> tuple:
+    return cards.ack_event(Path(workspace), event_id, manager, caller)
+
+
 def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:
     """(done, message): this session acted on the tap from its message. The card is settled and the row's
     close is recorded here, with no store call; the next reconcile writes it to the row."""
