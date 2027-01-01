@@ -54,6 +54,9 @@ CARD_CAUSE, CARD_FROZEN, CARD_LOGIN, CARD_HUMAN, CARD_UNDELIVERED = (
 CARD_BACKGROUND = "card_background"
 # Not a wedge of the pane: the session predates the worker's own folders, and only a restart shows it its inbox.
 CARD_RESTART = "card_restart"
+# What `escalate` ends in (pool_stuck_cards): a session that ended and was not brought back, a lost watcher.
+CARD_ENDED, CARD_WATCHER = "card_ended", "card_watcher"
+ESCALATION_CARDS = (CARD_ENDED, CARD_WATCHER)
 # Each wedge kind asks for a durable card.
 WEDGE_CARDS = {"abnormal": CARD_CAUSE, "stuck": CARD_FROZEN, "login": CARD_LOGIN,
                "human": CARD_HUMAN, "undelivered": CARD_UNDELIVERED, "background": CARD_BACKGROUND}

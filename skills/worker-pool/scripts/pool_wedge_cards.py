@@ -43,6 +43,7 @@ import quota_availability as qa  # noqa: E402  (src/ is on the path via pool_del
 import tmux_pane_keys  # noqa: E402
 
 SOURCE = "pool-wedge"
+SEAT_SOURCE = "tui"                             # the cards the seat's own monitor raises (core-input-watch)
 ESCAPE_ACTION = "send_escape"
 PROXY_ACTION = "restart_credential_proxy"
 RESTART_ACTION = "restart_worker"
@@ -175,6 +176,40 @@ def older_than_its_folders(workspace, worker_id, runner=None) -> "bool | None":
     return None if inbox is None else os.path.realpath(inbox) != os.path.realpath(own[0])
 
 
+def seat_card(manager, session):
+    """The open card the seat's own monitor raised for the prompt on its screen: it can answer the prompt, so
+    a second one from here would ask the owner twice. A limit and a sign-out have their own shared cards."""
+    from hitl import tui_gate
+    from hitl.manager import AUTH_KIND
+    return next((r for r in manager.active() if (r.subject or {}).get("source") == SEAT_SOURCE
+                 and r.subject.get("session") == session and r.kind != AUTH_KIND and not tui_gate.limit_card(r)), None)
+
+
+def close_doubles(workspace, *, manager=None) -> list:
+    """Close this pool's unpressed prompt cards once the seat's own monitor has one."""
+    from hitl import tui_gate
+    manager = manager or manager_for(workspace)
+    closed = []
+    for r in manager.active():
+        subj = r.subject or {}
+        if (subj.get("source") == SOURCE and subj.get("wedge") == ps.CARD_HUMAN and r.status == "pending"
+                and not tui_gate.limit_card(r) and seat_card(manager, subj.get("session"))):
+            manager.cancel(r.id)
+            closed.append(r.id)
+    return closed
+
+
+def _advice(which, cause, via_proxy) -> str:
+    """Which of worker_prompt_advice's first sentences this card starts with; "" where it has its own."""
+    import worker_prompt_advice as says
+    if via_proxy:
+        return says.PROXY
+    if cause == "pane-key-fence":
+        return says.FENCED
+    return {ps.CARD_CAUSE: says.ERROR, ps.CARD_FROZEN: says.FROZEN, ps.CARD_RESTART: says.RESTART,
+            ps.CARD_UNDELIVERED: says.UNDELIVERED, ps.CARD_BACKGROUND: says.BACKGROUND}.get(which, "")
+
+
 def _jump(session):
     from hitl.schema import Action
     return Action(id="open_terminal", kind="open_terminal", label=f"Open terminal ({session})")
@@ -195,6 +230,8 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
     text = capture(socket, session, runner)
     if text is None:
         return {"worker_id": worker_id, "outcome": "indeterminate", "probe": "pane unread"}
+    manager = manager or manager_for(workspace)
+    cause, via_proxy = "", False
     seat = seat_label(workspace, worker_id)
     frame = cw.raw_state_id(text)
     pane = sup.classify_pane_text(text, runtime, workspace=workspace,
@@ -217,6 +254,9 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             title=f"{seat} · usage limit", device=device, kind="core-blocked", turn_on_action=False)
     elif which == ps.CARD_HUMAN:
         import worker_prompt_advice
+        shown = seat_card(manager, session)
+        if shown:
+            return {"worker_id": worker_id, "outcome": "carded", "hitl_id": shown.id, "wedge": which, "shared": True}
         req = choice_request(
             (f"{worker_prompt_advice.lead(seat, text, here=False)}\n\n"
              f"{seat} (tmux session {session}) owes work and is waiting at a gate or usage limit."),
@@ -302,7 +342,10 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             "\n".join(body), actions, f"{SOURCE}:{session}:cause:{cause}", subject,
             runtime=runtime, title=f"{seat} · {abn.kind}: {cause}", device=device,
             kind="choice" if via_proxy else "core-blocked", turn_on_action=via_proxy)
-    manager = manager or manager_for(workspace)
+    advice = _advice(which, cause, via_proxy)
+    if advice:
+        import worker_prompt_advice
+        req.message = f"{worker_prompt_advice.first(advice, seat)}\n\n{req.message}"
     if subject.get("episode"):
         import worker_limit_card
         made = worker_limit_card.raise_member(manager, Path(workspace), req, seat, text, text)
@@ -509,6 +552,8 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
     for r in manager.active():
         subj = r.subject or {}
         w = subj.get("worker_id")
+        if subj.get("source") == SOURCE and subj.get("wedge") in ps.ESCALATION_CARDS:
+            continue                                # pool_stuck_cards closes its own
         # A worker in either list has a session: this sweep read its pane.
         if (r.status != STATUS_IN_PROGRESS and card_worker(r) not in {*worker_ids, *wedges}
                 and nothing_left(workspace, r, runner)):

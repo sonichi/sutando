@@ -1626,6 +1626,13 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
         return None
 
 
+def idle_seat_guess(seat, state, kind, prompt, owes):
+    """A worker seat known to owe no work whose screen only might be a prompt: nobody waits on it, and the
+    guess has been wrong about a seat that was fine, so the owner gets no card for it. `owes()` is asked last."""
+    return bool(seat and state in ("blocked-human", "blocked-known") and _ambiguous_gate(kind, prompt)
+                and owes() is False)
+
+
 def login_confirm_step(since, state, kind, now, confirm_s=LOGIN_CONFIRM_S):
     """(settling, since) for a signed-out reading: it settles until it has held for
     `confirm_s`; any other reading resets the clock."""
@@ -1696,6 +1703,14 @@ def _card_open(manager, session):
         return any((r.subject or {}).get("session") == session and (r.subject or {}).get("gate") == sag.KIND
                    for r in manager.active())
     except Exception:  # noqa: BLE001 - unread: let the manager dedup decide
+        return True
+
+
+def _pressed(manager, session):
+    """Whether an open card of this session holds an answer that is still to be typed or checked."""
+    try:
+        return any((r.subject or {}).get("session") == session and r.status != "pending" for r in manager.active())
+    except Exception:  # noqa: BLE001 - unread: go on as with a pressed card
         return True
 
 
@@ -2448,6 +2463,9 @@ def main():
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):
                 pass  # the account card is this limit's (or sign-out's) one message
+            elif verdict == "escalate" and not _pressed(hitl, a.session) and idle_seat_guess(
+                    a.seat and owes_cmd, state, kind, prompt, lambda: owes_work(a.seat, workspace, owes_cmd, owes_memo)):
+                pass  # an idle worker with a screen that only might ask something
             elif verdict == "escalate" and account_card and account_card.get("retrying"):
                 pass  # still being answered: its one card follows if it is not answered within the minute
             elif verdict == "escalate" and (account_acted or (account_card and sag.carded(
