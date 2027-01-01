@@ -323,8 +323,8 @@ class CardButtons(Base):
         req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
         ids = [a.id for a in req.actions]
         self.assertEqual(ids, [sw(self.ws, "opus-5-5"), sw(self.ws, "sonnet-5-1m-context"), sw(self.ws, "haiku"),
-                               "refresh_options"],
-                         "the models but the capped one; no core action, no purchase, nothing worse than a model")
+                               "retry_now", "refresh_options"],
+                         "the models but the capped one, then going on with the same; no core action, no purchase")
         self.assertEqual(req.title, "Mira has used up its Fable limit")
         self.assertIn("Tap a model and it goes on at once", req.message)
         self.assertNotIn(recovery.SEAT_MODEL_SWITCH, req.message, "the card's own buttons are the way")
@@ -351,7 +351,7 @@ class CardButtons(Base):
                  "Tap a model and it goes on at once, or let it wait.")
         self.assertEqual(req.message, words)
         self.assertEqual([a.label for a in req.actions], ["Opus 5.5 (may cost extra)", "Sonnet 5 (1M context) (may cost extra)",
-                                                          "Haiku 4.5 (may cost extra)", "Refresh options"])
+                                                          "Haiku 4.5 (may cost extra)", "Retry now", "Refresh options"])
         from hitl.projector import fallback_body
         self.assertEqual(fallback_body(req), words, "no alarm and no machine name around it")
         self.assertEqual((req.title, req.device["name"]), ("Mira has used up its Fable limit", "Mira"))
@@ -374,6 +374,28 @@ class CardButtons(Base):
         with mock.patch.object(connections, "read_rows", side_effect=OSError("unread")):
             self.assertEqual(RA.seat_name(self.ws, SEAT_SESSION, "worker b35461a4 (b35461a4)"), "A worker")
 
+        odd = [{"worker": "b35461a4", "agent_display_name": "Mi*ra `x` [a]"}]
+        with mock.patch.object(connections, "read_rows", return_value=odd):
+            self.assertEqual(RA.seat_name(self.ws, SEAT_SESSION, SEAT), "Mira x a", "it stands in bold text")
+
+    def test_the_card_says_what_the_automatic_switch_tried_but_not_how_a_menu_read(self):
+        import limit_auto_switch
+        self.at_eleven()
+        tried = "I tried to switch to Opus 5.5 by myself, but this account cannot use it."
+        for note, want in ((tried, tried), (f"{tried} {limit_auto_switch.UNREAD} It has words", tried), (limit_auto_switch.UNREAD, "")):
+            for r in self.mgr.active():
+                self.mgr.resolve(r.id)
+            req = M.escalate(self.mgr, "blocked-human", "d", "turn-rejected", self.RESET, SEAT_SESSION, seat=SEAT, runtime="claude",
+                             workspace=self.ws, note=note)
+            self.assertTrue(req.message.endswith(f"or let it wait.\n\n{want}".rstrip()), req.message)
+
+    def test_a_list_read_again_meanwhile_costs_a_button_and_never_the_card(self):
+        real = RA.model_names(self.ws, "claude", SEAT_SESSION)
+        gone = next(iter(k for k in real if "Haiku" in real[k]))
+        with mock.patch.object(RA, "model_names", lambda *a: {k: v for k, v in real.items() if k != gone}):
+            req = self.card(kind="turn-rejected", prompt=self.RESET, seat=SEAT)
+        self.assertEqual([a.label.split(" (")[0] for a in req.actions], ["Opus 5.5", "Sonnet 5", "Retry now", "Refresh options"])
+
     def refresh(self, got, pane=None):
         """Tap Refresh options on the worker's card; `got` is what open_and_read answers."""
         import limit_auto_switch
@@ -392,7 +414,7 @@ class CardButtons(Base):
         req, receipt, opened = self.refresh(({"rows": runtime_models.menu_frame(text)["rows"], "why": ""}, ""))
         self.assertEqual((receipt["outcome"], opened.call_count, req.status), ("done", 1, "pending"))
         labels = [a.label for a in req.actions]
-        self.assertEqual(labels, ["Sonnet 5.6", "Opus 5.6", "Haiku 5.5", "Refresh options"])
+        self.assertEqual(labels, ["Sonnet 5.6", "Opus 5.6", "Haiku 5.5", "Retry now", "Refresh options"])
         self.assertTrue(req.message.endswith("or let it wait.\n\nThese are the models its own menu offers now."), req.message)
         self.assertEqual(runtime_models.entries(self.ws, "claude"), core, "the core's list is not touched")
         pick = next(a.id for a in req.actions if a.label == "Opus 5.6")
@@ -411,7 +433,8 @@ class CardButtons(Base):
         self.assertEqual(self.audit()[-1]["outcome"], "failed")
 
     def test_no_menu_is_opened_unless_the_worker_stands_idle_at_its_limit(self):
-        for pane in ("", "❯ hello\n⏺ Hi.\n", LIMIT_MENU, self.PANE.replace(" " * 40 + "✔", "\n✳ Working… (3s · esc to interrupt)\n\n" + " " * 40 + "✔")):
+        over = FABLE_REFUSED.join(("❯ go on\n  ⎿  ", "\n\n❯ and now\n⏺ Done.\n\n✻ Worked for 5s\n"))
+        for pane in ("", "❯ hello\n⏺ Hi.\n", over, LIMIT_MENU, self.PANE.replace(" " * 40 + "✔", "\n✳ Working… (3s · esc to interrupt)\n\n" + " " * 40 + "✔")):
             req, receipt, opened = self.refresh(({"rows": {}, "why": ""}, ""), pane)
             self.assertEqual((receipt["outcome"], opened.called, self.keys), ("failed", False, []), pane[-80:])
 

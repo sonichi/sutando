@@ -1456,13 +1456,15 @@ def _name_seat(req, session, seat):
     return req
 
 
-def _plain_seat(req, session, seat, runtime, workspace, model, prompt):
+def _plain_seat(req, session, seat, runtime, workspace, model, prompt, note=""):
     """A worker's card for one model's limit, in its owner's words: no id, session name, state or gate."""
+    import limit_auto_switch
     import recovery_actions as ra
     now = time.time()
+    note = note.split(limit_auto_switch.UNREAD)[0].strip()  # what was tried; not how a menu read
     name, reset = ra.seat_name(workspace, session, seat), core_limit_hold.parse_reset(prompt or "", now)
     plain = {"name": name, "model": model, "until": ra.until_words(reset, now) if reset else ""}
-    req.message, req.actions = ra.plain_limit(plain, req.actions, ra.model_names(workspace, runtime, session))
+    req.message, req.actions = ra.plain_limit(plain, req.actions, ra.model_names(workspace, runtime, session), note)
     req.title = f"{name} has used up its {model} limit"
     req.device = {"id": session, "name": name}
     req.subject = {**(req.subject or {}), "seat": name, ra.PLAIN: plain}
@@ -1607,7 +1609,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
         if queued:
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
-            req = _plain_seat(req, session, seat, runtime, workspace, capped, prompt) if capped else _name_seat(req, session, seat)
+            req = _plain_seat(req, session, seat, runtime, workspace, capped, prompt, note) if capped else _name_seat(req, session, seat)
         got = manager.create(req)
         if got.id == req.id:
             if kind == sag.KIND and workspace is not None:

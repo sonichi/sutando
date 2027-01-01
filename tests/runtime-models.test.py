@@ -217,17 +217,18 @@ class SeatList(unittest.TestCase):
 
     def test_the_model_the_core_runs_is_offered_where_the_list_lacks_it(self):
         self.core = "claude-opus-5-6"
-        self.assertEqual(self.labels(), ["Opus 5.6", *self.OLD])
+        self.assertEqual(self.labels(), ["Opus 5.6 (may cost extra)", *self.OLD], "it may be missing because it is billed extra")
         self.assertEqual(self.labels(None), self.OLD, "the core's own card is as it was")
         key = RM.entries(self.ws, "claude", SEAT_SESSION)[0]["key"]
         self.assertEqual(RM.entry(self.ws, "claude", key, SEAT_SESSION)["arg"], "claude-opus-5-6", "the tap finds it")
         self.assertNotIn("Opus 5.6", self.labels(limited="Opus"))
-        self.accounts[SEAT_SESSION] = "b"
-        self.assertEqual(self.labels()[0], "Opus 5.6 (may cost extra)", "on another account nobody knows")
-        self.accounts[SEAT_SESSION], self.core = "a", "claude-opus-5-5"
-        self.assertEqual(self.labels()[0], "Opus 5.5", "listed already: once, and the core shows that it costs nothing extra")
+        self.core = "claude-opus-5-5"
+        self.assertEqual(self.labels(), self.OLD, "listed already: once, as its menu says it")
         for self.core in ("opus", "claude-sonnet-5[1m]", "gpt-6"):
             self.assertEqual(self.labels(), self.OLD)
+        self.core = "claude-opus-5-5"
+        RM.record(self.ws, "claude", [{"label": "Opus 5.5", "model": "Opus 5.5", "arg": "claude-opus-5-5"}], seat=SEAT_SESSION)
+        self.assertEqual(self.labels(), ["Opus 5.5"])
 
 
 class OpaqueTokens(unittest.TestCase):

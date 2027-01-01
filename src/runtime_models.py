@@ -379,23 +379,20 @@ def entries(workspace: Path, runtime: Optional[str], seat: Optional[str] = None)
     if not data or not 0 <= time.time() - float(data.get("at") or 0) <= SEAT_LIST_S or data.get("account") != _account(workspace, seat):
         data = read(workspace, runtime)
     rows = [e for e in (data or {}).get("entries") or [] if isinstance(e, dict) and e.get("key")]
-    return _with_cores_model(workspace, seat, rows) if seat and runtime == "claude" else rows
+    return _with_cores_model(workspace, rows) if seat and runtime == "claude" else rows
 
 
-def _with_cores_model(workspace: Path, seat: str, rows: List[Dict]) -> List[Dict]:
+def _with_cores_model(workspace: Path, rows: List[Dict]) -> List[Dict]:
     """`rows` with the model the core's session reports it runs, first when they lack it: a menu opened before a model
-    came out does not list it. Its cost is in doubt only where the worker is on another account."""
+    came out does not list it. Its cost is never known: a list also lacks a row that its menu said is billed extra."""
     import core_session_model
     arg = core_session_model.observed(Path(workspace)) or ""
     m = re.fullmatch(r"claude-([a-z]+)-(\d+(?:-\d+)*)", arg)
-    if not m:
+    if not m or any(e.get("arg") == arg for e in rows):
         return rows
-    known = _account(workspace, seat) == _account(workspace, None) != "none"
-    if any(e.get("arg") == arg for e in rows):
-        return [{**e, "unclear": False} if known and e.get("arg") == arg else e for e in rows]
     name = f"{m.group(1).capitalize()} {m.group(2).replace('-', '.')}"
     key = "o" + hmac.new(_secret(Path(workspace)), f"core\n{arg}".encode(), hashlib.sha256).hexdigest()[:TOKEN_HEX]
-    return [{"key": key, "label": name, "model": name, "arg": arg, "current": False, "unclear": not known}, *rows]
+    return [{"key": key, "label": name, "model": name, "arg": arg, "current": False, "unclear": True}, *rows]
 
 
 def entry(workspace: Path, runtime: Optional[str], key: str, seat: Optional[str] = None) -> Optional[Dict]:

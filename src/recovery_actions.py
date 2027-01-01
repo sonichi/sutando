@@ -159,7 +159,8 @@ def seat_name(workspace: Path, session: str, seat: str) -> str:
     except Exception:  # noqa: BLE001 - an unreadable record leaves the pool's name
         named = ""
     label = re.sub(r"^worker\s+|\s*\([0-9a-f]{8,}\)\s*$", "", seat)
-    return " ".join(named.split()) or ("A worker" if re.fullmatch(r"[0-9a-f]{8,}|", label) else label)
+    named, label = (" ".join(re.sub(r"[*`~|<>\[\]\\]", "", n).split()) for n in (named, label))    # it stands in bold text
+    return named or ("A worker" if re.fullmatch(r"[0-9a-f]{8,}|", label) else label)
 
 
 def until_words(reset: float, now: float) -> str:
@@ -172,10 +173,12 @@ def until_words(reset: float, now: float) -> str:
 
 
 def plain_limit(plain: Dict, actions: List, names: Dict[str, str], note: str = "") -> tuple:
-    """(message, actions) of a worker's card for one model's limit: a button per model; where there is none, the rest."""
-    switches = [replace(a, label=names[a.id.partition(":")[2]]) for a in actions if a.id.startswith(recovery.SWITCH_MODEL + ":")]
+    """(message, actions) of a worker's card for one model's limit: a button per model, then the rest; the
+    terminal only where there is no model. One that a list read since no longer names is left out."""
+    switches = [replace(a, label=names[a.id.partition(":")[2]]) for a in actions if a.id.partition(":")[0] == recovery.SWITCH_MODEL
+                and a.id.partition(":")[2] in names]
     rest = [replace(a, label="Open terminal") if a.kind == "open_terminal" else a for a in actions
-            if not a.id.startswith(recovery.SWITCH_MODEL + ":") and not (switches and (a.id == recovery.RETRY_NOW or a.kind == "open_terminal"))]
+            if not a.id.startswith(recovery.SWITCH_MODEL + ":") and not (switches and a.kind == "open_terminal")]
     until = f" until {plain['until']}" if plain.get("until") else ""
     what = "Tap a model and it goes on at once, or let it wait." if switches else f"It goes on after that. {recovery.SEAT_MODEL_SWITCH}"
     return f"**{plain['name']} has used up its {plain['model']} limit**{until}.\n{what}" + (f"\n\n{note}" if note else ""), switches + rest
@@ -555,7 +558,7 @@ def _refresh_seat(req, target: Target, runner: Runner, now: float):
     plain = _SGR.sub("", shown)
     why = target.refusal_on(shown)
     if not why and (_limit_menu(shown) or pane_gate.turn_running(shown)
-                    or not (pane_gate.limit_standing(plain, req.runtime) or _NAMED_CAP.search(plain))):
+                    or not pane_gate.limit_standing(plain, req.runtime)):
         why = "it does not stand idle at its limit"
     if not why:
         try:
