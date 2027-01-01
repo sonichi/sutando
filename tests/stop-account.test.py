@@ -129,23 +129,6 @@ class OnTheStop(Base):
         self.assertEqual(self.sent, [("", "")])
         self.assertNotIn("on", self.notice().load())
 
-    def test_an_old_record_without_the_fields_is_read_and_closed_as_before(self):
-        q = self.notice()
-        q.hit("3pm", NOW + 7200, model="Fable")
-        old = {k: v for k, v in q.load().items() if k not in ("v", "on", "of", *cqn.STOP_MARKS)}
-        q.save(old)
-        self.assertEqual([k for k in cqn.STOP_MARKS if k in self.record()], [])
-        q.hit("3pm", NOW + 7200, tasks=["task-2"])
-        self.assertEqual(self.sent[-1], ("", ""), "nothing is made up for it")
-        self.assertEqual((q.cleared(), q.load()), ("quota-cleared", {}))
-        self.assertEqual(cqn.recovered_stops(self.ws, self.t), [], "closed as it was made, and never listed")
-        q.hit("3pm", NOW + 7200, model="")
-        q.save({k: v for k, v in q.load().items() if k != "v"})
-        self.on = B
-        self.assertEqual((q.cleared(), cqn.open_stop(self.ws)), ("quota-cleared", self.stops[-1]), "its account is kept to")
-        self.on = A
-        self.assertEqual((q.cleared(), q.load(), cqn.recovered_stops(self.ws, self.t)), ("", {}, []))
-
     def test_a_codex_core_names_its_own_account(self):
         self.notice(kind="codex").hit("3pm", NOW + 7200)
         with patch.object(sa, "codex_digest", return_value=B):
@@ -471,6 +454,30 @@ class Recovered(Stops):
         self.assertEqual((self.open(), self.closed), ([third, first], [second]))
         self.on = ""
         self.assertEqual(self.notice().hit("3pm", self.t + 60, model=""), "", "an unread account's limit is the one told")
+
+    def test_an_old_record_without_the_fields_is_read_and_has_no_proof(self):
+        q = self.notice()
+        q.hit("3pm", NOW + 7200, model="Fable")
+        old = {k: v for k, v in q.load().items() if k not in ("v", "on", "of", *cqn.STOP_MARKS)}
+        q.save(old)
+        self.assertEqual([k for k in cqn.STOP_MARKS if k in self.record()], [])
+        q.hit("3pm", NOW + 7200, tasks=["task-2"])
+        self.assertEqual(self.sent[-1], ("", ""), "nothing is made up for it")
+        for self.on in (B, A, ""):
+            self.assertEqual((self.works(), self.works(False), self.open(), self.over()), ([], [], [self.stops[0]], None))
+
+    def test_a_stop_made_by_older_code_closes_on_its_own_account_alone_and_is_listed(self):
+        """As a version before left it: the account kept, no model, no mark of this rule."""
+        for why, by_screen in ((None, True), (None, False), (cqn.SIGNED_OUT, True)):
+            with self.subTest(why=why, by_screen=by_screen):
+                self.setUp()
+                first = self.stopped(**({"why": why, "reset": None} if why else {"model": None}))
+                q = self.notice()
+                q.save({k: v for k, v in q.load().items() if k not in ("v", "of", "ran")})
+                self.on = B
+                self.assertEqual((self.works(by_screen), self.open(), self.over()), ([], [first], None), "only B works")
+                self.on, self.model = A, "sonnet"
+                self.assertEqual((self.works(by_screen), self.open(), self.over()), ([first], [None], [first]))
 
     def test_another_account_or_model_working_lists_nothing(self):
         self.stopped(model="Fable")

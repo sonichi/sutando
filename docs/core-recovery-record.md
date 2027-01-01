@@ -114,7 +114,9 @@ What closes a stop, for the engine and for a reader:
   that names no model and was met on a model that could not be read. Such a stop stays open, with its
   card, and is never listed as recovered.
 - A card and its stop end together: whenever the engine closes a card, that stop is in `recovered_stops`.
-  The one exception is a stop made by an engine older than this rule, which closes as it did then.
+- A stop made by an older engine is held to the same. Where its record kept the account, that account
+  working closes it, and it is listed. Where the record kept none, or only its card is left, it stays
+  open with its card.
 - A sign-out closes once the account that was signed out is confirmed working, or runs into a limit. Another
   account's sign-in leaves it open.
 
