@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The owner-mention playbook's only writer of its result: dedupes, batches, quotes, publishes.
+"""The owner-mention playbook's only writer of its result: dedupes, quotes, publishes.
 
-One notice per mentioned room per window (default 10 minutes). A mention inside the window is
-kept as pending and goes out with the next notice that is sent, for that room or any other; a
+Every mention is told at once. With --window-min above 0, one notice per room per window: a
+mention inside it is kept as pending and goes out with the next notice that is sent, for that room or any other; a
 pending line is never sent twice. A message already noted is skipped.
 
 The backend (s.space `owner.mentioned_by_*`) queues both of its shapes in the owner DM, so the
@@ -52,7 +52,7 @@ from delivery import disposal, task_dispatch  # noqa: E402
 
 PUBLISHER = REPO / "src" / "result_publish.py"
 SKIP_BODY = "[no-send]"
-WINDOW_MIN = 10
+WINDOW_MIN = 0  # a held mention goes out only with a later one, so nothing is held by default
 PENDING_MAX = 20
 SEEN_MAX = 500
 # quote(safe=''): a room id is %21..., an event id %24..., only unreserved chars and %XX.
