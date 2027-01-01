@@ -76,6 +76,18 @@ describe('the close of a goodbye after a refused tool', () => {
 		assert.notEqual(c.closedAt(), undefined);
 	});
 
+	it('pieces of speech sent at once play one after the other', () => {
+		const c = closing();
+		c.advance(2_000);
+		c.win.refused(c.now());
+		for (let i = 0; i < 3; i++) c.win.speechSent(1_000);
+		c.win.turnEnded();
+		c.advance(5_499); // three seconds of speech and half a second more
+		assert.equal(c.closedAt(), undefined, 'the last piece is still to come');
+		c.advance(5_750);
+		assert.notEqual(c.closedAt(), undefined);
+	});
+
 	it('speech still playing holds the close past the cap for an answer, up to its own cap', () => {
 		const c = closing();
 		c.advance(2_000);
