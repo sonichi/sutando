@@ -255,6 +255,9 @@ CLAUDE = RuntimeAdapter(
     gate_signatures=tuple(CLAUDE_GATE_SIGNATURES), spinner_turns=True,
 )
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
+# The key hints Codex draws below its box come and go with the first letter typed (0.167, 0.179), whatever keys they
+# name and wherever they stand in their row: they say nothing about a change there.
+_CODEX_HINT = re.compile(r"(?:^| · | {2,})[^\s·]+(?: ?\+ ?[^\s·]+)* (?:for agents|for shortcuts|to queue(?: message)?)(?= · | {2,}|$)", re.M)
 CODEX = RuntimeAdapter(
     name="codex", glyph="›", idle_ready=CODEX_IDLE,
     gate_signatures=(("session-limit", _LIMIT_TITLE),) + tuple(
@@ -1001,6 +1004,11 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
     return pane_composer.prompt_index((capture or "").splitlines(), adapter)
 
 
+def codex_below(below: str) -> str:
+    """What stands below Codex's box (after_prompt), without the key hints that change as a line is typed."""
+    return "\n".join(_CODEX_HINT.sub("", row).strip(" ·") for row in below.splitlines()).rstrip()
+
+
 def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
     """The last prompt row opens Claude Code's own input box: its glyph stands in the first column, right under a rule
     (which may carry the session's name) and over another one. A dialog takes the box's place, and its caret row
@@ -1347,7 +1355,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(v.state)
         return 0
     if a.cmd == "after":
-        print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
+        below = after_prompt(_read_stdin(), adapter, getattr(a, "width", 0))
+        print(codex_below(below) if adapter is CODEX else below)
         return 0
     if a.cmd in ("dialog-below", "unknown-below"):
         text = _read_stdin()
