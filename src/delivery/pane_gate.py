@@ -434,9 +434,12 @@ _MODES = ("bypass permissions on", "accept edits on", "auto mode on", "plan mode
 # Only right below the box: the status line Sutando sets, the model first, else a share of a limit or the account.
 _STATUS_ROW = re.compile(r"(?:Opus|Sonnet|Haiku|Fable) ?(?:\d.*|…)|claude-[a-z]+-\d.*|(?:[^·?:]{2,40} · )?(?:5h|7d) [\d.]+%.*"
                          r"|previous account\b.*|[^\s@]+@[^\s@]+(?: · .*)?")
+_LIMIT_ROW = re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I)
+# The end of that row where the window is too narrow for it: known only right under it.
+_LIMIT_ROW_END = re.compile(r"(?:/ )?/usage-credits to keep using Claude Code")
 _BELOW_ROWS = (
     re.compile(r"─+"),
-    re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I),
+    _LIMIT_ROW,
     re.compile(r"(?:⎿\s+)?Automatic continue stopped · your login changed or ended · send a prompt to continue"),
     re.compile(r"⧉\s+\S.*"),
     re.compile(r"(?:[✔✗✘⚠] ?)?(?:Update (?:installed|available)|Auto-update failed|Checking for updates|Updating"
@@ -458,9 +461,12 @@ def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0
     why = dialog_below(capture, adapter, width)
     if why:
         return why
-    helpers, first = False, True
+    helpers, first, over = False, True, ""
     for raw in after_prompt(capture, adapter, width).splitlines():
-        row = _SGR.sub("", raw).strip()
+        above, row = over, _SGR.sub("", raw).strip()
+        over = row
+        if _LIMIT_ROW_END.fullmatch(row) and _LIMIT_ROW.fullmatch(above):
+            continue
         asks = bool(_ASKS.search(row))
         if not row or not asks and any(rx.fullmatch(row) for rx in _BELOW_ROWS):
             continue

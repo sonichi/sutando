@@ -23,15 +23,35 @@ LOOK_S, SETTLE_S, STEP_S, CLOSE_S, CLOSES = 0.15, 0.3, 3.0, 3.0, 3
 OPEN_S = 45.0
 # \s: a no-break space stands there. A notice above the input box is indented too, and may come and go.
 _ANSWER = re.compile(r"❯\s/model\s*\n\s*⎿\s+(\S.*(?:\n[^\S\n]{4,}\S.*)*)(?:\n(?:[^\S\n].*)?)*")
-_RULE = re.compile(r"^\s*─{10,}")
+_RULE = re.compile(r"^\s*[─━]{10,}")
+#: The box's top rule where the session's title leaves little or nothing of it.
+_TITLED = re.compile(r"^─* \S.* ─\s*$")
+_TYPED = re.compile(r"^❯\s\S.*", re.M)
+_TURN = re.compile(r"^[›❯]\s", re.M)
 
 
-def _answers(pane: str) -> Tuple[List[str], str]:
-    """What Claude Code said to each `/model` that ends the transcript, with nothing but a notice and the input box after it,
-    and the transcript above those."""
+def transcript(pane: str) -> List[str]:
+    """The lines of `pane` above Claude Code's input box."""
     lines = pane.splitlines()
-    rules = [i for i, ln in enumerate(lines) if _RULE.match(ln)]
-    text = observer_band.above_band("\n".join(lines[:rules[-2] if len(rules) > 1 else len(lines)]))
+    rules = [i for i, ln in enumerate(lines) if _RULE.match(ln) or _TITLED.match(ln) and lines[i + 1:i + 2] and lines[i + 1].startswith("❯")]
+    return lines[:rules[-2] if len(rules) > 1 else len(lines)]
+
+
+def _newer_turn(text: str, before: str) -> int:
+    """Where a turn that began after the last `/model` in `text` starts, its end when there is none. One whose first
+    typed line was in view `before` is no newer than that screen."""
+    at = text.rfind("❯ /model")
+    turn = _TURN.search(text, at + 1) if at >= 0 else None
+    typed = _TYPED.search(text, turn.start()) if turn else None
+    return turn.start() if typed and typed.group().rstrip() not in before else len(text)
+
+
+def _answers(pane: str, before: Optional[str] = None) -> Tuple[List[str], str]:
+    """What Claude Code said to each `/model` that ends the transcript, with nothing but a notice and the input box after it,
+    and the transcript above those. With `before`, a queued turn that began since may stand under the last one."""
+    text = observer_band.above_band("\n".join(transcript(pane)))
+    if before is not None:
+        text = text[:_newer_turn(text, before)].rstrip("\n")
     said = []
     while "❯ /model" in text:
         at = text.rindex("❯ /model")
@@ -54,7 +74,7 @@ def answer(pane: Optional[str], before: Optional[str]) -> str:
     """Claude Code's own line under this `/model`: "Kept model as ..." when nothing was chosen. It counts only below the
     line of the conversation that was the last one in view `before`, still in view now, and only when it was not below
     that line then. '' in any other case: an old answer confirms nothing, wherever it comes back into view."""
-    (said, above), (old, was) = _answers(pane or ""), _answers(before or "")
+    (said, above), (old, was) = _answers(pane or "", before or ""), _answers(before or "")
     return said[-1] if _spoken(was) and _spoken(above) == _spoken(was) and len(said) > len(old) else ""
 
 

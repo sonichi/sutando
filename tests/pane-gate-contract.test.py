@@ -2202,6 +2202,14 @@ class DialogBelow(unittest.TestCase):
             for below in (f"  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"{bypass}\n\n  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"  {head}\n  ◯ Delete\n{bypass}\n"):
                 self.assertIn("'◯ Delete", pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), "choices, not helpers: no two spaces before a description")
 
+    def test_the_limit_row_wrapped_by_a_narrow_window_is_known_as_a_whole(self):
+        pane = (REPO / "tests/fixtures/pane-claude-titled-box-at-limit.txt").read_text()
+        self.assertIsNone(pg.unknown_below(pane, pg.CLAUDE, 80))
+        end = "  /usage-credits to keep using Claude Code\n"
+        bypass = "  ⏵⏵ bypass permissions on\n"
+        for below in (end, bypass + end, "  ⚠ Usage limit reached · resets 2pm ·\n  Delete it all\n", "  ⚠ Usage limit reached · resets 2pm ·\n" + end.rstrip() + " now? \n"):
+            self.assertIsNotNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), below)
+
     def test_the_task_watch_mods_own_waiting_row_does_not_hold_up_its_line(self):
         source = (REPO / "src/agent/claude/task-watch-mod/hooks/register.ts").read_text()
         for tail in ("waiting — type anything to resume", "waiting — type once more to resume"):
