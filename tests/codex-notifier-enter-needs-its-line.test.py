@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -21,6 +22,8 @@ sys.modules["pane_gate"] = gate
 spec.loader.exec_module(gate)
 
 LINE = "Sutando task ready: task-1.txt. Read /w/tasks/task-1.txt, follow AGENTS.md, and write the result to /w/results/task-1.txt."
+WIDTH = 60
+WRAPPED = "› " + "\n  ".join(textwrap.wrap(LINE, WIDTH - 3, break_on_hyphens=False))
 FOOT = "\n\n  gpt-5.5 high · ~/work\n"
 
 # Draws an input box the way Codex does. MODE: what it does with the text and the Enter it gets.
@@ -31,11 +34,12 @@ import shutil, signal, time
 tty.setraw(0)
 text, enters = "", 0
 def draw():
-    rows = textwrap.wrap(text, 60, break_on_hyphens=False) or ["\x1b[2mAsk Codex to do anything\x1b[22m"]
+    cols, lines = shutil.get_terminal_size()
+    rows = textwrap.wrap(text, cols - 3, break_on_hyphens=False) or ["\x1b[2mAsk Codex to do anything\x1b[22m"]
     if mode == "question" and text:
         rows = ["1. Yes, proceed", "2. No"]
     if mode == "short":
-        rows = (textwrap.wrap(text, shutil.get_terminal_size().columns - 4) or rows)[-max(1, shutil.get_terminal_size().lines // 2 - 2):]
+        rows = rows[-max(1, lines // 2 - 2):]
     out = ["\x1b[2J\x1b[H", "\x1b[1m›\x1b[0m " + rows[0], *("  " + r for r in rows[1:]), "", "  gpt-5.5 high · ~/work"]
     os.write(1, "\r\n".join(out).encode())
 draw()
@@ -58,32 +62,37 @@ while True:
         text += " and mine"
     draw()
     if mode == "behind" and text:
-        os.write(1, b"\x1b[" + str(len(textwrap.wrap(text, 60, break_on_hyphens=False)) + 2).encode() + b";1H  and mine\x1b[K\r\n\r\n  gpt-5.5 high \xc2\xb7 ~/work")
+        os.write(1, b"\x1b[" + str(len(textwrap.wrap(text, shutil.get_terminal_size().columns - 3, break_on_hyphens=False)) + 2).encode() + b";1H  and mine\x1b[K\r\n\r\n  gpt-5.5 high \xc2\xb7 ~/work")
 '''
 
 
 class WhatTheBoxHolds(unittest.TestCase):
-    def holds(self, capture, staged=LINE, below=FOOT):
-        return gate.box_holds(capture, staged, below)
+    def holds(self, capture, staged=LINE, below=FOOT, width=None):
+        width = WIDTH if width is None else width
+        return gate.box_holds(capture, staged, width, below)
 
     def test_each_answer(self):
-        words = LINE.split(" ")
-        wrapped = "› " + " ".join(words[:6]) + "\n  " + " ".join(words[6:12]) + "\n  " + " ".join(words[12:])
-        tail = "› " + " ".join(words[6:12]) + "\n  " + " ".join(words[12:])
+        words, parts = LINE.split(" "), textwrap.wrap(LINE, WIDTH - 3, break_on_hyphens=False)
+        self.assertGreater(len(parts), 2)
+        wrapped, tail = WRAPPED, "› " + "\n  ".join(parts[1:])
         for capture, want in (
-                ("› " + LINE + FOOT, "exact"), ("old › text\n\n" + wrapped + FOOT, "exact"), (wrapped, "exact"),
+                (WRAPPED + FOOT, "exact"), ("old › text\n\n" + wrapped + FOOT, "exact"), (wrapped, "part"),
                 (tail + FOOT, "other"), (tail.replace("\n", "   ↑\n") + FOOT, "other"),
-                (wrapped + "\n\n  and mine" + FOOT, "more"), (wrapped + "\n\n\n  and mine", "more"),
-                ("› " + LINE + FOOT.replace("high", "low"), "more"), (wrapped + " and mine" + FOOT, "more"),
+                (wrapped + "\n\n  and mine" + FOOT, "part"), (wrapped + "\n\n\n  and mine", "part"),
+                (WRAPPED + FOOT.replace("high", "low"), "more"), (wrapped + " and mine" + FOOT, "more"),
                 ("› " + " ".join(words[:6]) + FOOT, "part"), ("› my own draft" + FOOT, "other"),
                 ("› \x1b[2mAsk Codex to do anything\x1b[22m" + FOOT, "empty"), ("no box here\n", "unread"), ("", "unread"),
                 ("› 1. Yes, proceed\n  2. No" + FOOT, "other")):
             self.assertEqual(self.holds(capture), want, capture)
 
+    def test_text_behind_an_empty_row_of_a_short_line(self):
+        self.assertEqual(self.holds("› short" + FOOT, "short"), "exact")
+        self.assertEqual(self.holds("› short\n\n  and mine" + FOOT, "short"), "more")
+
     def test_the_rows_below_may_go_and_count(self):
         below = "\n\n  gpt-5.5 high · ~/work · 97% left\n  ← for agents · ? for shortcuts   ⚠ 1 warning · f2 to view\n"
         for now in (below, "\n\n  gpt-5.5 high · ~/work · 96% left\n", "\n\n  gpt-5.5 high · ~/work · 97% left\n  ⚠ 1 warning · f2 to view\n"):
-            self.assertEqual(self.holds("› " + LINE + now, below=below), "exact", now)
+            self.assertEqual(self.holds(WRAPPED + now, below=below), "exact", now)
 
     def test_a_paste_shown_as_its_length(self):
         long = "x" * 1100
@@ -92,10 +101,10 @@ class WhatTheBoxHolds(unittest.TestCase):
         self.assertEqual(self.holds("› [Pasted Content 1100 chars][Pasted Content 1100 chars]" + FOOT, long), "other")
 
     def test_the_command_prints_the_answer(self):
-        for capture, want in (("› " + LINE + FOOT, "exact"), ("no box here\n", "unread")):
+        for capture, want in ((WRAPPED + FOOT, "exact"), ("no box here\n", "unread")):
             with mock.patch.object(gate, "_read_stdin", return_value=capture), \
                     contextlib.redirect_stdout(io.StringIO()) as said:
-                self.assertEqual(gate.main(["box-holds", "--staged", LINE, "--below", FOOT]), 0)
+                self.assertEqual(gate.main(["box-holds", "--staged", LINE, "--below", FOOT, "--width", str(WIDTH)]), 0)
             self.assertEqual(said.getvalue(), want + "\n")
 
 

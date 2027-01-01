@@ -311,10 +311,11 @@ log_notifier() {
 # What the composer holds next to our prompt ($1): exact, part, more, other, empty or unread (pane_gate.py box-holds).
 # $2: what stood below the box before the typing (rows_below).
 composer_holds() {
-  local pane target
-  target="$(core_target)" \
-    && pane="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" \
-    && printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" box-holds --staged "$1" --below "$2" 2>/dev/null \
+  local pane width target
+  target="$(core_target)" && pane="$(core_screen)" || { echo unread; return; }
+  width="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$target" '#{pane_width}' 2>/dev/null)"
+  case "$width" in ''|*[!0-9]*) width=0 ;; esac
+  printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" box-holds --staged="$1" --width "$width" --below="$2" 2>/dev/null \
     || echo unread
 }
 

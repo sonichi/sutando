@@ -1028,24 +1028,19 @@ def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> 
                 and any(row.startswith("──") and BORDER_LINE.match(row) for row in rows[at + 1:]))
 
 
-def box_holds(capture: Optional[str], staged: str, below: str = "") -> str:
-    """What Codex's input box holds next to the line `staged`, blanks aside: "exact", "part" (a beginning of it), "more"
-    (it and other text), "other", "empty" or "unread" (no box seen). The box runs from the prompt row to the first blank
-    one, and a row under that is its text too unless it stood in `below`, the rows under the box before the typing. A
-    paste over Codex's limit shows as its length."""
-    row = prompt_row(capture, CODEX)
-    if row is None:
-        return "unread"
-    if not prompt_line(capture, CODEX).text:
-        return "empty"
-    rows = [_SGR.sub("", raw).strip() for raw in capture.splitlines()[row:]]
-    end = rows.index("") if "" in rows else len(rows)
-    held, line = (re.sub(r"\s", "", t) for t in ("".join([rows[0][1:], *rows[1:end]]), staged))
-    footer = lambda text: {re.sub(r"\d+", "#", r) for r in codex_below(text).splitlines()}
-    added = footer("\n".join(rows[end:])) - footer(below) - {""}
-    if held in (line, "[PastedContent%dchars]" % len(staged)):
-        return "more" if added else "exact"
-    return "more" if held.startswith(line) else "part" if line.startswith(held) else "other"
+def box_holds(capture: Optional[str], staged: str, width: int = 0, below: str = "") -> str:
+    """What Codex's input box holds next to the line `staged`: "exact", "part" (a beginning of it), "more" (it and something
+    else), "other", "empty" or "unread" (no box seen), as may_key reads it. A row under the box that did not stand in
+    `below`, the rows there before the typing, is something else too. A paste over Codex's limit shows as its length."""
+    capture = capture or ""
+    for line in (staged, "[Pasted Content %d chars]" % len(staged)):
+        if may_key(capture, CODEX, line, width, below="dialog")[0] == MAY:
+            shown, wrapped, _rows = pane_composer.joined(capture, CODEX, line, width)
+            now, before = ({re.sub(r"\d+", "#", row) for row in codex_below(text).splitlines()}
+                           for text in (after_prompt(shown, CODEX, 0 if wrapped else width), below))
+            return "more" if now - before - {""} else "exact"
+    state = may_key(capture, CODEX, staged, width, below="dialog")[0]
+    return "more" if state == "below" else state
 
 
 def what_stands(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE, width: int = 0) -> str:
@@ -1250,6 +1245,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             p.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
     bh = sub.add_parser("box-holds", help="what Codex's input box holds next to --staged")
     bh.add_argument("--staged", required=True)
+    bh.add_argument("--width", type=int, default=0)
     bh.add_argument("--below", default="", help="the rows under the box before the typing")
     lo = sub.add_parser("leftover")
     lo.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
@@ -1319,7 +1315,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         clear_idle_timeouts(a.workspace, a.seat)
         return 0
     if a.cmd == "box-holds":
-        print(box_holds(_read_stdin(), a.staged, a.below))
+        print(box_holds(_read_stdin(), a.staged, a.width, a.below))
         return 0
     adapter = ADAPTERS[a.runtime]
     if a.cmd == "classify":

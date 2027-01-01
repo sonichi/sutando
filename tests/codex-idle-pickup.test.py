@@ -363,10 +363,13 @@ wait_for_composer() { return 0; }
 composer_holds() { if [ -f "$WORKSPACE_DIR/staged" ]; then echo exact; else echo empty; fi; }
 has_result() { return 1; }
 log_notifier() { :; }
+rows_short() { echo 0; }
+rows_below() { :; }
+restore_window() { :; }
 """ + functions + "\ndeliver_prompt task-a.txt 'Sutando task ready: task-a.txt. synthetic'\n"
             env = {"PATH": os.environ['PATH'], "HOME": temp, "WORKSPACE_DIR": temp, "REPO": str(REPO),
                    "PICKUP_PY": str(shim), "NOTIFIER_PY": sys.executable, "TMUX_SOCKET": str(ws/'socket'),
-                   "SESSION": "core", "TRACK_INFLIGHT": "1", "POLL_INTERVAL": ".01", "SUBMIT_CONFIRM_TIMEOUT": "1", "SUBMIT_RETRIES": "1",
+                   "SESSION": "core", "TRACK_INFLIGHT": "1", "POLL_INTERVAL": ".01", "SUBMIT_CONFIRM_TIMEOUT": "1", "SUBMIT_RETRIES": "1", "STAGE_CHECKS": "4",
                    "LINE_WAIT": "0.2", "REPLACEMENT": str(int(replacement)), "FAIL_PASTE": str(int(fail_paste))}
             proc = subprocess.run(['bash', '-c', harness], env=env, capture_output=True, text=True, timeout=5)
             if not owned_by_other:
