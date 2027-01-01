@@ -328,18 +328,19 @@ class Triggers(unittest.TestCase):
     def test_pr_ready_when_approved_and_green_or_already_merged(self):
         def view(**over):
             return json.dumps({"state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED", "mergedAt": None,
-                               "mergeable": "MERGEABLE", "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"conclusion": "SKIPPED"},
-                                                     {"state": "SUCCESS"}], **over})
+                               "mergeable": "MERGEABLE", **over})
 
-        def ready(**over):
-            return self.fired("pr:acme/widget#42:ready", run=lambda argv, **_: (0, view(**over)))
+        def ready(checks=0, **over):
+            def run(argv, timeout=60):
+                if argv == ["gh", "pr", "checks", "42", "-R", "acme/widget"]:
+                    return checks, ""
+                return 0, view(**over)
+            return self.fired("pr:acme/widget#42:ready", run=run)
         self.assertTrue(ready())
         self.assertTrue(ready(state="MERGED", mergedAt="2026-12-02T00:00:00Z", reviewDecision=""))
         for over in ({"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"}, {"state": "CLOSED"},
-                     {"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"}, {"statusCheckRollup": []},
-                     {"statusCheckRollup": [{"conclusion": "FAILURE"}]},
-                     {"statusCheckRollup": [{"conclusion": "", "status": "IN_PROGRESS"}]},
-                     {"statusCheckRollup": [{"state": "PENDING"}]}):
+                     {"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"},
+                     {"checks": 1}, {"checks": 8}):  # red or none reported; still running
             self.assertFalse(ready(**over), over)
 
     def test_pr_merged_and_deployed(self):

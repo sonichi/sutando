@@ -121,15 +121,13 @@ def _gh_json(env: Env, argv: List[str]):
     return json.loads(out or "null")
 
 
-_PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")
+def _ready(pr: dict, env: Env, number: str, repo: str) -> bool:
+    """Approved, no draft, no conflict, and every check green.
 
-
-def _ready(pr: dict) -> bool:
-    """Approved, no draft, no conflict, every check over and none red; no check reported yet is not ready."""
-    checks = pr.get("statusCheckRollup") or []
+    `gh pr checks` counts the newest run of each check, and exits non-zero while none is reported."""
     return (pr.get("state") == "OPEN" and not pr.get("isDraft") and pr.get("reviewDecision") == "APPROVED"
-            and pr.get("mergeable") == "MERGEABLE" and bool(checks)
-            and all((c.get("conclusion") or c.get("state")) in _PASSED for c in checks))
+            and pr.get("mergeable") == "MERGEABLE"
+            and env.run(["gh", "pr", "checks", number, "-R", repo])[0] == 0)
 
 
 def fired(spec: Spec, created_at: str, env: Env) -> bool:
@@ -153,10 +151,10 @@ def fired(spec: Spec, created_at: str, env: Env) -> bool:
                 return True
         return False
     owner, repo, n, state, workflow = spec.parts
-    fields = "mergedAt,mergeCommit" + (",state,isDraft,reviewDecision,mergeable,statusCheckRollup" if state == "ready" else "")
+    fields = "mergedAt,mergeCommit" + (",state,isDraft,reviewDecision,mergeable" if state == "ready" else "")
     pr = _gh_json(env, ["pr", "view", str(n), "-R", f"{owner}/{repo}", "--json", fields]) or {}
     if not pr.get("mergedAt"):
-        return state == "ready" and _ready(pr)
+        return state == "ready" and _ready(pr, env, str(n), f"{owner}/{repo}")
     if state in ("merged", "ready"):
         return True
     sha = (pr.get("mergeCommit") or {}).get("oid")

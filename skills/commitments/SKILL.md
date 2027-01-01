@@ -18,7 +18,7 @@ python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
 
 **Work that waits for an agent takes an event as its trigger, never a clock:** the agent's reply, or a pull
 request that is ready, merged or deployed. The row fires when it happens. What you can start yourself takes a
-time in minutes from now.
+time in minutes from now. An event may never come: for a reminder, add a `--deadline` in minutes to its trigger.
 
 `add` refuses a `--deadline` (or a `time:` trigger without one) more than `COMMITMENTS_FAR_DEADLINE_MIN` (120; 0
 turns the check off) away unless `--time-is` says whose time it is:
