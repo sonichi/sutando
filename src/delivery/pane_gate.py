@@ -257,7 +257,7 @@ CLAUDE = RuntimeAdapter(
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
 # The key hints Codex draws below its box come and go with the first letter typed (0.167, 0.179), whatever keys they
 # name and wherever they stand in their row: they say nothing about a change there.
-_CODEX_HINT = re.compile(r"(?:^| · | {2,})[^\s·]+(?: ?\+ ?[^\s·]+)* (?:for agents|for shortcuts|to queue(?: message)?)(?= · | {2,}|$)", re.M)
+_CODEX_HINT = re.compile(r"(?:^| · | {2,})[^\s·+]+(?: ?\+ ?[^\s·+]+)* (?:for agents|for shortcuts|to queue(?: message)?)(?= · | {2,}|$)", re.M)
 CODEX = RuntimeAdapter(
     name="codex", glyph="›", idle_ready=CODEX_IDLE,
     gate_signatures=(("session-limit", _LIMIT_TITLE),) + tuple(

@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -2059,6 +2060,12 @@ class CodexBelow(unittest.TestCase):
                              ("gpt-5 · ~/x · ← for agents", "gpt-5 · ~/x"), ("← for agents", "⌃q to queue message"),
                              ("? for shortcuts", "ctrl + q to queue message")):
             self.assertEqual(pg.codex_below("\n" + empty), pg.codex_below("\n" + typed), (empty, typed))
+
+    def test_a_row_full_of_plus_signs_takes_no_time(self):
+        for row in ("a+" * 2000, "+" * 4000, "a + " * 2000 + "b", ("a+" * 50 + "b   ") * 40):
+            began = time.process_time()
+            self.assertEqual(pg.codex_below(row), row.rstrip())
+            self.assertLess(time.process_time() - began, 1, row[:8])
 
     def test_every_other_row_still_counts(self):
         for row in ("Press Enter to continue", "1. Ask for shortcuts again", "⚠ 1 warning", "press ? for shortcuts and more"):
