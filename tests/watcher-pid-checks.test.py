@@ -48,6 +48,19 @@ class ShellPidChecks(unittest.TestCase):
         self.assertEqual(self.verdict(self.windows, seen), (0, ["watcher", "why=watcher inbox"]))
         self.windows.kill.assert_not_called()
 
+    def test_on_windows_only_a_process_that_names_the_script_is_read(self):
+        read = []
+        def reader(pid):
+            read.append(pid)
+            return ["bash", "/r/src/watch-tasks-stream.sh", "/inbox"]
+        with patch.object(watcher, "WINDOWS", True), patch.object(watcher, "proc_argv_vector", reader):
+            for given in (None, watcher.proc_argv_vector):
+                self.assertIs(watcher.is_watcher_argv("python other.py", 1, given), False)
+                self.assertEqual(read, [])
+                self.assertIs(watcher.is_watcher_argv("bash /r/src/watch-tasks-stream.sh /inbox", 2, given), True)
+                self.assertEqual(read, [2])
+                read.clear()
+
     def test_a_windows_watcher_is_known_by_any_name_of_its_shell(self):
         script = "F:/a b/src/watch-tasks-stream.sh"
         inbox = ["--role", "session", "--inbox", "/f/W/tasks"]

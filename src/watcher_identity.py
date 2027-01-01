@@ -37,6 +37,8 @@ WATCHER_SCRIPT = re.compile(r"(?:^|[\s/])watch-tasks-stream\.sh(?=\s|$)")
 
 WINDOWS = sys.platform == "win32"
 _HOST_PS = Path(__file__).resolve().parent / "agent" / "host-ps.sh"
+# Seconds a full listing may take; the Windows one starts a Git Bash and is slow on a busy computer.
+PS_LIST_TIMEOUT = 20 if WINDOWS else 5
 
 
 def _ps(*args) -> List[str]:
@@ -123,7 +125,7 @@ def classify_argv(argv: str, pid=None, argv_vector: Optional[Callable] = None) -
     """Decide from the EXECUTED script; the flattened `argv` only when no
     authoritative vector for `pid` exists, and only where it cannot mislead."""
     read = argv_vector if argv_vector is not None else proc_argv_vector
-    if WINDOWS and argv_vector is None and WATCHER_SCRIPT_NAME not in argv:
+    if WINDOWS and argv_vector in (None, proc_argv_vector) and WATCHER_SCRIPT_NAME not in argv:
         # Reading a vector there costs a process; an argv that never names the script has none to find.
         return Verdict(False, None)
     vec = read(pid) if pid is not None else None
@@ -228,7 +230,7 @@ def watcher_trees(ps_output: Optional[str] = None, is_watcher: Optional[Callable
         try:
             ps_output = subprocess.run(_ps("-Ao", "pid,ppid,args"),
                                        capture_output=True, text=True,
-                                       timeout=5).stdout
+                                       timeout=PS_LIST_TIMEOUT).stdout
         except Exception:  # noqa: BLE001
             return {}
     parent, _live = ps_watcher_index(ps_output, is_watcher)
@@ -363,7 +365,7 @@ def role_present(role: str, inbox: Optional[str] = None, ps_output: Optional[str
     if ps_output is None:
         try:
             result = run(_ps("-Ao", "pid,ppid,args"),
-                         capture_output=True, text=True, timeout=5)
+                         capture_output=True, text=True, timeout=PS_LIST_TIMEOUT)
         except Exception:  # noqa: BLE001
             return None
         # run() doesn't raise on a non-zero exit -- checked explicitly, or a
@@ -425,7 +427,7 @@ def inbox_holders(inbox: str, exclude_pid=None, ps_output: Optional[str] = None,
     if ps_output is None:
         try:
             result = run(_ps("-Ao", "pid,ppid,args"),
-                         capture_output=True, text=True, timeout=5)
+                         capture_output=True, text=True, timeout=PS_LIST_TIMEOUT)
         except Exception:  # noqa: BLE001
             return InboxHolders(False, [], 0)
         if getattr(result, "returncode", None) != 0:
@@ -471,7 +473,7 @@ def standby_present(inbox: str, ps_output: Optional[str] = None,
     if ps_output is None:
         try:
             result = run(_ps("-Ao", "pid,ppid,args"),
-                         capture_output=True, text=True, timeout=5)
+                         capture_output=True, text=True, timeout=PS_LIST_TIMEOUT)
         except Exception:  # noqa: BLE001
             return None
         if getattr(result, "returncode", None) != 0:
