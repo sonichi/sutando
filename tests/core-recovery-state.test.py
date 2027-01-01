@@ -616,11 +616,12 @@ class OpenStop(unittest.TestCase):
         self.ws, self.t, self.cqn = Path(tmp.name), NOW, cqn
         self.posts = True
 
-        def send(text, signed_out=False, stop="", follow=False):
+        def send(text, signed_out=False, stop="", follow=False, **marks):
             return {"event": "$card", "item": {"id": stop}} if self.posts else False
         send.stops = True
         send.settle = lambda event, signed_out=False, item=None, stop="": True
-        self.notice = cqn.QuotaNotice(self.ws, "Claude", send, log=lambda *a: None, now=lambda: self.t)
+        self.notice = cqn.QuotaNotice(self.ws, "Claude", send, log=lambda *a: None, now=lambda: self.t,
+                                      signin=lambda: "a" * 16, model=lambda: "opus")
         self.file = self.ws / "state" / "core-quota-card.json"
 
     def tick(self, state="idle-ready"):
@@ -632,11 +633,12 @@ class OpenStop(unittest.TestCase):
         self.assertIsNone(self.tick(), "no stop, no id")
         self.posts = False
         self.assertEqual(self.notice.hit("3pm", NOW + 7200), "quota-not-posted")
-        self.assertIsNone(self.tick(), "no card yet, so no id")
+        sent = self.tick()
+        self.assertTrue(sent, "its card may be there: the answer alone can be lost")
         self.posts, self.t = True, self.t + self.cqn.RETRY_S + 1
         self.assertEqual(self.notice.hit("3pm", NOW + 7200), "quota-card")
         minted = self.notice.load()["stop"]
-        self.assertEqual(self.tick(), minted)
+        self.assertEqual((self.tick(), sent), (minted, minted))
         self.notice.cleared(by_screen=True)
         for state in ("idle-ready", "running"):
             self.assertEqual(self.tick(state), minted, "the core reads healthy, recovery is not confirmed")
@@ -655,10 +657,12 @@ class OpenStop(unittest.TestCase):
         self.assertTrue(first and second)
         self.assertNotEqual(first, second)
 
-    def test_a_stop_told_without_a_card_has_no_id(self):
+    def test_a_stop_told_by_another_notice_has_an_id_only_when_its_card_was_sent(self):
         self.posts = False
         self.notice.hit("3pm", NOW + 7200)
         self.notice.yield_to_notice()
+        self.assertEqual(self.tick(), self.notice.load()["stop"], "sent, no answer: the card may be there")
+        self.notice.save({k: v for k, v in self.notice.load().items() if k != "tried"})
         self.assertIsNone(self.tick())
 
     def test_an_unreadable_notice_keeps_the_last_id(self):
@@ -740,7 +744,11 @@ class Contract(unittest.TestCase):
         """The core reads idle again while the stop's card is still open: the id stays in the record."""
         want = fixture("heartbeat.stop_open.json")["health"]["recovery"]
         got = derive({"state": "idle-ready"}, runtime="claude", model="opus", waiting_tasks=0, restarts_10m=0,
-                     stop_id="stop_0123456789abcdef", original_event_id="$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE")
+                     stop={"stop_id": "stop_0123456789abcdef", "stop_account": "sacc_7d20c4e91b5f", "stop_model": "fable",
+                           "original_event_id": "$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE",
+                           "other_stops": [{"stop_id": "stop_fedcba9876543210", "stop_account": "sacc_e1839a60d4c7"}],
+                           "recovered_stops": ["stop_00112233445566aa"]},
+                     account_now="sacc_e1839a60d4c7")
         self.assertEqual(got, want)
 
     def test_the_heartbeat_fixtures_name_the_capability_and_fit_the_bounds(self):

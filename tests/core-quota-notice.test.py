@@ -60,7 +60,9 @@ class Base(unittest.TestCase):
         return self.posted
 
     def notice(self, name="Codex"):
-        return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0])
+        # An account and a model that can be read: without them a stop has no proof of its end, and stays.
+        return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0],
+                               signin=lambda: "a" * 16, model=lambda: "opus")
 
     def record(self):
         return json.loads((self.ws / "state" / "core-quota-card.json").read_text())
@@ -195,7 +197,8 @@ class Episode(Base):
     def test_the_same_reset_on_another_account_or_runtime_or_after_a_sign_out_is_a_new_card(self):
         on, reset = ["a"], self.now[0] + 3000
         def on_account(name="Claude Code"):
-            return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0])
+            return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0],
+                                   model=lambda: "opus")
         q = on_account()
         self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
         q.cleared(by_screen=True)
@@ -211,8 +214,8 @@ class Episode(Base):
                             signin=mock.Mock(side_effect=RuntimeError))
         q.cleared(by_screen=True)
         self.assertEqual(q.hit("8:30 AM", reset), "", "a reader that raises stops nothing")
-        q.cleared()                             # a turn that answered ended it for good
-        self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
+        q.cleared()                             # a turn was answered, but on whose account is not known
+        self.assertEqual(q.hit("8:30 AM", reset), "", "a stop of an account never read stays the one told")
 
     def test_a_reset_time_that_passed_ends_nothing_and_is_not_told_on(self):
         q = self.notice()
@@ -718,7 +721,7 @@ class CardsOver(Base):
         super().setUp()
         self.settled, self.can_settle, self.items, self.with_item, self.stops, self.sent = [], True, [], False, [], []
 
-        def send(text, signed_out=False, stop="", follow=False):
+        def send(text, signed_out=False, stop="", follow=False, **marks):
             self.cards.append(text)
             self.sent.append((stop, follow))
             event = f"$card{len(self.cards)}"
@@ -753,7 +756,7 @@ class CardsOver(Base):
                 self.assertEqual(self.settled, [("$card1", False)])
 
     def test_a_stop_that_ends_another_waits_until_the_close_of_that_one_is_kept(self):
-        """One failed write of what is owed, then a restart: the limit is closed, and so is the sign-out."""
+        """One failed write of what is owed, then a restart: the sign-out a limit shows over is closed, and so is the limit."""
         import local_record
         real = local_record.write_whole
         for worked in (False, True):
@@ -762,10 +765,10 @@ class CardsOver(Base):
                     self.setUp()
                     self.send.stops = by_stop
                     q, failed = self.notice(), []
-                    self.assertEqual(q.hit(), "quota-card")
+                    self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
                     first = self.record()["stop"]
                     if worked:
-                        q.cleared(by_screen=True)       # seen working once: the limit is kept as the last one
+                        q.cleared(by_screen=True)       # seen working once: the sign-out is kept as the last one
                     self.now[0] += 100
 
                     def once(path, value, *a, **kw):
@@ -774,15 +777,15 @@ class CardsOver(Base):
                             raise OSError("full")
                         return real(path, value, *a, **kw)
                     with mock.patch.object(local_record, "write_whole", side_effect=once):
-                        self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-not-posted")
+                        self.assertEqual(q.hit(), "quota-not-posted")
                     self.assertEqual((len(failed), len(self.cards), self.settled), (1, 1, []))
                     kept = self.record()
                     self.assertEqual((kept.get("last") or kept)["stop"], first)
                     q = self.notice()                   # the monitor starts again
-                    self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
-                    self.assertEqual(self.settled, [("$card1", False)])
+                    self.assertEqual(q.hit(), "quota-card")
+                    self.assertEqual(self.settled, [("$card1", True)])
                     self.assertEqual(q.cleared(), "quota-cleared")
-                    self.assertEqual(self.settled, [("$card1", False), ("$card2", True)])
+                    self.assertEqual(self.settled, [("$card1", True), ("$card2", False)])
                     self.assertEqual(q._owed(), [])
 
     def test_a_limit_that_clears_settles_its_card(self):
@@ -942,7 +945,8 @@ class CardsOver(Base):
 
     def test_past_its_reset_another_accounts_limit_is_a_new_stop(self):
         on = ["a"]
-        q = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0])
+        q = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0],
+                            model=lambda: "gpt-made-up")
         q.hit("3pm", self.now[0] + 600)
         self.now[0] += 700
         self.assertEqual(q.hit(), "")
@@ -950,9 +954,11 @@ class CardsOver(Base):
         self.now[0] += 700
         on[0] = "b"
         self.assertEqual(q.hit(), "quota-card")
-        self.assertEqual(self.settled, [("$card1", False)])
+        self.assertEqual(self.settled, [], "no reset time shows the first account works")
+        q.cleared()
+        self.assertEqual(self.settled, [("$card2", False)])
 
-    def test_another_limit_ends_the_one_kept_and_the_one_told(self):
+    def test_a_sign_out_leaves_the_limit_told_open_until_the_core_works(self):
         q, reset = self.notice(), self.now[0] + 3600
         q.hit("3pm", reset)
         q.cleared()
@@ -960,7 +966,9 @@ class CardsOver(Base):
         self.assertEqual(self.settled, [("$card1", False)])
         self.now[0] += 120
         self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
-        self.assertEqual(self.settled, [("$card1", False), ("$card2", False)])
+        self.assertEqual(self.settled, [("$card1", False)])
+        q.cleared()
+        self.assertEqual(sorted(self.settled), [("$card1", False), ("$card2", False), ("$card3", True)])
 
     def test_a_card_that_cannot_be_settled_or_was_never_posted_stops_nothing(self):
         q = self.notice()
@@ -1043,6 +1051,15 @@ class CardsOver(Base):
             self.now[0] += 86400
             q.cleared()
         self.assertEqual((len(self.settled), self.owed()), (cqn.AGAIN_TRIES, []))
+
+    def test_a_held_note_of_an_earlier_engine_does_not_stop_a_proven_close_of_the_same_card(self):
+        q = self.notice()
+        q.hit()
+        q._keep_owed([{"event": "$card1", "signed_out": False}])
+        q.settle_owed(now=True)
+        self.assertEqual(self.settled, [])
+        q.cleared()
+        self.assertEqual(self.settled, [("$card1", False)])
 
     def test_cards_that_cannot_be_noted_as_owed_keep_the_episode_open(self):
         q = self.notice()

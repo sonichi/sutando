@@ -1897,15 +1897,20 @@ def limit_reset(text, now=None):
 _MENU_RESUME = re.compile(r"\bcontinue automatically at\b", re.I)
 
 
-def quota_step(quota, limited, text, now=None, note="", switched=False):
+def quota_step(quota, limited, text, now=None, note="", switched=False, pane=None):
     """The core's quota notice (core_quota_notice): the account card once per limit, cleared once the
     pane shows the core idle or working again. Never fatal to the monitor."""
     if quota is None:
         return ""
     try:
+        import limit_auto_switch
+        model, one = limit_auto_switch.named_model(quota.workspace, "claude", text, pane) if limited else (None, False)
+        limit = core_limit_hold.classify_text(text or "", time.time() if now is None else now) if limited and not one else None
+        if limit and limit.all_models:
+            model = ""      # the account's own limit, on every model
         done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
                          credits=core_quota_notice.credits_offered(text, quota.workspace), note=note,
-                         **({"switched": True} if switched else {})) \
+                         **({"switched": True} if switched else {}), **({"model": model} if model is not None else {})) \
             if limited else quota.cleared(by_screen=True)
     except Exception as exc:  # noqa: BLE001
         done = f"quota-failed ({type(exc).__name__})"
@@ -2029,7 +2034,7 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                 note = " ".join(filter(None, (tried, note)))
             if not seat and quota is not None and usage:
                 unsure = core_limit_hold.account_change(workspace, None, now).get("waits")
-                quota_step(quota, True, prompt, now, note=note, **({"switched": True} if unsure else {}))
+                quota_step(quota, True, prompt, now, note=note, pane=pane, **({"switched": True} if unsure else {}))
                 carded = card_replaces_notice(quota, kind, prompt, now)
                 if not carded:
                     quota.yield_to_notice()
@@ -2218,7 +2223,8 @@ def main():
         quota = core_quota_notice.QuotaNotice(
             workspace, "Claude Code",
             core_quota_notice.card_sender([_sys.executable, a.quota_card_script], workspace, _log), _log,
-            runtime="claude", signin=lambda: core_limit_hold.account_fingerprint(core_limit_hold.launch_folder(workspace)))
+            runtime="claude", signin=lambda: core_limit_hold.account_fingerprint(core_limit_hold.launch_folder(workspace)),
+            model=lambda: session_model(workspace))
     auto_account = None
     if a.quota_card_script and os.path.isfile(a.quota_card_script):
         auto_account = core_quota_notice.AutoSwitch(core_quota_notice.auto_asker(

@@ -41,6 +41,7 @@ for _p in (str(REPO / "src"), str(Path(__file__).resolve().parent)):
 
 import codex_core_model  # noqa: E402
 import core_account_health  # noqa: E402
+import stop_account  # noqa: E402
 import core_quota_notice  # noqa: E402
 import supervised_host  # noqa: E402
 from cli_wedge_patterns import ABNORMAL_PATTERNS, PROVIDER_LIMIT_PATTERNS  # noqa: E402
@@ -228,8 +229,7 @@ def log(*parts) -> None:
 
 def auth_file() -> str:
     """The login file of the Codex home the app-server child runs on (CODEX_HOME, else ~/.codex)."""
-    home = os.environ.get("CODEX_HOME") or os.path.join(os.environ.get("HOME") or os.path.expanduser("~"), ".codex")
-    return os.path.join(home, "auth.json")
+    return stop_account.codex_login()
 
 
 def auth_print(path: Optional[str] = None) -> Optional[tuple]:
@@ -351,6 +351,9 @@ class Seat:
         self.backoff_s, self.turn_timeout, self.interrupt_grace = backoff_s, turn_timeout, interrupt_grace
         self.context, self.clock = context, clock
         self.quota = quota  # the core's quota notice; a worker's seat has none
+        if quota is not None and getattr(quota, "model", None) is None:
+            # A Codex limit names no model: the stop is over once a turn completes on the model it was met on.
+            quota.model = lambda: getattr(self, "turn_sent_model", "") or self.model or "default"
         # The last `account/rateLimits/updated` snapshot, and the current turn's error when it said out of usage.
         self.rate_limits: dict = {}
         self.turn_limit: Optional[dict] = None
@@ -1303,7 +1306,7 @@ class Seat:
                 reset = (core_quota_notice.reset_from_epoch(at) if at else
                          core_quota_notice.reset_from_text(limit.get("message")))
                 owner = payload is not None and core_quota_notice.is_owner_task(payload)
-                done = self.quota.hit(reset, at, tasks=[filename[:-4]] if owner and filename else ())
+                done = self.quota.hit(reset, at, tasks=[filename[:-4]] if owner and filename else (), fresh=True)
                 if str(done).startswith("quota-card"):
                     self.told_limit = True  # the owner saw a limit card: told when it is over
             else:
@@ -1533,7 +1536,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 turn_timeout=_number("SUTANDO_SEAT_TURN_TIMEOUT", 0.0),
                 quota=None if a.worker or not ACCOUNT_CARD.is_file() else core_quota_notice.QuotaNotice(
                     workspace, "Codex", core_quota_notice.card_sender([sys.executable, str(ACCOUNT_CARD)], workspace, log),
-                    log))
+                    log, signin=lambda: stop_account.codex_digest(auth_file()), kind="codex"))
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, seat.request_stop)
     watcher = Watcher(host.inbox, seat.wake) if a.watcher else None

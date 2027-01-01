@@ -66,6 +66,7 @@ def launch_core(repo: Path) -> int:
 class HeldInbox:
     def __init__(self, workspace: Path, repo: Path = _REPO, *, now: Callable[[], float] = time.time,
                  launch: Optional[Callable[[Path], int]] = None, quota=None, intercept=None, log=_log):
+        import core_limit_hold
         import core_quota_notice
         self.ws, self.repo, self.now, self.log = Path(workspace), Path(repo), now, log
         self.launch = launch or launch_core
@@ -75,7 +76,9 @@ class HeldInbox:
         script = self.repo / "skills" / "account-switch" / "scripts" / "account_card.py"
         self.quota = quota if quota is not None else core_quota_notice.QuotaNotice(
             self.ws, "Claude Code", core_quota_notice.card_sender([sys.executable, str(script)], self.ws, log),
-            log, runtime="claude")
+            log, runtime="claude",
+            signin=lambda: core_limit_hold.account_fingerprint(core_limit_hold.launch_folder(self.ws)),
+            model=lambda: core_limit_hold.launch_identity(self.ws)[0])
         if intercept is None:
             import switch_card_intercept
             intercept = lambda p: switch_card_intercept.intercept(p, self.ws, self.ws / "results", self.repo)  # noqa: E731
@@ -137,7 +140,9 @@ class HeldInbox:
                 reset_at = hold.get("reset_at")
                 reset = core_quota_notice.reset_from_epoch(reset_at, at) if reset_at else ""
                 done = self.quota.hit(reset, reset_at, tasks=core_quota_notice.owner_waiting(self.ws),
-                                      credits=core_quota_notice.credits_offered("", self.ws))
+                                      credits=core_quota_notice.credits_offered("", self.ws),
+                                      **({"model": hold["model"]} if hold.get("all_models") is False and hold.get("model")
+                                         else {"model": ""} if hold.get("all_models") else {}))
                 if done:
                     self.log(f"quota: {done}")
             switch = self.repo / "scripts" / "switch-model.sh"

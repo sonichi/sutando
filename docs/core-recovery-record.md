@@ -71,21 +71,80 @@ keep the rest of the record.
 
 `stop_id` names the limit or sign-out whose card is still open in the owner's DM: `stop_` + 16 hex,
 minted by the notice (`src/core_quota_notice.py`) and only copied here. It does not follow `state`.
-It is in every record, `running` and `idle` included, from the moment the card is posted until the
+It is in every record, `running` and `idle` included, from the moment the card is sent until the
 recovery is confirmed, so a core that reads healthy with a `stop_id` is not yet known to be back.
 A later stop has another id, even one for the same cause in the same second; the id is random, so two
-agents never share one, and it says nothing of when or why. It is absent before the card is posted, and for a stop that was told
-without a card. When the notice's record cannot be read, the last id reported is kept; with none to
+agents never share one, and it says nothing of when or why. It is absent before the card is sent, and for a stop that was told
+without one. A card that was sent and got no answer may be there or not, so its stop is named too. When the notice's record cannot be read, the last id reported is kept; with none to
 keep, no record is written. An older server ignores the field.
 
 `original_event_id` is the event id of the message that carries that stop's first card. It stands beside
 `stop_id`, for as long, and never without it. It is left out when it is not known (the send's answer was
 lost, or the card was posted by a version that did not keep it).
 
+### Whose stop it is
+
+| Field | Shape | Meaning |
+|---|---|---|
+| `stop_account` | `sacc_` + 12 hex | the account that stopped |
+| `stop_model` | `opus`, `sonnet`, `haiku`, `fable` | the model whose own limit it is; never for a limit on every model or a sign-out |
+| `account_now` | `sacc_` + 12 hex | the account in use now, with or without a stop |
+| `other_stops` | at most 4 of `{stop_id, stop_account, stop_model}`, newest first | the stops of other accounts or models still open beside `stop_id`, which names the newest |
+| `other_stops_cut` | a whole number, 1 or more | how many more stops are open than `other_stops` names; left out when it names them all |
+| `recovered_stops` | at most 20 stop ids, newest first | the stops proven over in the last 24 hours, with or without an open stop; left out when there are none |
+
+The card carries the same `stop_account` and `stop_model` beside its `stop_id` (`space.ag2.hitl`,
+`subject`). Both are set when the stop starts and stay as they are until it ends. Each field is left out
+when it is not known, and none of the stop's fields stands without `stop_id`.
+
+A `sacc_` id is an HMAC of the account's local digest under a random secret of this workspace
+(`src/stop_account.py`, `state/recovery/account-key`). It is the same across restarts, retries and
+renewed tokens, and another for another account, runtime or agent; ids of two agents are never compared.
+`account` (`acct_` + 6 hex) is a plain hash prefix and names the relaunch hold's account: do not use it
+to match a stop.
+
+What closes a stop, for the engine and for a reader:
+
+- The core is confirmed working on the account and the model that stopped. A stop that names a model
+  needs that model to be in use. A limit that names no model (every Codex limit, and a Claude "usage
+  limit") needs the model it was met on; that model is kept by the engine and not sent.
+- A limit that names no model, met on another model while a stop of the account is open, may be that stop's
+  or another: no second card is sent, and the stop stays open, under the same id and marks, until every model
+  it was met on is confirmed working. `recovered_stops` lists it only then. The whole account's limit covers
+  every model and still ends on any.
+- A limit read again that cannot be shown to be the open stop's closes nothing and names nothing. The engine
+  logs it and keeps it with the stop (`doubts` in `state/core-quota-card.json`, not sent): the account could
+  not be read, the model could not be read, the stop's own first model is not known, or the text may be left
+  over on the screen. In the last case the stop still waits for that model to work.
+- A reset time closes nothing, whether it has passed or not. It is only a reason to look again.
+- An account or a model that cannot be read now closes no stop.
+- A stop whose account could not be read when it started has no proof of its end, and neither has a limit
+  that names no model and was met on a model that could not be read. Such a stop stays open, with its
+  card, and is never listed as recovered.
+- A card and its stop end together: whenever the engine closes a card, that stop is in `recovered_stops`.
+- A stop made by an older engine is held to the same. It closes, and is listed, only where its record kept
+  the account and says which models the limit was on (every model, or the one that works now). Where the
+  record says less, or only its card is left, it stays open with its card.
+- A closing edit an older engine noted and could not send is sent only when that engine also listed the
+  stop as recovered. Otherwise it is held, and the stop is open again and named as such. Its account is
+  not in that note, so `stop_account` is left out and nothing closes it.
+- A stop whose card was sent and got no answer is open like any other, also when the card never arrived.
+  It ends when its own account is proven working. Nothing else ends it; a "Dismiss" is not built.
+- A sign-out closes once the account that was signed out is confirmed working, or runs into a limit. Another
+  account's sign-in leaves it open.
+
+`recovered_stops` is the only place that says a stop is over. Each id is repeated for 24 hours after its
+recovery, also across a restart of the engine, and never while that stop is still open, named or not. A
+stop past the newest 20 is not listed any more. The next stop of the same account has a new id.
+
+A stop that is named nowhere is unknown, never over: close nothing for being absent. A changed `stop_id`
+says nothing of the earlier stop either. The engine itself keeps every open stop.
+
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never
   copied from a stored record, so a pause stays one incident across monitor restarts.
 - Every identifier has one shape, enforced on write and on read: `incident` is `inc_` + 8 hex, `stop_id` is `stop_` + 16 hex,
+  `stop_account` and `account_now` are `sacc_` + 12 hex,
   `account` is `acct_` + 6 hex, `model` is one of `opus`, `sonnet`, `haiku`, `fable`, `default`.
   A value of any other shape is dropped, not cut. Numbers are finite, non-negative and at most
   2^53; anything else (NaN, infinities, booleans) is dropped.
@@ -327,7 +386,7 @@ of the record the broker accepted, so a live run can see the record leave the Ma
 
 ## Contract fixtures
 
-`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,heartbeat.session_account,action,receipt}.json` are literal bodies, copied
+`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,heartbeat.session_account,heartbeat.stop_open,action,receipt}.json` are literal bodies, copied
 byte-identical into the backend and the clients. `receipt.json` is the receipt as first
 contracted and stays byte-identical; a reader must still accept it. `receipt.tap.json` is the
 shape written today (the same body plus `tap_revision`), and `receipt.pending.json` is a started

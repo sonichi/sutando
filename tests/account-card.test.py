@@ -4492,7 +4492,7 @@ class LimitOver(Base):
 
         def monitor():              # a fresh one holds nothing in memory
             return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None, run=run),
-                                   log=lambda *a: None, now=lambda: clock[0])
+                                   log=lambda *a: None, now=lambda: clock[0], signin=lambda: "a" * 16, model=lambda: "opus")
         (self.ws / "state").mkdir(exist_ok=True)
         self.assertEqual(monitor().hit(), "quota-card")
         item = self.fake.calls[0][1]["extra_content"][HITL]
@@ -4586,7 +4586,7 @@ class OneStop(LimitOver):
         import core_quota_notice as cqn
         return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None,
                                                                          run=self.run_card),
-                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude")
+                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude", signin=lambda: "a" * 16, model=lambda: "opus")
 
     def room(self):
         from hitl import projector
@@ -4716,6 +4716,16 @@ class OneStop(LimitOver):
         item = self.fake.calls[0][1]["extra_content"][HITL]
         self.assertEqual((item["id"], item["subject"]["stop_id"], out["item"]["stop_id"]),
                          (acc.item_id_of("stop_a"), "stop_a", "stop_a"))
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit", "--stop", "stop_b",
+                             "--stop-account", "sacc_7d20c4e91b5f", "--stop-model", "fable"])
+        marks = {"stop_id": "stop_b", "stop_account": "sacc_7d20c4e91b5f", "stop_model": "fable"}
+        self.assertEqual(self.fake.calls[-1][1]["extra_content"][HITL]["subject"], marks)
+        self.assertEqual({k: out["item"][k] for k in marks}, marks, "and so does the item kept to close it by")
+        again = acc._item_again(self.ws, {**out["item"], "id": acc.item_id_of("stop_c")}, "$again", "!dm:x")
+        self.assertEqual({k: again.subject[k] for k in marks}, marks)
+        rc, out = self.run_(["post", "--owner-dm", "--retry", "--lead", "limit", "--stop", "stop_d",
+                             "--stop-account", "someone@example.com", "--stop-model", "gpt"])
+        self.assertEqual(self.fake.calls[-1][1]["extra_content"][HITL]["subject"], {"stop_id": "stop_d"})
         rc, bad = self.run_(["post", "--owner-dm", "--retry", "--stop", "not a stop"])
         self.assertEqual((rc, bad["status"]), (2, "refused"))
         rc, bad = self.run_(["settle"])
@@ -4836,25 +4846,25 @@ class OneStop(LimitOver):
                 self.one_clock()
                 yield signed_out
 
-    def test_an_old_card_closes_on_confirmed_working_whenever_its_limit_ended(self):
+    def test_an_old_card_has_no_proof_and_stays_open_whatever_works_again(self):
+        """Made before a stop kept its account: only the ledger left (`over`), or a record with no account."""
+        import core_quota_notice as cqn
         for signed_out in self.each_kind():
             for cards, over in ((1, True), (1, False), (3, True), (3, False)):
-                old = self.old_version(signed_out, cards, over)
-                self.working(1)
-                self.assertEqual(self.waiting(old), old)        # one reading is not proof
-                self.working(3)
-                self.assertEqual(self.waiting(old), [], (cards, over))
-            words = {c[1]["body"] for c in self.fake.calls if c[0] == "room.message.edit"}
-            self.assertEqual(words, {f"Account: {acc.SIGNED_IN_AGAIN if signed_out else acc.LIMIT_OVER}"})
-            edits = len(self.fake.calls)
-            self.working(5)
-            self.assertEqual(len(self.fake.calls), edits)       # once
-
-    def test_an_answered_turn_is_proof_for_an_old_card_too(self):
-        for signed_out in self.each_kind():
-            old = self.old_version(signed_out, over=True)
-            self.monitor().cleared()
-            self.assertEqual(self.waiting(old), [])
+                with self.subTest(cards=cards, over=over):
+                    self.setUp()
+                    self.one_clock()
+                    old = self.old_version(signed_out, cards, over)
+                    calls = len(self.fake.calls)
+                    self.working(4)
+                    self.monitor().cleared()                    # an answered turn: still nobody's proof
+                    self.days_later(7)
+                    self.working(3)
+                    self.assertEqual((self.waiting(old), len(self.fake.calls)), (old, calls), "no card is edited")
+                    self.assertEqual(cqn.recovered_stops(self.ws, self.clock[0]), [])
+                    left = self.monitor().load()
+                    self.assertEqual(len([r for r in (left, *(left.get("others") or [])) if r.get("since")]), int(not over),
+                                     "a record left is kept")
 
     def test_an_old_card_whose_limit_is_still_on_stays_and_its_stop_gets_one_id(self):
         import core_quota_notice as cqn
@@ -4874,33 +4884,6 @@ class OneStop(LimitOver):
             self.working(1)
             self.assertEqual(self.waiting(old), old)
 
-    def test_an_old_card_that_could_not_be_closed_is_asked_again_after_a_restart(self):
-        for signed_out in self.each_kind():
-            old, real = self.old_version(signed_out, over=True), self.fake.execute
-            self.fake.execute = lambda *a, **k: {"is_error": True, "code": "UNAVAILABLE"}
-            self.working(8)                                     # refused for longer than a plain card is asked
-            self.assertEqual(self.waiting(old), old)
-            self.fake.execute = real
-            self.clock[0] += 3600
-            self.working(1)
-            self.assertEqual(self.waiting(old), [])
-
-    def test_a_late_close_of_old_cards_never_reaches_a_later_stop(self):
-        import core_quota_notice as cqn
-        for signed_out in self.each_kind():
-            kw = {"why": cqn.SIGNED_OUT} if signed_out else {}
-            old, real = self.old_version(signed_out, over=True), self.fake.execute
-            self.fake.execute = lambda *a, **k: {"is_error": True, "code": "UNAVAILABLE"}
-            self.working(2)
-            self.fake.execute = real
-            self.assertEqual(self.monitor().hit(**kw), "quota-card")
-            new = f"$card{len(self.fake.calls)}"
-            for _ in range(3):
-                self.clock[0] += 3600
-                self.monitor().hit(**kw)
-            self.assertEqual((self.waiting(old), self.waiting([new])), ([], [new]))
-            self.assertEqual(self.room().phone(), 1)
-
     def test_the_menu_the_owner_asked_for_is_not_an_old_card(self):
         for signed_out in self.each_kind():
             self.run_(["post", "--room", DM, "--reply-to", "$asked"])
@@ -4915,28 +4898,6 @@ class OneStop(LimitOver):
             old = self.old_version(False)
             self.working(4)
         self.assertEqual(self.waiting(old), old)
-
-    def test_the_owners_menu_beside_an_old_card_is_never_closed_with_it(self):
-        for local in (True, False):                     # with Sign in again, and told by its send's name alone
-            for signed_out in self.each_kind():
-                for after in (0.5, 30, 60, 89, 90, 91, -30, -0.5):
-                    with self.subTest(after=after, local=local), mock.patch.object(
-                            acc, "signin_here", side_effect=lambda cur, over: bool(over and local)):
-                        self.setUp()
-                        first = "old" if after > 0 else "menu"
-                        for what in ("old", "menu") if after > 0 else ("menu", "old"):
-                            if what != first:
-                                self.clock[0] += abs(after)
-                            at = self.clock[0]
-                            if what == "menu":
-                                self.run_(["post", "--room", DM, "--reply-to", "$asked"])
-                            else:
-                                (old,) = self.old_version(signed_out)
-                                self.clock[0] = at
-                        menu = "$card2" if after > 0 else "$card1"
-                        self.clock[0] += 61
-                        self.working(4)
-                        self.assertEqual(self.waiting([old, menu]), [menu])
 
     def test_with_no_reading_of_the_core_working_nothing_old_is_closed(self):
         for signed_out in self.each_kind():
@@ -5069,13 +5030,6 @@ class OneStop(LimitOver):
             doc = json.loads(acc.issued_cards.ledger_path(self.ws).read_text())
             self.assertFalse(set(sent) & {*doc["cards"], *doc["retired"]})
 
-    def test_an_old_version_s_cards_of_a_weekly_limit_close_after_seven_days(self):
-        for signed_out in self.each_kind():
-            old = self.old_version(signed_out, 3)
-            self.days_later(7)
-            self.working(3)
-            self.assertEqual(self.waiting(old), [])
-
     # -- the card alone, its request left to the server --------------------------------------------------
 
     def without_item(self):
@@ -5083,7 +5037,7 @@ class OneStop(LimitOver):
         import core_quota_notice as cqn
         return cqn.QuotaNotice(self.ws, "Claude Code", cqn.card_sender(["py", "card.py"], self.ws, lambda *a: None,
                                                                          run=self.run_card, item=False),
-                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude")
+                               log=lambda *a: None, now=lambda: self.clock[0], runtime="claude", signin=lambda: "a" * 16, model=lambda: "opus")
 
     def test_cards_sent_without_the_item_keep_their_stop_here_and_all_close(self):
         import core_quota_notice as cqn

@@ -331,6 +331,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`status_ack_policy.py`** — Whether to send one task's initial status acknowledgement, what it says, and where it goes.
 - **`stop-child.sh`** — shellcheck shell=bash Stop a process that may miss a TERM: ask again, each time only while it is provably the same process.
 - **`stop.sh`** — Stop all Sutando services (shortcut for restart.sh --stop-only)
+- **`stop_account.py`** — The id by which a stop names its account to a client (`stop_account`, `account_now`): an HMAC of the account's local digest under a secret made on this host, so it says nothing of whose account it is.
 - **`stop_hook_repeat.py`** — The Stop hook's same-queue repeat counter, per runtime instance.
 - **`stop_hook_unwatched.py`** — The Stop hook's consecutive-unwatched-turn-end counter, per runtime instance.
 - **`stop_hooks.py`** — Stop handlers: the scripts installed skills declare with the manifest field `on_stop_requested`, offered each Stop the task watcher reads (a CANCEL_INSTRUCTION naming a task).

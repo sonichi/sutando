@@ -1859,7 +1859,8 @@ class QuotaCard(SeatCase):
         def send(text):
             self.cards.append(text)
             return posted
-        return core_quota_notice.QuotaNotice(self.ws, "Codex", send, log=lambda *a: None, now=lambda: self.now[0])
+        return core_quota_notice.QuotaNotice(self.ws, "Codex", send, log=lambda *a: None, now=lambda: self.now[0],
+                                             signin=lambda: "a" * 16)
 
     def test_a_limit_sends_one_card_with_the_reset_and_a_second_limit_sends_none(self):
         self.task("task-1.txt")
@@ -2875,6 +2876,13 @@ class AdvisoryFailures(SeatCase):
             s.model_unavailable("task-3.txt", owner)
         self.assertIn("model card failed", self.out.getvalue())
         notify.assert_called_once()
+
+    def test_a_refused_turn_is_told_as_a_limit_met_just_now(self):
+        s = self.make()
+        s.quota = mock.Mock(hit=mock.Mock(return_value=""))
+        s.turn_limit = {"message": "You've hit your usage limit."}
+        s.quota_step("failed", "task-4.txt")
+        self.assertIs(s.quota.hit.call_args.kwargs["fresh"], True)
 
     def test_a_quota_notice_that_raises_is_logged(self):
         s = self.make()

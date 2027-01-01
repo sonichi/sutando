@@ -22,7 +22,19 @@
       "v": 1,
       "incident": "inc_fda5776a",
       "stop_id": "stop_0123456789abcdef",
+      "stop_account": "sacc_7d20c4e91b5f",
+      "stop_model": "fable",
       "original_event_id": "$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE",
+      "other_stops": [
+        {
+          "stop_id": "stop_fedcba9876543210",
+          "stop_account": "sacc_e1839a60d4c7"
+        }
+      ],
+      "recovered_stops": [
+        "stop_00112233445566aa"
+      ],
+      "account_now": "sacc_e1839a60d4c7",
       "state": "idle",
       "since": 1763730120,
       "runtime": "claude",
