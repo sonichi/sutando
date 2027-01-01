@@ -943,6 +943,11 @@ class SendBoundary(unittest.TestCase):
         self.assertFalse(send_needs_guard(["-N", "3", "BSpace"]))
         self.assertFalse(send_needs_guard(["-N3", "BSpace"]))
         self.assertFalse(send_needs_guard(["-lN", "2", "typed"]))
+        for key in ("Enter;", "Escape;", "C-m;"):   # the sender drops a last ';', as tmux does
+            self.assertTrue(send_needs_guard([key]), key)
+        for key in ("Up;", "Enter;;", ";" * 5000):
+            self.assertFalse(send_needs_guard([key]), key[:9])
+        self.assertFalse(send_needs_guard(["-l", "--", "Enter;"]))
         for args in (["-N"], ["-N", "x", "Up"], ["-Nx", "Up"], ["-l", "a\nb"], ["-R"], ["-M"], ["-c", "c", "x"],
                      ["-t", "%1", "x"], ["-", "Enter"]):
             self.assertTrue(send_needs_guard(args), args)

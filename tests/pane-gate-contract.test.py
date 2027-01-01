@@ -1164,7 +1164,7 @@ class DeliverDelegates(unittest.TestCase):
                              skip_if_queued="watcher", runner=run)
             self.assertEqual(len(calls), 1, "deliver must make exactly one call: the sender")
             argv = calls[0]
-            self.assertEqual(argv[:4], ["bash", str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
+            self.assertEqual(argv[:4], [pg.bash_exe(), str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
             self.assertEqual(argv[argv.index("--runtime") + 1], "codex")
             self.assertIn("--refuse-if-pending", argv)
             self.assertEqual(argv[argv.index("--skip-if-queued") + 1], "watcher")
@@ -1172,12 +1172,14 @@ class DeliverDelegates(unittest.TestCase):
             self.assertEqual((out.status, out.code, out.message), (status, code, f"rc {code}"))
 
     def test_dry_run_forwards_only_the_flags_it_was_given(self):
-        calls = []
+        calls, seen = [], {}
 
         def run(argv, **kw):
             calls.append(argv)
+            seen.update(kw)
             return SimpleNamespace(returncode=0, stdout="would send: hello\n", stderr="")
         out = pg.deliver("hello", "core", "claude", dry_run=True, runner=run)
+        self.assertEqual(seen.get("encoding"), "utf-8", "the sender hands on what this file prints, in UTF-8")
         argv = calls[0]
         self.assertIn("--dry-run", argv)
         for absent in ("--socket", "--refuse-if-pending", "--skip-if-queued"):
@@ -1422,7 +1424,7 @@ class CliInProcess(unittest.TestCase):
 
     def test_deliver_dry_run_reaches_the_sender_with_the_flag_and_reports_on_stdout(self):
         rc, out, err, argv = self._deliver_via_main(["core", "hello", "--runtime", "codex", "--dry-run"], 0)
-        self.assertEqual(argv[:4], ["bash", str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
+        self.assertEqual(argv[:4], [pg.bash_exe(), str(REPO / "scripts" / "tmux-send-line.sh"), "core", "hello"])
         self.assertEqual(argv[argv.index("--runtime") + 1], "codex")
         self.assertIn("--dry-run", argv)
         self.assertNotIn("--socket", argv)

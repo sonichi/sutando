@@ -9,8 +9,13 @@
 set -u
 WORK=""
 if [ "${1:-}" = --guarded ]; then WORK="$2"; shift 2; fi
+WINDOWS=""; case "${OSTYPE:-}" in msys*|cygwin*) WINDOWS=1 ;; esac
+# The Windows guard hands the arguments over as NUL-ended records in a file, not on its command line.
+# (`mapfile -d` needs bash 4.4; no other host reaches it.)
+if [ -n "$WINDOWS" ] && [ -n "$WORK" ] && [ $# -eq 0 ] && [ -f "$WORK/args" ]; then mapfile -d '' -t _ARGS < "$WORK/args"; set -- "${_ARGS[@]}"; fi
 ARGS=("$@")
 TMUX_BIN=tmux; SOCK=""; TARGET=""; TIMEOUT=5; PY=""; FENCED=""; FENCE_PRED=""; FENCE_ACTION=""; EXPECTED_PID=""
+[ -z "$WINDOWS" ] || TIMEOUT=15
 while [ $# -gt 0 ]; do
   case "$1" in
     --tmux) TMUX_BIN="${2:?}"; shift 2 ;;
@@ -36,9 +41,19 @@ case "$TIMEOUT" in ''|*[!0-9]*) echo "tmux-pane-keys: --timeout takes whole seco
 
 [ "$((10#$TIMEOUT))" -gt 0 ] || { echo "tmux-pane-keys: --timeout must be positive" >&2; exit 2; }
 source "$(dirname "${BASH_SOURCE[0]}")/bounded-wait.sh"
+if [ -n "$WINDOWS" ]; then
+  # The interpreter, the server and its shell are native: they get native path spellings, and no
+  # argument (a key such as /clear, a command list) may be rewritten as a path on its way to them.
+  DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  DIR="$(cygpath -m "$DIR")"; SOCK="$(cygpath -m "$SOCK")"
+  [ -z "$WORK" ] || WORK="$(cygpath -m "$WORK")"
+  export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+fi
 if [ -z "$WORK" ]; then
   [ -n "$PY" ] || { echo "tmux-pane-keys: need --python <interpreter> for the guard" >&2; exit 2; }
-  DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  # Native Python cannot start /c/…/tmux, and could not ask that server who is typing.
+  if [ -n "$WINDOWS" ]; then for ((i = 0; i + 1 < ${#ARGS[@]}; i++)); do case "${ARGS[i]}" in --) break ;; --tmux) case "$TMUX_BIN" in */*) ARGS[i + 1]="$(cygpath -m "$TMUX_BIN")" ;; esac; break ;; esac; done; fi
+  [ -n "$WINDOWS" ] || DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   exec "$PY" "$DIR/tmux_pane_keys.py" run "$SOCK" "${ARGS[@]}"
 fi
 TIMEOUT_FLAG="$WORK/timed-out"
@@ -63,12 +78,26 @@ tmux_quote() { local sq="'\"'\"'"; printf "'%s'" "${1//\'/$sq}"; }
 # A queued request outlives its client: it sends only if it claims this one-time ticket and the guard ($PPID,
 # same start time read in a fixed locale and zone, not a zombie) is alive after the claim; else orphaned.
 TICKET="$WORK/ticket"
+if [ -n "$WINDOWS" ]; then
+  # The server's shell is PowerShell and the guard is a native process: the guard's interpreter
+  # claims and orphans, against the pid and creation time the guard exported.
+  GUARD_PID="${SUTANDO_PANE_KEYS_GUARD%% *}"; STARTED="${SUTANDO_PANE_KEYS_GUARD#* }"
+  case "$GUARD_PID$STARTED" in ''|*[!0-9]*) STARTED="" ;; esac
+  [ -n "$PY" ] && [ -n "$STARTED" ] && [ "$STARTED" != 0 ] || { echo "tmux-pane-keys: cannot read the guard's start time" >&2; exit 1; }
+  # PowerShell ends a quoted word at a curly quote too (U+2018 to U+201B): each is doubled.
+  ps_quote() { local sq="''" s q; s="${1//\'/$sq}"; for q in $'\xe2\x80\x98' $'\xe2\x80\x99' $'\xe2\x80\x9a' $'\xe2\x80\x9b'; do s="${s//$q/$q$q}"; done; printf "'%s'" "$s"; }
+  # It leaves no exit code when it cannot start the program: that must not read as success.
+  CLAIMER="\$global:LASTEXITCODE = 1; & $(ps_quote "$(cygpath -m "$PY")") $(ps_quote "$DIR/tmux_pane_keys.py")"
+  ORPHAN="$CLAIMER orphan $(ps_quote "$WORK"); exit \$LASTEXITCODE"
+  CLAIM="$CLAIMER claim $(ps_quote "$WORK") $GUARD_PID $STARTED; exit \$LASTEXITCODE"
+else
 STARTED="$(LC_ALL=C TZ=UTC ps -o lstart= -p "$PPID" 2>/dev/null)"; STARTED="${STARTED%"${STARTED##*[! ]}"}"
 [ -n "$STARTED" ] || { echo "tmux-pane-keys: cannot read the guard's start time" >&2; exit 1; }
 # The server can retain a stale PATH; append the caller's working path for claim utilities.
 SERVER_PATH="PATH=\"\$PATH\":$(tmux_quote "$PATH"); export PATH;"
 ORPHAN="$SERVER_PATH mv $(tmux_quote "$TICKET.claimed") $(tmux_quote "$TICKET.orphaned")"
 CLAIM="$SERVER_PATH mv $(tmux_quote "$TICKET") $(tmux_quote "$TICKET.claimed") && case \"\$(LC_ALL=C TZ=UTC ps -o lstart=,stat= -p $PPID 2>/dev/null)\" in \"$STARTED\"*Z*) $ORPHAN; false ;; \"$STARTED\"*) true ;; *) $ORPHAN; false ;; esac"
+fi
 
 # Set by tmux_pane_keys.py for a confirm or cancel key: never sent while the account screen is drawn.
 SHOWN="${TMUX_PANE_KEYS_SCREEN_GUARD:-}"
@@ -105,7 +134,12 @@ else
   fi
 fi
 printf '%s\n' "$SEND" > "$WORK/cmd"
+if [ -n "$WINDOWS" ]; then
+  # One server per session there: an untargeted command goes to the newest session's server.
+  bounded if-shell -t "$TARGET" "$CLAIM" "$SEND"; rc=$?
+else
 bounded if-shell "$CLAIM" "$SEND"; rc=$?
+fi
 # Withheld is read from the orphaned ticket: a failing run-shell would put the pane in view mode (tmux < 3.5).
 { [ -z "$FENCED" ] && [ -z "$EXPECTED_PID" ] && [ -z "$SHOWN" ]; } || [ "$rc" != 0 ] || [ ! -e "$TICKET.orphaned" ] || rc=1
 cat "$WORK/out"; cat "$WORK/err" >&2
