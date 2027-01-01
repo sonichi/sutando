@@ -38,8 +38,11 @@ In the checkout's `.env` or the environment:
 - `LATE_DATE_CHECK=on`
 - `LATE_DATE_CHECK_ONLY=<instance id> core` to try it on some agents first; empty means all.
 
-The hook is registered for everybody, and while the switch is off it does nothing. For any tool call
-that isn't a room message it ends before Python starts.
+While the switch is off the hook isn't registered, so it costs nothing. Hooks are registered when the
+core launches: results are checked as soon as the line is in `.env`, room messages from the next launch.
+Once on, for any tool call that isn't a room message the hook ends before Python starts.
+
+To turn it off, remove the line. That works at once. A hook registered earlier then stays silent.
 
 ## After a week
 

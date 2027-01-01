@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs before every tool call, so anything but a room message leaves without starting Python.
+# While switched on this runs before every tool call, so anything but a room message leaves without starting Python.
 IN="$(cat)"
 case "$IN" in *room.message.send*) ;; *) exit 0 ;; esac
 SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"

@@ -167,6 +167,13 @@ class Switch(_Ws):
         self.assertEqual(self.ask(FAR), "")
         self.assertEqual(list((self.ws / "state").iterdir()), [])
 
+    def test_its_hook_is_registered_only_while_it_is_on(self):
+        import skill_hooks  # noqa: PLC0415
+        for value, found in (("off", False), ("on", True)):
+            with mock.patch.dict(os.environ, {"LATE_DATE_CHECK": value}):
+                tokens = [row[1] for row in skill_hooks.discover(REPO)]
+            self.assertEqual("late-date-hook.sh" in tokens, found)
+
     def test_it_can_be_limited_to_some_agents(self):
         for only, me, asked in (("one core", "", True), ("one", "", False), ("one,two", "two", True),
                                 ("one", "on", False), ("", "any", True)):

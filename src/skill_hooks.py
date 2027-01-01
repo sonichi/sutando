@@ -41,6 +41,19 @@ def resolve_hook_command(skill_dir: Path, command: str) -> Path | None:
     return target if root in target.parents else None
 
 
+def switched_off(entry: dict, manifest: Path, repo_dir: Path) -> bool:
+    """True when the entry's `only_when` names a config key that does not read as on. Such a hook is
+    not registered at all, so a skill that ships switched off costs nothing per tool call."""
+    key = entry.get("only_when")
+    if key is None:
+        return False
+    try:
+        import skill_config
+        return skill_config.config_value(key, manifest, repo_root=repo_dir).lower() not in skill_config.TRUE
+    except Exception:  # noqa: BLE001 - an unreadable switch is an off switch
+        return True
+
+
 def discover(repo_dir: Path) -> list[tuple[str, str, str, str]]:
     """(event, token, command, legacy_commands) per declared, present, enabled hook.
     legacy_commands joins with LEGACY_SEP every shape an earlier revision wrote for this
@@ -61,6 +74,8 @@ def discover(repo_dir: Path) -> list[tuple[str, str, str, str]]:
                 continue
             event, command = entry.get("event"), entry.get("command")
             if not isinstance(event, str) or not isinstance(command, str):
+                continue
+            if switched_off(entry, manifest, Path(repo_dir)):
                 continue
             target = resolve_hook_command(manifest.parent, command)
             if target is None or not target.is_file():

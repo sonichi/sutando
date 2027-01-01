@@ -205,7 +205,9 @@ refuses their fields on a developer-only skill. Which directories depends on the
 - `pending_questions_store`, `owner_question_gate`, `result_gate`, `on_launch`, `on_stop_requested`, `on_session_config`,
   `on_session_route`, `platform_card_taps` and `known_accounts` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
-  `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
+  `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only. A `hooks` entry may carry
+  `"only_when": "<CONFIG_KEY>"`: it is registered only while that key reads as on (environment, then
+  the checkout's `.env`, then the manifest's `config`), looked at when hooks are installed.
 
 ## Launch hook (`on_launch`)
 

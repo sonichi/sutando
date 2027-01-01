@@ -16,6 +16,7 @@
     {
       "event": "PreToolUse",
       "command": "./hooks/late-date-hook.sh",
+      "only_when": "LATE_DATE_CHECK",
       "description": "Asks the same question before a message is sent straight into a room."
     }
   ],
