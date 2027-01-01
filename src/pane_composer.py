@@ -266,6 +266,15 @@ def pending_text(capture: str, adapter, width: int = 0) -> Optional[str]:
     return None if line is None else line.text
 
 
+# What Codex moves to the next row in one piece (Unicode line breaking): a word, and behind a blank also a closing sign,
+# a comma, a "/" and the like with what hangs on it, or the word behind an opening bracket.
+_CODEX_PIECE = re.compile(
+    r"""[^ ]*(?:\ +(?=[/}!?)\],.:;\u3001\u3002\uff01\uff09\uff0c\uff1a\uff1b\uff1f])[/}!?\u3001\u3002\uff01\uff09\uff0c\uff1a\uff1b\uff1f]*
+    (?:[)\],.:;][^ ]*|(?<=/)[0-9][^ ]*)?|(?<=[(\[{])\ +[^ ]*|(?<=["'\u00ab\u00bb\u2018-\u201d])\ +(?=[(\[{])[^ ]*)*""", re.X)
+# Where it also breaks inside a word: behind one of these, and on both sides of a Chinese letter or a dash.
+_CODEX_BREAKS = re.compile(r"[/\-}!?|\u2026].|.?[\u2014\u2e80-\uffef].?", re.S)
+
+
 def _columns(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
@@ -323,11 +332,11 @@ def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
             if not (body and all(hint for ch, hint in cells[at + i] if ch.strip())):
                 held += " \u23ce " + body      # somebody's row below ours
             continue
-        word, room = _columns(rest.split(" ")[0]), full - _columns(block[i - 1]) - gap
+        word, room = _columns(_CODEX_PIECE.match(rest)[0] if codex else rest.split(" ")[0]), full - _columns(block[i - 1]) - gap
         # Claude Code may move a word down that would have ended at the very edge; one longer than a row only to save a cut.
         fits = word < room + codex or not codex and word > full - 2 and gap and (word - room - 1) // (full - 2) < (word - 1) // (full - 2)
-        # Codex also breaks behind "/" or "-" and between Chinese letters; else a word is cut only where the row is full.
-        early = not gap and _columns(block[i - 1] + rest[:1]) <= full and (not codex or re.match(r"[^/\-\u2e80-\uffef]", held[-1:]))
+        # Elsewhere a word is cut only where the row is full.
+        early = not gap and _columns(block[i - 1] + rest[:1]) <= full and not (codex and _CODEX_BREAKS.fullmatch(held[-1:] + rest[:1]))
         if (hinted[i - 1] or hinted[i] or width <= 0 or fits or early or not (rest and body and row.startswith("  "))
                 or not (rest.startswith(body) or body.startswith(rest))):
             return asis

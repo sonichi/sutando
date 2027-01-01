@@ -1612,6 +1612,8 @@ exit 0
                    SUTANDO_TMUX_SOCKET=str(Path(self.tmp.name) / "test.sock"), SUTANDO_TMUX_SESSION="sutando-core",
                    STAGE=str(stage), FAIL_KEY=key, SUTANDO_NOTIFIER_POLL_INTERVAL="0.02",
                    SUTANDO_NOTIFIER_SUBMIT_CONFIRM_TIMEOUT="1", SUTANDO_NOTIFIER_SUBMIT_RETRIES="1")
+        if key == "literal":
+            env["SUTANDO_NOTIFIER_STAGE_CHECKS"] = "3"  # the line never shows here, so every look is spent
         self._write_exe("tmux", r'''#!/bin/bash
 printf '%s\n' "$*" >> "$TMUX_LOG"
 [ "${1:-}" = -S ] && shift 2
@@ -1969,7 +1971,7 @@ if [ "${1:-}" = send-keys ] && [ "${*: -1}" = C-m ]; then
   printf 'done\\n' > "$SUTANDO_RESULTS_DIR/task-unassigned.txt"
 fi
 exit 0
-''')
+''', box=True)
         env = dict(
             os.environ,
             PATH=f"{self.bin}:/usr/bin:/bin",

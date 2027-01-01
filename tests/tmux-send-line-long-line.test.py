@@ -102,6 +102,21 @@ class ReadingAWrappedLine(unittest.TestCase):
             self.assertNotEqual(self.ask(pg.CLAUDE, screen, line, cursor, width), "may", (text, line))
         self.assertEqual(self.ask(pg.CLAUDE, f"{rule}\n\u276f read\n  /tmp/example.txt\n{rule}", "read /tmp/example.txt", (18, 2), 20), "may")
 
+    def test_codex_keeps_a_word_and_the_sign_behind_it_together(self):
+        a, b = "aaaaaaaaa bbbbbbbbb ", "c" * 40
+        # Each pair of rows as the real program drew it in a window of 40 columns; a blank stood at the break, or none.
+        for first, blank, second in (
+                (a + b[:7] + " Read /", "", "Users/x/a.txt"), (a + b[:11], " ", "Read /Users/x/a.txt"),
+                (a + b[:10], " ", "done ,b and more"), (a + b[:11], " ", "done , and more"), (a + b[:9], " ", "to /2026/a.txt"),
+                (a + b[:10], " ", "f( here and there"), (a + b[:12], " ", "say } then more"), (a + b[:10] + " go", " ", "(h ] and more"),
+                (a + b[:9], " ", "is } } } ok now"), (a + b[:11] + " wow !", "", "x and more"), (a + b[:13] + " x}", "", "yy and more"),
+                (a + b[:10] + " ok \u4efb", "", "\u52a1 and more"), (a + b[:12] + " ok", " ", "\u4efb\u52a1 and more")):
+            self.assertEqual(self.ask(pg.CODEX, codex([first, second]), first + blank + second, width=40), "may", (first, second))
+        # The same signs where the piece would still have fit: somebody else broke the row there.
+        for first, blank, second in ((a + b[:3], " ", "Read /Users/x/a.txt"), (a + b[:3], " ", "done ,b and more"), (a + b[:5], " ", "f( here and there"),
+                                     (a + b[:9], " ", "done and , more"), (a + "wo", "", "rd and more")):
+            self.assertNotEqual(self.ask(pg.CODEX, codex([first, second]), first + blank + second, width=40), "may", (first, second))
+
     def test_a_dialog_is_no_box_even_when_our_line_reads_like_it(self):
         for text, line in (("See instructions below:\n  Press Enter to continue", "See instructions below: Press Enter to continue"),
                            ("1. Yes, allow once\n  2. No, cancel", "1. Yes, allow once 2. No, cancel")):

@@ -257,10 +257,11 @@
 99 tests/codex-app-server-core-launcher.test.py
 22 tests/codex-app-server-seat.test.py
 3 tests/codex-app-server-setting.test.py
-60 tests/codex-core-launcher-part2.test.py
-59 tests/codex-core-launcher-part3.test.py
-58 tests/codex-core-launcher-part4.test.py
-63 tests/codex-core-launcher.test.py
+50 tests/codex-core-launcher-part2.test.py
+50 tests/codex-core-launcher-part3.test.py
+50 tests/codex-core-launcher-part4.test.py
+50 tests/codex-core-launcher-part5.test.py
+55 tests/codex-core-launcher.test.py
 1 tests/codex-core-mcp-snippet.test.py
 1 tests/codex-core-model.test.py
 4 tests/codex-home.test.py

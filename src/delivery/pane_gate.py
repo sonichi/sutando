@@ -1036,8 +1036,11 @@ def box_holds(capture: Optional[str], staged: str, width: int = 0, below: str = 
     for line in (staged, "[Pasted Content %d chars]" % len(staged)):
         if may_key(capture, CODEX, line, width, below="dialog")[0] == MAY:
             shown, wrapped, _rows = pane_composer.joined(capture, CODEX, line, width)
-            now, before = ({re.sub(r"\d+", "#", row) for row in codex_below(text).splitlines()}
+            now, before = (codex_below(text).splitlines()
                            for text in (after_prompt(shown, CODEX, 0 if wrapped else width), below))
+            if not any(CODEX.idle_ready.search(row) for row in before):      # a starting Codex draws its box before its footer
+                now = [row for row in now if not CODEX.idle_ready.search(row)]
+            now, before = ({re.sub(r"\d+", "#", row) for row in rows} for rows in (now, before))
             return "more" if now - before - {""} else "exact"
     state = may_key(capture, CODEX, staged, width, below="dialog")[0]
     return "more" if state == "below" else state

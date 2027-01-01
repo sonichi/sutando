@@ -94,6 +94,12 @@ class WhatTheBoxHolds(unittest.TestCase):
         for now in (below, "\n\n  gpt-5.5 high · ~/work · 96% left\n", "\n\n  gpt-5.5 high · ~/work · 97% left\n  ⚠ 1 warning · f2 to view\n"):
             self.assertEqual(self.holds(WRAPPED + now, below=below), "exact", now)
 
+    def test_the_footer_a_starting_codex_draws_after_its_box_is_no_added_text(self):
+        for below in ("", "\n\n  ? for shortcuts\n"):
+            self.assertEqual(self.holds(WRAPPED + FOOT, below=below), "exact", repr(below))
+            self.assertEqual(self.holds("› short" + FOOT, "short", below=below), "exact", repr(below))
+            self.assertEqual(self.holds("› short\n\n  and mine" + FOOT, "short", below=below), "more", repr(below))
+
     def test_a_paste_shown_as_its_length(self):
         long = "x" * 1100
         self.assertEqual(self.holds("› [Pasted Content 1100 chars]" + FOOT, long), "exact")
