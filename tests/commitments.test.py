@@ -457,7 +457,7 @@ class Due(_Ws):
         self.assertEqual(sends, [a])
 
     def test_a_row_closed_between_the_scan_and_the_claim_is_not_sent(self):
-        a, b = self.add(FIRE), self.add(FIRE)
+        a, b = self.add(FIRE), self.add(FIRE, "--holder", "@other:hs")
         late1 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         late2 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         self.reminded(late1, late2, at=T0 - timedelta(hours=2), proposal=PROPOSAL)
@@ -907,6 +907,106 @@ class OwnersDmLookup(unittest.TestCase):
             self.assertEqual(commitments._notify_holder(rec, "!owner:hs"), commitments.KEPT)
             run.assert_not_called()
             self.assertEqual(commitments._notify_holder(rec, "!agents:hs"), commitments.SENT)
+
+
+class OneMessagePerHolder(_Clocked):
+    """The rows one pass reminds one holder about go out as one message."""
+    ASK = ("Please check first whether each is already done; this is only a reminder. "
+           "Please say here when each is done, or what is in the way.")
+
+    def setUp(self):
+        super().setUp()
+        self.h.notify_holder = commitments._notify_holder
+        self.reply = (0, '{"ok": true}')
+
+    def fake_run(self, argv, **kw):
+        self.runs.append(argv)
+        return self.reply
+
+    def said(self):
+        return [r[4] for r in self.runs if r[2] == "mention"]
+
+    def rows(self, *summaries, holder="@agent:hs"):
+        ids = []
+        for summary in summaries:
+            with mock.patch.object(commitments, "_self_mxid", lambda: "" if summary else holder):
+                ids.append(self.add(FIRE, "--holder", holder, summary=summary))
+        (self.ws / "flags").mkdir(exist_ok=True)
+        (self.ws / "flags" / "fire").write_text("x")
+        return ids
+
+    def test_several_rows_are_listed_in_one_message(self):
+        ids = self.rows("send the notes", "share the link.", "tell them")
+        out = self.due_at(0)
+        self.assertEqual(self.said(), [
+            "A reminder: you promised these, and they are still open:\n- send the notes (due now)\n"
+            "- share the link (due now)\n- tell them (due now)\n" + self.ASK])
+        self.assertEqual(out["notified"], ids)
+        self.assertTrue(all(self.rec(i)["notified_at"] and not self.rec(i)["notified_at_claim"] for i in ids))
+        self.due_at(1)
+        self.assertEqual(len(self.said()), 1)
+
+    def test_rows_without_a_summary_are_counted_once_with_no_id_or_stored_text(self):
+        ids = self.rows(None, None)
+        self.due_at(0)
+        self.assertEqual(self.said(), [
+            "A reminder: 2 things you promised are due. They were recorded without a line I can show here, "
+            "so please ask me which ones.\n" + self.ASK])
+        for private in (*ids, "share it with"):
+            self.assertNotIn(private, self.said()[0])
+
+    def test_a_mix_lists_the_lines_and_counts_the_rest(self):
+        self.rows("send the notes", None)
+        self.due_at(0)
+        self.assertEqual(self.said(), [
+            "A reminder: you promised this, and it is still open:\n- send the notes (due now)\n"
+            "1 more thing you promised is due. It was recorded without a line I can show here, "
+            "so please ask me which one.\n" + self.ASK])
+
+    def test_at_most_ten_rows_are_listed_and_all_are_recorded(self):
+        ids = self.rows(*(f"job {n}" for n in range(12)))
+        self.assertEqual(self.due_at(0)["notified"], ids)
+        self.assertIn("- job 9 (due now)\nand 2 more.\n", self.said()[0])
+        self.assertNotIn("job 10", self.said()[0])
+
+    def test_each_holder_gets_their_own_and_one_row_reads_as_before(self):
+        self.rows("send the notes", "share the link")
+        self.rows("tell them", holder="@other:hs")
+        self.due_at(0)
+        self.assertEqual([r[3] for r in self.runs], ["@agent:hs", "@other:hs"])
+        self.assertEqual(self.said()[1], commitments.room_text({"summary": "tell them"}))
+
+    def test_a_send_that_failed_marks_no_row_and_is_retried_as_one(self):
+        ids = self.rows("send the notes", "share the link")
+        self.reply = (0, '{"ok": false}')
+        self.assertEqual(len(self.due_at(0)["errors"]), 2)
+        self.assertFalse(any(self.rec(i).get("notified_at") or self.rec(i)["notified_at_claim"] for i in ids))
+        self.reply = (0, '{"ok": true}')
+        self.assertEqual(self.due_at(1)["notified"], ids)
+        self.assertEqual(len(self.said()), 2)
+        self.assertEqual(self.said()[0], self.said()[1])
+
+    def test_an_uncertain_send_holds_every_row_and_repeats_none(self):
+        ids = self.rows("send the notes", "share the link")
+        self.reply = (1, "")
+        self.due_at(0)
+        self.assertTrue(all(self.rec(i)["notified_at_claim"] and not self.rec(i).get("notified_at") for i in ids))
+        self.h.wall = lambda: 1000.0 + commitments.LEASE_SEC + 1
+        self.due_at(20)
+        self.due_at(30)
+        self.assertEqual(len(self.said()), 1)
+        self.assertTrue(all(self.rec(i)["notified_at_uncertain"] for i in ids))
+
+    def test_self_and_owners_dm_record_every_row_and_post_nothing(self):
+        ids = self.rows("send the notes", "share the link")
+        with mock.patch("connections.is_owner_dm", return_value=True):
+            out = self.due_at(0)
+        self.assertEqual([r["id"] for _ok, r in out["kept"]], ids)
+        self.assertTrue(all(self.rec(i)["notified_at_kept"] for i in ids))
+        mine = self.rows("tell them", "ask them", holder="@me:hs")
+        self.self_held("@me:hs")
+        self.assertEqual(self.due_at(1)["self_due"], mine)
+        self.assertEqual(self.said(), [])
 
 
 class LeadFirst(_Clocked):
