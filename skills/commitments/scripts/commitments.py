@@ -3,7 +3,7 @@
 
     commitments.py add --asked-by <id> --quote "<his exact words>" --holder <agent id> \
         --trigger <spec> --do "<action>" --from <task id> [--link <permalink>] [--deadline <ISO>] \
-        [--waits-on "<what a time over two hours away waits for>"] \
+        [--time-is owner|person|outside [--waits-on "<who or what>"]] \
         [--summary "<shareable one-liner>"]
     commitments.py list [--holder <agent id>] [--all]
     commitments.py due
@@ -77,7 +77,9 @@ DEFAULT_LEAD_MIN = 60
 DEFAULT_ESCALATION_WAIT_MIN = 30
 DEFAULT_LEAD_WINDOW_MIN = 60
 DEFAULT_FAR_DEADLINE_MIN = 120
-OWNER_TIME = "the owner's own time"
+#: Whose a time more than COMMITMENTS_FAR_DEADLINE_MIN away may be. Agents' work is none of them: it has an event.
+TIME_IS = {"owner": "the owner named it", "person": "another person's own time",
+           "outside": "an event no agent decides, such as a version cut-off or a freeze"}
 CLI_PATH = "python3 skills/commitments/scripts/commitments.py"
 DROP, WAIT, ESCALATE = "Drop it", "Keep waiting", "Escalate"
 APPROVE = "Approve"        # the card's button for the proposed choice
@@ -122,6 +124,16 @@ def _far_deadline_sec() -> float:
     except (TypeError, ValueError):
         minutes = DEFAULT_FAR_DEADLINE_MIN
     return minutes * 60 if math.isfinite(minutes) else DEFAULT_FAR_DEADLINE_MIN * 60
+
+
+def _far_refusal(due_at, far: float, time_is: Optional[str]) -> str:
+    when = f"{due_at.isoformat(timespec='minutes')} is more than {_span(far)} away"
+    if time_is:
+        return f"{when}: --time-is {time_is} needs --waits-on \"<who or what it waits for>\""
+    return (f"{when}, and agents' work gets no such time. Work that waits for an agent takes the event as its trigger and no "
+            "--deadline: reply:<room>/<@agent or $event>, pr:OWNER/REPO#N:ready (approved and green), :merged or :deployed. "
+            "Work you can start takes a time in minutes. Only a time that isn't an agent's stays: "
+            + ", ".join(f"--time-is {k} ({v})" for k, v in TIME_IS.items()))
 
 
 def _due_time(deadline, trigger):
@@ -808,7 +820,7 @@ def _try_sync(ws: Path, hooks: Hooks) -> None:
 
 
 def _line(r: dict) -> str:
-    return "\t".join(str(r.get(k) or "") for k in ("id", "status", "holder", "trigger", "action", "waits_on"))
+    return "\t".join(str(r.get(k) or "") for k in ("id", "status", "holder", "trigger", "action", "waits_on", "time_is"))
 
 
 def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
@@ -820,8 +832,9 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
         p.add_argument(flag, required=True)
     p.add_argument("--link")
     p.add_argument("--deadline")
-    p.add_argument("--waits-on", help="what a due time more than two hours away waits for "
-                   "(a person, a version cut-off, a freeze, a running check)")
+    p.add_argument("--time-is", choices=tuple(TIME_IS), help="whose a due time more than two hours away is: "
+                   + "; ".join(f"{k}: {v}" for k, v in TIME_IS.items()))
+    p.add_argument("--waits-on", help="with --time-is person or outside: who or what it waits for")
     p.add_argument("--summary", help="what the commitments room may read when the ask was made elsewhere")
     p = sub.add_parser("summary", help="give an open row its summary, or change it")
     p.add_argument("id")
@@ -861,14 +874,12 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                                  "e.g. --summary \"<one line, nothing private>\"")
             far = _far_deadline_sec()
             due_at = _due_time(a.deadline, a.trigger)
-            if (far > 0 and due_at is not None and not (a.waits_on or "").strip()
-                    and due_at.timestamp() - hooks.wall() > far):
-                raise ValueError(f"{due_at.isoformat(timespec='minutes')} is more than {_span(far)} away: re-run with "
-                                 "a nearer time if an agent chose this one, or add --waits-on \"<what it waits for>\"; "
-                                 f"a time the owner named is a valid reason and is not moved: --waits-on \"{OWNER_TIME}\"")
+            if (far > 0 and due_at is not None and due_at.timestamp() - hooks.wall() > far
+                    and not (a.time_is and (a.time_is == "owner" or (a.waits_on or "").strip()))):
+                raise ValueError(_far_refusal(due_at, far, a.time_is))
             rec = store.add(ws, asked_by=a.asked_by, quote=a.quote, holder=a.holder, trigger=a.trigger,
                             action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline,
-                            summary=a.summary, waits_on=a.waits_on)
+                            summary=a.summary, waits_on=a.waits_on, time_is=a.time_is)
             print(rec["id"])
             _try_sync(ws, hooks)
         elif a.cmd == "summary":

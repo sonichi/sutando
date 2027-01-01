@@ -2,6 +2,7 @@
 """Commitment triggers: structured specs only, each evaluated by a check that reads state.
 
     pr:OWNER/REPO#N:merged            the PR has a merge time (gh pr view)
+    pr:OWNER/REPO#N:ready             approved, no draft, and no check is red or still running; or merged
     pr:OWNER/REPO#N:deployed[:NAME]   merged, and a workflow run on its merge commit concluded
                                       success: the one named NAME, else one whose name has "deploy"
     time:<ISO time with offset>       that time has passed
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
-_PR = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+):(merged|deployed)(?::(.+))?$")
+_PR = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+):(merged|ready|deployed)(?::(.+))?$")
 _REPLY = re.compile(r"^([!#][^/\s]+)/([@$]\S+)$")
 CHECK_TIMEOUT = 60
 
@@ -61,7 +62,7 @@ def parse(text: str) -> Spec:
         args = rest.split()
         if args[:1] == ["file_exists"] and len(args) == 2 and _relative(args[1]):
             return Spec("check", text, tuple(args))
-    raise ValueError(f"not a trigger: {text!r}; use pr:OWNER/REPO#N:merged|deployed[:WORKFLOW], "
+    raise ValueError(f"not a trigger: {text!r}; use pr:OWNER/REPO#N:ready|merged|deployed[:WORKFLOW], "
                      "time:<ISO with offset>, reply:<room>/<@person|$event>, "
                      "or check:file_exists <workspace-relative path>")
 
@@ -120,6 +121,16 @@ def _gh_json(env: Env, argv: List[str]):
     return json.loads(out or "null")
 
 
+_PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")
+
+
+def _ready(pr: dict) -> bool:
+    """Nothing is left to wait for before its merge: approved, no draft, every check over and none red."""
+    checks = pr.get("statusCheckRollup") or []
+    return (pr.get("state") == "OPEN" and not pr.get("isDraft") and pr.get("reviewDecision") == "APPROVED"
+            and all((c.get("conclusion") or c.get("state")) in _PASSED for c in checks))
+
+
 def fired(spec: Spec, created_at: str, env: Env) -> bool:
     """True when the trigger has fired; raises when its state cannot be read (the row stays open)."""
     if spec.kind == "time":
@@ -141,10 +152,11 @@ def fired(spec: Spec, created_at: str, env: Env) -> bool:
                 return True
         return False
     owner, repo, n, state, workflow = spec.parts
-    pr = _gh_json(env, ["pr", "view", str(n), "-R", f"{owner}/{repo}", "--json", "mergedAt,mergeCommit"]) or {}
+    fields = "mergedAt,mergeCommit" + (",state,isDraft,reviewDecision,statusCheckRollup" if state == "ready" else "")
+    pr = _gh_json(env, ["pr", "view", str(n), "-R", f"{owner}/{repo}", "--json", fields]) or {}
     if not pr.get("mergedAt"):
-        return False
-    if state == "merged":
+        return state == "ready" and _ready(pr)
+    if state in ("merged", "ready"):
         return True
     sha = (pr.get("mergeCommit") or {}).get("oid")
     if not sha:
