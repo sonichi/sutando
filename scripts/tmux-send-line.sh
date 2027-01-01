@@ -113,7 +113,7 @@ look() {
   # One command list, so that the cursor belongs to the screen; bounded, since a server in trouble may not answer.
   out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
   first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW <<< "$first"; AT="${first%"${ROW:+ $ROW}"}"
-  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" --holds "$1" --below "$2" ${args[@]+"${args[@]}"})"
+  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" "--holds=$1" --below "$2" ${args[@]+"${args[@]}"})"
   [ -n "$said" ] || { AT=""; return 1; }
   read -r SEEN COUNT WHY <<< "$said"
   [ "${AT%% *}" = "$PANE0" ] || { SEEN=away; WHY="another pane stands in its place"; }
@@ -283,11 +283,11 @@ enter_withheld() {
 }
 if [ "$RUNTIME" = codex ]; then
   RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "=$SESSION:" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
-  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}" --staged="$LINE")" || { enter_withheld "prompt unknown or unparseable"; }
   if [ "$RECHECK" != "$LINE" ]; then enter_withheld "pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE')"; fi
   # A matching prompt LINE is not proof the composer is still live: it can be a stale line
   # from before a gate/dialog appeared beneath it. Nothing may have changed below it either.
-  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}" --staged="$LINE")" || { enter_withheld "prompt unknown or unparseable"; }
   if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then enter_withheld "pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}')"; fi
 fi
 # Once the line is in the composer, a failure leaves it there: never a "nothing sent" exit.

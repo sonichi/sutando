@@ -32,6 +32,8 @@ PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
 . "$REPO/scripts/python-binary.sh"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
+# shellcheck source=../../../window-rows.sh
+. "$REPO/src/window-rows.sh"
 . "$REPO/src/stop-child.sh"
 . "$REPO/src/bounded-wait.sh"
 . "$REPO/src/read-event.sh"
@@ -363,32 +365,6 @@ squeeze() { tr -d '[:space:]'; }
 pane_frame_is_cut() {
   [ "$(printf '%s' "$1" | "$NOTIFIER_PY" "$PANE_GATE_PY" composer-frame --runtime claude 2>/dev/null)" = "cut" ]
 }
-
-# Claude Code lays the composer box out inside the window; a tall prompt on a short window
-# runs off the screen, unseen. Grow the window for a paste and its confirmation, then put it back.
-# resize-window also pins the window's window-size option to manual; the option is put back too.
-WINDOW_GROWN=0; WINDOW_ROWS=""; WINDOW_SIZE_OPT=""
-grow_window() {
-  [ "$WINDOW_GROWN" = 1 ] && return 0
-  WINDOW_ROWS="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$TARGET" '#{window_height}' 2>/dev/null)"
-  case "$WINDOW_ROWS" in ''|*[!0-9]*) return 1 ;; esac
-  WINDOW_SIZE_OPT="$(tmux -S "$TMUX_SOCKET" show-window-options -t "$TARGET" -v window-size 2>/dev/null)"
-  tmux -S "$TMUX_SOCKET" resize-window -t "$TARGET" -y $((WINDOW_ROWS + $1)) 2>/dev/null || return 1
-  WINDOW_GROWN=1
-  sleep "$POLL_INTERVAL"
-}
-restore_window() {
-  [ "$WINDOW_GROWN" = 1 ] || return 0
-  tmux -S "$TMUX_SOCKET" resize-window -t "$TARGET" -y "$WINDOW_ROWS" 2>/dev/null
-  if [ -n "$WINDOW_SIZE_OPT" ]; then
-    tmux -S "$TMUX_SOCKET" set-window-option -t "$TARGET" window-size "$WINDOW_SIZE_OPT" 2>/dev/null
-  else
-    tmux -S "$TMUX_SOCKET" set-window-option -t "$TARGET" -u window-size 2>/dev/null
-  fi
-  WINDOW_GROWN=0
-}
-# Rows a prompt needs beyond the window: its own wrapped rows at the narrowest sane pane, plus frame.
-rows_for() { printf '%s' $(( ${#1} / 40 + 12 )); }
 
 # Staged = the composer holds EXACTLY our prompt (never our marker as a substring: owner
 # text mixed in would match that); whitespace ignored (the box word-wraps and indents).

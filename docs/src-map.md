@@ -424,6 +424,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`web-client.ts`** — Web Audio Client for Sutando
 - **`web-voice-transport.ts`** — web-voice-transport — the framework-agnostic browser voice-client CORE.
 - **`wedge_probes.py`** — Watcher and standby wedge signatures for the shared wedge detector: pure probes that publish nothing.
+- **`window-rows.sh`** — Sourced: a taller tmux window while one line is typed and confirmed.
 - **`work-request-check.ts`** — The relay agent's text-model decisions.
 - **`work-request-rules.ts`** — The relay agent's default check on a `work` request: local rules, no model call.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?

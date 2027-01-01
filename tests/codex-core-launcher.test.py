@@ -118,6 +118,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/tmux_probe.py",
             "src/bounded-wait.sh",
             "src/line-lock.sh",
+            "src/window-rows.sh",
             "src/stop-child.sh",
             "src/read-event.sh",
             "src/agent/codex/cli/codex-observer.mjs",
@@ -370,12 +371,21 @@ exit 0
         self.pane_pid = proc.pid
         return proc.pid
 
-    def _write_exe(self, name, body):
+    # A composer like Codex's: it shows the typed text, a blank row and the footer until Enter takes the text.
+    _BOX = r'''_box="${TMUX_LOG:?}.box"
+case " $* " in
+  *" send-keys "*" -l -- "*) _all="$*"; printf '%s' "${_all#* -l -- }" > "$_box" ;;
+  *" send-keys "*" C-m "*) rm -f "$_box" ;;
+  *" capture-pane "*) [ -s "$_box" ] && { printf '%s\n' "$*" >> "$TMUX_LOG"; printf '› %s\n\n← for agents\n' "$(cat "$_box")"; exit 0; } ;;
+esac
+'''
+
+    def _write_exe(self, name, body, box=False):
         path = self.bin / name
         if name == "tmux" and body.startswith("#!/bin/bash\n"):
             unwrap = f'. "{REAL_REPO}/tests/lib/tmux-fake-unwrap.sh"\n'
             aliases = 'args=(); for a in "$@"; do [ "$a" != %0 ] || a="=sutando-core:0"; args+=("$a"); done; set -- "${args[@]}"\n'
-            body = body.replace("#!/bin/bash\n", "#!/bin/bash\n" + unwrap + aliases + self._CORE_WINDOW, 1)
+            body = body.replace("#!/bin/bash\n", "#!/bin/bash\n" + unwrap + aliases + self._CORE_WINDOW + (self._BOX if box else ""), 1)
         path.write_text(body)
         path.chmod(0o755)
 
@@ -1540,7 +1550,7 @@ printf '%s\\n' "$*" >> "$TMUX_LOG"
 for _a in "$@"; do [ "$_a" = capture-pane ] && { printf '\\xe2\\x80\\xba \\n\\xe2\\x86\\x90 for agents\\n'; exit 0; }; done
 [ "$3" = has-session ] && exit 0
 exit 0
-''')
+''', box=True)
         script = self.root / "src/agent/codex/cli/task-notifier.sh"
         result = subprocess.run(["/bin/bash", str(script), "--event", "task-123.txt"],
                                 env=env, capture_output=True, text=True)
@@ -1561,7 +1571,7 @@ for _a in "$@"; do [ "$_a" = capture-pane ] && { printf '\\xe2\\x80\\xba \\n\\xe
 case "$*" in *pane_in_mode*) echo 1; exit 0;; esac
 [ "$3" = has-session ] && exit 0
 exit 0
-''')
+''', box=True)
         script = self.root / "src/agent/codex/cli/task-notifier.sh"
         result = subprocess.run(["/bin/bash", str(script), "--event", "task-123.txt"],
                                 env=env, capture_output=True, text=True)
@@ -1602,16 +1612,18 @@ exit 0
                    SUTANDO_TMUX_SOCKET=str(Path(self.tmp.name) / "test.sock"), SUTANDO_TMUX_SESSION="sutando-core",
                    STAGE=str(stage), FAIL_KEY=key, SUTANDO_NOTIFIER_POLL_INTERVAL="0.02",
                    SUTANDO_NOTIFIER_SUBMIT_CONFIRM_TIMEOUT="1", SUTANDO_NOTIFIER_SUBMIT_RETRIES="1")
+        if key == "literal":
+            env["SUTANDO_NOTIFIER_STAGE_CHECKS"] = "3"  # the line never shows here, so every look is spent
         self._write_exe("tmux", r'''#!/bin/bash
 printf '%s\n' "$*" >> "$TMUX_LOG"
 [ "${1:-}" = -S ] && shift 2
 case "$1" in
   capture-pane)
-    if [ -e "$STAGE" ]; then printf '› Sutando task ready: task-123.txt.\n← for agents\n'
+    if [ -e "$STAGE" ]; then printf '› %s\n\n← for agents\n' "$(cat "$STAGE")"
     else printf '› \n← for agents\n'; fi;;
   send-keys)
     case "$*" in
-      *"-l --"*) [ "$FAIL_KEY" = literal ] && exec sleep 60; touch "$STAGE";;
+      *"-l --"*) [ "$FAIL_KEY" = literal ] && exec sleep 60; all="$*"; printf %s "${all#* -l -- }" > "$STAGE";;
       *C-m*) exec sleep 60;;
     esac;;
 esac
@@ -1884,7 +1896,7 @@ if [ "${1:-}" = send-keys ]; then
   esac
 fi
 exit 0
-''')
+''', box=True)
         env = dict(
             os.environ,
             PATH=f"{self.bin}:/usr/bin:/bin",
@@ -1959,7 +1971,7 @@ if [ "${1:-}" = send-keys ] && [ "${*: -1}" = C-m ]; then
   printf 'done\\n' > "$SUTANDO_RESULTS_DIR/task-unassigned.txt"
 fi
 exit 0
-''')
+''', box=True)
         env = dict(
             os.environ,
             PATH=f"{self.bin}:/usr/bin:/bin",
@@ -2018,7 +2030,7 @@ for _a in "$@"; do
       elif [ ! -e "$READY" ]; then
         printf '› half typed\n← for agents\n'
       else
-        printf '› %s\n← for agents\n' "$(cat "$PANE_BUF" 2>/dev/null)"
+        printf '› %s\n\n← for agents\n' "$(cat "$PANE_BUF" 2>/dev/null)"
       fi
       exit 0 ;;
     has-session) exit 0 ;;
@@ -2104,7 +2116,7 @@ printf '%s\\n' "$*" >> "$TMUX_LOG"
 [ "${1:-}" = -S ] && shift 2
 if [ "${1:-}" = has-session ]; then exit 0; fi
 if [ "${1:-}" = capture-pane ]; then
-  printf '\\xe2\\x80\\xba %s\\n\\xe2\\x86\\x90 for agents\\n' "$(cat "$STAGE" 2>/dev/null)"
+  printf '\\xe2\\x80\\xba %s\\n\\n\\xe2\\x86\\x90 for agents\\n' "$(cat "$STAGE" 2>/dev/null)"
   exit 0
 fi
 if [ "${1:-}" = send-keys ]; then
@@ -2183,7 +2195,7 @@ if [ "${1:-}" = send-keys ] && [ "${*: -1}" = C-m ]; then
   printf 'done\\n' > "$SUTANDO_RESULTS_DIR/$name"
 fi
 exit 0
-''')
+''', box=True)
         env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin", TMUX_LOG=str(self.log),
                    EARLY_SUBMIT=str(early), BUSY_MARKER=str(busy),
                    SUTANDO_TMUX_SOCKET=str(Path(self.tmp.name) / "test.sock"),
@@ -2239,7 +2251,7 @@ if [ "${1:-}" = send-keys ] && [ "${*: -1}" = C-m ]; then
   printf 'done\\n' > "$SUTANDO_RESULTS_DIR/task-owner.txt"
 fi
 exit 0
-''')
+''', box=True)
         env = dict(
             os.environ,
             PATH=f"{self.bin}:/usr/bin:/bin",
@@ -2539,7 +2551,7 @@ if [ "${{1:-}}" = send-keys ] && [ "${{*: -1}}" = C-m ]; then
   touch "$SUTANDO_RESULTS_DIR/task-owner.txt"
 fi
 exit 0
-''')
+''', box=True)
         env = dict(
             os.environ,
             PATH=f"{self.bin}:/usr/bin:/bin",
@@ -2673,7 +2685,7 @@ if [ "${{1:-}}" = send-keys ]; then
   [ "${{*: -1}}" = C-m ] && touch "$SUTANDO_RESULTS_DIR/task-owner.txt"
 fi
 exit 0
-''')
+''', box=True)
         env = dict(
             os.environ, PATH=f"{self.bin}:/usr/bin:/bin", TMUX_LOG=str(self.log), CLEARED=str(cleared),
             SUTANDO_TMUX_SOCKET=str(Path(self.tmp.name) / "test.sock"), SUTANDO_TMUX_SESSION="sutando-core",
@@ -3111,7 +3123,7 @@ case "${1:-}" in
   has-session) exit 0 ;;
   capture-pane)
     if [ -s "$PANE_BUF" ]; then
-      printf '› %s\n← for agents\n' "$(cat "$PANE_BUF")"
+      printf '› %s\n\n← for agents\n' "$(cat "$PANE_BUF")"
     else
       printf '› \n← for agents\n'
     fi

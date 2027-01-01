@@ -26,6 +26,8 @@ CLAIMS_DIR="$WORKSPACE_DIR/state/task-event-handler-claims"
 . "$REPO/scripts/python-binary.sh"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
+# shellcheck source=../../../window-rows.sh
+. "$REPO/src/window-rows.sh"
 . "$REPO/src/stop-child.sh"
 . "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve pane state")" || exit 1
@@ -54,6 +56,8 @@ normalize_retry_interval || exit 2
 # composer and no result has appeared. See submit_and_confirm.
 SUBMIT_RETRIES="${SUTANDO_NOTIFIER_SUBMIT_RETRIES:-6}"
 SUBMIT_CONFIRM_TIMEOUT="${SUTANDO_NOTIFIER_SUBMIT_CONFIRM_TIMEOUT:-5}"
+# Looks at a typed line, one per POLL_INTERVAL, before it is typed again: a slow Codex may still draw it.
+STAGE_CHECKS="${SUTANDO_NOTIFIER_STAGE_CHECKS:-20}"
 COMPOSER_READY_TIMEOUT="${SUTANDO_NOTIFIER_COMPOSER_READY_TIMEOUT:-30}"
 # Poll the composer at the caller's cadence; the default is human-scale.
 COMPOSER_POLL="${SUTANDO_NOTIFIER_COMPOSER_POLL:-$POLL_INTERVAL}"
@@ -85,6 +89,7 @@ cleanup_notifier() {
   # Bash leaves the alarm of the `read -t` a signal interrupted armed, and crashes or spins when it fires in here; this ends it.
   IFS= read -r -t 1 _ < /dev/null || true
   stop_watcher
+  restore_window
   if [ "${RESPONSIVE:-0}" = 1 ] && [ -n "$queue_dir" ]; then reconcile_finished_pickups; fi
   clear_workstream_context
   if [ -n "$event_dir" ]; then
@@ -303,18 +308,40 @@ log_notifier() {
   printf '%s\n' "$msg" >&2
 }
 
-# The task prompt is still sitting UNSENT in Codex's composer. Ask the shared
-# pane parser for the current draft: a long task prompt wraps beyond the last
-# eight pane lines, and Codex versions use either › or » as the composer glyph.
-prompt_is_staged() {
-  local pane pending target
+# What the composer holds next to our prompt ($1): exact, part, more, other, empty or unread (pane_gate.py box-holds).
+# $2: what stood below the box before the typing (rows_below).
+composer_holds() {
+  local pane width target
+  target="$(core_target)" && pane="$(core_screen)" || { echo unread; return; }
+  width="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$target" '#{pane_width}' 2>/dev/null)"
+  case "$width" in ''|*[!0-9]*) width=0 ;; esac
+  printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" box-holds --staged="$1" --width "$width" --below="$2" 2>/dev/null \
+    || echo unread
+}
+
+# Takes our line ($1) out of the box again: 0 once the box is empty. Only while the box holds nothing else, and the server
+# compares pane, process and cursor with that look as the keys go, so what a person typed in between stays.
+take_back() {
+  local target out first id pid x y mode tries=0
   target="$(core_target)" || return 1
-  pane="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" || return 1
-  pending="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" pending --runtime codex 2>/dev/null)" || return 1
-  case "$pending" in
-    "Sutando task ready: $1."*) return 0 ;;
-    *) return 1 ;;
-  esac
+  out="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$target" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}' \; \
+    capture-pane -e -p -t "$target" 2>/dev/null)" || return 1
+  first="${out%%$'\n'*}"; read -r id pid x y mode <<< "$first"
+  [ "$mode" = 0 ] && [ "$id" = "${delivery_target:-$id}" ] || return 1
+  printf '%s' "${out#*$'\n'}" | "$NOTIFIER_PY" "$PANE_GATE_PY" box-only --staged="$1" --cursor-row="$y" 2>/dev/null || return 1
+  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$id" \
+    --fence-keys "#{&&:#{==:#{pane_id} #{pane_pid},$id $pid},#{==:#{cursor_x} #{cursor_y},$x $y}}" -- C-a C-k || return 1
+  while [ "$tries" -lt "$STAGE_CHECKS" ]; do
+    sleep "$POLL_INTERVAL"
+    [ "$(composer_holds "$1" "")" != empty ] || return 0
+    tries=$((tries + 1))
+  done
+  return 1
+}
+
+rows_below() {
+  local pane
+  pane="$(core_screen)" && printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" after --runtime codex 2>/dev/null
 }
 
 # The composer is accepting input: the empty-composer placeholder is on
@@ -356,11 +383,12 @@ deliver_prompt() {
   local rc=0
   deliver_prompt_owned "$@" || rc=$?
   drop_line
+  restore_window
   return "$rc"
 }
 
 deliver_prompt_owned() {
-  local filename="$1" prompt="$2" type_tries=0 attempt=0 waited staged=0 final_state stage_checks target type_rc=0 submit_rc=0 delivery_incarnation="" delivery_target=""
+  local filename="$1" prompt="$2" type_tries=0 attempt=0 waited staged=0 holds="" final_state below="" short stage_checks target type_rc=0 submit_rc=0 delivery_incarnation="" delivery_target=""
   # Verification is ADVISORY only when the pane hands us NO information at all --
   # a harness or Codex build we cannot read, where wait_for_composer's own poll
   # never had anything to key on (pane_state fails outright: capture-pane errored).
@@ -390,6 +418,14 @@ deliver_prompt_owned() {
     case "$delivery_target" in %*) ;; *) return 1 ;; esac
     delivery_incarnation="$(pane_incarnation "$delivery_target")" || return 1
   fi
+  # A box taller than its window shows only a part of the text, so the window grows while the line is in it.
+  TARGET="${delivery_target:-$(core_target || true)}"
+  short="$(rows_short "$prompt")"
+  if [ "$short" -gt 0 ] && { ! grow_window "$short" || [ "$(rows_short "$prompt")" -gt 0 ]; }; then
+    log_notifier "refusing to type $filename: the window is too small to show the whole line and could not be made taller"
+    return 1
+  fi
+  below="$(rows_below || true)"
   while :; do
     target="$(core_target)" || { log_notifier "refusing to type $filename: no core window"; return 1; }
     log_notifier "submitting $filename: typing prompt (attempt $((type_tries + 1)))"
@@ -399,26 +435,31 @@ deliver_prompt_owned() {
     [ "$type_rc" = 0 ] || log_notifier "typing $filename failed (rc $type_rc); counted as a failed attempt"
     [ "$type_rc" != 125 ] || { log_notifier "delivery of $filename blocked pending socket recovery; not retrying"; return 125; }
     stage_checks=0
-    while [ "$stage_checks" -lt 4 ]; do
+    while [ "$stage_checks" -lt "$STAGE_CHECKS" ]; do
       sleep "$POLL_INTERVAL"
-      if prompt_is_staged "$filename"; then staged=1; break; fi
+      holds="$(composer_holds "$prompt" "$below")"
+      if [ "$holds" = exact ]; then staged=1; break; fi
       stage_checks=$((stage_checks + 1))
     done
     [ "$staged" = 1 ] && break
     type_tries=$((type_tries + 1))
     [ "$type_tries" -ge 2 ] && break
+    # Typed again only into an empty composer: behind any text it would be added to it.
+    [ "$holds" = empty ] || { take_back "$prompt" && holds=empty && log_notifier "took back what stood of $filename"; } || break
     log_notifier "typed prompt for $filename did not stage; re-typing (2/2)"
     sleep "$POLL_INTERVAL"
   done
   [ "$staged" = 1 ] && [ "$type_tries" -gt 0 ] \
     && log_notifier "prompt staged for $filename after $((type_tries + 1)) attempts"
-  if [ "$staged" != 1 ] && [ "$type_rc" != 0 ]; then
-    log_notifier "prompt did not stage for $filename after a typing failure; not pressing C-m"
+  if [ "$staged" != 1 ]; then
+    log_notifier "prompt did not stage for $filename (composer: $holds, typing rc $type_rc); not pressing C-m"
+    # Left there, it would keep every later task waiting; a person's text in the box stays.
+    [ "$holds" = empty ] || ! take_back "$prompt" || log_notifier "took back what stood of $filename"
     return 1
   fi
   if [ "${TRACK_INFLIGHT:-0}" = 1 ]; then
     [ "$delivery_incarnation" = "$(core_incarnation)" ] || return 1
-    printf '%s' "$prompt" | "$NOTIFIER_PY" "$PICKUP_PY" mark "$WORKSPACE_DIR" "$filename" "$delivery_incarnation" || return 1
+    printf '%s' "$prompt" | "$NOTIFIER_PY" "$PICKUP_PY" mark "$WORKSPACE_DIR" "$filename" "$delivery_incarnation" || { take_back "$prompt"; return 1; }
   fi
   log_notifier "submitting $filename: C-m (attempt 1)"
   submit_rc=0
@@ -426,22 +467,27 @@ deliver_prompt_owned() {
   send_prompt_keys "$target" "$delivery_incarnation" C-m || submit_rc=$?
   [ "$submit_rc" = 0 ] || log_notifier "C-m for $filename failed (rc $submit_rc)"
   [ "$submit_rc" != 125 ] || { log_notifier "delivery of $filename blocked pending socket recovery; not retrying"; return 125; }
-  # Nothing observable staged: the submit is sent and unverifiable — never
-  # re-press C-m blind into a live session.
-  [ "$staged" = 1 ] || return "$submit_rc"
   while :; do
     waited=0
     while [ "$waited" -lt "$SUBMIT_CONFIRM_TIMEOUT" ]; do
-      if has_result "$filename" || ! prompt_is_staged "$filename"; then
-        [ "$attempt" -gt 0 ] && log_notifier "submit confirmed for $filename after $((attempt + 1)) attempts"
-        return 0
-      fi
+      holds=empty
+      has_result "$filename" || holds="$(composer_holds "$prompt" "$below")"
+      case "$holds" in
+        empty|other)
+          [ "$attempt" -gt 0 ] && log_notifier "submit confirmed for $filename after $((attempt + 1)) attempts"
+          return 0 ;;
+      esac
       sleep 1
       waited=$((waited + 1))
     done
     attempt=$((attempt + 1))
     if [ "$attempt" -ge "$SUBMIT_RETRIES" ]; then
       log_notifier "submit NOT confirmed for $filename after $attempt attempts; prompt still staged (core may need attention)"
+      [ "$submit_rc" = 0 ] || return 1
+      return 0
+    fi
+    if [ "$(composer_holds "$prompt" "$below")" != exact ]; then
+      log_notifier "composer no longer holds exactly the prompt for $filename; not re-pressing C-m"
       [ "$submit_rc" = 0 ] || return 1
       return 0
     fi
