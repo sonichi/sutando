@@ -24,10 +24,16 @@ DELIVERIES_DIR="$WORKSPACE_DIR/deliveries"
 CLAIMS_DIR="$WORKSPACE_DIR/state/task-event-handler-claims"
 # shellcheck source=../../../../scripts/python-binary.sh
 . "$REPO/scripts/python-binary.sh"
+# shellcheck source=../../../line-lock.sh
+. "$REPO/src/line-lock.sh"
+. "$REPO/src/stop-child.sh"
+. "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve pane state")" || exit 1
 # shellcheck source=../../../delivery/worker-stage.sh
 source "$REPO/src/delivery/worker-stage.sh"
 POLL_INTERVAL="${SUTANDO_NOTIFIER_POLL_INTERVAL:-0.5}"
+# How long to wait for another sender's line, or a person taking the keyboard, before leaving the task queued.
+LINE_WAIT="${SUTANDO_NOTIFIER_LINE_WAIT:-10}"
 COMPLETION_TIMEOUT="${SUTANDO_NOTIFIER_COMPLETION_TIMEOUT:-3600}"
 CORE_READY_TIMEOUT="${SUTANDO_NOTIFIER_CORE_READY_TIMEOUT:-300}"
 # Wait this long for a watcher event before retrying a task a refusal left queued.
@@ -69,19 +75,20 @@ queue_dir=""
 
 stop_watcher() {
   [ -n "$watcher_pid" ] || return 0
-  kill -TERM "-$watcher_pid" 2>/dev/null \
-    || kill -TERM "$watcher_pid" 2>/dev/null \
-    || true
-  wait "$watcher_pid" 2>/dev/null || true
+  # 30 s outlasts the watcher's slowest step, a handler bounded at 10 s.
+  stop_child_group "$watcher_pid" 30 log_notifier || true
   watcher_pid=""
 }
 
 cleanup_notifier() {
+  trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
+  # Bash leaves the alarm of the `read -t` a signal interrupted armed, and crashes or spins when it fires in here; this ends it.
+  IFS= read -r -t 1 _ < /dev/null || true
   stop_watcher
   if [ "${RESPONSIVE:-0}" = 1 ] && [ -n "$queue_dir" ]; then reconcile_finished_pickups; fi
   clear_workstream_context
   if [ -n "$event_dir" ]; then
-    rm -f "$event_dir/events"
+    rm -f "$event_dir/events" "$event_dir/announced" "$event_dir/announced.read"
     rm -rf "$event_dir/queue" 2>/dev/null || true
     rmdir "$event_dir" 2>/dev/null || true
   fi
@@ -190,6 +197,14 @@ pane_state() {
   printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" classify --runtime codex --workspace "$WORKSPACE_DIR" --socket "$TMUX_SOCKET" --session "$SESSION" --probe 2>/dev/null
 }
 
+# What src/read-event.sh reads before it makes a lost line good.
+CORE_RUNTIME=codex
+core_screen() {
+  local target
+  target="$(core_target)" || return 1
+  tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null
+}
+
 core_pane_is_idle_ready() {
   [ "$(pane_state)" = idle-ready ]
 }
@@ -219,10 +234,13 @@ core_is_idle() {
 # A composer holding only text automation types (pane_gate.py's list) is cleared;
 # anything else is the owner's draft and is never touched.
 clear_automation_leftover() {
-  local pane target leftover
+  local pane again target leftover cwd=()
+  [ -z "${SUTANDO_CODEX_CWD:-}" ] || cwd=(--cwd "$SUTANDO_CODEX_CWD")
   target="$(core_target)" || return 1
   pane="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" || return 1
-  leftover="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" leftover --runtime codex --workspace "$WORKSPACE_DIR" --socket "$TMUX_SOCKET" --session "$SESSION" 2>/dev/null)" || return 1
+  leftover="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" leftover --runtime codex --workspace "$WORKSPACE_DIR" --socket "$TMUX_SOCKET" --session "$SESSION" ${cwd[@]+"${cwd[@]}"} 2>/dev/null)" || return 1
+  # The reading takes a moment: whatever was typed or drawn since makes the next round read again.
+  again="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" && [ "$again" = "$pane" ] || return 1
   bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$target" -- C-a C-k || return 1
   log_notifier "cleared rejected automation input '$leftover' from the composer"
 }
@@ -241,6 +259,13 @@ note_idle_timeout() {
   esac
 }
 
+# Text a person's turn left unsent keeps the pane from reading as idle, so it is settled while waiting.
+settle_left_text() {
+  turn_unsettled "$TMUX_SOCKET" "$SESSION" || return 0
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" 0 && drop_line
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
+}
+
 wait_for_core_idle() {
   local started cleared=0
   started="$(date +%s)"
@@ -248,6 +273,7 @@ wait_for_core_idle() {
     if ! tmux -S "$TMUX_SOCKET" has-session -t "=$SESSION" 2>/dev/null; then
       return 1
     fi
+    settle_left_text
     # Once per wait: a leftover that survives the clear is reported by the timeout below.
     if [ "$cleared" = 0 ] && clear_automation_leftover; then
       cleared=1
@@ -313,6 +339,7 @@ wait_for_composer() {
   [ -n "$pane" ] || return 1
   while [ "$(date +%s)" -lt "$deadline" ]; do
     composer_ready && { [ "$waited" -gt 0 ] && log_notifier "composer ready after ${waited} polls"; return 0; }
+    settle_left_text
     sleep "$COMPOSER_POLL"
     waited=$((waited + 1))
   done
@@ -326,6 +353,13 @@ wait_for_composer() {
 # the second half, so a swallowed paste read as instant success and the
 # notifier slept out its completion timeout on a task Codex never received.
 deliver_prompt() {
+  local rc=0
+  deliver_prompt_owned "$@" || rc=$?
+  drop_line
+  return "$rc"
+}
+
+deliver_prompt_owned() {
   local filename="$1" prompt="$2" type_tries=0 attempt=0 waited staged=0 final_state stage_checks target type_rc=0 submit_rc=0 delivery_incarnation="" delivery_target=""
   # Verification is ADVISORY only when the pane hands us NO information at all --
   # a harness or Codex build we cannot read, where wait_for_composer's own poll
@@ -344,6 +378,11 @@ deliver_prompt() {
       fi
       return 1
     fi
+  fi
+  # Held until the prompt has left the composer, so a person's own Enter never sends it.
+  if ! hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" "$LINE_WAIT"; then
+    log_notifier "another sender has the composer, or a person is taking it or left text there; not typing $filename"
+    return 1
   fi
   if [ "${TRACK_INFLIGHT:-0}" = 1 ]; then
     target="$(core_target)" || return 1
@@ -548,7 +587,9 @@ mkfifo "$event_dir/events"
 queue_dir="$event_dir/queue"
 PAYLOAD_DIR="$event_dir/payload"
 mkdir -p "$queue_dir" "$PAYLOAD_DIR"
-"$NOTIFIER_PY" -c \
+ANNOUNCED_LOG="$event_dir/announced"
+: > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
+SUTANDO_ANNOUNCED_LOG="$ANNOUNCED_LOG" "$NOTIFIER_PY" -c \
   'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' \
   "$REPO/src/watch-tasks-stream.sh" "$TASKS_DIR" --role standby --inbox "$TASKS_DIR" > "$event_dir/events" &
 watcher_pid=$!
@@ -774,10 +815,10 @@ if [ "$RESPONSIVE" = 1 ]; then
   reconcile_finished_pickups
 fi
 while :; do
-  event="" rrc=0
+  rrc=0
   retry_interval="$(queue_retry_interval)"
   wait_started=$SECONDS
-  IFS= read -r -t "$retry_interval" event || rrc=$?
+  read_event "$retry_interval" || rrc=$?
   if [ "$rrc" -eq 0 ]; then
     case "$event" in
       "TASK_FILE: "*)
@@ -794,6 +835,7 @@ while :; do
       log_notifier "watcher read failed before the retry deadline (status $rrc); leaving queued work unsent"
       exit 1
     fi
+    queue_lost_announcements
     process_announced_queue  # retry the same announced task; never rescans
     continue
   fi

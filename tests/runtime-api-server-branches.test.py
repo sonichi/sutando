@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 import server as srv  # noqa: E402
 import identity_source  # noqa: E402
+import tasks_view  # noqa: E402
 
 
 class _DeadWriter:
@@ -196,19 +197,27 @@ class HelperFallbacks(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"util_paths": None}):
             self.assertIsNone(identity_source.channels_dir())
 
-    def test_host_label_resolves_via_repo_script(self):
-        import subprocess
+    def test_host_label_comes_from_the_canonical_resolver_without_a_shell(self):
         import unittest.mock as mock
-
-        def fake_run(argv, **kw):
-            assert argv[0] == "bash" and argv[-1] == "host-label"
-            return subprocess.CompletedProcess(argv, 0,
-                                               stdout="lab-host\n", stderr="")
-        with mock.patch.dict(os.environ, {}, clear=False), \
-             mock.patch("subprocess.run", fake_run):
+        import util_paths  # noqa: PLC0415
+        with mock.patch.dict(os.environ), \
+             mock.patch.object(util_paths, "_host_label", return_value="lab-host"), \
+             mock.patch("subprocess.run", side_effect=AssertionError("started a program")):
             os.environ.pop("SUTANDO_HOST_LABEL", None)
-            # exact value: the success path must surface the script's label
             self.assertEqual(identity_source.host_label(), "lab-host")
+            os.environ["SUTANDO_HOST_LABEL"] = "office"  # wins over the config's own label
+            self.assertEqual(identity_source.host_label(), "office")
+
+    def test_asking_again_adds_no_second_import_path(self):
+        import unittest.mock as mock
+        src = str(Path(identity_source.__file__).resolve().parent.parent)
+        with mock.patch.object(sys, "path", [p for p in sys.path if p != src]), \
+                mock.patch.dict(os.environ):
+            os.environ.pop("SUTANDO_HOST_LABEL", None)
+            for _ in range(2):
+                identity_source.host_label()
+                identity_source.channels_dir()
+            self.assertEqual(sys.path.count(src), 1)
 
     def test_watchers_fall_back_on_malformed_poll_interval(self):
         import unittest.mock as mock
@@ -232,10 +241,10 @@ class HelperFallbacks(unittest.TestCase):
             run(drive(s._requests_watcher()))
         tmp.cleanup()
 
-    def test_host_label_none_when_script_fails(self):
+    def test_host_label_none_when_the_resolver_is_unimportable(self):
         import unittest.mock as mock
-        with mock.patch.object(identity_source, "_HERE",
-                               Path(tempfile.mkdtemp()) / "src" / "runtime-api"):
+        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules, {"util_paths": None}):
+            os.environ.pop("SUTANDO_HOST_LABEL", None)
             self.assertIsNone(identity_source.host_label())
 
     def test_enrolled_agent_id_absent_and_corrupt(self):
@@ -296,22 +305,23 @@ class EmitNewResults(unittest.TestCase):
         f = rdir / "task-race.txt"
         f.write_text("race body")
 
-        real_read = srv.read_ready_result
+        mtime_ns = f.stat().st_mtime_ns
+        real_read = tasks_view.read_ready_result_with_identity
 
         def read_then_unlink(p):
-            body = real_read(p)
-            if body is not None:
+            ready = real_read(p)
+            if ready is not None:
                 Path(p).unlink()      # concurrent archival wins the gap
-            return body
+            return ready
 
         live = _LiveWriter()
         s._subscribers.add(live)
         seen: set = set()
         import unittest.mock as mock
-        with mock.patch.object(srv, "read_ready_result", read_then_unlink):
+        with mock.patch.object(tasks_view, "read_ready_result_with_identity", read_then_unlink):
             class _T:
                 def _result_files(self):
-                    return [(f, 1787000000)]
+                    return [(f, mtime_ns)]
             run(s._emit_new_results(_T(), seen))
         joined = b"".join(live.frames).decode(errors="replace")
         self.assertIn("race body", joined)
@@ -339,7 +349,7 @@ class EmitNewResults(unittest.TestCase):
 
         class _Tasks:
             def _result_files(self):
-                return [(good, 1787000000), (bad, 1787000001)]
+                return [(good, good.stat().st_mtime_ns), (bad, bad.stat().st_mtime_ns)]
 
         live = _LiveWriter()
         dead = _DeadWriter()

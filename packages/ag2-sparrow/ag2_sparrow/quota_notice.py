@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 
 from . import account_switch, card_desk, connector_cards
+from .agent_triggers import read_only_message
 
 FILE, ROOM_FILE = "quota-card.json", "quota-room.json"   # the incident; the owner's DM room
 TASKS_KEEP = 50                 # the owner messages of one limit remembered as told
@@ -189,6 +190,14 @@ class QuotaNotice:
             return ""
         return words(self.name, str(rec.get("reset") or ""), "")
 
+    def standing(self) -> "tuple[bool, float | None]":
+        """(whether the runtime is at its limit, when that resets as epoch seconds). Unlike `says`, a limit that
+        named no reset time stands until a turn is answered: nothing else shows that it is over."""
+        rec = self.current()
+        until = rec.get("reset_at")
+        until = float(until) if isinstance(until, (int, float)) else None
+        return bool(rec.get("since")) and (until is None or self.now() < until), until
+
     def says_in_room(self) -> str:
         """`says`, in the words for a shared room."""
         return room_words(self.name, str(self.current().get("reset") or "")) if self.says() else ""
@@ -241,8 +250,9 @@ class QuotaNotice:
         It is owed (kept, with its card's key) before it is queued, so one that could not be is tried again."""
         agent_card, _ = connector_cards._core()
         sent, _ = agent_card.reply_words(task_text or "")
-        if agent_card.owner_may_act(sent, dm_only=False) is not None or agent_card.click_tagged(sent):
-            return ""                    # not the owner's own words: no account card for it
+        if (agent_card.owner_may_act(sent, dm_only=False) is not None or agent_card.click_tagged(sent)
+                or read_only_message(sent)):
+            return ""                    # not the owner's own words, or not said to this agent: no account card for it
         rec = self.load()
         told = [t for t in rec.get("tasks") or [] if isinstance(t, str)]
         owed = dict(rec.get("owed") or {})
@@ -316,6 +326,9 @@ class QuotaNotice:
         until = rec.get("reset_at")
         if rec.get("since") and until is not None and at >= float(until) and (rec.get("told") or rec.get("qid")):
             rec = {}                     # the earlier limit reset and this is a new one: a new card
+        elif until is not None and at >= float(until):
+            # The same, with no card out yet: that card is still owed, for this refusal and its own time.
+            rec = {k: v for k, v in rec.items() if k not in ("reset", "reset_at")}
         if not rec.get("since"):
             rec = {"since": at}
         rec["last"] = at                 # the latest refusal: a limit with no reset time is dated from it

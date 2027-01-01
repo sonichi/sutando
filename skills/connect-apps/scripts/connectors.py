@@ -82,7 +82,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import functools
 import json
 import math
@@ -101,11 +104,14 @@ from typing import Any, Callable
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 import cloud_auth  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
 
 from station_stamp import read_station_stamp  # noqa: E402
 from task_body_guard import confine_user_content, header_safe_value  # noqa: E402
+from watched_tasks import file_only_read  # noqa: E402
 
 EXIT_OK, EXIT_NO, EXIT_SETUP = 0, 1, 2
 WAIT_S = 30 * 60
@@ -708,6 +714,8 @@ def origin_owner(ws: Path, task: str) -> str:
         raise refuse("is not from AG2 Space")
     if _header_values(text, "collaborator"):
         raise refuse("is a collaborator task")
+    if file_only_read(ws / "tasks" / f"{task}.txt") is not False:
+        raise refuse("is a message this agent only reads")
     tiers = {ltp.canonical_access_tier(v) for v in _header_values(text, "access_tier")}
     if tiers != {"owner"}:
         raise refuse("is not owner tier")

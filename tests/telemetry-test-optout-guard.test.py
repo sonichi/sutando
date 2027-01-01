@@ -29,13 +29,35 @@ Run: python3 tests/telemetry-test-optout-guard.test.py
 import importlib.util
 import os
 import re
+import sys
+import tempfile
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 failures = []
 
 
 checked = []
+
+scratch = tempfile.TemporaryDirectory()
+root = Path(scratch.name)
+if os.name == "nt":
+    temp_root = root / "local" / "Temp"
+    temp_root.mkdir(parents=True)
+    persistent_home = str(temp_root.with_name("Temp-sibling"))
+else:
+    temp_root = Path("/tmp")
+    persistent_home = "/nonexistent-sutando-telemetry-guard-home"
+
+
+def home_env(home):
+    env = {"HOME": home, "SUTANDO_STATE_DIR": str(root / "state")}
+    if os.name == "nt":
+        env.update(USERPROFILE=home, LOCALAPPDATA=str(temp_root.parent))
+        if "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    return env
 
 
 def check(name, cond, detail=""):
@@ -46,12 +68,12 @@ def check(name, cond, detail=""):
 
 
 # 1. every runner opts the suite out.
-gate = (REPO / "scripts" / "coverage-gate.sh").read_text()
+gate = (REPO / "scripts" / "coverage-gate.sh").read_text(encoding="utf-8")
 check("coverage-gate.sh exports SUTANDO_TELEMETRY=0",
       re.search(r"^\s*export\s+SUTANDO_TELEMETRY=0\b", gate, re.MULTILINE) is not None)
 
 for wf in ("ci.yml", "python39-compat.yml", "windows-runtime.yml"):
-    text = (REPO / ".github" / "workflows" / wf).read_text()
+    text = (REPO / ".github" / "workflows" / wf).read_text(encoding="utf-8")
     # a workflow-level `env:` mapping (top-level, not nested under a step) with
     # SUTANDO_TELEMETRY: "0" — applies to every job/step in the workflow.
     has = re.search(r'(?m)^env:\s*$', text) and re.search(
@@ -82,20 +104,19 @@ def _load_telemetry(env_value):
             os.environ["SUTANDO_TELEMETRY"] = prev
 
 
-opted, enab = _load_telemetry("0")
+with mock.patch.dict(os.environ, home_env(persistent_home), clear=True):
+    opted, enab = _load_telemetry("0")
+    opted_on, enab_on = _load_telemetry(None)
 check("SUTANDO_TELEMETRY=0 → opted_out() True", opted is True)
 check("SUTANDO_TELEMETRY=0 → enabled() False (no emission)", enab is False)
 
 # control: with a key and no opt-out, telemetry WOULD emit — proving the opt-out
 # above is what gates it, not a missing key.
-opted_on, enab_on = _load_telemetry(None)
 check("without opt-out (key present) → enabled() True (opt-out is the gate)",
       opted_on is False and enab_on is True)
 
 # 3. the shared test environment carries the opt-out itself: it is rebuilt from an allowlist,
 # so a runner-level SUTANDO_TELEMETRY=0 does not reach a test that uses it.
-import sys
-from unittest import mock
 sys.path.insert(0, str(REPO / "tests"))
 from _helpers.hermetic_env import hermetic_env  # noqa: E402
 
@@ -111,7 +132,6 @@ with mock.patch.dict(os.environ, {**built, "POSTHOG_API_KEY": "phc_test"}, clear
     check("telemetry.enabled() is False inside hermetic_env()", mod.enabled() is False)
 
 import subprocess  # noqa: E402
-import tempfile  # noqa: E402
 
 # 4. a child whose environment a test rebuilt from nothing (env={"PATH": ..., "HOME": <temp dir>})
 # inherits no opt-out variable at all; telemetry itself must still refuse to emit there.
@@ -121,14 +141,14 @@ PROBE = ("import sys; sys.path.insert(0, sys.argv[1]); import telemetry; "
 
 
 def _child_enabled(home):
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "POSTHOG_API_KEY": "phc_test",
-           "SUTANDO_STATE_DIR": os.path.join(home, "state")}
-    out = subprocess.run([sys.executable, "-c", PROBE, str(REPO / "src")], env=env,
+    env = {**home_env(home), "PATH": os.environ.get("PATH", ""), "POSTHOG_API_KEY": "phc_test"}
+    out = subprocess.run([sys.executable, "-I", "-c", PROBE, str(REPO / "src")], env=env,
                          capture_output=True, text=True, timeout=60)
+    out.check_returncode()
     return out.stdout.strip() or out.stderr.strip()
 
 
-with tempfile.TemporaryDirectory() as fresh_home:
+with tempfile.TemporaryDirectory(dir=temp_root) as fresh_home:
     got = _child_enabled(fresh_home)
 check("child with a rebuilt env and a temp HOME → enabled() False", got == "False", got)
 if sys.platform == "darwin":  # the per-user temp macOS assigns, whatever TMPDIR says
@@ -137,13 +157,12 @@ if sys.platform == "darwin":  # the per-user temp macOS assigns, whatever TMPDIR
         got = _child_enabled(fresh_home)
     check("child with a rebuilt env and HOME under DARWIN_USER_TEMP_DIR → enabled() False", got == "False", got)
 # the same decision in this process, where the coverage gate can see it.
-with tempfile.TemporaryDirectory() as fresh_home, mock.patch.dict(
-        os.environ, {"HOME": fresh_home, "POSTHOG_API_KEY": "phc_test"}, clear=False):
-    os.environ.pop("SUTANDO_TELEMETRY_ID_FILE", None)
-    os.environ.pop("XDG_DATA_HOME", None)
+with tempfile.TemporaryDirectory(dir=temp_root) as fresh_home, mock.patch.dict(
+        os.environ, {**home_env(fresh_home), "POSTHOG_API_KEY": "phc_test"}, clear=True):
     spec = importlib.util.spec_from_file_location("telemetry_temp_home", REPO / "src" / "telemetry.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    check("the probe uses the fixture home", Path.home() == Path(fresh_home))
     check("in-process: a temp HOME → ephemeral_identity() True", mod.ephemeral_identity() is True)
     with mock.patch.dict(os.environ, {"SUTANDO_STATE_DIR": os.path.join(fresh_home, "state")}):
         os.environ.pop("SUTANDO_TELEMETRY", None)
@@ -179,17 +198,14 @@ if os.name != "nt":
               os.environ["HOME"])
 
 # TMPDIR (or the cwd fallback) can name a persistent HOME; only fixed system temp locations count.
-PERSISTENT_HOME = "/nonexistent-sutando-telemetry-guard-home"
-with mock.patch.dict(os.environ, {"HOME": PERSISTENT_HOME, "TMPDIR": PERSISTENT_HOME,
-                                  "POSTHOG_API_KEY": "phc_test", "SUTANDO_STATE_DIR": PERSISTENT_HOME + "/state"}), \
-        mock.patch.object(tempfile, "tempdir", PERSISTENT_HOME):
-    for k in ("SUTANDO_TELEMETRY_ID_FILE", "XDG_DATA_HOME", "SUTANDO_TELEMETRY", "DO_NOT_TRACK"):
-        os.environ.pop(k, None)
+with mock.patch.dict(os.environ, {**home_env(persistent_home), "TMPDIR": persistent_home,
+                                  "POSTHOG_API_KEY": "phc_test"}, clear=True), \
+        mock.patch.object(tempfile, "tempdir", persistent_home):
     spec = importlib.util.spec_from_file_location("telemetry_tmpdir_home", REPO / "src" / "telemetry.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod._KEY = "phc_test"
-    check("TMPDIR set to a persistent HOME → still enabled()", tempfile.gettempdir() == PERSISTENT_HOME
+    check("TMPDIR set to a persistent HOME → still enabled()", tempfile.gettempdir() == persistent_home
           and mod.ephemeral_identity() is False and mod.enabled() is True)
 # A home that cannot be determined (Windows: no USERPROFILE/HOMEPATH makes Path.home() raise) or
 # is relative (resolved against the cwd) gives no stable id either.
@@ -218,8 +234,9 @@ with mock.patch.dict(os.environ, {"POSTHOG_API_KEY": "phc_test"}):
         os.chdir(cwd)
 
 # control: the same rebuilt env with a HOME outside any temp dir does emit, so the temp HOME is the gate.
-got = _child_enabled("/nonexistent-sutando-telemetry-guard-home")
+got = _child_enabled(persistent_home)
 check("control: rebuilt env with a non-temp HOME → enabled() True", got == "True", got)
+scratch.cleanup()
 
 print()
 if failures:

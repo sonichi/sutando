@@ -11,11 +11,14 @@ share it so they cannot disagree on what is typed text:
 A runtime is DATA: any object with `glyph`, `alternate_glyphs`, `idle_ready` and
 `composer_requires_single_line` (pane_gate's RuntimeAdapter, or a Composer here).
 
-    prompt_line / pending_text   the LAST prompt row only (styled capture: hints dropped)
+    prompt_index                 the row that is the prompt: no row of the command list below the box
+    prompt_line / pending_text   that prompt row only (styled capture: hints dropped)
     composer_text                the whole box, dewrapped: '' empty, None no prompt row
     composer_frame_visible       the frame below the box is on screen
     composer_boxed               a rule sits right above the prompt row and one below it
+    box_text                     what is typed in either CLI's box, a shell-mode `!` included
     frame_plain                  a styled capture as composer_text reads one
+    styled_cells                 each character with its own style, whatever codes came before it
 
 Imports nothing outside the standard library: the package bundles this file alone.
 """
@@ -33,13 +36,122 @@ _SGR = re.compile(r"\x1b\[[0-9:;]*m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 #: Public alias for strip-to-plain outside this module (core-input-watch.py's
 #: own derivation) -- one pattern, not a second copy that can drift.
 SGR_STRIP = _SGR
-# Dim (SGR 2) or the 256-colour GREYSCALE RAMP (232-255): styled runs are hint/ghost
-# text only. 200-231 are colour-cube entries, so real coloured input must not match.
-_GHOST = re.compile(
-    r"\x1b\[(?:2|38;5;(?:23[2-9]|24[0-9]|25[0-5]))m.*?(?=\x1b\[(?:0|22|39)m|$)")
+
+
+@dataclass(frozen=True)
+class Style:
+    """How one character is drawn, as far as anybody here asks: `fg` is None for the default colour,
+    "31", "5;246" or "2;153;153;153"."""
+    dim: bool = False
+    inverse: bool = False
+    fg: Optional[str] = None
+
+    def after(self, params: str) -> "Style":
+        """This style after one SGR run's parameters, separated by `;` or, inside one, by `:`."""
+        dim, inverse, fg = self.dim, self.inverse, self.fg
+        codes = params.split(";")
+        while codes:
+            code = codes.pop(0)
+            if ":" in code:
+                head, *rest = code.split(":")
+                rest = [v for v in rest if v]           # 38:2::r:g:b leaves the colour space out
+                if head == "38" and rest[:1] in (["2"], ["5"]):
+                    fg = ";".join(rest)
+                continue
+            if code in ("38", "48", "58") and codes[:1] in (["2"], ["5"]):
+                n = 2 if codes[0] == "5" else 4
+                fg, codes = (";".join(codes[:n]) if code == "38" else fg), codes[n:]
+            elif code.strip("0") == "":
+                dim, inverse, fg = False, False, None
+            elif code in ("2", "22"):
+                dim = code == "2"
+            elif code in ("7", "27"):
+                inverse = code == "7"
+            elif code == "39":
+                fg = None
+            elif re.fullmatch(r"[39][0-7]", code):
+                fg = code
+        return Style(dim, inverse, fg)
+
+    def codes(self) -> str:
+        """The SGR run that gives this style from the default one, "" for the default."""
+        on = ["2"] * self.dim + ["7"] * self.inverse + ["38;" + self.fg if self.fg and ";" in self.fg else self.fg] * bool(self.fg)
+        return "\x1b[%sm" % ";".join(on) if on else ""
+
+    @property
+    def hint(self) -> bool:
+        """Dim, or a grey between black and white: how both CLIs draw what nobody typed. Typed text is in
+        the default colour, a typed command in one of its own."""
+        kind, _, value = (self.fg or "").partition(";")
+        if kind == "5":
+            return self.dim or 232 <= int(value or 0) <= 255
+        if kind == "2":
+            rgb = [int(v or 0) for v in value.split(";")]
+            return self.dim or (len(set(rgb)) == 1 and 8 <= rgb[0] <= 238)
+        return self.dim
+
+
+def styled_cells(capture: str) -> "list[list[Tuple[str, Style]]]":
+    """Every row's characters, each with the style that all codes before it leave it in. tmux writes a code
+    only where the style changes, in its own order and across rows, never as the program wrote it."""
+    rows, style = [], Style()
+    for raw in capture.split("\n"):
+        cells, at = [], 0
+        for m in _SGR.finditer(raw):
+            cells += [(ch, style) for ch in raw[at:m.start()]]
+            at = m.end()
+            if m.group().startswith("\x1b["):
+                style = style.after(m.group()[2:-1])
+        rows.append(cells + [(ch, style) for ch in raw[at:]])
+    return rows
+
+
+def self_contained(capture: str) -> str:
+    """`capture` with each row opened by the style it begins in, so that a row says the same on its own."""
+    rows, style = [], Style()
+    for raw in capture.split("\n"):
+        rows.append(style.codes() + raw)
+        for m in _SGR.finditer(raw):
+            if m.group().startswith("\x1b["):
+                style = style.after(m.group()[2:-1])
+    return "\n".join(rows)
+
+
+def _typed(cells) -> "Tuple[str, bool]":
+    """(the typed characters of `cells`, whether a hint stands among them). The cursor is drawn inverse: on
+    the first character of a hint it is part of that hint."""
+    text, hint = [], False
+    for i, (ch, style) in enumerate(cells):
+        if style.hint or (style.inverse and i + 1 < len(cells) and cells[i + 1][1].hint):
+            hint = True
+        else:
+            text.append(ch)
+    return "".join(text), hint
+
+
+def _rows_below(rows) -> list:
+    """The text of the rows below the first of `rows` (cells). A hint is dropped there only where it goes on from
+    the row above: any other row in the box is somebody's text, in whatever colour."""
+    out, goes_on = [], bool(rows and rows[0]) and rows[0][-1][1].hint
+    for row in rows[1:]:
+        out.append(_typed(row)[0] if goes_on else "".join(ch for ch, _style in row))
+        goes_on = goes_on and bool(row) and row[-1][1].hint
+    return out
+
+
+def _behind_glyph(cells, glyph: str) -> list:
+    """The cells of a prompt row behind its glyph and the one space that belongs to it."""
+    at = next(i for i, (ch, _style) in enumerate(cells) if ch == glyph) + 1
+    return cells[at + 1:] if cells[at:at + 1] and cells[at][0] in (" ", "\u00a0") else cells[at:]
+
 
 # Claude Code's idle footer; pane_gate and core-input-watch.py read it from here.
 CLAUDE_IDLE = re.compile(r"⏵⏵\s*bypass permissions on|←\s*for agents\b", re.I)
+# Codex's composer glyph varies by CLI version; its model row is the idle footer.
+CODEX_IDLE = re.compile(
+    rf"{CLAUDE_IDLE.pattern}|^[ \t]*(?:gpt-[\w.-]+|codex[\w.-]*|o[1-9][\w.-]*)\b[^\n]*[·•]",
+    re.I | re.M,
+)
 
 
 @dataclass(frozen=True)
@@ -68,44 +180,52 @@ def _prompt_glyph(raw: str, adapter, allow_indent: bool = True) -> Optional[str]
                  if plain.startswith(glyph)), None)
 
 
+#: A row of the list Claude Code opens for a typed "/", its first one marked with the prompt's own glyph; a name may have
+#: words, or another name in brackets, stand without a description, or be cut at its start ("…rest-of-name").
+COMMAND_ROW = re.compile(r"^\s*(?:[❯›]\s*)?(?:[/…][\w:@.-][^\s/]*(?: \S+)*?\s{2,}(?=\S)|/[\w:@.-]+(?: \([^)]*\))?\s*$)")
+#: What stands there when nothing matches.
+NO_COMMAND = re.compile(r'^\s+No commands match "/[^"]*"\s*$')
+
+
+def _command_list_of(plain, box: int, at: int) -> bool:
+    """Whether row `at` belongs to the command list right below the input box at row `box`: the box's glyph stands in the
+    first column between two rules, and from the lower one to `at` is nothing but the list."""
+    if not plain[box].startswith("❯") or box and not BORDER_LINE.match(plain[box - 1]):
+        return False
+    end = next((i for i in range(box + 1, at) if BORDER_LINE.match(plain[i])), None)
+    if end is None or not (plain[at][:1].isspace() and COMMAND_ROW.match(plain[at])):
+        return False
+    return all(not row.strip() or COMMAND_ROW.match(row) or row.startswith(" " * 8) for row in plain[end + 1:at])
+
+
+def prompt_index(rows, adapter, allow_indent: bool = True) -> Optional[int]:
+    """The row of `rows` that is the prompt: the last one with the runtime's glyph (scrollback holds old ones), but the
+    input box itself where the marked row of its own command list stands below it. None when no row has the glyph."""
+    found = [i for i, raw in enumerate(rows) if _prompt_glyph(raw, adapter, allow_indent) is not None]
+    if len(found) > 1 and adapter.glyph == "❯" and _command_list_of([_SGR.sub("", raw) for raw in rows], found[-2], found[-1]):
+        return found[-2]
+    return found[-1] if found else None
+
+
 def prompt_line(capture: str, adapter, width: int = 0) -> Optional[PromptLine]:
-    """The LAST line starting with the runtime's glyph (scrollback holds old ones):
+    """The prompt row (prompt_index):
     its input is what follows the glyph and one optional space/nbsp, with any
     styled hint (dim placeholder, grey ghost suggestion) dropped first -- typed
     text is unstyled on both runtimes, so a styled run after the glyph is never
     pending. None = no prompt seen."""
-    lines_ = capture.splitlines()
-    last_i, found = -1, None
-    for i, raw in enumerate(lines_):
-        glyph = _prompt_glyph(raw, adapter)
-        if glyph is None:
-            continue
-        rest_raw = raw[raw.find(glyph) + len(glyph):]
-        rest_ghostless, n = _GHOST.subn("", rest_raw)
-        rest = _SGR.sub("", rest_ghostless)
-        placeholder = n > 0
-        if rest[:1] in (" ", "\u00a0"):
-            rest = rest[1:]
-        last_i, found, last_raw = i, PromptLine(rest.rstrip(), placeholder), rest_raw
-    if found is None or width <= 0:
-        return found
-    raw_parts = [last_raw]
-    prev_full = len(_SGR.sub("", lines_[last_i])) >= width
-    for nxt in lines_[last_i + 1:]:
-        if not prev_full:
+    lines_, cells = capture.split("\n"), styled_cells(capture)
+    glyphs = [_prompt_glyph(raw, adapter) for raw in lines_]
+    last_i = prompt_index(lines_, adapter)
+    if last_i is None:
+        return None
+    row = _behind_glyph(cells[last_i], glyphs[last_i])
+    # A line longer than the pane wraps onto rows with no glyph.
+    for i in range(last_i + 1, len(lines_)):
+        if width <= 0 or len(cells[i - 1]) < width or glyphs[i] is not None:
             break
-        plain = _SGR.sub("", nxt)
-        if _prompt_glyph(nxt, adapter) is not None:
-            break
-        raw_parts.append(nxt)
-        prev_full = len(plain) >= width
-    # A ghost run opened on the prompt row stays open across the wrap, and its continuation
-    # rows carry no SGR of their own -- strip AFTER joining, or the tail reads as input.
-    joined_ghostless, n = _GHOST.subn("", "".join(raw_parts))
-    joined = _SGR.sub("", joined_ghostless)
-    if joined[:1] in (" ", " "):
-        joined = joined[1:]
-    return PromptLine(joined.rstrip(), n > 0)
+        row = row + cells[i]
+    text, hint = _typed(row)
+    return PromptLine(text.rstrip(), hint)
 
 
 def pending_text(capture: str, adapter, width: int = 0) -> Optional[str]:
@@ -121,11 +241,8 @@ def after_prompt(capture: str, adapter, width: int = 0) -> str:
     doing a delayed re-check (tmux-send-line.sh's Codex path) must also require this be
     unchanged, not just the prompt text. "" when no prompt line was found at all."""
     lines_ = capture.splitlines()
-    last_i = -1
-    for i, raw in enumerate(lines_):
-        if _prompt_glyph(raw, adapter) is not None:
-            last_i = i
-    if last_i < 0:
+    last_i = prompt_index(lines_, adapter)
+    if last_i is None:
         return ""
     end = last_i
     if width > 0:
@@ -154,6 +271,45 @@ COMPOSER_PLACEHOLDER = re.compile(
 TIP_ROW = re.compile(r"Tip:\s")
 
 
+# Codex's box rule runs from column 0; a rule typed in the box is indented under the glyph.
+_BOX_RULE = re.compile(r"^─+$")
+_BOX_NOTE = (r"(?:tab to queue(?: message)?|← for agents|\? for shortcuts|esc (?:twice )?to interrupt"
+             r"|⚠ \d+ warnings?(?: · f2 to view)?|\d+% context left)")
+#: The row Codex draws under its model footer, whole: key hints and status notes, nothing else.
+_BOX_HINT_ROW = re.compile(rf"^\s*{_BOX_NOTE}(?:\s+(?:· )?{_BOX_NOTE})*\s*$")
+_BOX_WRAPPED = re.compile(r"^(?:\x1b\[[0-9;]*m)*  \x1b\[38;[0-9;:]+m\S")
+
+
+def box_hint_row(row: str) -> bool:
+    """Whether `row` (no colour) is wholly the hint row Codex draws under its box's footer."""
+    return bool(_BOX_HINT_ROW.match(row))
+
+
+def _box_footer(rows, width: int, adapter) -> bool:
+    """`rows` (styled, none blank) are what Codex draws under its box: the model footer, then at
+    most its hint row or the footer's own wrapped tail (in a footer colour, its first word too
+    long for the row above). Any other row is not a frame this can vouch for."""
+    plain = [_SGR.sub("", row).rstrip() for row in rows]
+    if not plain or len(plain) > 2 or not adapter.idle_ready.search(plain[0]):
+        return False
+    if len(plain) == 1 or _BOX_HINT_ROW.match(plain[1]):
+        return True
+    return bool(_BOX_WRAPPED.match(rows[1])) and len(plain[0]) + 1 + len(plain[1].split()[0]) > width
+
+
+def _boxed_rows(rows, start: int, adapter) -> Optional[list]:
+    """The input rows of the box the prompt row `start` opens, between its two equal rules and
+    over the idle footer; None when the prompt row is not in such a box."""
+    plain = [_SGR.sub("", row).rstrip() for row in rows]
+    if start == 0 or not _BOX_RULE.match(plain[start - 1]):
+        return None
+    end = next((i for i in range(start + 1, len(plain)) if plain[i] == plain[start - 1]), None)
+    if end is None:
+        return None
+    below = [row for row, text in zip(rows[end + 1:], plain[end + 1:]) if text]
+    return rows[start:end] if _box_footer(below, len(plain[end]), adapter) else None
+
+
 def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:
     """The composer's full typed content, dewrapped, or None with no <glyph> line
     at all; "" for an empty composer. The ONE parser for task-notifier.sh's
@@ -169,34 +325,32 @@ def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:
     LAST matching row of each kind is ever popped, and never a second time. The cut
     at the closing rule follows the same rule: the LAST rule row, never an interior one.
     """
+    capture = self_contained(capture)
     if adapter.composer_requires_single_line:
         rows = capture.split("\n")
-        start = next((i for i in range(len(rows) - 1, -1, -1)
-                      if _prompt_glyph(rows[i], adapter, allow_indent=False) is not None), None)
-        footer = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), None)
-        if (start is None or footer is None or footer <= start
-                or not adapter.idle_ready.search(_SGR.sub("", rows[footer]))):
+        start = prompt_index(rows, adapter, allow_indent=False)
+        if start is None:
             return None
-        block = rows[start:footer]
-        if len(block) > 1 and block[-1] == "":
-            block.pop()
+        block = _boxed_rows(rows, start, adapter)
+        if block is None:
+            footer = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), start)
+            if footer <= start or not adapter.idle_ready.search(_SGR.sub("", rows[footer])):
+                return None
+            block = rows[start:footer]
+            if len(block) > 1 and _SGR.sub("", block[-1]) == "":
+                block.pop()
         if len(block) != 1:
             return None
         glyph = _prompt_glyph(block[0], adapter)
         raw = block[0][block[0].find(glyph) + len(glyph):]
-        ghostless, ghosts = _GHOST.subn("", raw)
-        if ghosts and _SGR.sub("", ghostless) in ("", " ", "\u00a0"):
+        typed, hint = _typed(_behind_glyph(styled_cells(block[0])[0], glyph))
+        if hint and typed in ("", " ", "\u00a0"):
             return ""
-        while _SGR.match(raw):
-            raw = raw[_SGR.match(raw).end():]
+        raw = re.sub(rf"^(?:{_SGR.pattern})+|(?:{_SGR.pattern})+$", "", raw)
         text = raw[1:] if raw[:1] in (" ", "\u00a0") else raw
         return None if re.search(r"[\x00-\x1f\x7f]", text) else text
     lines = [ln for ln in capture.splitlines() if ln.strip()]
-    start = None
-    for i in range(len(lines) - 1, -1, -1):
-        if _prompt_glyph(lines[i], adapter) is not None:
-            start = i
-            break
+    start = prompt_index(lines, adapter)
     if start is None:
         return None
     block = lines[start:]
@@ -222,8 +376,7 @@ def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:
     _pop_borders()
     if not block or (len(block) == 1 and COMPOSER_PLACEHOLDER.match(block[0])):
         return ""
-    block[0] = prompt_line(block[0], adapter).text
-    return "".join(block)
+    return "".join([prompt_line(block[0], adapter).text, *_rows_below(styled_cells("\n".join(block)))])
 
 
 def composer_frame_visible(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[bool]:
@@ -231,11 +384,7 @@ def composer_frame_visible(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[bo
     on screen; None with no <glyph> line. False = the box is cut by the screen bottom, so
     its last rows are unseen and no capture can show where the typed text ends."""
     lines = [ln for ln in capture.splitlines() if ln.strip()]
-    start = None
-    for i in range(len(lines) - 1, -1, -1):
-        if _prompt_glyph(lines[i], adapter) is not None:
-            start = i
-            break
+    start = prompt_index(lines, adapter)
     if start is None:
         return None
     for row in lines[start + 1:]:
@@ -247,9 +396,16 @@ def composer_frame_visible(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[bo
 def frame_plain(capture: Optional[str], adapter=CLAUDE_COMPOSER) -> str:
     """A styled capture (`capture-pane -e`) as composer_text reads one: styling kept on prompt
     rows, where it tells a hint from typed text, and dropped from every other row, where a
-    coloured rule or footer would otherwise read as typed text."""
-    return "\n".join(raw if _prompt_glyph(raw, adapter) is not None else _SGR.sub("", raw)
-                     for raw in (capture or "").splitlines())
+    coloured rule or footer would otherwise read as typed text. The rows a hint wraps onto lose it."""
+    rows = self_contained(capture or "").split("\n")
+    plain = [_SGR.sub("", raw) for raw in rows]
+    at = prompt_index(rows, adapter)
+    at = len(rows) if at is None else at
+    end = next((i for i in range(at + 1, len(rows)) if BORDER_LINE.match(plain[i]) or TIP_ROW.search(plain[i])
+                or adapter.idle_ready.search(plain[i])), len(rows))
+    plain[at + 1:end] = _rows_below(styled_cells("\n".join(rows[at:end])))
+    return "\n".join(raw + "\x1b[0m" * (styled_cells(raw + " ")[0][-1][1] != Style()) if _prompt_glyph(raw, adapter) is not None else plain[i]
+                     for i, raw in enumerate(rows))
 
 
 def composer_boxed(capture: Optional[str], adapter=CLAUDE_COMPOSER) -> bool:
@@ -258,11 +414,35 @@ def composer_boxed(capture: Optional[str], adapter=CLAUDE_COMPOSER) -> bool:
     that types on "empty" asks this too, so a box scrolled or cut out of its frame, or a
     dialog's caret row, is never typed into."""
     lines = [ln for ln in frame_plain(capture, adapter).splitlines() if ln.strip()]
-    start = next((i for i in range(len(lines) - 1, -1, -1)
-                  if _prompt_glyph(lines[i], adapter) is not None), None)
+    start = prompt_index(lines, adapter)
     if start is None or start == 0 or not BORDER_LINE.match(lines[start - 1]):
         return False
     return any(BORDER_LINE.match(row) for row in lines[start + 1:])
+
+
+_CODEX_CHOICE = re.compile(r"[›»]\s*\d+\.\s")
+
+
+def box_text(capture: str) -> Optional[str]:
+    """What is typed in the input box of Claude Code or Codex, from a styled capture and without being told
+    which: '' when empty, None when neither box is on screen (a dialog, another program). In shell mode it
+    starts with the `!` that replaces the glyph, so an empty shell-mode box is not ''."""
+    raw = [ln for ln in self_contained(capture).splitlines() if _SGR.sub("", ln).strip()]
+    plain = [_SGR.sub("", ln) for ln in raw]
+    rules = [i for i, ln in enumerate(plain) if ln.startswith("──")]
+    rows = raw[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    if not rows or _SGR.sub("", rows[0])[:1] not in ("❯", "!"):
+        # Codex: everything below its prompt row is indented, a footer last. A working one's footer varies,
+        # and without the model row a numbered prompt row is a dialog's.
+        start = max((i for i, ln in enumerate(plain) if not ln.startswith("  ")), default=len(plain))
+        if (start >= len(plain) - 1 or plain[start][0] not in "›»!"
+                or (_CODEX_CHOICE.match(plain[start]) and not CODEX_IDLE.search(plain[-1]))):
+            return None
+        rows = raw[start:-1]
+    glyph = _SGR.sub("", rows[0])[0]
+    cells = styled_cells("\n".join(rows))
+    first = _typed(_behind_glyph(cells[0], glyph))[0]
+    return ("!" if glyph == "!" else "") + "".join([first, *_rows_below(cells)]).strip()
 
 
 _NUMBERED_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")

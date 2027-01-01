@@ -216,7 +216,7 @@ class Launch(Base):
             (stub / t).write_text("#!/bin/sh\nexit 1\n")
             (stub / t).chmod(0o755)
         spaced = make_plugin(self.mods, "has space")
-        env = {"HOME": os.environ.get("HOME", str(self.tmp)),
+        env = {"HOME": str(self.tmp),
                "PATH": f"{stub}:/usr/bin:/bin:/usr/sbin:/sbin",
                "SUTANDO_TMUX_SESSION": "sutando-worker-test", "SUTANDO_INSTANCE_ID": WID,
                "SUTANDO_TASK_WATCH_MOD_WORKER": "0",
@@ -226,7 +226,9 @@ class Launch(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         pairs = [lines[i + 1] for i, a in enumerate(lines) if a == "--plugin-dir"]
-        self.assertEqual(pairs[-2:], [str(self.plugin), str(spaced)])
+        self.assertEqual(pairs[-2], str(self.plugin))
+        self.assertNotIn(" ", pairs[-1])
+        self.assertEqual(os.path.realpath(pairs[-1]), os.path.realpath(spaced))
         env["SUTANDO_WORKER_PLUGIN_DIRS"] = ""
         r = subprocess.run(["bash", str(SCRIPTS / "launch-worker-session.sh"), "--print-surface-args"],
                            env=env, capture_output=True, text=True, timeout=60)

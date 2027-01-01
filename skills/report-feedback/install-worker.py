@@ -20,7 +20,7 @@ from workspace_default import resolve_workspace  # noqa: E402
 def job(workspace: Path) -> dict:
     return {
         "Label": LABEL,
-        "ProgramArguments": [sys.executable, str(SCRIPT), "--apply"],
+        "ProgramArguments": [sys.executable, str(SCRIPT), "--apply", "--recent"],
         "WorkingDirectory": str(SCRIPT.parents[2]),
         "StartInterval": 60,
         "RunAtLoad": True,

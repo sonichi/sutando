@@ -54,6 +54,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from claude_signin_rules import identity, plan, plan_name  # noqa: E402
+
 VERSION = 1
 CAPABILITY = "runtime_profile.v1"
 MAX_BYTES = 8192
@@ -64,16 +66,10 @@ RUNTIMES = ("claude", "codex")
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*(\[[A-Za-z0-9._-]+\])?$")
 _WORKER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ACCOUNT = re.compile(r"^acct_[A-Za-z0-9_-]{1,48}$")
-EMAIL_MAX = 254
-ORGANIZATION_MAX = 120
-_EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]+$")
 _FAMILIES = ("opus", "sonnet", "haiku", "fable")
 _CLAUDE_ID = re.compile(r"^claude-(opus|sonnet|haiku|fable)-(\d+(?:-\d+)*)$")
 _ROW_MODEL = re.compile(r"^(Opus|Sonnet|Haiku|Fable) (\d+(?:\.\d+)*)$")
 _TAG = re.compile(r"\[[^\]]*\]$")
-#: A plan name is a few plain words ("Claude Max", "Ultra"); an id, email or path never fits.
-_PLAN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9+]*(?: [A-Za-z0-9+]+){0,3}$")
-_ID_RUN = re.compile(r"[0-9A-Fa-f]{8,}|\d{5,}")
 
 
 # ---- shapes ---------------------------------------------------------------------------------
@@ -88,22 +84,6 @@ def _label(value: Any) -> Optional[str]:
     if isinstance(value, str) and 1 <= len(value) <= 64 and value == value.strip() and value.isprintable():
         return value
     return None
-
-
-def _plan_label(value: Any) -> Optional[str]:
-    if isinstance(value, str) and len(value) <= 32 and _PLAN_NAME.fullmatch(value) and not _ID_RUN.search(value):
-        return value
-    return None
-
-
-_ORG_PLANS = {"claude_team": "Team", "claude_enterprise": "Enterprise"}
-
-
-def plan_name(acct: Optional[dict]) -> Optional[str]:
-    """The plan a sign-in is on; a Team or Enterprise seat has no planDisplayName, only its org type."""
-    if not isinstance(acct, dict):
-        return None
-    return acct.get("planDisplayName") or _ORG_PLANS.get(acct.get("organizationType"))
 
 
 def _model_id(value: Any) -> Optional[str]:
@@ -140,26 +120,6 @@ def _plan(value: Any) -> Any:
         return False
     account_ok = "account" not in value or (isinstance(value["account"], str) and _ACCOUNT.fullmatch(value["account"]))
     return dict(value) if _label(value["name"]) and account_ok else False
-
-
-def _email(value: Any) -> Optional[str]:
-    if isinstance(value, str) and len(value) <= EMAIL_MAX and value.isprintable() and _EMAIL.fullmatch(value):
-        return value
-    return None
-
-
-def _organization(value: Any) -> Optional[str]:
-    if isinstance(value, str) and 1 <= len(value) <= ORGANIZATION_MAX and value == value.strip() \
-            and value.isprintable():
-        return value
-    return None
-
-
-def identity(email: Any, organization: Any) -> Optional[dict]:
-    """The signed-in account's email and organisation, each dropped on its own when unusable;
-    None when neither is left, so the block then carries no `identity`."""
-    out = {k: v for k, v in (("email", _email(email)), ("organization", _organization(organization))) if v}
-    return out or None
 
 
 def _identity_ok(value: Any) -> bool:
@@ -305,16 +265,9 @@ def derive(*, runtime: Optional[str], model: Optional[dict], offered: List[dict]
     `shared_with_core` is a worker's flag, sent as given; None (the core's block) sends no key."""
     if runtime not in RUNTIMES or _model(model) is None or model["runtime"] != runtime:
         return None
-    import core_recovery_state
-    plan = None
-    name = _plan_label(plan_name)
-    if runtime == "claude" and name:
-        plan = {"name": name}
-        account = core_recovery_state.account_label(account_digest)
-        if account:
-            plan = {"account": account, **plan}
     out = {"v": VERSION, "reported_at": int(now), "model": dict(model),
-           "switch_options": switch_options(runtime, offered), "plan": plan, "workers": []}
+           "switch_options": switch_options(runtime, offered),
+           "plan": plan(plan_name, account_digest) if runtime == "claude" else None, "workers": []}
     who = identity(signed_in.get("email"), signed_in.get("organization")) \
         if isinstance(signed_in, dict) else None
     if who:

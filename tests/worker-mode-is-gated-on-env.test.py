@@ -24,6 +24,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from _helpers.launcher_stubs import PGREP_STUB
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import popen_bound  # noqa: E402
 
@@ -41,10 +43,6 @@ def scratch():
 
 REPO = Path(__file__).resolve().parent.parent
 
-# The launcher polls `pgrep -ax claude`, then `ps -o args=` for `--name $SESSION`:
-# the stub reports the launched stub's own pid, and the real ps shows its argv.
-PGREP_STUB = ('[ "$*" = "-ax claude" ] || exit 0\n'
-              '[ -s "$HOME/claude.pid" ] && echo "$(cat "$HOME/claude.pid") claude"\n')
 
 
 def _launch_argv(extra_env: dict, pgrep_stub: str = PGREP_STUB,
@@ -154,6 +152,17 @@ class TestLauncherGate(unittest.TestCase):
         self.assertEqual(argv[argv.index("--session-id") + 1], "11111111-2222-3333-4444-555555555555")
         self.assertEqual(argv[argv.index("--name") + 1], "sutando-worker-" + "a" * 32)
         self.assertNotIn("sutando-core", argv)
+        self.assertEqual(argv[-2:], ["/startup", "--worker"])
+
+    def test_a_restart_note_follows_the_boot_prompt_of_a_resumed_worker_only(self):
+        seat = {"SUTANDO_INSTANCE_ID": "a" * 32, "SUTANDO_TMUX_SESSION": "sutando-worker-" + "a" * 32,
+                "SUTANDO_TASKS_DIR": "/tmp/never-read", "SUTANDO_RESUME_NOTE": "Restart note: check your notes."}
+        sid = "11111111-2222-3333-4444-555555555555"
+        launcher = "skills/worker-pool/scripts/launch-worker-session.sh"
+        argv, _ = _launch_argv({**seat, "SUTANDO_CLAUDE_RESUME": sid}, launcher=launcher)
+        self.assertEqual(argv[argv.index("/startup"):],
+                         ["/startup", "--worker", "Restart", "note:", "check", "your", "notes."])
+        argv, _ = _launch_argv({**seat, "SUTANDO_CLAUDE_SESSION_ID": sid}, launcher=launcher)
         self.assertEqual(argv[-2:], ["/startup", "--worker"])
 
     def test_control_a_liveness_probe_that_reports_nothing_fails_the_fixture(self):

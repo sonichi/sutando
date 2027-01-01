@@ -118,7 +118,7 @@ def validate_twilio_signature(handler, body: str) -> bool:
 REPO_DIR = Path(__file__).parent.parent
 sys.path.insert(0, str(Path(__file__).parent))
 from git_binary import git_argv  # noqa: E402
-from workspace_default import resolve_workspace, status_read_path  # noqa: E402
+from workspace_default import resolve_workspace, read_status_text, status_read_path  # noqa: E402
 import connections as _connections  # noqa: E402
 import local_api_gate  # noqa: E402
 from sutando_config import config_get  # noqa: E402
@@ -941,7 +941,7 @@ def _guard_result_by_tier(task_id: str, body: str) -> str:
     passed through.
     """
     try:
-        from policy.egress.result import guard_result_for_tier, resolve_access_tier
+        from policy.egress.result import guard_result_for_tier, request_words, resolve_access_tier
         from local_task_protocol import find_archived_task
         task_file = _safe_path(TASK_DIR, task_id)
         if not (task_file and task_file.exists()):
@@ -956,7 +956,7 @@ def _guard_result_by_tier(task_id: str, body: str) -> str:
             tier = resolve_access_tier(task_file)
         if tier == "owner":
             return body
-        safe, _reason = guard_result_for_tier(body, tier, REPO_DIR)
+        safe, _reason = guard_result_for_tier(body, tier, REPO_DIR, asked=request_words(TASK_DIR, task_id))
         return safe
     except Exception:
         return "[result withheld: could not verify it is free of secrets]"
@@ -1244,7 +1244,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if status_file.exists():
                 import json as _json
                 try:
-                    data = _json.loads(status_file.read_text())
+                    data = _json.loads(read_status_text(status_file))
                     self.send_json(200, data)
                 except Exception:
                     self.send_json(200, {"status": "idle"})
@@ -1312,11 +1312,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # Historical response key is `claude`; its meaning is now "selected
             # core CLI is alive" so existing web clients remain compatible.
             try:
-                tmux_bin = tmux_probe.tmux_binary()
-                claude_ok = subprocess.run(
-                    [tmux_bin, "-S", os.environ.get("SUTANDO_TMUX_SOCKET", "/tmp/sutando-tmux.sock"),
-                     "has-session", "-t", "=sutando-core"], capture_output=True,
-                ).returncode == 0
+                socket_path = tmux_probe.env_socket()
+                claude_ok = tmux_probe.has_session(socket_path, "sutando-core") is True
             except OSError:
                 claude_ok = False
             self.send_json(200, _active_tasks_payload(watcher_ok, claude_ok))

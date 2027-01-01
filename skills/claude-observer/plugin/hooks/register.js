@@ -96,6 +96,8 @@ async function flush($) {
   try {
     python ||= await resolvePython($);
     if (!python) return;
+    // Claude can move a running session into a copy with an id of its own.
+    try { claudeSessionId = (await $.session.id()) || claudeSessionId; } catch { /* the last known id stays */ }
     const record = buildRecord({observerId, startedAt, seat: seat.seat, session: seat.session, claudeSessionId, seq: recSeq,
       changedAt, conditionSince, lastSuccessAt, heartbeatAt: (await $.clock.now()) / 1000, phase, motion, condition, reason});
     const argv = [python, engineDir + '/src/runtime_observation.py', 'write'];
@@ -149,9 +151,10 @@ function ensureInit($) {
 // Only a change stamps evidence time; redraws never do.
 async function observe($, change) {
   await ensureInit($);
+  // Events overlap: no await between reading the state and writing it, or one undoes the other.
+  const nowMs = await $.clock.now();
   const [p, m, c, r] = [change.phase ?? phase, change.motion ?? motion, change.condition ?? condition, change.reason ?? reason];
   if (p === phase && m === motion && c === condition && r === reason) return;
-  const nowMs = await $.clock.now();
   conditionSince = nextConditionSince({condition, reason}, {condition: c, reason: r}, conditionSince, nowMs / 1000);
   [phase, motion, condition, reason] = [p, m, c, r];
   recSeq += 1;

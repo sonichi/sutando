@@ -57,7 +57,7 @@ WATCHER_READS="$(grep -oE '\$\{SUTANDO_[A-Z_]+:' "$WATCHER" | tr -d '${:' | sort
 echo "  watcher reads from env: $(echo "$WATCHER_READS" | tr '\n' ' ')"
 missing=""
 while IFS='=' read -r k v; do
-  echo "$WATCHER_READS" | grep -qx "$k" || continue
+  grep -qx "$k" <<<"$WATCHER_READS" || continue
   grep -qx -- "$k=$v" "$TMP/fwd" || missing="$missing $k"
 done < "$TMP/plan-env"
 [ -z "$missing" ]

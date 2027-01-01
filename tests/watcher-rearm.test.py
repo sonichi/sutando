@@ -150,11 +150,13 @@ try:
     os.environ.pop("SUTANDO_TASK_WATCH_MOD", None)
     check("main mod-ready prints the word", rc == 0 and out.getvalue() == "yes\n", out.getvalue())
 
+    # `bash` everywhere but Windows, where a native spawn of the bare name can start another shell.
+    shell = "bash" if sys.platform != "win32" else wr.bash_exe()
     check("core watch-argv is the target's command, one argument each",
-          wr.watch_argv("/R", "/W", None, {}) == ["bash", "/R/src/watch-tasks-stream.sh", "/W/tasks", "--role", "session", "--inbox", "/W/tasks"])
+          wr.watch_argv("/R", "/W", None, {}) == [shell, "/R/src/watch-tasks-stream.sh", "/W/tasks", "--role", "session", "--inbox", "/W/tasks"])
     check("worker watch-argv takes the launcher's command and the target's inbox",
           wr.watch_argv("/R", "/W", "w1", {"SUTANDO_WATCHER_CMD": "/X/w.sh"})
-          == ["bash", "/X/w.sh", "/W/deliveries/w1", "--role", "session", "--inbox", "/W/deliveries/w1"])
+          == [shell, "/X/w.sh", "/W/deliveries/w1", "--role", "session", "--inbox", "/W/deliveries/w1"])
     try:
         wr.watch_argv("/R", "/W", "w1", {})
         check("a worker without SUTANDO_WATCHER_CMD is refused", False)

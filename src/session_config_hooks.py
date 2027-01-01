@@ -28,6 +28,9 @@ import time
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from host_bash import bash_exe  # noqa: E402
+
 FIELD = "on_session_config"
 ROUTE_FIELD = "on_session_route"
 SUFFIXES = (".py", ".sh")
@@ -39,7 +42,8 @@ DISCOVERY_SECONDS = 5.0
 WINDOWS = os.name == "nt"
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
+def kill_group(proc: subprocess.Popen) -> None:
+    """End `proc` and the group it was started in, and reap it; on Windows, which has no groups, `proc` alone."""
     try:
         if WINDOWS:
             proc.kill()
@@ -66,7 +70,7 @@ def run(hooks: Iterable[Tuple[str, Path]], config_dir: Optional[str], python: st
         if left <= 0:
             print(f"session-config-hooks: {name}: not run (launch budget spent)", file=sys.stderr)
             continue
-        argv = ([python] if suffix == ".py" else ["bash"]) + [str(script)]
+        argv = ([python] if suffix == ".py" else [bash_exe()]) + [str(script)]
         if config_dir is not None:
             argv += ["--config-dir", config_dir]
         group = ({"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)} if WINDOWS
@@ -82,7 +86,7 @@ def run(hooks: Iterable[Tuple[str, Path]], config_dir: Optional[str], python: st
         except subprocess.TimeoutExpired:
             rc = None
         finally:
-            _kill_group(proc)  # the hook's own children too, even after it exited
+            kill_group(proc)  # the hook's own children too, even after it exited
         if rc != 0:
             print(f"session-config-hooks: {name}: {'timed out, killed' if rc is None else f'exit {rc}'}",
                   file=sys.stderr)

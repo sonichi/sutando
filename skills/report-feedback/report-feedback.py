@@ -39,6 +39,7 @@ import cloud_auth  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
+from vault_set_grammar import names_the_command  # noqa: E402
 
 # Hosts /api/feedback may redirect between. Credentials are re-sent ONLY to
 # these; any other target aborts rather than forwarding the owner's token.
@@ -80,6 +81,7 @@ AUTO_STATE_FILE = "feedback-auto-reports.json"
 AUTO_DEDUPE_WINDOW_S = 24 * 3600
 AUTO_DAILY_CAP = 5
 HISTORICAL_HOLD_S = 72 * 3600
+OLD_AFTER_S = 3 * 86400
 
 
 def _git(repo: Path, *args: str) -> Optional[str]:
@@ -195,8 +197,13 @@ def recovery_report_content(rec: dict) -> tuple[str, dict]:
     return "\n".join(lines), recovery
 
 
+def report_text(title: str, body: str, versions: dict) -> dict:
+    """The title and body every report is posted with, cleaned the way the log excerpt is."""
+    return {"title": _redact(title), "body": _redact(body_with_versions(body, versions))}
+
+
 def _redact(text: str) -> str:
-    """Best-effort scrub of secrets/PII before a log excerpt leaves the machine.
+    """Best-effort scrub of secrets/PII before report text or a log excerpt leaves the machine.
 
     A backstop, not a guarantee: the /api/feedback mirror is a private Slack
     channel today, but /api/feedback can also open GitHub issues, so we mask the
@@ -206,6 +213,8 @@ def _redact(text: str) -> str:
     """
     if not text:
         return text
+    # A line that names the vault command goes whole.
+    text = "\n".join("<line removed: vault command>" if names_the_command(line) else line for line in text.split("\n"))
     # Authorization: Bearer <tok>  /  "Bearer abc123"
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer <redacted>", text)
     # token=... / api_key: "..." / key=... / secret=... / password=... / authorization=...
@@ -278,7 +287,7 @@ def why_no_logs(ws: Path) -> str:
     try:
         if not logs.is_dir():
             return f"no logs directory at {logs} (reporter ran outside a live workspace)"
-        if not any(f.suffix == ".log" for f in logs.iterdir()):
+        if not any(_attachable_logs(logs)):
             return f"{logs} has no .log files"
     except OSError as exc:
         return f"{logs} could not be listed ({type(exc).__name__})"
@@ -446,11 +455,12 @@ def register_held(ws: Path, manager, draft_id: str, title: str, device: str) -> 
     ).id
 
 
-def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool = True) -> dict:
+def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool = True,
+                 recent_only: bool = False) -> dict:
     """Register parked drafts that have no card yet, then run every choice the owner clicked.
     A decision that cannot complete (signed out, API down) stays in progress for the next run;
     one whose post landed but whose card did not resolve finishes from its receipt, without posting."""
-    out = {"registered": [], "applied": [], "kept": [], "cancelled": [], "held": []}
+    out = {"registered": [], "applied": [], "kept": [], "cancelled": [], "held": [], "old": []}
     manager = hitl_manager(ws)
     for rec in list_drafts(ws):
         if rec["payload"].get("recovery"):
@@ -460,6 +470,9 @@ def apply_clicks(ws: Path, prefs: dict, device: str, *, release_automatic: bool 
                 archive_recovery(ws, rec, "disabled")
                 continue
             if not recovery_ready(rec):
+                continue
+            if recent_only and is_old(rec) and requirement_for_draft(manager, rec["id"]) is None:
+                out["old"].append(rec["id"])
                 continue
             recovery = rec["payload"]["recovery"]
             if not recovery.get("released"):
@@ -541,6 +554,23 @@ def pending_clicks(ws: Path) -> int:
                    if r.runtime == HITL_RUNTIME and r.status == "in_progress" and r.chosen_action)
     except Exception:  # noqa: BLE001 — no store, no engine: nothing to apply
         return 0
+
+
+def is_old(rec: dict, now: float | None = None) -> bool:
+    """Whether a report's hold ended so long ago that someone should look before it is sent."""
+    recovery = rec["payload"]["recovery"]
+    ended = max(recovery["deadline"], recovery.get("updated") or 0)
+    return (time.time() if now is None else now) - ended >= OLD_AFTER_S
+
+
+def due_reports(ws: Path, *, old: bool) -> list:
+    """Held automatic reports whose hold is over and that no card is asking about: the old ones or the rest."""
+    due = [r for r in list_drafts(ws)
+           if r["payload"].get("recovery") and recovery_ready(r) and is_old(r) == old]
+    if not due:
+        return []
+    manager = hitl_manager(ws)
+    return [r for r in due if requirement_for_draft(manager, r["id"]) is None]
 
 
 def save_draft(ws: Path, rec: dict) -> None:
@@ -636,14 +666,23 @@ def record_auto_report(ws: Path, title: str, now: float | None = None) -> None:
         pass  # throttle state is best-effort; never fail the report over it
 
 
+# Files kept to hold what the owner and others said (conversation.log, a terminal pane capture);
+# matched by name so a new file of that kind is left out without an edit here.
+_CONVERSATION_LOG_NAME = re.compile(r"conversation|transcript|chat|message|dialog|history|pane", re.I)
+
+
+def _attachable_logs(logs: Path):
+    return (f for f in logs.iterdir() if f.suffix == ".log" and not _CONVERSATION_LOG_NAME.search(f.stem))
+
+
 def logs_excerpt(ws: Path):
-    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB)."""
+    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB), conversation files excluded."""
     try:
         logs = ws / "logs"
         if not logs.is_dir():
             return None, []
         files = sorted(
-            (f for f in logs.iterdir() if f.suffix == ".log"),
+            _attachable_logs(logs),
             key=lambda f: f.stat().st_mtime,
             reverse=True,
         )[:4]
@@ -776,7 +815,7 @@ def decide(ws: Path, prefs: dict, draft_id: str, choice: str, *, owner_approved:
             ctx["logs_omitted"] = why_no_logs(ws)
     else:
         ctx["logs_opted_out"] = True
-    payload = {"kind": d["kind"], "severity": d["severity"], "title": d["title"], "body": body_with_versions(body, ctx["versions"]), "context": ctx}
+    payload = {"kind": d["kind"], "severity": d["severity"], **report_text(d["title"], body, ctx["versions"]), "context": ctx}
     mark_posting(ws, draft_id)
     receipt: dict = {}
     try:
@@ -816,6 +855,8 @@ def _main() -> None:
                     help="Park the report as a draft and ask with a File / File without logs / Skip card instead of filing.")
     ap.add_argument("--apply", action="store_true",
                     help="Register parked drafts that have no card yet and run the choices the owner clicked.")
+    ap.add_argument("--recent", action="store_true",
+                    help="With --apply: leave reports whose hold ended over three days ago for someone to look at.")
     ap.add_argument("--decide", nargs=2, metavar=("DRAFT_ID", "CHOICE"),
                     help="Apply a choice to a parked draft by hand: file | file_no_logs | skip.")
     ap.add_argument("--drafts", action="store_true", help="List parked drafts as JSON and exit.")
@@ -836,10 +877,10 @@ def _main() -> None:
         except ValueError as exc:
             ap.error(str(exc))
         print("RECOVERY: " + " ".join(a.recovery))
-        apply_clicks(ws, prefs, device)
+        apply_clicks(ws, prefs, device, recent_only=True)
         return
     if a.apply:
-        out = apply_clicks(ws, prefs, device)
+        out = apply_clicks(ws, prefs, device, recent_only=a.recent)
         print("APPLIED: " + json.dumps(out))
         return
     if a.decide:
@@ -923,12 +964,11 @@ def _main() -> None:
     payload = {
         "kind": a.kind,
         "severity": a.severity,
-        "title": a.title.strip(),
-        # Always a string — the /api/feedback schema types `body` as string and
+        # `body` is always a string — the /api/feedback schema types `body` as string and
         # rejects null (400 invalid_payload). Mirror the desktop form, which
         # sends the trimmed body (possibly ""). Fall back to the title so an
         # empty-body report still carries context.
-        "body": body_with_versions(a.body.strip() or a.title.strip(), ctx["versions"]),
+        **report_text(a.title.strip(), a.body.strip() or a.title.strip(), ctx["versions"]),
         "context": ctx,
     }
     receipt: dict = {}

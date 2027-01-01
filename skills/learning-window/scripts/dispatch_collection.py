@@ -1,6 +1,5 @@
 """Detached-job entry point: persist collection before invoking a consumer."""
 import argparse
-import fcntl
 import json
 import os
 import signal
@@ -12,6 +11,11 @@ from pathlib import Path
 from command_collection import collect_commands
 from receipt_status import load_summaries
 from window_state import _atomic, _encode
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: src/file_lock.py's FLOCK answers the flock calls
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 
 def _run_consumer(argv, *, timeout, env):

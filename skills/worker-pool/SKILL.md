@@ -44,6 +44,10 @@ Suites live at `tests/skills/worker-pool/`.
 
 Killing a worker's tmux session does not stop it: the remedy timer's next sweep
 (every 5 minutes) sees a dead session and resumes it on the same conversation.
+When the runtime copied that conversation into a new session id while the worker ran, the
+restart reopens the newest copy: the id the worker's observer last named, taken only if its
+transcript says it was copied from one in the worker's lineage. If that transcript is gone it
+reopens the one it was copied from and says so in `session_notes`.
 Use `pool_manage.py`, which records the owner's decision where the remedy, the
 sweep and the router read it. Run from the repo root; `--workspace` defaults to
 the resolved workspace. Each verb prints one JSON line; exit 0 done, 1 failed,
@@ -396,11 +400,18 @@ python3 skills/worker-pool/scripts/pool_identity.py retire-remote <worker> [--lo
   refusal forgets the secret and names the reason. `approval_required` means the server cannot ask the owner
   yet: stop, and a person adds the agent in the app. A core may create five agents an hour.
 - The redeemed token is saved only when the redeem answer and the gateway both name the agent `agent.create`
-  returned. The secret is deleted when the redeem ends, whether it worked, failed or was interrupted. A failure
-  names what failed (the HTTP status and the server's reason) and never echoes a secret.
-- If the redeem worked but the token could not be confirmed or saved, the message names the agent: it now has a
-  token nobody holds, so retire it and provision again. A dead claim (`claim_expired`, `claim_burned`) needs the
-  same.
+  returned. The secret is deleted when the redeem worked or was refused. A failure names what failed (the HTTP
+  status and the server's reason) and never echoes a secret.
+- "It is not certain whether the claim was redeemed" (no clear answer, or an interrupt), or "redeemed, but its token
+  could not be saved": the secret is kept, and the
+  message ends with a `provision-finish` command. Run it as it stands and right away: once a claim is redeemed, the
+  server repeats its answer for two minutes only. Don't run `provision-begin` before it, that replaces the secret. To
+  give up, run `provision-abort`.
+- "Nothing was sent" (a wrong `--lane`, a locked vault): the secret is kept too. Put that right, then run the command
+  within five minutes of the approval.
+- If the token is for another agent, gateway or owner, was rejected, or the worker already has a connection, the
+  message names the agent: it now has a token nobody holds, so retire it and provision again. A claim that is dead or
+  used up (`claim_expired`, `claim_burned`, `claim_redeemed`) needs the same.
 - The claim is bound to the core that created it and to the secret. Without `--lane` the core's lane is the app's
   signed-in one, else the primary.
 - To retire, call the account Action `agent.retire` with the `agent_id` and an `operation_id` first (it needs the
@@ -579,6 +590,9 @@ a relayed ask (`--relayed-from`, so its tier is kept); an ask with `--parent-tas
 limit-recovery probe, whose pane prompt names the routed payload. A worker with an identity that
 the flag cannot address (no room, CLI, agent id or core lane on its server) is refused, never
 quietly sent through the folder.
+
+A message you were only sent to read (a watched room) stays one when you hand it on: name it with `--parent-task`.
+The worker's task then says `only_read: true`, and nothing it writes about it goes to a room or a person.
 
 **The reply.** The worker's lane delivers the hand-off like any message to its agent, and the
 worker answers it as an ordinary result: a reply in that message's thread. The core's gateway

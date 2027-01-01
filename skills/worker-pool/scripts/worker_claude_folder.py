@@ -41,6 +41,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+from claude_account import worker_folders  # noqa: E402
+
 OWN = (".claude.json", "settings.json")      # kept per worker, never linked
 
 # The only core entries a worker follows: what it works with, never who it is signed in as
@@ -52,10 +55,9 @@ _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 def folder(core: "str | os.PathLike", worker_id: str) -> Path:
     """Where `worker_id`'s own folder is, made or not. A sibling of the core's, never inside it."""
-    if not _ID.match(str(worker_id or "")) or ".." in str(worker_id):
+    if not _ID.match(str(worker_id or "")) or ".." in str(worker_id) or worker_id == "core":  # the core's own name
         raise ValueError("not a worker id")
-    core = Path(core)
-    return core.with_name(core.name + "-workers") / str(worker_id)
+    return worker_folders(core) / str(worker_id)
 
 
 def _load(path: Path) -> dict:
@@ -139,6 +141,8 @@ def ensure(core: "str | os.PathLike", worker_id: str) -> Path:
     core, own = Path(core), folder(core, worker_id)
     if not core.is_dir():
         raise FileNotFoundError("the core's Claude folder is not there")
+    if own.is_symlink() and (_into(own, core) or os.path.dirname(os.path.realpath(own)) == os.path.realpath(own.parent)):
+        own.unlink()                     # a link to the core's or another worker's folder; that folder is left as it is
     own.mkdir(parents=True, exist_ok=True)
     os.chmod(own, 0o700)
     for link in own.iterdir():           # a link a worker must not follow: the core's sign-in, ...

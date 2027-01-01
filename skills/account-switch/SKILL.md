@@ -33,8 +33,38 @@ identifiers only). A session's monitor reads it through `account_card.py session
 session>] --start <a> --dest <b> --org <org>` when that session's Claude Code asks "This session belongs to
 another account". It copies the session only when the account is the one this skill last moved the folder
 to, within 7 days, the folder still holds it, and the owner has approved that exact pair (start account,
-destination address, destination organisation as the screen draws it). Otherwise the owner gets one card:
-"Copy and continue", "Always for these two accounts" (which keeps the pair, `--approve`) or "Leave it".
+destination address, destination organisation as the screen draws it). The owner approves a pair
+before a switch: when the pair a "Use" pick will draw (the account the folder is on, then the new one) is not
+approved yet, the pick posts one question that says the open sessions, workers included, continue on the new
+account, that this copies their history and files there, that it can't be undone, and that it covers later
+switches between the two, automatic ones too. Only its "Switch" button (within 5 minutes, once, while the folder
+is still on that account) switches and approves; "Keep the account in use" does neither. It approves exactly the pairs its words were
+built from; when they are no longer what the switch would draw (an account's organisation name was learned since),
+nothing is switched or approved and the question is asked again with the new words. When the question can't
+be shown, or a switch is made without it (Settings, `claude_signins.py switch`), the switch approves nothing and
+each session's screen asks. An automatic switch approves nothing and uses a pair already approved. Pressing "Switch" on that question is itself the consent for the sessions that were on the account the switch
+left: the switch's record keeps the account left (its address and organisation) and that the owner confirmed it,
+and a session's screen is covered when its "Started as" is that account (its address and organisation) and its
+login is the account switched to (its address and organisation). An organisation drawn must be the saved one of
+that account (one address can sit in several organisations, each another account); none drawn counts for a
+personal account only, since the recorded screens draw a team's name, so a team's account, or one whose
+organisation is not saved, with none drawn asks.
+Both screens are one flow, and the yes is used up by the answer: one function (`session_account_gate.answer_and_close`)
+presses Continue for the monitor and for the owner's tap alike and closes the seat's flow with the answer, whichever
+way it went (an unknown outcome closes it too, and the owner is asked). Only a seat parked on a second screen with
+nothing pressed on it keeps it, within 15 minutes and the same pane process. Any first screen drawn that the switch does
+not cover closes the flow before any "already tried" check. The drawn screen is kept once per distinct drawing in `<workspace>/state/account-screens/` (at most six), local only: addresses and
+organisation names (and every other word that is not fixed screen text) are replaced by letters of the same width so the wrapping is kept, accents and vowel signs are dropped, and the row marker is ignored when deciding whether a drawing is new, with the pane width (of the pane the screen is read from), the Claude Code
+version and what was decided; it never goes into a card, a room, the relay or a PR. A try
+that could not confirm its selection is read again every 8 seconds, up to six times; its one card follows a
+minute after the screen was first seen. Each answer's line in `logs/account-move.log` carries the seat, the
+switch, the outcome and, when it stopped short, `detail`: why (no row to select, the selection not drawn, a move
+not sent, the screen differing after the moves, the screen not moving on, ...). A switch made by a plain "Use"
+pick, in Settings, by `claude_signins.py switch` or automatically is not covered: each session's screen asks.
+Otherwise the owner gets one card:
+"Continue, and don't ask again" (keeps the pair, `--approve`, and copies the session; the screen's own row of that
+name is chosen only when the account has no organisation, because the screen after it may not name one),
+"Continue this once" or "Leave it".
 Never run it yourself.
 
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
@@ -77,27 +107,126 @@ marked expired is replaced; a copy with no sign-in or no account that can be tol
 card runs it once per data folder (copies only); the desktop runs it with `--retire`, which leaves in its own
 index or folder only what was left, once each moved copy reads back here. No Keychain item is deleted.
 
+**An owner the profile has not confirmed is not remembered.** When the profile gives no answer, or refuses
+the copy's token (as it does an expired sign-in), a desktop copy can only be filed by the identity the desktop
+kept beside it, which can name another organisation on the same email. Beside an account already saved here,
+working or marked expired, such a copy changes nothing: it is not counted as already held, it replaces no
+expired sign-in, nothing is remembered about it, and `--retire` leaves its desktop entry. It is reported in
+`left`. After no answer, with `retry: true` ("… has not been confirmed yet, so it was left for the next
+start"): the next run asks the profile again and files it under its own organisation. After a refusal (401
+or 403), with `retry: false` ("Anthropic didn't accept it, so whose it is can't be confirmed …"): asking again will not change it, the
+usual case being an older, expired copy of an account that is saved and working, so the import can settle.
+Beside a saved account marked expired a refusal keeps `retry: true`: only the copy's access token was refused, and
+it may be the sign-in that still works. The import never tries its renewal token, since a renewal uses it up.
+With no account of that name saved here, a copy the profile has not confirmed is still added under the kept
+identity, as before, unless it may be an account that was removed (below).
+
 **Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
 `<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a
 dropped key would let that account back in while the desktop's copy remains: about 40 bytes per removal).
-`import-desktop` does not add a desktop copy of a recorded account again: it counts it in `forgotten` and leaves
+`import-desktop` does not add a desktop copy of a recorded account again, once Anthropic's profile or a known sign-in
+says that it is that account's: it counts it in `forgotten` and leaves
 the desktop's copy where it is. Saving that account again on purpose (`save-current` with it signed in, `adopt`
 of a new sign-in) takes it off the record. If the record exists but is not, as a whole, what this version writes
 (invalid JSON, or valid JSON with any entry out of shape, another `v`, or an unknown field), it is never written over:
 `import-desktop` adds nothing new and reports each such copy in `left` with `retry: true`, and `forget` is
 refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
-workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
+workspace (`state/claude-signins-forgotten.json`). Never delete it, and never advise that: it is the only record of
+the removals. While it cannot be read, each account card of the core says so and names it.
+
+A desktop copy that names only part of an account (an email alone, as an older desktop kept it) has another
+key than the whole account, so the key alone cannot tell it is the one removed. For a Claude sign-in `forget`
+therefore also keeps, in `state/claude-signins-forgotten-who.json` (0600, read whole or not at all like the
+record), a short hash each of the removed account's id, organisation id and email, and the fingerprints of its
+sign-ins that the saved list held (at most eight, the same hashes); it names no account. Saving the account again
+takes all of it off. When only this file cannot be read, `forget` still removes the account and names this file as
+the one to repair, each account card of the core names it too, and `import-desktop` holds back what it cannot tell.
+Never delete it either: every earlier removal would then count as one recorded without parts (the last points here).
+A copy that holds one of those sign-ins is the removed account, whatever it names, and the profile is not asked.
+Otherwise `import-desktop` compares a copy by the parts when its key is not a removed whole account:
+
+- When both name an account id and an organisation id, those decide and the email does not. The same two ids
+  under another email (another spelling, a changed address) are the removed account: counted in `forgotten`
+  when Anthropic's profile names them, held when only the desktop's kept identity does. Ids that differ (the
+  same email in another organisation) are two accounts once the profile has named the copy's: the other one is
+  added, and a saved one is never touched. The store key itself is unchanged.
+- A copy that cannot be told from a removed account is **held**: not added and not counted in `forgotten`. That is
+  a part copy that agrees with a removed account on every part both name; any copy on a removed account's email
+  while the profile has not confirmed it, since the desktop's kept identity can name another organisation there;
+  any copy on the email of an account that was removed while only its email was known; a copy whose kept identity
+  is the removed account itself, for the same reason; and one that an earlier run found to be a removed account.
+- With no answer from the profile, a held copy is reported with `retry: true` and tried again at the next start.
+  Once the profile says whose it is, it is counted in `forgotten`, or added.
+- When asking again changes nothing (the profile refused the token, or named the owner and the removal names only
+  part of an account), it is reported with `retry: false`, `held: true`, `fp` and `name`, and the import settles.
+  The core's account card then says once for each such copy that it was not brought over, that nothing was
+  deleted, and that "Add account" brings it back (three addresses at most, then how many more); the card's
+  fallback line says it in short. It counts as said only after a card with it was posted
+  (`state/claude-signins-desktop-told.json`); until then the import is not marked done. After a crash right after
+  the post, or from two cards built at the same moment, it can come twice.
+- A copy held against an account removed by its email alone is settled only by the owner signing in to that
+  account again, which saves that one account. The removal stays on record (saving an account takes its own
+  key off the record and no other), so other organisations on that email stay held.
+- A removal recorded before the parts were kept has none on record: while one exists, every part copy is held
+  until the profile answers, an unrelated account's too, and a whole copy is held when one of its part forms is a
+  removed key.
+- Ways back that remain, each for a sign-in never saved here. While the profile does not confirm the copy: one that
+  names only an earlier email of the removed account; and, after a removal recorded without parts, a whole copy
+  that names another organisation on that email. After a removal recorded without parts, also when the profile
+  confirms it: the same account under another spelling of its email or a changed one, when the desktop's copy does
+  not name the email as it was removed either, since that record is a digest of the email as written. (When it does,
+  the profile's ids with that email are the removed key, and the copy counts as removed.) Never say that a removed
+  account cannot come back.
+- What the owner is not told: a refused copy beside a working saved account of the name it was kept under settles
+  without a word (usually an older copy of that account, but it can be another organisation's); a copy waits for
+  as long as the profile gives no usable answer; and another organisation's sign-in that was once saved under the
+  removed account, because the profile gave no answer then, counts as that account's for good, also when the profile
+  could name its owner. "Add account" is the way back.
 
 ```bash
-python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
+python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":2,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \
-    list | save-current | switch KEY [--expect KEY] | forget KEY | adopt STAGING
+    list [--used-by] | save-current | switch KEY [--expect KEY] [--unsaved save|leave] | sign-out [--unsaved save|leave] | forget KEY | adopt STAGING
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS import-desktop STORE [--retire]
 python3 skills/account-switch/scripts/codex_signins.py --workspace WS \
     list [--auth-file F] | save-current --auth-file F | forget KEY [--auth-file F] | import-desktop DIR... [--retire]
 ```
 
 Each prints one JSON object and never a secret.
+`claude_signins.py save-current` answers `"unsaved": true` when the sign-in in use was not saved, so replacing it loses
+it; its `note` alone does not say so, as it may be about something else.
+
+**A worker's own folder** (`<core folder>-workers/<worker id>`, told by its path) can be the `--config-dir` of
+`claude_signins.py` from `api` 2 on. Give the folder exactly as the worker is started in it: Claude Code names its
+Keychain item by that text. What differs from the core's folder:
+
+- `switch` away from an account that is not saved changes nothing and answers `"unsaved": true`. Ask the owner, then
+  repeat it with `--unsaved save` (the account joins the saved list, also when it was removed from it) or
+  `--unsaved leave` (its sign-in is gone from this computer). `save-current` adds no account for such a folder.
+  It answers the same when the account is saved but the sign-in in use could not be saved over that copy: the account may
+  then need a new sign-in later. There, `save` keeps it by the name in the folder's settings.
+- An account that was signed in again since the worker took it: the later saved copy is never written over with the
+  worker's older one, and `switch` to the same account gives the worker the later one. When the worker's own copy is
+  one no saved copy knows, that takes `--unsaved leave`. A later copy that Anthropic refused is the exception: the one
+  in use, the core's too, is saved over it.
+- An API key set for the folder (`apiKeyHelper`) is not taken out; a `switch` says that its sessions keep using it.
+- `sign-out` (a worker's folder only) takes its sign-in out, for a worker that is being removed: otherwise its account
+  stays in use there and no other folder can take it. It asks about an account that is not saved in the same way.
+
+When the core leaves an account that a worker is signed in to in a folder of its own, the core can't take it again
+until that worker leaves it. The core's card says so in its question before the switch, also when the switch is already
+approved (that question then approves nothing); an outcome says it when the question could not be shown, and so does the
+line after an automatic switch at a limit. When a worker's account can't be read, each of them says that the way back
+can't be confirmed. `claude_signins.py switch` does not: read `list --used-by` first.
+
+For every folder, the core's included: `switch` also works when the folder has no sign-in (one that fails leaves it
+without one). A core with none whose settings still name an account is refused: its sessions may read theirs elsewhere. It refuses an account in use in another of these folders, and `forget` refuses one in use in any.
+Putting a new sign-in in use in the core ("Sign in again") is held to the same rule. A worker without a folder of its
+own shares the core's, so it is no second user. `forget` is also refused while the core's folder is not known.
+`list` gives each account's `email` and reads no Keychain item. `list --used-by` reads each folder's to add `used_by`
+(`"core"` and worker ids; null when the workers' folders could not be read; where only a folder's Keychain item could
+not be, the account its settings name).
+A worker's folder that still holds a sign-in counts as using it, whether that worker is running or not.
 
 A **Claude core** (any; "self-run" below means the same) keeps its saved sign-ins in this computer's Keychain
 (`scripts/claude_signins.py`):
@@ -144,7 +273,9 @@ A **Claude core** (any; "self-run" below means the same) keeps its saved sign-in
   sign-in again clears the note.
 - **Leaving an unsaved sign-in asks first.** While the card says the sign-in in use isn't saved, each
   "Use" asks: "The sign-in in use isn't saved, so going back to it may need a new sign-in. To keep it,
-  cancel and tap "Replace saved sign-in" first. Switch anyway?" The switch is never refused.
+  cancel and tap "Replace saved sign-in" first. Switch anyway?" Then the switch is not refused. On a card that did not ask,
+  because the sign-in was saved when it was posted, a "Use" changes nothing and a fresh card that asks takes its place.
+  An automatic switch at a limit goes on, and its line says that the sign-in it left wasn't saved.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists
@@ -296,7 +427,9 @@ Claude core's switch is made, the card also starts the worker pool's pass
 (`skills/worker-pool/scripts/pool_account_move.py follow`, detached; only when that skill is installed)
 and its outcome adds one sentence saying so. The pool keeps one card, "Moving sessions to the new
 account". With no stored sign-in file nothing restarts: each session "will use the new account from its
-next request", and a worker stopped at its usage limit is sent "continue" once. With one, the card says
+next request", and a worker stopped at its usage limit is sent "continue" once (once more if
+nobody saw it taken and the worker still stands there); the card closes when each was seen going on,
+or after a day, saying that it stopped tracking them. With one, the card says
 why and the pool falls back to restarting each worker that shares the core's folder into its own
 conversation once its turn and background work have ended ("Move now" for background work). Nothing
 claims a session is on the new account before a launch record shows it. Codex workers and workers with
@@ -316,9 +449,9 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
   sent its one "continue" by the monitor, as after a tap.
 - **Which account.** `ACCOUNT_SWITCH_AUTO_ORDER` (comma-separated starts of account labels) first,
   then the account whose usage window resets soonest, so quota about to expire is spent first: its
-  weekly reset as the quota record last kept it for that login, else its 5-hour one, and only a
+  weekly reset as the quota record last kept it for that login (the week of a fresh usage report when it was read after the stored figure), else its 5-hour one, and only a
   reset still ahead. An account with no known reset comes after those with one; ties go to the most
-  recently used. Never the account in use, one marked "(sign in again)", one whose own limit is
+  recently used. After a limit that names no reset the account is not tried again before its 5-hour window's reset (or five hours from the limit), whatever a report says; a report can only end the week-long part of a hold (`quota_status.hold_end`). Never the account in use, one marked "(sign in again)", one whose own limit is
   remembered as still standing, or one the quota record shows refused or used up until a reset still
   ahead. Nothing is checked beforehand: a saved sign-in the token
   service refuses is found by the switch, skipped, and named in that one line.
@@ -356,10 +489,10 @@ the current card. The tap is the same from any client the owner uses (the deskto
 carries only the choice, and the saved sign-in never leaves this computer. A tap message acts once (a
 resent one starts no second switch), and each tap's outcome is one line in the owner-action audit
 (`state/recovery/audit.jsonl`), ids only. Adding an account needs the computer that runs the core, except
-on a self-run Claude core (above). While the core cannot answer (out of usage, signed out, held at a limit),
-the task watcher acts on a tap itself (`src/switch_card_intercept.py`), the quota card's Retry goes to the
-limit hold, and a tap is never answered with a new card, which would replace the one tapped. The watcher
-claims such a tap before it runs the handler (`src/card_tap_outcome.py`): whoever reaches the task later, the
+on a self-run Claude core (above). The task watcher acts on a tap itself, whatever the core is doing
+(`src/switch_card_intercept.py`), the quota card's Retry goes to the limit hold, and a tap is never answered with a new card, which would replace the one tapped. The watcher
+claims such a tap before it runs the handler (`src/card_tap_outcome.py`), and a core that reaches it first acts
+under the same claim: whoever reaches the task later, the
 watcher's retry or the core, answers from that record and never runs the tap again; an outcome that was never
 read (a timeout, lost output) is told as unconfirmed. A claim whose run can still finish holds the task for
 any other watcher, and the task's one result has one writer at a time (a publishing lease, reclaimed

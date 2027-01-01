@@ -18,6 +18,8 @@ import unittest.mock
 import urllib.error
 from pathlib import Path
 
+import _helpers  # noqa: F401  (removes this run's temp folders)
+
 PKG_ROOT = Path(__file__).resolve().parents[1] / "packages" / "ag2-sparrow"
 sys.path.insert(0, str(PKG_ROOT))
 
@@ -523,6 +525,25 @@ class Attempts(unittest.TestCase):
             self.assertIn('answered_by "@o:x": chose "A" (option "a").]',
                           wake({"kind": "choice", "option_id": "a", "label": "A", **no_note}))
 
+    @staticmethod
+    def blocker(thread=None, outcome="answered", **more):
+        given = {"answer": {"kind": "text", "text": "yes"}} if outcome == "answered" else {"answer": None}
+        return {"question_id": "q1", "outcome": outcome, "answered_by": "@o:x", **given,
+                **({} if thread is None else {"thread_root": thread}), **more}
+
+    def test_render_wake_names_the_thread_an_answer_was_given_in(self):
+        def wake(*blockers):
+            return task_attempts.render_wake("x", {"resolved_blockers": list(blockers)})
+        plain = wake(self.blocker())
+        self.assertEqual(wake(self.blocker("$card:x.org")), plain.replace('"yes".]', '"yes", in thread "$card:x.org".]'))
+        two = wake(self.blocker("$a"), self.blocker("$b", question_id="q2"))
+        self.assertIn('answered "yes", in thread "$a"; question_id "q2"', two)
+        self.assertTrue(two.endswith('answered "yes", in thread "$b".]'))
+        for bad in ("", "$", "card", "$a b", "$a\nb", '$a"', "$a`", "$a\u2028b", "$" + "a" * 255, 7, ["$a"], {"a": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(wake(self.blocker(bad)), plain, "not an event id: as if it were not there")
+        self.assertNotIn("in thread", wake(self.blocker("$a", "expired")), "nobody answered there")
+
     QUESTION = {"question_id": "rq_1", "expected_revision": 3, "prompt": "Pick one\nnow \"please\"",
                 "options": [{"id": "a", "label": "A"}], "allow_free_text": False, "response_mode": "first",
                 "target_members": ["@agent:x"], "expires_at": "2026-10-27T10:00:00Z", "can_answer": True,
@@ -581,6 +602,26 @@ class Attempts(unittest.TestCase):
         self.assertIn("goes to the owner's DM with `ask-owner.py`", rule, "the same audience test as a reply")
         self.assertIn("result file starting `[no-send]`", rule, "the DM route says what this task's result is")
         self.assertNotIn("~", rule)
+
+    def test_the_ask_in_room_rule_says_when_a_typed_answer_is_offered(self):
+        rule = task_attempts.ask_in_room_rule("tsk_A")
+        self.assertIn("`options` when the answer is a choice", rule)
+        self.assertIn("`allow_free_text` `false`", rule)
+        self.assertIn("unless words of their own help", rule)
+        self.assertIn("in the owner's own DM also `allow_free_text`", rule, "elsewhere typed answers stay on")
+        self.assertIn("pending_questions_reader.py words --question-id <id>", rule)
+        self.assertIn("what you asked and its `question_id`", rule, "a question without a row is found by that note")
+        self.assertIn("in the note of the task that asked", rule)
+
+    def test_render_wake_names_why_a_question_closed_without_an_answer(self):
+        def said(outcome):
+            return task_attempts.render_wake("x", {"resolved_blockers": [
+                {"question_id": "q1", "outcome": outcome, "answered_by": None, "answer": None}]})
+        self.assertIn("the question expired unanswered", said("expired"))
+        for outcome in ("answered_in_chat", "no_longer_needed", "superseded", "replaced_question_answered", "newer"):
+            with self.subTest(outcome):
+                self.assertNotIn("expired", said(outcome))
+        self.assertIn("answered in words in the chat", said("answered_in_chat"))
 
     def test_the_ask_in_room_rule_sends_visible_text_before_asking(self):
         rule = task_attempts.ask_in_room_rule("tsk_A")

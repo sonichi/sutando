@@ -3,13 +3,19 @@
 Collection progress is not a learned-facts watermark. Callers supply trusted
 collector output; this module is not an authorization boundary for arbitrary files.
 """
-import fcntl
 import hashlib
 import json
 import math
 import os
+import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: src/file_lock.py's FLOCK answers the flock calls
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 
 def _timestamp(value):
@@ -61,6 +67,8 @@ def _atomic(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        if os.name == "nt":  # a directory cannot be opened to fsync it
+            return
         directory = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(directory)

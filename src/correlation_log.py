@@ -24,7 +24,8 @@ so a failed or partial write returns None (said once on stderr) and leaves the f
 
     python3 src/correlation_log.py mint
     python3 src/correlation_log.py trailers --task <task id> [--run <run id>] [--interaction <id>]
-        [--stand] [--opener]   (this clone's configured Stand; --opener adds the PR-body `Opened-By:` line)
+        [--stand] [--opener --private-repo]   (this clone's configured Stand; --opener adds the PR-body
+        `Opened-By:` line, only with --private-repo: never in a public repository's PR)
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from atomic_replace import replace_snapshot, retry_denied  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from local_task_protocol import valid_archive_lookup_id  # noqa: E402
 
@@ -149,11 +151,18 @@ def validate(kind: str, fields: dict) -> dict:
 
 def _append(path: Path, line: bytes) -> None:
     """The whole line or nothing: a short write is retried, a failed one is truncated back."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = retry_denied(lambda: os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o600))
     try:
         start = os.fstat(fd).st_size
-        if start and os.pread(fd, 1, start - 1) != b"\n":
-            line = b"\n" + line  # a crash left a partial line: never merge the next record into it
+        if start:
+            if os.name == "nt":
+                # This descriptor belongs to this append alone. Windows has no pread.
+                os.lseek(fd, start - 1, os.SEEK_SET)
+                last = os.read(fd, 1)
+            else:
+                last = os.pread(fd, 1, start - 1)
+            if last != b"\n":
+                line = b"\n" + line  # a crash left a partial line: never merge the next record into it
         done = 0
         try:
             while done < len(line):
@@ -178,7 +187,7 @@ def record(kind: str, fields: dict, *, workspace=None, path: "Path | None" = Non
         line = (json.dumps(rec, separators=(",", ":")) + "\n").encode()
         with locked_file(path.with_name(LOG_NAME + ".lock")):
             if path.exists() and path.stat().st_size + len(line) > MAX_BYTES:
-                os.replace(path, path.with_name(LOG_NAME + ".1"))
+                replace_snapshot(path, path.with_name(LOG_NAME + ".1"))
             _append(path, line)
         return rec
     except Exception as e:  # noqa: BLE001 - the never-raise boundary, whatever the input or store
@@ -245,14 +254,21 @@ def main(argv=None) -> int:
     t.add_argument("--interaction")
     t.add_argument("--stand", action="store_true", help="add this clone's `Stand:` trailer")
     t.add_argument("--opener", action="store_true",
-                   help="add `Opened-By:`, the PR-body line naming the agent that opened the PR")
+                   help="add `Opened-By:`, the PR-body line naming the agent that opened the PR; "
+                        "printed only with --private-repo")
+    t.add_argument("--private-repo", action="store_true",
+                   help="the PR is in a private repository; without it --opener prints no line")
     a = ap.parse_args(argv)
     if a.cmd == "mint":
         print(mint_interaction_id())
         return 0
+    opener = a.opener and a.private_repo
+    if a.opener and not opener:
+        print("correlation_log: no Opened-By line: opener lines are for private repositories only "
+              "(pass --private-repo)", file=sys.stderr)
     try:
-        stand = configured_stand() if a.stand or a.opener else None
-        print(trailers(a.task, a.run, a.interaction, stand, a.opener))
+        stand = configured_stand() if a.stand or opener else None
+        print(trailers(a.task, a.run, a.interaction, stand, opener))
     except ValueError as e:
         print(f"correlation_log: {e}", file=sys.stderr)
         return 2

@@ -71,7 +71,7 @@ def _write_and_parse(task):
 
 # ── 1. _maybe_fetch_media appends a ref + rewrites the marker ──
 refs = []
-body = f"[AG2Space @qingyun] look [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image]"
+body = f"[AG2Space @qingyun] [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image] look"
 out = rgb._maybe_fetch_media(body, refs)
 check("marker rewritten to [Photo attached:]", "[Photo attached: " in out and f"[{TAG}:" not in out, out)
 check("one ref appended", len(refs) == 1, str(refs))
@@ -85,7 +85,7 @@ check("_refs_out optional (back-compat)", "[Photo attached: " in rgb._maybe_fetc
 # ── 2. _write_task with a media marker + caption → structured headers ──
 text, h = _write_and_parse({
     "id": "task-gw-1",
-    "task": f"[AG2Space @qingyun] look at this [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image]",
+    "task": f"[AG2Space @qingyun] [{TAG}:https://example.com/v1/media/s.space/pic mime=image/png name=pic.png kind=m.image] look at this",
 })
 check("dual-write: legacy [Photo attached:] in the task body", "[Photo attached: " in text)
 atts = ltp.parse_attachments(h.headers)
@@ -138,10 +138,10 @@ def _reply_task(quoted_body, own):
 fetched = []
 rgb._download_bytes = lambda url, headers, cap: (fetched.append(url), b"y" * 50)[1]
 refs = []
-quoted = (f"[{TAG}: https://example.com/v1/media/s.space/shot mime=image/png name=shot.png kind=m.image] and "
+quoted = (f"[{TAG}: https://example.com/v1/media/s.space/shot mime=image/png name=shot.png kind=m.image] "
           f"[{TAG}: https://example.com/v1/media/s.space/spec mime=application/pdf name=spec.pdf kind=m.file]")
-out = rgb._maybe_fetch_media(_reply_task(quoted, f"what is this? [{TAG}: https://example.com/v1/media/s.space/mine "
-                                         "mime=image/png name=mine.png kind=m.image]"), refs)
+out = rgb._maybe_fetch_media(_reply_task(quoted, f"[{TAG}: https://example.com/v1/media/s.space/mine "
+                                         "mime=image/png name=mine.png kind=m.image] what is this?"), refs)
 reply, rest = ltp.split_reply_context(out)
 check("reply block stays well-formed quoted data", reply is not None and reply["sender"] == "@owner:s.space", out)
 check("replied-to image → labelled [Photo attached (from replied-to message):]",
@@ -175,7 +175,8 @@ check("markers past the cap are left as they were", out.count(f"[{TAG}:") == 3, 
 # A quoted marker the fetch cannot use is left untouched, and the block still parses.
 rgb._download_bytes = lambda url, headers, cap: (_ for _ in ()).throw(OSError("down"))
 bad = _reply_task(f"[{TAG}: https://example.com/v1/media/s.space/x mime=image/png name=x.png kind=m.image]", "hm")
-check("failed replied-to fetch → body unchanged", rgb._maybe_fetch_media(bad) == bad)
+check("failed replied-to fetch → body kept, one neutral note after it", rgb._maybe_fetch_media(bad) ==
+      bad + "\n\nNote: an attachment in the quoted message couldn't be downloaded.")
 # A JSON-escaped slash in the quoted record is read as the URL it encodes.
 rgb._download_bytes = lambda url, headers, cap: (fetched.append(url), b"z")[1]
 fetched.clear()
@@ -192,7 +193,8 @@ _media_dir = rgb.MEDIA_DIR
 rgb.MEDIA_DIR = tmp / "not-a-dir"
 rgb.MEDIA_DIR.write_text("a file where the media dir should be")
 unsaved = f"[{TAG}: https://example.com/v1/media/s.space/u mime=image/png name=u.png kind=m.image]"
-check("unsavable media → body unchanged", rgb._maybe_fetch_media(unsaved) == unsaved)
+check("unsavable media → body kept, and a note names the file", rgb._maybe_fetch_media(unsaved) ==
+      unsaved + "\n\n" + rgb._cut_media_note("u.png", "couldn't be downloaded"))
 rgb.MEDIA_DIR = _media_dir
 
 # Markers in BOTH the message and the quoted reply share one cap: own first, then quoted,
@@ -224,7 +226,8 @@ check("own refs listed before replied-to refs",
 # A body of only broken markers makes at most MAX_MEDIA_PER_TASK attempts.
 attempts.clear()
 broken = " ".join(_m(f"bad{i}") for i in range(CAP + 5))
-check("all-broken body unchanged", rgb._maybe_fetch_media(broken) == broken)
+check("all-broken body kept, each file tried is named after it", rgb._maybe_fetch_media(broken) ==
+      broken + "".join("\n\n" + rgb._cut_media_note(f"bad{i}.png", "couldn't be downloaded") for i in range(CAP)))
 check("all-broken body bounded by the cap", len(attempts) == CAP, str(len(attempts)))
 
 # Only the quoted record's `body` is scanned: room metadata and other quoted fields stay inert.

@@ -8,15 +8,18 @@
 
 import { execFileSync } from 'node:child_process';
 import { resolveCredential } from './credential-resolver.js';
-import { writeFileSync, unlinkSync, readFileSync, readlinkSync, existsSync, statSync } from 'node:fs';
+import { writeFileSync, unlinkSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { PLAYBACK_PATH, VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
+import { PLAYBACK_PATH } from './tmp-paths.js';
+import { voiceTranscriptPath, readPhoneCurrent, subtitleSrtPath, removeLiveFile, ensureLiveTranscriptDir, ffmpegFilterPath, markRecordingUses, releaseRecordingFile } from './live-transcript.js';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { demoStateRef, narrationSpeakingRef, lastSpokenRef, nextDescRef, scrollPausedRef } from './recording-state.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
 import { readCaptureToken } from './util_paths.js';
+import { textSize } from './text-size.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
+import { currentTranscriptPath } from './live-transcript.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -187,9 +190,18 @@ export function isRecordingMuted(): boolean {
 // When subtitle=true, captures conversation transcript during recording
 // and burns it as SRT into the video when recording stops.
 // Symlink points to the active call's transcript (phone or voice agent)
-const LIVE_TRANSCRIPT_SYMLINK = '/tmp/sutando-live-transcript.txt';
-const LIVE_TRANSCRIPT_SRT_PATH = '/tmp/sutando-live-transcript-subtitle.srt';
 let liveTranscriptRecordingStart = 0;
+let liveTranscriptReleased: () => void = () => {};
+const liveMarkerIds: string[] = [];
+/** True while a subtitle recording still reads the live transcript. */
+export function liveTranscriptInUse(): boolean { return liveTranscriptRecordingStart > 0; }
+/** The voice agent's callback for when a subtitle recording ends. */
+export function onLiveTranscriptReleased(fn: () => void): void { liveTranscriptReleased = fn; }
+function releaseLiveTranscript(): void {
+	liveTranscriptRecordingStart = 0;
+	for (const id of liveMarkerIds.splice(0)) releaseRecordingFile(id);
+	liveTranscriptReleased();
+}
 let liveTranscriptBaselineLines = 0;
 
 // Pick the freshest user-speech transcript (voice-agent or phone) and return
@@ -199,11 +211,10 @@ let liveTranscriptBaselineLines = 0;
 // current session is voice-agent.
 function getRecentUserSpeech(): string {
 	const candidates: string[] = [];
-	if (existsSync(VOICE_TRANSCRIPT_PATH)) candidates.push(VOICE_TRANSCRIPT_PATH);
-	try {
-		const phonePath = readlinkSync(LIVE_TRANSCRIPT_SYMLINK);
-		if (existsSync(phonePath)) candidates.push(phonePath);
-	} catch {}
+	const voicePath = voiceTranscriptPath();
+	if (existsSync(voicePath)) candidates.push(voicePath);
+	const phonePath = readPhoneCurrent();
+	if (phonePath && existsSync(phonePath)) candidates.push(phonePath);
 	let bestPath = '';
 	let bestMtime = 0;
 	for (const p of candidates) {
@@ -226,7 +237,7 @@ let liveTranscriptResolvedPath = '';
 
 function countTranscriptLines(): number {
 	try {
-		const p = liveTranscriptResolvedPath || LIVE_TRANSCRIPT_SYMLINK;
+		const p = liveTranscriptResolvedPath || readPhoneCurrent();
 		if (!existsSync(p)) return 0;
 		return readFileSync(p, 'utf8').split('\n').filter(l => l.startsWith('[')).length;
 	} catch { return 0; }
@@ -236,7 +247,7 @@ function countTranscriptLines(): number {
 function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 	if (liveTranscriptRecordingStart === 0) return null;
 	try {
-		const p = liveTranscriptResolvedPath || LIVE_TRANSCRIPT_SYMLINK;
+		const p = liveTranscriptResolvedPath || readPhoneCurrent();
 		if (!existsSync(p)) return null;
 		const allLines = readFileSync(p, 'utf8').split('\n').filter(l => l.startsWith('['));
 		const newLines = allLines.slice(liveTranscriptBaselineLines);
@@ -311,7 +322,8 @@ function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 			srt += `${i + 1}\n${fmtTime(start)} --> ${fmtTime(end)}\n${entries2[i].text}\n\n`;
 		}
 
-		writeFileSync(LIVE_TRANSCRIPT_SRT_PATH, srt);
+		ensureLiveTranscriptDir();
+		writeFileSync(subtitleSrtPath(), srt, { mode: 0o600 });
 		console.log(`${ts()} [ScreenRecord] live transcript SRT: ${entries.length} blocks`);
 
 		const outPath = videoPath.replace('.mov', '-subtitled.mov');
@@ -327,7 +339,7 @@ function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 			[
 				'-y',
 				'-i', videoPath,
-				'-vf', `subtitles=${LIVE_TRANSCRIPT_SRT_PATH}:force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=30'`,
+				'-vf', `subtitles=${ffmpegFilterPath(subtitleSrtPath())}:force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=30'`,
 				'-c:v', 'h264_videotoolbox',
 				'-b:v', '500k',
 				'-c:a', 'aac',
@@ -341,6 +353,8 @@ function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 		}
 	} catch (err) {
 		console.log(`${ts()} [ScreenRecord] live transcript subtitle failed: ${err}`);
+	} finally {
+		removeLiveFile(subtitleSrtPath());
 	}
 	return null;
 }
@@ -494,27 +508,16 @@ export const scrollAndDescribeTool: ToolDefinition = {
 			const captureRes = await fetch('http://localhost:7845/capture', _capTok2 ? { headers: { 'X-Sutando-Capture-Token': _capTok2 } } : {});
 			const captureData = await captureRes.json() as { status: string; path?: string };
 			const firstDesc = captureData.path ? await describeScreenshot(captureData.path) : '';
-			try { unlinkSync(LIVE_TRANSCRIPT_SRT_PATH); } catch {}
+			removeLiveFile(subtitleSrtPath());
 			const startRaw = execFileSync('python3', ['skills/screen-record/scripts/record.py', 'start'], { timeout: 10_000 }).toString().trim();
 			let recordingPath = '';
 			try { recordingPath = JSON.parse(startRaw).path || ''; } catch {}
 			const narratedPath = recordingPath ? recordingPath.replace('.mov', '-narrated.mov') : '';
 			const subtitledPath = recordingPath ? recordingPath.replace('.mov', '-narrated-subtitled.mov') : '';
-			// Set subtitle baseline — pick whichever transcript was updated more recently.
-			// Voice agent writes to -voice.txt; phone conversation-server writes to -CA{sid}.txt via symlink.
-			const voiceTranscript = VOICE_TRANSCRIPT_PATH;
-			let phoneTranscript = '';
-			try { phoneTranscript = readlinkSync(LIVE_TRANSCRIPT_SYMLINK); } catch {}
-			if (existsSync(voiceTranscript) && phoneTranscript && existsSync(phoneTranscript)) {
-				// Both exist — use whichever was modified more recently
-				const vMtime = statSync(voiceTranscript).mtimeMs;
-				const pMtime = statSync(phoneTranscript).mtimeMs;
-				liveTranscriptResolvedPath = pMtime > vMtime ? phoneTranscript : voiceTranscript;
-			} else {
-				liveTranscriptResolvedPath = (phoneTranscript && existsSync(phoneTranscript)) ? phoneTranscript : (existsSync(voiceTranscript) ? voiceTranscript : '');
-			}
+			liveTranscriptResolvedPath = currentTranscriptPath();
 			liveTranscriptRecordingStart = Date.now();
 			liveTranscriptBaselineLines = countTranscriptLines();
+			if (liveTranscriptResolvedPath) liveMarkerIds.push(markRecordingUses(liveTranscriptResolvedPath));
 
 			// Fixed scroll timer — one pass top-to-bottom over the full duration.
 			// Description pushes happen via the narration controller at a separate cadence.
@@ -569,7 +572,7 @@ export const scrollAndDescribeTool: ToolDefinition = {
 				if (recommended) {
 					try { writeFileSync(PLAYBACK_PATH, recommended); } catch {}
 				}
-				if (liveTranscriptRecordingStart === myRecStart) liveTranscriptRecordingStart = 0;
+				if (liveTranscriptRecordingStart === myRecStart) releaseLiveTranscript();
 				demoStateRef.value = 'done';
 				console.log(`${ts()} [ScrollAndDescribe] auto-stop (playback-path=${recommended || 'none'})`);
 			}, duration_seconds * 1000);
@@ -712,7 +715,7 @@ export const resumeVideoTool: ToolDefinition = {
 		// Picks freshest of voice-agent vs phone transcript; fail-open if neither is fresh.
 		const recent = getRecentUserSpeech();
 		if (recent && !/\b(resume|continue|go on|play it|play the)\b/.test(recent)) {
-			console.log(`${ts()} [ResumeVideo] BLOCKED — no resume keyword in recent user speech: "${recent.slice(-80)}"`);
+			console.log(`${ts()} [ResumeVideo] BLOCKED — no resume keyword in recent user speech: ${textSize(recent)}`);
 			return { status: 'paused', instruction: 'Video is still paused. Only resume when user explicitly says "resume" or "play".' };
 		}
 		try {
@@ -777,11 +780,11 @@ export const pauseVideoTool: ToolDefinition = {
 		const sinceBlock = pauseRetryAuthorization.msSinceBlock(Date.now());
 		if (pauseKeywordGuard(recent, sinceBlock, pauseRetryAuthorization.transcript) === 'block') {
 			pauseRetryAuthorization.recordBlock(Date.now(), recent);
-			console.log(`${ts()} [PauseVideo] BLOCKED — no pause keyword in recent user speech: "${recent.slice(-80)}"`);
+			console.log(`${ts()} [PauseVideo] BLOCKED — no pause keyword in recent user speech: ${textSize(recent)}`);
 			return { status: 'playing', instruction: 'Video is still playing. Only pause when user explicitly says "pause" or "stop".' };
 		}
 		if (recent && !PAUSE_KEYWORDS.test(recent)) {
-			console.log(`${ts()} [PauseVideo] keyword guard overridden — repeat call ${sinceBlock}ms after a block: "${recent.slice(-80)}"`);
+			console.log(`${ts()} [PauseVideo] keyword guard overridden — repeat call ${sinceBlock}ms after a block: ${textSize(recent)}`);
 		}
 		pauseRetryAuthorization.clear();
 		try { writeFileSync('/tmp/sutando-playback-pause', '1'); } catch {}
@@ -847,10 +850,11 @@ export const screenRecordTool: ToolDefinition = {
 				demoStateRef.value = 'recording';
 				// Track transcript baseline for live subtitle generation (only if user wants subtitles)
 				if (subtitle) {
-					try { liveTranscriptResolvedPath = readlinkSync(LIVE_TRANSCRIPT_SYMLINK); } catch { liveTranscriptResolvedPath = ''; }
+					liveTranscriptResolvedPath = currentTranscriptPath();
+					if (liveTranscriptResolvedPath) liveMarkerIds.push(markRecordingUses(liveTranscriptResolvedPath));
 					liveTranscriptRecordingStart = Date.now();
 					liveTranscriptBaselineLines = countTranscriptLines();
-					try { unlinkSync(LIVE_TRANSCRIPT_SRT_PATH); } catch {}
+					removeLiveFile(subtitleSrtPath());
 					console.log(`${ts()} [ScreenRecord] live transcript subtitles enabled`);
 				} else {
 					liveTranscriptRecordingStart = 0;
@@ -874,7 +878,7 @@ export const screenRecordTool: ToolDefinition = {
 						}
 					} catch {}
 					demoStateRef.value = 'done';
-					liveTranscriptRecordingStart = 0;
+					releaseLiveTranscript();
 					console.log(`${ts()} [ScreenRecord] auto-stop after ${capped}s (requested ${duration_seconds}s)`);
 				}, capped * 1000);
 			}
@@ -914,7 +918,7 @@ export const screenRecordTool: ToolDefinition = {
 						duration_seconds = Math.round(parseFloat(dur));
 					} catch {}
 				}
-				liveTranscriptRecordingStart = 0;
+				releaseLiveTranscript();
 				console.log(`${ts()} [ScreenRecord] ${action}: ${JSON.stringify({ ...parsed, files, duration_seconds })}`);
 				return {
 					...parsed,
@@ -1019,7 +1023,7 @@ export function startRecordingNarration(session: any): void {
 			const desc = await describeScreenshot(path, previousDescs);
 			if (desc && desc !== lastDesc) {
 				nextDescRef.value = desc;
-				console.log(`${ts()} [Recording] pre-captured: ${desc.slice(0, 60)}...`);
+				console.log(`${ts()} [Recording] pre-captured: ${textSize(desc)}`);
 				// Try injecting immediately if Gemini already finished speaking
 				if (!narrationSpeakingRef.value) {
 					console.log(`${ts()} [Recording] Gemini idle — injecting immediately`);
@@ -1071,7 +1075,7 @@ export function startRecordingNarration(session: any): void {
 		// Screen stays on the captured content while Gemini narrates it — no scroll during speech.
 		// Scroll will advance AFTER speech finishes (in preCapture, which scrolls → captures → describes).
 		injectText(session, `[System: Narrate what's new on screen. You just said: "${lastSaid}". The screen now shows: "${desc}". DO NOT read this description verbatim — rephrase it in your own words as a natural continuation. One sentence, ~5 seconds. Do NOT say "anything else", "can I help", "is there", or any conversational filler — ONLY describe what is on screen.]`);
-		console.log(`${ts()} [Recording] pushed: ${desc}`);
+		console.log(`${ts()} [Recording] pushed: ${textSize(desc)}`);
 		// Start pre-capturing next while Gemini speaks this one
 		setTimeout(preCapture, 2000);
 	};

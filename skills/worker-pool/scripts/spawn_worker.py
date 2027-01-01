@@ -38,6 +38,7 @@ import pool_remedy_timer as prt  # noqa: E402
 import pool_roster as pr  # noqa: E402
 
 import tmux_probe  # noqa: E402
+from terminal_session import TerminalSession, shell_line  # noqa: E402
 
 import worker_identity as wi  # noqa: E402
 
@@ -103,16 +104,12 @@ DEFAULT_SOCKET = "/tmp/sutando-tmux.sock"
 
 def attach_argv(socket, session_name) -> list[str]:
     """Attach to exactly this session, never a session sharing its prefix."""
-    return ["tmux", "-S", str(socket), "attach-session", "-t", f"={session_name}"]
+    return TerminalSession(socket, session_name).attach_argv()
 
 
 def attach_command(socket, session_name) -> str:
     """A copyable Bash/Zsh command targeting exactly this worker session."""
-    # shlex.quote leaves '=' bare, but Zsh expands a word starting with '='.
-    return " ".join(
-        "'" + str(arg).replace("'", "'\"'\"'") + "'"
-        for arg in attach_argv(socket, session_name)
-    )
+    return shell_line(attach_argv(socket, session_name))
 
 
 def default_socket() -> str:
@@ -467,7 +464,7 @@ def launch_lock(workspace, session_name: str, wait: float = 1.0):
 def spawn(workspace, repo, *, runtime=None, cwd: str = "",
           socket=None, label: str = "", runner=_run,
           require_sentinel: bool = True, resume: str = "",
-          existing_worker_id: str = "") -> dict:
+          existing_worker_id: str = "", resume_note: str = "") -> dict:
     """Create the four parts, in an order where a failure leaves less behind.
 
     Identity first (a record with no process is inert), then the delivery folder,
@@ -549,6 +546,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
         # fresh spawn sets: drop both, then state the single intent.
         env = inherited_env(drop=("SUTANDO_CLAUDE_RESUME", "SUTANDO_CLAUDE_SESSION_ID"))
         env.update(p["env"])
+        # Always set, empty included: a tmux server started by such a launch hands its value to later ones.
+        env["SUTANDO_RESUME_NOTE"] = resume_note if resumed_id else ""
         # The Codex seat stamps this on its declaration, so a viewer can tell this run's seat from a stale one.
         env["SUTANDO_WORKER_INCARNATION_ID"] = (run or rec).get("incarnation_id") or ""
         if runtime == "claude":

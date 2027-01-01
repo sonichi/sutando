@@ -464,7 +464,7 @@ class PublishThroughTheGate(_Ws):
 
     def test_a_dm_result_publishes(self):
         path = self.task("task-11", kind="dm")
-        proc = self.publish(path, "Dot, look.\ncommitment: none\n")
+        proc = self.publish(path, "Dot, look.\ncommitment: none\nowner-ask: none\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 

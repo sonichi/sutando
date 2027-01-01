@@ -34,6 +34,8 @@ spec = importlib.util.spec_from_file_location(
 )
 hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
+# Whether THIS host schedules the sync must not reach these cases.
+hc._vault_sync_job = lambda: "none"
 
 
 class TestMemorySyncVaultLookup(unittest.TestCase):

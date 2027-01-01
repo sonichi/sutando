@@ -10,9 +10,10 @@ supervisor reads.
 Writer contract (one writer: `record_event`; `write` is its replace step):
   path    <state_dir>/core-block-signal/<socket-key>.<pane-id>.json
   record  {"schema": 1, "state": "blocked"|"clear", "reason": "permission"|"question"|null,
-           "interaction": {"tool_use_id", "tool", "input_sha"} | null,
+           "interaction": {"tool_use_id", "tool", "input_sha", "command"?} | null,
            "event": <hook event>, "runtime": "claude"|"codex", "session": <tmux session>,
-           "pane_id": "%N", "pane_pid": <int>, "ts": <unix seconds>, "source": "hook"}
+           "pane_id": "%N", "pane_pid": <int>, "ts": <unix seconds>, "source": "hook",
+           "transcript": <the CLI's transcript path from the last event> | null}
   writes  read-decide-replace under an flock on <path>.lock; the replace is a temp file +
           os.replace. A blocked record clears only on a turn boundary (UserPromptSubmit, Stop)
           or a tool event of the interaction that blocked; other tool events leave it. A
@@ -30,17 +31,20 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
+import queue
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Optional
+
+from file_lock import locked_file
 
 SCHEMA = 1
 SUBDIR = "core-block-signal"
@@ -90,7 +94,44 @@ def interaction(payload: dict) -> Optional[dict]:
     sha = None
     if "tool_input" in payload:
         sha = hashlib.sha1(json.dumps(payload["tool_input"], sort_keys=True, default=str).encode()).hexdigest()
-    return {"tool_use_id": tid or None, "tool": tool or None, "input_sha": sha}
+    out = {"tool_use_id": tid or None, "tool": tool or None, "input_sha": sha}
+    command = _permission_command(payload)
+    if command:
+        out["command"] = command
+    return out
+
+
+COMMAND_MAX = 20000
+
+
+def _permission_command(payload: dict) -> Optional[str]:
+    """The shell command a PermissionRequest asks about, secrets redacted, or None; a command that
+    cannot be redacted is not kept."""
+    ti = payload.get("tool_input")
+    command = ti.get("command") if isinstance(ti, dict) and payload.get("hook_event_name") == "PermissionRequest" else None
+    if not isinstance(command, str) or not command.strip():
+        return None
+    try:
+        from chat_redaction import redact_chat_body
+        return redact_chat_body(command[:COMMAND_MAX])
+    except Exception:  # noqa: BLE001 — a hook never fails the CLI
+        return None
+
+
+def transcript_of(rec: Optional[dict], pane_pid: Optional[int]) -> Optional[str]:
+    """The transcript path the pane's last hook event named, while that pane process lives."""
+    if not rec or pane_pid is None or rec.get("pane_pid") != pane_pid:
+        return None
+    path = rec.get("transcript")
+    return path if isinstance(path, str) and path else None
+
+
+def pending_command(rec: Optional[dict], pane_pid: Optional[int]) -> Optional[str]:
+    """The command of the permission request a still-blocked record waits on, or None."""
+    if not rec or rec.get("state") != BLOCKED or pane_pid is None or rec.get("pane_pid") != pane_pid:
+        return None
+    command = (rec.get("interaction") or {}).get("command")
+    return command if isinstance(command, str) and command else None
 
 
 def same_interaction(blocked: Optional[dict], event: Optional[dict]) -> bool:
@@ -131,7 +172,8 @@ def record_path(state_dir, socket: str, pane_id: str) -> Path:
 
 def write(state_dir, socket: str, pane_id: str, pane_pid: int, state: str,
           reason: Optional[str], event: str, runtime: str, session: str,
-          now: Optional[float] = None, interaction: Optional[dict] = None) -> Path:
+          now: Optional[float] = None, interaction: Optional[dict] = None,
+          transcript: Optional[str] = None) -> Path:
     """Replace the pane's record atomically. Raises on an invalid state or an I/O failure."""
     if state not in (BLOCKED, CLEAR):
         raise ValueError(f"state must be blocked or clear, not {state!r}")
@@ -141,7 +183,8 @@ def write(state_dir, socket: str, pane_id: str, pane_pid: int, state: str,
            "interaction": interaction if state == BLOCKED else None,
            "event": str(event)[:64], "runtime": str(runtime)[:32], "session": str(session)[:128],
            "pane_id": pane_id, "pane_pid": int(pane_pid),
-           "ts": time.time() if now is None else float(now), "source": "hook"}
+           "ts": time.time() if now is None else float(now), "source": "hook",
+           "transcript": str(transcript)[:1024] if transcript else None}
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
@@ -158,15 +201,16 @@ def record_event(state_dir, socket: str, pane_id: str, pane_pid: int, payload: d
                  runtime: str, session: str, now: Optional[float] = None) -> Optional[Path]:
     """Apply one hook event to the pane's record under its lock; None when nothing changed."""
     path = record_path(state_dir, socket, pane_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(f"{path}.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        step = decide(read(state_dir, socket, pane_id), payload, pane_pid)
+    with locked_file(Path(f"{path}.lock"), create_mode=0o666):
+        current = read(state_dir, socket, pane_id)
+        step = decide(current, payload, pane_pid)
         if step is None:
             return None
         state, reason, inter = step
+        seen = payload.get("transcript_path") if isinstance(payload.get("transcript_path"), str) else None
+        kept = (current or {}).get("transcript") if (current or {}).get("pane_pid") == pane_pid else None
         return write(state_dir, socket, pane_id, pane_pid, state, reason,
-                     payload.get("hook_event_name", ""), runtime, session, now, inter)
+                     payload.get("hook_event_name", ""), runtime, session, now, inter, seen or kept)
 
 
 def has_records(state_dir, socket: str) -> bool:
@@ -245,7 +289,8 @@ def _toml_str(s: str) -> str:
 
 
 def codex_hook_command(repo: str) -> str:
-    return f"bash {shlex.quote(str(Path(repo).resolve() / 'src' / 'core-block-hook.sh'))} codex"
+    # Forward slashes on Windows too: an npm-installed codex runs through Git's env.exe, which halves "\\\\".
+    return f"bash {shlex.quote((Path(repo).resolve() / 'src' / 'core-block-hook.sh').as_posix())} codex"
 
 
 def codex_args(repo: str) -> list:
@@ -261,13 +306,24 @@ class _AppServer:
     """A `codex app-server` over stdio, for the two requests trust seeding needs."""
 
     def __init__(self, argv, env, cwd, timeout):
-        import selectors
         self.deadline = time.monotonic() + timeout
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, env=env, cwd=cwd)
-        self.sel = selectors.DefaultSelector()
-        self.sel.register(self.p.stdout, selectors.EVENT_READ)
+                                  stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env, cwd=cwd)
+        # A thread, not a selector: Windows selects on sockets only.
+        self.lines: queue.Queue[str] = queue.Queue()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
         self.next_id = 0
+
+    def _read(self):
+        """Queue each line, then "" once there are no more."""
+        try:
+            for line in self.p.stdout:
+                self.lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.lines.put("")
 
     def call(self, method, params):
         self.next_id += 1
@@ -276,9 +332,10 @@ class _AppServer:
         self.p.stdin.flush()
         while True:
             left = self.deadline - time.monotonic()
-            if left <= 0 or not self.sel.select(left):
-                raise TimeoutError(f"codex app-server did not answer {method}")
-            line = self.p.stdout.readline()
+            try:
+                line = self.lines.get(timeout=max(left, 0))
+            except queue.Empty:
+                raise TimeoutError(f"codex app-server did not answer {method}") from None
             if not line:
                 raise RuntimeError(f"codex app-server exited before answering {method}")
             msg = json.loads(line)
@@ -292,12 +349,15 @@ class _AppServer:
         self.p.stdin.flush()
 
     def close(self):
-        self.sel.close()
-        for step in (self.p.kill, lambda: self.p.wait(timeout=5), self.p.stdin.close, self.p.stdout.close):
+        # stdin first: on Windows `codex` can be a .cmd, and what it started ends on this, not on the kill.
+        for step in (self.p.stdin.close, self.p.kill, lambda: self.p.wait(timeout=5), lambda: self.reader.join(1)):
             try:
                 step()
             except Exception:  # noqa: BLE001
                 pass
+        # While the thread still reads (a child of codex holds the pipe), closing it would block.
+        if not self.reader.is_alive():
+            self.p.stdout.close()
 
 
 def _our_hooks(result: dict, cmd: str) -> list:
@@ -305,8 +365,9 @@ def _our_hooks(result: dict, cmd: str) -> list:
             if h.get("source") == "sessionFlags" and h.get("command") == cmd]
 
 
-#: Codex answers the whole exchange in well under a second; a launch never waits longer on it.
-SEED_TIMEOUT_S = 5.0
+#: Codex answers in well under a second on macOS and in about two on Windows, more when several start
+#: at once; a launch never waits longer on it.
+SEED_TIMEOUT_S = 15.0 if os.name == "nt" else 5.0
 
 
 def seed_codex_trust(repo: str, codex_home: str, cwd: str, codex_bin: str = "codex",

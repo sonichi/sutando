@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import fcntl
+import errno
 import html
 import json
 import os
@@ -42,6 +42,12 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows
+    fcntl = None
+    import msvcrt
 
 SKILL_DIR = Path(__file__).resolve().parents[1]  # lint-workspace-resolution: allow-repo-root
 REPO_ROOT = SKILL_DIR.parents[1]
@@ -164,13 +170,40 @@ def write_text_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+# src/file_lock.py's lock, repeated because the state copy of this file runs without a checkout.
+def lock_file(fh, blocking: bool = True) -> None:
+    """Take the exclusive lock on `fh`; a busy non-blocking one raises BlockingIOError."""
+    if fcntl is not None:
+        fcntl.flock(fh, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    while True:
+        os.lseek(fh.fileno(), 1 << 20, os.SEEK_SET)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as e:
+            if e.errno != errno.EACCES:
+                raise
+            if not blocking:
+                raise BlockingIOError(errno.EAGAIN, "lock held") from e
+            time.sleep(0.05)
+
+
+def unlock_file(fh) -> None:
+    if fcntl is not None:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return
+    os.lseek(fh.fileno(), 1 << 20, os.SEEK_SET)
+    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def update_tracker(st: State, change: Callable[[dict], None]) -> dict:
     """Read tracker.json, apply `change`, write it back, all under one lock; returns the new data.
 
     The runner and `track` both write it, from different processes."""
     st.root.mkdir(parents=True, exist_ok=True)
     with open(st.tracker_lock, "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        lock_file(fh)
         try:
             data = read_json(st.tracker, {})
             if not isinstance(data, dict):
@@ -179,7 +212,7 @@ def update_tracker(st: State, change: Callable[[dict], None]) -> dict:
             write_json(st.tracker, data)
             return data
         finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            unlock_file(fh)
 
 
 # ---- config ----------------------------------------------------------------------------------
@@ -936,6 +969,9 @@ class Runner:
 
 
 def cmd_run(st: State) -> int:
+    if not hasattr(signal, "SIGHUP"):
+        print("PR_WATCH_NOTE pr-watch does not run on Windows yet: its runner is steered by signals and `ps`", flush=True)
+        return 3
     st.ensure()
     if not gh_webhook_installed():
         print("PR_WATCH_NOTE gh or its cli/gh-webhook extension is missing; ask the owner before "
@@ -945,7 +981,7 @@ def cmd_run(st: State) -> int:
     deadline = time.time() + LOCK_WAIT_S
     while True:
         try:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(lock_fh, blocking=False)
             break
         except BlockingIOError:
             if time.time() > deadline:

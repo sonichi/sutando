@@ -81,6 +81,10 @@ sutando_prepend_default_dir() {
 # install dir ahead of the defaults (`codex` is a node script; ~/.npm-global/bin is its npm home).
 sutando_append_codex_launch_path() {
   CODEX_INSTALL_BIN="${CODEX_INSTALL_BIN:-$HOME/.npm-global/bin}"
+  # WINDOWS: npm's global folder, where `npm install -g` puts the codex launcher.
+  case "${OSTYPE:-}" in msys*|cygwin*)
+    if [ ! -d "$CODEX_INSTALL_BIN" ] && [ -n "${APPDATA:-}" ]; then CODEX_INSTALL_BIN="$(cygpath -u "$APPDATA")/npm"; fi ;;
+  esac
   sutando_append_launch_path "$1" "${CODEX_NODE_BIN:-$(sutando_bundled_node_dir "$1")}" "$CODEX_INSTALL_BIN"
 }
 

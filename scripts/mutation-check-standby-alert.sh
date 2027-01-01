@@ -94,7 +94,7 @@ mutant saved-settings-dropped-by-worker-ensure "$ENSURE" '-e "SUTANDO_NOTIFIER_A
 mutant spawn-rewrites-the-timer skills/worker-pool/scripts/spawn_worker.py '            if st.get("loaded") and (want is None or st.get("stop_interrupt") == want):' '            if False:' "${OLDT[@]}"
 mutant reinstall-saves-alert-settings skills/worker-pool/scripts/pool_remedy_timer.py '"EnvironmentVariables": {"PATH": path, **({STOP_INTERRUPT: stop_interrupt} if stop_interrupt else {})},' '"EnvironmentVariables": {"PATH": path, **({STOP_INTERRUPT: stop_interrupt} if stop_interrupt else {}), **{k: v for k, v in os.environ.items() if k.startswith("SUTANDO_NOTIFIER_ALERT_")}},' "${OLDT[@]}"
 mutant codex-forwards-alert-settings "$CODEX" '  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_STANDBY_MODE=type")' '  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_STANDBY_MODE=type" -e "SUTANDO_NOTIFIER_ALERT_REPEAT=${SUTANDO_NOTIFIER_ALERT_REPEAT:-}")' "${CODEXT[@]}"
-mutant codex-identity-has-alert-settings "$CODEX" '-mtype"' '-mtype-r${SUTANDO_NOTIFIER_ALERT_REPEAT:-}"' "${CODEXT[@]}"
+mutant codex-identity-has-alert-settings "$CODEX" '-mtype-w' '-mtype-r${SUTANDO_NOTIFIER_ALERT_REPEAT:-}-w' "${CODEXT[@]}"
 mutant publish-cli-exit3-lost "$PUB" '        return EXIT_PUBLISHED_UNCONFIRMED' '        return 1' "${PUBT[@]}"
 
 if [ "$bad" = 0 ]; then echo "  ok  every mutant killed"; else echo "  FAILED: a mutant survived or no longer applies"; fi

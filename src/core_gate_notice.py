@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import activity_rows
+import agent_triggers
 import task_queue
 from workspace_default import status_path
 
@@ -89,6 +90,8 @@ def notice_queued(manager, req, workspace: Path, state: str, kind: Optional[str]
     try:
         files = {}
         for p in task_queue.pending_files(workspace):
+            if agent_triggers.read_only_task(p):
+                continue    # nobody there asked this agent
             files.setdefault(activity_rows.task_from_file(p)[0]["id"], p)
     except OSError:
         return []

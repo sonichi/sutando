@@ -162,6 +162,58 @@ class Episode(Base):
         self.assertEqual(q.hit(), "quota-card")
         self.assertEqual(len(self.cards), 2)
 
+    def test_a_message_that_starts_a_turn_during_the_limit_repeats_nothing(self):
+        import activity_rows
+        reset, rows, q = self.now[0] + 3000, [], self.notice("Claude Code")
+        head = "id: %s\nuser_id: @bob:s.space\nchannel_id: !room:s.space\nchannel_kind: room\nsource_message_id: $e\naccess_tier: owner\ntask: hi\n"
+        (self.ws / "tasks" / "task-one.txt").write_text(head % "task-one")
+        with mock.patch.object(activity_rows, "append", lambda line, **kw: rows.append(kw["task"]["id"]) or {}):
+            self.assertEqual(q.hit("8:30 AM", reset, tasks=["dm-1"]), "quota-card")
+            for n in range(3):                  # each room message starts a turn, and the limit refuses it
+                self.now[0] += 60
+                self.assertEqual(q.cleared(by_screen=True), "quota-cleared")
+                self.assertFalse(cqn.in_force(self.record(), self.now[0]), "cleared is not in force")
+                self.assertFalse(q.carded())
+                self.assertEqual(self.notice("Claude Code").hit("8:30 AM", reset, tasks=["dm-1"]), "", n)
+                self.assertTrue(cqn.in_force(self.record(), self.now[0]))
+                self.assertTrue(q.carded())
+            (self.ws / "tasks" / "task-two.txt").write_text(head % "task-two")
+            q.cleared(by_screen=True)
+            self.assertEqual(q.hit("8:30 AM", reset, tasks=["dm-1", "dm-2"]), "quota-card-again", "a new message is told")
+        self.assertEqual((len(self.cards), rows), (2, ["task-one", "task-two"]))
+
+    def test_the_limit_still_on_screen_right_after_its_reset_is_not_a_new_one(self):
+        q, reset = self.notice(), self.now[0] + 600
+        q.hit("8:30 AM", reset)
+        for off in (599, 600, 602, 3000):
+            self.now[0] = 1_000_000.0 + off
+            self.assertEqual(q.hit("8:30 AM", reset), "", off)
+        q.cleared(by_screen=True)
+        self.assertEqual(q.hit("1:30 PM", reset + 5 * 3600), "quota-card", "the next window's limit")
+        self.assertEqual(len(self.cards), 2)
+
+    def test_the_same_reset_on_another_account_or_runtime_or_after_a_sign_out_is_a_new_card(self):
+        on, reset = ["a"], self.now[0] + 3000
+        def on_account(name="Claude Code"):
+            return cqn.QuotaNotice(self.ws, name, self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0])
+        q = on_account()
+        self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
+        q.cleared(by_screen=True)
+        on[0] = "b"
+        self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
+        q.cleared(by_screen=True)
+        on[0] = ""                              # an account that cannot be read: the reset alone tells
+        self.assertEqual(q.hit("8:30 AM", reset), "")
+        q.cleared(by_screen=True)
+        self.assertEqual(on_account("Codex").hit("8:30 AM", reset), "quota-card")
+        self.assertEqual(len(self.cards), 3)
+        q = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0],
+                            signin=mock.Mock(side_effect=RuntimeError))
+        q.cleared(by_screen=True)
+        self.assertEqual(q.hit("8:30 AM", reset), "", "a reader that raises stops nothing")
+        q.cleared()                             # a turn that answered ended it for good
+        self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
+
     def test_a_reset_time_that_passed_makes_the_next_limit_a_new_card(self):
         q = self.notice()
         q.hit("4:00 PM", self.now[0] + 600)
@@ -230,9 +282,23 @@ class ClaudeCoreMonitor(Base):
         self.assertEqual(len(self.cards), 1)
         self.assertTrue(self.cards[0].startswith("Claude Code has reached its usage limit (resets 3:00 PM)"))
         self.step(RUNNING, WORKED)
-        self.assertEqual(self.record(), {})
+        self.assertFalse(cqn.in_force(self.record(), 0))
         self.step(SETTLED, USAGE_LIMIT)
-        self.assertEqual(len(self.cards), 2)
+        self.assertEqual(len(self.cards), 1, "a turn ran against the same limit: told already")
+        self.step(RUNNING, WORKED)
+        self.step(("blocked-human", "turn-rejected", "You've hit your usage limit · resets 8pm"),
+                  USAGE_LIMIT.replace("3pm", "8pm"))
+        self.assertEqual(len(self.cards), 2, "another reset is another limit")
+
+    def test_around_its_reset_the_limit_on_screen_is_todays_and_told_once(self):
+        reset, q = time.mktime(time.localtime()[:3] + (8, 30, 0, 0, 0, -1)), self.notice("Claude Code")
+        text = "You've hit your session limit · resets 8:30am"
+        for off in (-3600, -1, 0, 2, 600):
+            self.now[0] = reset + off
+            self.assertEqual(M.limit_reset(text, reset + off), ("8:30 AM", reset), off)
+            self.assertEqual(M.quota_step(q, True, text, reset + off), "quota-card" if off == -3600 else "", off)
+            self.assertEqual(cqn.in_force(self.record(), reset + off), off < 0)
+        self.assertEqual(len(self.cards), 1)
 
     def test_a_worker_seat_or_a_codex_pane_sends_none(self):
         self.q = self.notice("Claude Code")
@@ -557,6 +623,24 @@ class Edges(Base):
 
 
 class MonitorSteps(Base):
+    def test_after_an_account_switch_the_card_does_not_say_whose_limit_it_is(self):
+        from unittest import mock
+        text = "You've hit your weekly limit · resets 9pm"
+        limit = ("blocked-human", "usage-limit", text)
+        for waits in (True, False):
+            q = self.notice("The core")
+            q.save({})
+            with mock.patch.object(M.core_limit_hold, "account_change", return_value={"waits": waits, "quiet": False}) as asked, \
+                    mock.patch.object(M.core_limit_hold, "hold_while_wedged", return_value=None):
+                M.limit_reply_step(self.ws, limit, limit, text, "claude", now=self.now[0], quota=q)
+            self.assertEqual(asked.call_args.args[:2], (self.ws, None), "the core's own")
+            said = self.cards[-1]
+            self.assertEqual("still stands at a usage limit after the account switch" in said, waits, said)
+            self.assertEqual("It may be the previous account's limit" in said, waits)
+            self.assertEqual("has reached its usage limit" in said, not waits, "that would name it as this account's")
+            self.assertEqual(self.record()["switched"], waits)
+        self.assertEqual(len(self.cards), 2, "each limit once")
+
     def test_no_notice_and_a_raising_one_never_stop_the_monitor(self):
         import contextlib
         import io

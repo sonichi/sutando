@@ -1,0 +1,18 @@
+7 9
+\x1b[38;5;220m∷\x1b[39m \x1b[3m\x1b[38;5;248mStreaming\x1b[0m \x1b[3m\x1b[38;5;248mresponse\x1b[0m \x1b[3m\x1b[38;5;248mended\x1b[0m \x1b[3m\x1b[38;5;248mbefore\x1b[0m \x1b[3m\x1b[38;5;248many\x1b[0m \x1b[3m\x1b[38;5;248mcomplete\x1b[0m \x1b[3m\x1b[38;5;248mdata\x1b[0m \x1b[3m\x1b[38;5;248mwas\x1b[0m \x1b[3m\x1b[38;5;248mreceived.\x1b[0m
+  \x1b[3m\x1b[38;5;248mRetrying\x1b[0m \x1b[3m\x1b[38;5;248mwithout\x1b[0m \x1b[3m\x1b[38;5;248mstreaming.\x1b[0m \x1b[3m\x1b[38;5;248mIf\x1b[0m \x1b[3m\x1b[38;5;248mthis\x1b[0m \x1b[3m\x1b[38;5;248mkeeps\x1b[0m \x1b[3m\x1b[38;5;248mhappening,\x1b[0m \x1b[3m\x1b[38;5;248mcheck\x1b[0m \x1b[3m\x1b[38;5;248many\x1b[0m \x1b[3m\x1b[38;5;248mproxy\x1b[0m
+  \x1b[3m\x1b[38;5;248mor\x1b[0m \x1b[3m\x1b[38;5;248mgateway\x1b[0m \x1b[3m\x1b[38;5;248mbetween\x1b[0m \x1b[3m\x1b[38;5;248mClaude\x1b[0m \x1b[3m\x1b[38;5;248mCode\x1b[0m \x1b[3m\x1b[38;5;248mand\x1b[0m \x1b[3m\x1b[38;5;248myour\x1b[0m \x1b[3m\x1b[38;5;248mmodel\x1b[0m \x1b[3m\x1b[38;5;248mprovider.\x1b[0m
+
+\x1b[38;5;231m⏺\x1b[39m ok
+
+\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mCogitated\x1b[39m \x1b[38;5;248mfor\x1b[39m \x1b[38;5;248m0s\x1b[39m \x1b[38;5;248m·\x1b[39m \x1b[38;5;248mdone\x1b[39m \x1b[38;5;248m7:13\x1b[39m \x1b[38;5;248mPM\x1b[39m
+
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m❯ /zz-a\x1b[7m \x1b[0m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;153m❯ …into-its-column-at-all-really  A long name with a description of its own\x1b[39m
+                                    \x1b[38;5;153mthat goes on for a while so that it wraps…\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/zz-empty\x1b[39m                       \x1b[38;5;248mDo\x1b[39m \x1b[38;5;248mit.\x1b[39m \x1b[38;5;248m(user)\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/zz-no-words\x1b[39m                    \x1b[38;5;248mCustom\x1b[39m \x1b[38;5;248mcommand\x1b[39m \x1b[38;5;248m(user)\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/zz-with-words\x1b[39m                  \x1b[38;5;248mDoes\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248msmall\x1b[39m \x1b[38;5;248mthing\x1b[39m \x1b[38;5;248m(user)\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/team:zz-nested\x1b[39m                 \x1b[38;5;248mIn\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248mfolder\x1b[39m \x1b[38;5;248m(user)\x1b[39m

@@ -28,7 +28,7 @@ class TestShellArguments(unittest.TestCase):
             ("=relative-socket", "worker"),
             ("/tmp/line\nbreak", "line\nbreak"),
             ("-S", "-t"),
-            ("", ""),
+            ("", "worker"),
             ("/tmp/日本語", "équipe"),
             ("/tmp/quotes'\" $HOME $(printf BAD) `printf BAD`;|&<>*?[!]~\\.sock",
              "worker'\" $HOME $(printf BAD) `printf BAD`;|&<>*?[!]~\\"),

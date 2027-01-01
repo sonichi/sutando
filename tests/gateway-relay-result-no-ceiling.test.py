@@ -50,7 +50,7 @@ sys.path.insert(0, str(_TESTS))
 from _helpers.hermetic_env import hermetic_env  # noqa: E402
 
 from _helpers import gateway_relay, older_bridge  # noqa: E402
-from ag2_sparrow import gateway_instance, outbox, remote_gateway_bridge as gw  # noqa: E402
+from ag2_sparrow import dedup_recovery, gateway_instance, outbox, remote_gateway_bridge as gw  # noqa: E402
 
 Bridges, Relay = gateway_relay.Bridges, gateway_relay.Relay
 
@@ -61,8 +61,7 @@ ASK_A, ASK_B = "ask-5f3c9e0a1b2c", "ask-7d4e2f1a9b8c"
 TYPED_A = "task-22d83e59601f3a1fef"
 SESSION_END = "voice-end-0123456789abcdef01234567"
 EMPTY_HOLDER = "task-0e5d1c2b3a4f5e6d7c"
-UNVERIFIED = ("⚠️ The holder's delivery destination or sender could not be verified. "
-              "This question needs a direct answer.")
+UNVERIFIED = dedup_recovery.NOT_CONFIRMED
 PRIVATE, TEXT = "[dm-only]\nYour 3pm is with Dana.", "Your 3pm is with Dana."
 ANSWER = {"id": ASK_A, "body": TEXT, "capabilities": CONTRACT, "dm_only": True}
 FAILED = {"id": ASK_A, "body": "", "status": "failed", "capabilities": CONTRACT, "dm_only": False}
@@ -99,6 +98,9 @@ def age_retry(root: Path, item_id: str, seconds: float, failures: int = 20) -> N
     record = json.loads(path.read_text())
     for key in ("started_at", "deadline", "next_attempt_at"):
         record["retry"][key] -= seconds
+    if "spent_s" in record["retry"]:
+        record["retry"]["counted_at"] -= seconds
+        record["retry"]["spent_s"] += seconds
     record["retry"]["failures"] = max(record["retry"]["failures"], failures)
     path.write_text(json.dumps(record, sort_keys=True))
 
@@ -243,8 +245,9 @@ class TheRule(_Bridge):
         self.broker.result = "down"
         stored = json.dumps({"id": ASK_A, "body": TEXT}).encode()
         old = gw._delivery_core()
-        old.backend.publish(ASK_A, stored, source_ready_sha256=outbox.source_digest(PRIVATE))
-        old.deliver_one(ASK_A, stored)
+        with patch.object(old.backend, "retry_schedule", outbox.RetrySchedule()):
+            old.backend.publish(ASK_A, stored, source_ready_sha256=outbox.source_digest(PRIVATE))
+            old.deliver_one(ASK_A, stored)
         age_retry(self.outbox_root, ASK_A, 700, failures=failures)
         self.drain()
         self.assertEqual(self.quarantined(), [])
@@ -259,7 +262,7 @@ class TheRule(_Bridge):
         self.assertEqual(gw._load_ack_first(), {})
 
     def test_a_park_left_by_an_older_window_is_reopened_never_quarantined(self):
-        self.older_window_runs_out(failures=20)      # parked before the claim
+        self.older_window_runs_out(failures=20)      # a window long run out
 
     def test_a_window_that_runs_out_during_a_send_is_reopened_too(self):
         self.older_window_runs_out(failures=4)       # parked by the failed send itself
@@ -420,10 +423,9 @@ class TheRule(_Bridge):
         gw._delivery_core().backend.clock = lambda: now
         for _pass in range(8):
             self.drain()
-        waits = [line for line in self.lines if line.startswith(f"result {ask}: pending retry")]
-        self.assertEqual(len(waits), 4, "not the 1st, 2nd, 4th and 8th wait")
-        typed_waits = [line for line in self.lines if line.startswith(f"result {typed}: pending retry")]
-        self.assertEqual(len(typed_waits), 8, "a typed result's wait is no longer logged as before")
+        for tid in (ask, typed):                     # a typed result can wait for a day, so it too
+            waits = [line for line in self.lines if line.startswith(f"result {tid}: pending retry")]
+            self.assertEqual(len(waits), 4, "not the 1st, 2nd, 4th and 8th wait")
 
     def test_a_refused_payload_with_no_failed_to_swap_in_ends_at_once(self):
         for stored in ("not json", json.dumps({"body": "no id"}), json.dumps({"id": ""}), json.dumps(FAILED)):
@@ -613,7 +615,7 @@ class ReportedWhileRetrying(_Bridge):
         self.assertNotIn("relay_results_retrying", self.status(), "reported under the threshold")
         age_retry(self.outbox_root, ASK_A, 900)
         age_retry(self.outbox_root, ASK_B, gw.RELAY_RESULTS_RETRYING_AFTER_S - 60)
-        age_retry(self.outbox_root, TYPED_A, 900)        # not a relay result: it parks instead
+        age_retry(self.outbox_root, TYPED_A, outbox.REPLY_RETRY.window_s + 900)        # not a relay result: it parks instead
         reported = self.status()["relay_results_retrying"]
         self.assertEqual(reported["count"], 1)
         self.assertTrue(900 <= reported["oldest_age_s"] < 960, reported)
@@ -1106,8 +1108,8 @@ class NoCeiling(_Loop):
         self.bridges.refused_result_recorded(first, ASK_A)
         self.bridges.refused_result_recorded(first, TYPED_A)
         self.bridges.stop(first)
-        for item_id in (ASK_A, TYPED_A):
-            age_retry(self.outbox_root, item_id, 700)
+        age_retry(self.outbox_root, ASK_A, 700)
+        age_retry(self.outbox_root, TYPED_A, outbox.REPLY_RETRY.window_s + 700)
         second = self.bridges.start()
         self.bridges.wait_for(lambda: self.quarantined(), second, "the typed result parked")
         self.bridges.wait_logged(second, f"result POST not confirmed for {ASK_A}")
@@ -1478,4 +1480,5 @@ class BridgeImportIsHermetic(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

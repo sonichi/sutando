@@ -49,6 +49,10 @@ check "sutando-config.sh vault-url reads the workspace layer" \
 check "sutando-config.sh vault-sync-exclude appends the workspace exclude_extra" \
     sh -c "bash '$CFG' vault-sync-exclude | grep -qFx 'notes/private/'"
 
+# Every lookup starts a shell and a Python, so one run asks for the host label once.
+mv "$CFG" "$CFG.real.sh"
+printf '#!/usr/bin/env bash\necho "$1" >> "%s/lookups"\nexec bash "$0.real.sh" "$@"\n' "$TEST_ROOT" > "$CFG"
+
 # No --vault-url: the URL has to come from the workspace layer.
 out="$(env SUTANDO_HOST_OVERRIDE=layer-host SUTANDO_WS_ID_OVERRIDE=abc123 \
     SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock" \
@@ -68,6 +72,9 @@ refute "git does NOT track notes/private/diary.md" \
     git -C "$FIXTURE_WS" ls-files --error-unmatch notes/private/diary.md
 check "git DOES track an ordinary note (carrier intact)" \
     git -C "$FIXTURE_WS" ls-files --error-unmatch notes/public/a.md
+
+check "one sync run resolves the host label once" \
+    test "$(grep -cx host-label "$TEST_ROOT/lookups")" = 1
 
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

@@ -41,7 +41,7 @@ If no live tasks, emit "orphan-check: no live tasks, nothing to recover" and idl
 python3 skills/task-orphan-check/scripts/classify.py        # add --workspace DIR to override
 ```
 
-It prints one JSON object — `tasks[]` with `id`, `source`, `access_tier`, `channel_id`, `label` (the readable channel label step 3b uses), `age_s`, `import` (with `import_intent`; `import_task_id` — the `task_id` the current `status.json` carries, `null` when it has none; and for a bound or unbound run `import_phase` / `import_idle_s`), `verdict` (`done` / `held` / `worker-held` / `unknown` / `fresh` / `orphan` / `import-resume` / `import-stalled` / `import-unbound`; a `worker-held` row also carries `holder`, the recipient id) and a `reason` naming the marker, sentinel or age line it matched — plus `counts`. Read-only: it moves and writes nothing; step 3 acts on its verdicts. The rules it encodes are the ones below (pinned by `tests/task-orphan-check-classify.test.py`); if you change a rule, change the script and its test, then this prose.
+It prints one JSON object — `tasks[]` with `id`, `source`, `access_tier`, `channel_id`, `label` (the readable channel label step 3b uses), `age_s`, `import` (with `import_intent`; `import_task_id` — the `task_id` the current `status.json` carries, `null` when it has none; and for a bound or unbound run `import_phase` / `import_idle_s`), `verdict` (`done` / `held` / `worker-held` / `unknown` / `fresh` / `orphan` / `import-resume` / `import-stalled` / `import-unbound`; a `worker-held` row also carries `holder`, the recipient id) and a `reason` naming the marker, sentinel or age line it matched — plus `counts`. A row may carry `half_done`: a turn on that task was cut off in the middle (`src/half_done.py`). It changes no verdict; before you work on such a task, in this pass or later in the session, do what that sentence says. Read-only: it moves and writes nothing; step 3 acts on its verdicts. The rules it encodes are the ones below (pinned by `tests/task-orphan-check-classify.test.py`); if you change a rule, change the script and its test, then this prose.
 
 For each file in `tasks/`, let `<id>` be the value of the `id:` header line (e.g. `task-1779570142563`). The file is `tasks/<id>.txt`. Per-task paths below use `<id>` consistently — note `<id>` already includes the `task-` prefix; do NOT add it again.
 
@@ -73,6 +73,7 @@ For each file in `tasks/`, let `<id>` be the value of the `id:` header line (e.g
    - Fallback: extract epoch-ms from the id (id format is `task-<epoch-ms>`) → `task_age_s = now - (epoch_ms/1000)`.
    - Last resort only if both unparseable: `task_age_s = now - mtime(tasks/<id>.txt)`.
    - If <300s (5 min) → FRESH (genuinely just arrived; watcher will pick it up normally).
+   - The message bridge's own note on closed messages (`task-closed-…`, `source: relay-control`, `interaction_type: system_event`) → FRESH at any age: it is written for the session that starts after an outage.
    - Else → ORPHAN (no completion marker AND old enough to be from a previous session).
 
    **Step 3a — consented Claude-Code import tasks are not orphans at 5 minutes.** A task is an *import task* when it is owner-tier and carries a **run intent**: the header `channel_id: onboarding-wizard` (the desktop's legacy Import-button writer, `claude_import.rs`); the slash command `/import-claude-context` as a standalone token; or one of the documented trigger sentences, case-insensitive — "import my Claude history", "import my Claude Code history" (the onboarding DM message and the Settings sentence both contain it), "read my Claude Code sessions", "bring my Claude context along". A path or a bare skill-name mention is **not** an intent: an owner review task reading "Review PR 4177 which touches skills/import-claude-context/SKILL.md" classifies like any other task (orphan at 5 min, archived with a re-queue line) — the first cut matched the bare substring and would have parked that task in `tasks/` forever, invisible to the recovery DM (#4177 review). The import is consented, idempotent and resumable (`skills/import-claude-context/SKILL.md`), and its main task is expected to take seconds — but on 2026-09-11 (desktop v0.6.8-rc3, engine 4b02fbaf) the core answered the greeting, ran its boot recap and went idle without starting it, so at 322 s the prose rule above would have archived a task the owner had just consented to and posted it in the recovery DM instead of letting the watcher's startup sweep re-emit it. Its marker is `<workspace>/data/claude-import/status.json` — written by `index.py` in the same seconds as the acknowledgement DM (`results/proactive-<ts>.txt`, which the bridge claims and archives, so it cannot serve as a marker). **It is read as *this task's* only by identity, never by timestamp:** `status.json` is one global file, and every phase the import scripts write carries the `task_id` the run was started with (`index.py --task-id <id>` — `skills/import-claude-context/SKILL.md` step 1 — stores `run: {task_id, run_id}` in `state.json`, and `_common.write_status` stamps both onto every status). A status is **bound** to a task when `status.task_id == <id>`. A status bound to a *different* task is, for this task, the same as no status (#4177 review: an older run A ending after a genuine new request B was queued satisfied "newer than the task" and B was archived as done without ever executing — the `absent` row classified `orphan` correctly, the timestamp was never a receipt). A status with **no** `task_id` (a pre-#4177 writer, or `index.py` run without `--task-id`) that post-dates the task may be this task's run or another's: not enough to archive, enough to report — fail toward recovery, since a spurious DM line costs a line and a wrong archive costs the owner's import.
@@ -119,18 +120,7 @@ Otherwise:
 
 1. `ts=$(date +%s)`.
 
-2. **Extract preview body for each orphan, stripping any in-band system-instructions block.** Non-owner-tier task files have a `===SUTANDO SYSTEM INSTRUCTIONS===` block injected at the FRONT by the bridge (`src/discord-bridge.py`). Previewing the first 100 chars without stripping would leak the boilerplate, not the user's actual ask. For each `<id>`:
-
-   ```python
-   body = read("tasks/<id>.txt")
-   if "===SUTANDO SYSTEM INSTRUCTIONS===" in body:
-       after_first = body.split("===SUTANDO SYSTEM INSTRUCTIONS===", 1)[1]
-       if "===" in after_first:
-           body = after_first.split("===", 1)[1]
-   preview = body.strip()[:100]
-   ```
-
-   The system-instructions block is only **stripped for the preview** — the archived task file body remains intact (see step 5), so re-queueing via `mv tasks/archive/<id>.txt tasks/` preserves sandboxing for non-owner tiers.
+2. **Take each orphan's preview from its `preview` field in the classifier's row.** It is the first 100 characters of the request itself (the `task:` value), parsed by `ltp.parse_task_headers` and `ltp.sender_words` — never the top of the file, which is header lines, and never the bridge-injected `===SUTANDO SYSTEM INSTRUCTIONS===` block that follows a non-owner request. It is the first line of the request only, with any `[file: ...]`, `[no-send]` or `[channel: ...]` marker already made inert and a quoted s.space reply stripped; paste it as is, never re-expand it. A row with no `preview` (unreadable file) shows none. `(may be partly done)` at its end stands there for the owner, who decides whether to put the task back: keep it. The archived task file stays intact (see step 5), so re-queueing via `mv tasks/archive/<id>.txt tasks/` preserves sandboxing for non-owner tiers.
 
 3. Resolve a **readable channel label** for each orphan, then group.
 
@@ -152,7 +142,7 @@ Otherwise:
 
 4. Apply step 3c bomb-guard (see below) to decide whether to truncate the preview list.
 
-5. Write `<workspace>/results/proactive-orphan-recovery-${ts}.txt`:
+5. Write `<workspace>/results/proactive-orphan-recovery-${ts}.txt` (its first line is `[dm-only]`, so the report stays in the owner's DM):
 
    ```
    Orphan recovery — N stale tasks from a prior session (oldest <Nm>, newest <Nm>, no completion markers).

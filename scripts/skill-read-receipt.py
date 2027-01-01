@@ -32,12 +32,17 @@ catches neither reliably, which is why this is a hash and not a timestamp.
 """
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
 import sys
 from pathlib import Path
+
+try:
+    import fcntl
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))  # lint-workspace-resolution: allow-repo-root
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 RECEIPTS = "skill-read-receipts.json"
 

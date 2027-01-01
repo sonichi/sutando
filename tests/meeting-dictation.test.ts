@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
-import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
+import { MEETING_NOT_STARTED_SAY, MEETING_STOPPED_SAY, MEETING_STOPPED_UNSAVED_SAY } from '../src/meeting-dictation.js';
+import { VoiceSession, type DictationTranscriptEvent } from 'bodhi-realtime-agent';
+import { z } from 'zod';
+import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, noteAudioForEntry, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
@@ -98,7 +100,7 @@ describe('meeting dictation', () => {
 				return () => { listeners.splice(listeners.indexOf(l), 1); };
 			},
 		};
-		const md = attachMeetingDictation({
+		const md = attachMeetingDictation({ lastWordsMs: 0, 
 			session, notePathFor: opts.notePathFor ?? ((d) => join(dir, `notes/meeting-${d}.md`)),
 			onExitByVoice: () => { exitedByVoice++; }, log: opts.log ?? (() => {}),
 		});
@@ -118,6 +120,21 @@ describe('meeting dictation', () => {
 		assert.notEqual(t.md.notePath, first, 'a second meeting the same day does not append to the first');
 		assert.match(stamps[0], /^\d{4}-\d\d-\d\d-\d{4}$/);
 		assert.match(readFileSync(first, 'utf-8'), /^---\ntitle: Meeting notes — \d{4}-\d\d-\d\d \d\d:\d\d\n/);
+	});
+
+	it('the plain exit phrase ends the meeting as soon as the note is open', async () => {
+		const t = setup();
+		let opened: Promise<void> | undefined;
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 5, minMs: 20, onFire: () => { opened = t.md.enter(); } });
+		g.schedule();
+		g.noteModelAudio(20);
+		g.noteTurnCompleted();
+		for (let i = 0; i < 1000 && !opened; i++) await tick(5);
+		await opened;
+		assert.equal(t.mode, 'transcription');
+		t.provider.say('Sutando, come back');
+		for (let i = 0; i < 1000 && t.mode !== 'agent'; i++) await tick(5);
+		assert.equal(t.mode, 'agent');
 	});
 
 	it('writes each sentence to the note and exits on the phrase', async () => {
@@ -251,6 +268,19 @@ describe('meeting dictation', () => {
 		assert.match(t.injected[0], /1 of these lines could not be written to the note/);
 		assert.doesNotMatch(t.injected[0], /notes are saved/);
 		assert.match(t.injected[0], /lost point/, 'the agent still gets what was said');
+	});
+
+	it('the transcriber gave up: the agent still gets what was said, also lines the note could not take', async () => {
+		let dir = '';
+		const t = setup({ notePathFor: (d) => join(dir = mkdtempSync(join(tmpdir(), 'meet-full-')), `notes/${d}.md`) });
+		await t.md.enter();
+		t.provider.say('We ship on Friday.');
+		rmSync(join(dir, 'notes'), { recursive: true });
+		t.provider.say('Ann takes the release notes.');
+		await t.md.transcriberGaveUp();
+		assert.equal(t.injected.length, 1);
+		assert.ok(t.injected[0].includes(`"${MEETING_STOPPED_UNSAVED_SAY}"`));
+		assert.match(t.injected[0], /<MEETING_TRANSCRIPT_START>\nWe ship on Friday\.\nAnn takes the release notes\.\n<MEETING_TRANSCRIPT_END>$/);
 	});
 
 	it('exit() from the menu returns to agent mode without the voice callback', async () => {
@@ -405,6 +435,193 @@ describe('wiring to the session: bodhi\'s event order at a fresh connection', ()
 	});
 });
 
+describe('a meeting that ends by itself is said out loud', () => {
+	function session() {
+		const handlers: Record<string, Array<(e: unknown) => void>> = {};
+		const emit = async (ev: string, e: unknown = {}) => { for (const h of handlers[ev] ?? []) h(e); await tick(5); };
+		const state = { mode: 'agent' as 'agent' | 'transcription', connected: true, client: true, left: 0 };
+		const said: string[] = [];
+		const md = attachMeetingDictation({
+			session: {
+				setTranscriptionMode: async (m) => { state.mode = m; },
+				getTranscriptionMode: () => state.mode,
+				clearDictationBuffer: () => {},
+				injectText: async (text) => { if (state.connected && state.mode === 'agent') said.push(text); return state.connected && state.mode === 'agent'; },
+				onDictationTranscript: () => () => {},
+			},
+			notePathFor: (d) => join(mkdtempSync(join(tmpdir(), 'meet-end-')), `meeting-${d}.md`),
+			onExitByVoice: () => { state.left++; }, log: () => {}, clientConnected: () => state.client, lastWordsMs: 20,
+		});
+		restoreAfterFreshConnection({ subscribe: (ev, h) => { (handlers[ev] ??= []).push(h); } }, md, 0);
+		return { md, emit, said, state };
+	}
+
+	it('the transcriber gave up: agent mode again, and one sentence instead of "the notes are saved"', async () => {
+		const t = session();
+		await t.md.enter();
+		await t.md.transcriberGaveUp();
+		assert.equal(t.state.mode, 'agent');
+		assert.equal(t.state.left, 1);
+		assert.equal(t.said.length, 1);
+		assert.ok(t.said[0].includes(`"${MEETING_STOPPED_SAY}"`));
+		await t.md.transcriberGaveUp();
+		assert.equal(t.said.length, 1, 'said once');
+	});
+
+	for (const fresh of [false, true]) {
+		it(`not connected at that moment: said once on the ${fresh ? 'fresh' : 'resumed'} connection`, async () => {
+			const t = session();
+			await t.md.enter();
+			t.state.connected = false;
+			await t.md.transcriberGaveUp();
+			assert.deepEqual(t.said, []);
+			t.state.connected = true;
+			if (fresh) await t.emit('session.reconnectBoundary');
+			await t.emit('session.stateChange', { toState: 'ACTIVE' });
+			assert.equal(t.said.length, 1);
+			assert.ok(t.said[0].includes(MEETING_STOPPED_SAY));
+			await t.emit('turn.end', { turnId: 'turn_1' });
+			await t.emit('session.stateChange', { toState: 'ACTIVE' });
+			assert.equal(t.said.length, 1);
+		});
+	}
+
+	it('the fresh connection drops too: said on the one after it', async () => {
+		const t = session();
+		await t.md.enter();
+		t.state.connected = false;
+		await t.md.transcriberGaveUp();
+		await t.emit('session.reconnectBoundary');
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.deepEqual(t.said, []);
+		t.state.connected = true;
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.length, 1);
+		assert.ok(t.said[0].includes(MEETING_STOPPED_SAY));
+	});
+
+	it('counts as said only after the model finished the turn that says it, also on a retry', async () => {
+		const t = session();
+		let heard = 0;
+		t.state.connected = false;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 0, 'no connection took it');
+		t.state.connected = true;
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.length, 1);
+		assert.equal(heard, 0, 'not finished yet');
+		await t.emit('turn.end', { turnId: 'turn_2' });
+		await t.emit('turn.end', { turnId: 'turn_3' });
+		assert.equal(t.said.length, 1);
+		assert.equal(heard, 1);
+	});
+
+	it('talked over: not said again, not even on a fresh connection', async () => {
+		const t = session();
+		let heard = 0;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		await t.emit('turn.interrupted', { turnId: 'turn_1' });
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 1);
+		await t.emit('turn.end', { turnId: 'turn_2' });
+		await t.emit('session.reconnectBoundary');
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.filter((s) => s.includes(MEETING_NOT_STARTED_SAY)).length, 1);
+		assert.equal(heard, 1);
+	});
+
+	for (const fresh of [false, true]) it(`cut off by a lost connection (${fresh ? 'host redial' : 'fresh session'}): said again`, async () => {
+		const t = session();
+		let heard = 0;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		// bodhi's order at a replaced connection, all in one step.
+		void t.emit('turn.interrupted', { turnId: 'turn_1' });
+		void t.emit('turn.end', { turnId: 'turn_1' });
+		void t.emit('session.stateChange', { toState: 'RECONNECTING' });
+		if (fresh) void t.emit('session.reconnectBoundary');
+		await tick(5);
+		assert.equal(heard, 0);
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.equal(t.said.length, 2);
+		await t.emit('turn.end', { turnId: 'turn_2' });
+		assert.equal(heard, 1);
+	});
+
+	it('an interrupted earlier turn does not count for a sentence that starts right after it', async () => {
+		const t = session();
+		let heard = 0;
+		void t.emit('turn.interrupted', { turnId: 'greeting' });
+		void t.emit('turn.end', { turnId: 'greeting' });
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		await tick(5);
+		assert.equal(heard, 0);
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 1);
+	});
+
+	it('a second sentence keeps the callback of the first one', async () => {
+		const t = session();
+		const heard: string[] = [];
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard.push('first'); });
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard.push('second'); });
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.deepEqual(heard, ['first', 'second']);
+	});
+
+	it('a late failure of an earlier meeting does not end a newer one', async () => {
+		const t = session();
+		await t.md.enter();
+		const late = t.md.transcriberGaveUp();
+		await t.md.exit();
+		await t.md.enter();
+		await late;
+		assert.equal(t.state.mode, 'transcription');
+		assert.equal(t.state.left, 0);
+		assert.ok(!t.said.some((s) => s.includes(MEETING_STOPPED_SAY)));
+	});
+
+	it('the client leaves before the sentence is over: said again once it is back', async () => {
+		const t = session();
+		let heard = 0;
+		await t.md.tell(MEETING_NOT_STARTED_SAY, () => { heard++; });
+		t.state.client = false;
+		t.md.sayingCutOff();
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		assert.equal(heard, 0, 'nobody listened');
+		assert.equal(t.said.length, 1);
+		t.state.client = true;
+		await t.emit('turn.end', { turnId: 'greeting' });
+		assert.equal(t.said.length, 2);
+		await t.md.sayUnsaid();
+		assert.equal(t.said.length, 2, 'the fallback after a connect does not repeat it');
+		await t.emit('turn.end', { turnId: 'turn_3' });
+		assert.equal(heard, 1);
+	});
+
+	it('no client at all: nothing is sent until one is there', async () => {
+		const t = session();
+		t.state.client = false;
+		await t.md.tell(MEETING_NOT_STARTED_SAY);
+		assert.deepEqual(t.said, []);
+		t.state.client = true;
+		await t.md.sayUnsaid();
+		assert.equal(t.said.length, 1);
+	});
+
+	it('a new meeting drops a sentence about the last one that was never said', async () => {
+		const t = session();
+		t.state.connected = false;
+		await t.md.tell(MEETING_NOT_STARTED_SAY);
+		t.state.connected = true;
+		await t.md.enter();
+		await t.md.exit();
+		await t.emit('turn.end', { turnId: 'turn_1' });
+		await t.emit('session.stateChange', { toState: 'ACTIVE' });
+		assert.ok(!t.said.some((s) => s.includes(MEETING_NOT_STARTED_SAY)));
+	});
+});
+
 describe('voice-agent wires meeting dictation to the session', () => {
 	it('through restoreAfterFreshConnection', () => {
 		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src/voice-agent.ts'), 'utf-8');
@@ -423,6 +640,21 @@ describe('meeting entry gate', () => {
 		assert.equal(fired, 1);
 		g.noteTurnCompleted();
 		assert.equal(fired, 1, 'fires once');
+	});
+
+	it('enters when the tool-call turn itself carried the spoken confirmation', async () => {
+		let fired = 0;
+		const g = createMeetingEntryGate({ fallbackMs: 10_000, tailMs: 0, minMs: 1, onFire: () => fired++ });
+		g.noteModelAudio(0); // speech before the switch is not the confirmation
+		g.schedule();
+		g.noteModelAudio(1);
+		await tick(5);
+		assert.equal(fired, 0, 'not while the confirmation is still being spoken');
+		g.noteTurnCompleted();
+		assert.equal(fired, 1);
+		g.noteTurnCompleted();
+		assert.equal(fired, 1, 'fires once');
+		g.cancel();
 	});
 
 	it('falls back when no confirmation turn arrives', async () => {
@@ -444,6 +676,170 @@ describe('meeting entry gate', () => {
 		await tick(20);
 		assert.equal(fired, 0);
 		assert.equal(g.pending, false);
+	});
+});
+
+describe('meeting entry on a real voice session', () => {
+	const audio = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(48).toString('base64'), mimeType: 'audio/pcm' } }] } } };
+	const speech = (ms: number) => ({ serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.alloc(48 * ms).toString('base64'), mimeType: 'audio/pcm' } }] } } });
+	const turnComplete = { serverContent: { turnComplete: true } };
+	const interrupted = { serverContent: { interrupted: true } };
+	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
+
+	function voice(fallbackMs = 10_000, tailMs = 0, minMs = 1) {
+		const t = { fired: 0, firedAt: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
+		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, minMs, onFire: () => { t.fired++; t.firedAt = Date.now(); } });
+		const switchMode = {
+			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
+			execute: async () => { t.gate.schedule(); return { status: 'meeting_mode' }; },
+		};
+		const session = new VoiceSession({
+			sessionId: 'entry', userId: 'user', apiKey: 'test-key', port: 0, host: '127.0.0.1', initialAgent: 'main',
+			agents: [{ name: 'main', instructions: '', tools: [switchMode], onTurnCompleted: async () => t.gate.noteTurnCompleted() }],
+		} as never);
+		noteAudioForEntry(session as never, t.gate);
+		session.sessionManager.transitionTo('CONNECTING');
+		session.sessionManager.transitionTo('ACTIVE');
+		const { transport } = session as unknown as { transport: { handleMessage(m: unknown): void } };
+		t.send = (m) => transport.handleMessage(m);
+		return t;
+	}
+	async function switched(t: ReturnType<typeof voice>) {
+		t.send(toolCall);
+		for (let i = 0; i < 100 && !t.gate.pending; i++) await tick(5);
+		assert.ok(t.gate.pending, 'the switch ran');
+	}
+
+	async function entered(t: ReturnType<typeof voice>) {
+		for (let i = 0; i < 1000 && !t.fired; i++) await tick(5);
+		assert.equal(t.fired, 1);
+	}
+
+	it('switch and confirmation in one turn: enters as that turn ends', async () => {
+		const t = voice();
+		t.send(audio); // a word before the tool call
+		await switched(t);
+		t.send(audio);
+		assert.equal(t.fired, 0);
+		t.send(turnComplete);
+		await entered(t);
+	});
+
+	it('switch in one turn, confirmation in the next: enters as the second ends', async () => {
+		const t = voice();
+		t.send(audio); // a word before the tool call
+		await switched(t);
+		t.send(turnComplete);
+		assert.equal(t.fired, 0, 'the confirmation is still to come');
+		t.send(audio);
+		assert.equal(t.fired, 0);
+		t.send(turnComplete);
+		await entered(t);
+	});
+
+	it('a turn that ends before its speech is played: enters after the speech and its tail', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		const start = Date.now();
+		t.send(speech(100));
+		t.send(speech(100));
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 255, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
+	it('a word before the switch is still playing: the confirmation waits behind it', async () => {
+		const t = voice(10_000, 60);
+		const start = Date.now();
+		t.send(speech(400));
+		await switched(t);
+		t.send(speech(100));
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 555, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
+	it('a short word after the switch, a pause, then the confirmation: enters after the confirmation', async () => {
+		const t = voice(10_000, 20, 200);
+		await switched(t);
+		t.send(speech(50));
+		t.send(turnComplete);
+		await tick(150);
+		assert.equal(t.fired, 0, 'the confirmation is still to come');
+		t.send(speech(250));
+		t.send(turnComplete);
+		await entered(t);
+	});
+
+	it('a confirmation spread over two turns: waits for the end of both', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		const start = Date.now();
+		t.send(speech(100));
+		t.send(turnComplete);
+		t.send(speech(300));
+		await tick(250);
+		assert.equal(t.fired, 0, 'the confirmation is still being spoken');
+		t.send(turnComplete);
+		await entered(t);
+		assert.ok(t.firedAt - start >= 455, `entered after ${t.firedAt - start} ms, with speech still playing`);
+	});
+
+	it('a confirmation the user talks over: enters as it is cut off', async () => {
+		const t = voice(10_000, 60);
+		await switched(t);
+		t.send(speech(5_000));
+		t.send(interrupted);
+		assert.equal(t.fired, 1);
+	});
+
+	it('a cancelled switch never enters while the confirmation still plays', async () => {
+		const t = voice();
+		await switched(t);
+		t.send(speech(40));
+		t.send(turnComplete);
+		t.gate.cancel();
+		await tick(80);
+		assert.equal(t.fired, 0);
+	});
+
+	it('every chunk of speech is still played, once and in order', async () => {
+		const played: string[] = [];
+		const session = {
+			handleAudioOutput(this: unknown, data: string) { assert.equal(this, session); played.push(data); },
+			transport: { audioFormat: { outputSampleRate: 24_000 } },
+			eventBus: { subscribe: () => {} },
+		};
+		const heard: number[] = [];
+		noteAudioForEntry(session, { noteModelAudio: (ms) => heard.push(ms), noteInterrupted: () => {} });
+		const chunks = [10, 20, 30].map((ms) => Buffer.alloc(48 * ms, ms).toString('base64'));
+		for (const c of chunks) session.handleAudioOutput(c);
+		assert.deepEqual(played, chunks);
+		assert.deepEqual(heard, [10, 20, 30]);
+	});
+
+	it('no spoken confirmation: enters by the time limit', async () => {
+		const t = voice(60);
+		await switched(t);
+		t.send(turnComplete);
+		assert.equal(t.fired, 0);
+		await tick(90);
+		assert.equal(t.fired, 1);
+	});
+
+	it('a cancelled switch never enters', async () => {
+		const t = voice(30);
+		await switched(t);
+		t.send(audio);
+		t.gate.cancel();
+		t.send(turnComplete);
+		await tick(60);
+		assert.equal(t.fired, 0);
+	});
+
+	it('voice-agent feeds the gate', () => {
+		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src/voice-agent.ts'), 'utf-8');
+		assert.match(src, /noteAudioForEntry\(session as any, meetingEntry\);/);
 	});
 });
 

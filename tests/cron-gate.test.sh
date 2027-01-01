@@ -280,4 +280,104 @@ set -e
 [ "$rc" -eq 2 ] || fail "--check --workspace without a dir: expected exit 2, got $rc"
 ok "--check --workspace checks the named workspace, not the configured one"
 
+# --- a task that already has its answer is not waiting ------------------------
+gate_check() { SUTANDO_WORKSPACE="$TMPDIR" SUTANDO_TEST_MODE=1 bash "${GATE_UNDER_TEST:-$GATE}" --check "$1" 2>&1; }
+expect_clear() { out="$(gate_check "$1")"; [ "$out" = "clear" ] || fail "$1: expected clear, got '$out'"; }
+expect_deferred() {
+  out="$(gate_check "$1")"
+  case "$out" in "deferred: owner tasks queued — $1"*) : ;; *) fail "$1: expected deferred, got '$out'" ;; esac
+}
+CTL=task-ctl-1786301397903-ab12cd
+OWNER=task-1786301397904
+rm -rf "$TMPDIR/tasks" "$TMPDIR/results"
+mkdir -p "$TMPDIR/tasks" "$TMPDIR/results/archive/2026-08"
+printf 'id: %s\nsource: relay-control\naccess_tier: owner\ntask: stop\n' "$CTL" > "$TMPDIR/tasks/$CTL.txt"
+expect_deferred unanswered-control
+printf '[no-send] stopped\n' > "$TMPDIR/results/$CTL.txt"
+expect_clear answered-control
+mv "$TMPDIR/results/$CTL.txt" "$TMPDIR/results/archive/2026-08/"
+expect_clear answered-control-archived
+ok "an answered control task does not trigger deferral"
+
+printf 'id: %s\naccess_tier: owner\ntask: real owner work\n' "$OWNER" > "$TMPDIR/tasks/$OWNER.txt"
+expect_deferred unanswered-owner-beside-answered
+ok "an unanswered owner task still defers beside an answered one"
+
+mv "$TMPDIR/tasks/$OWNER.txt" "$TMPDIR/tasks/$OWNER.claimed-core-1.txt"
+expect_deferred unanswered-claimed
+mv "$TMPDIR/tasks/$OWNER.claimed-core-1.txt" "$TMPDIR/tasks/$OWNER.txt"
+ok "a claimed owner task without an answer still defers"
+
+printf ' \n' > "$TMPDIR/results/$OWNER.txt"
+expect_deferred empty-result
+printf 'done\n' > "$TMPDIR/results/$OWNER.txt"
+expect_clear answered-owner
+ok "an answered owner task does not trigger deferral; an empty result is no answer"
+
+printf 'id: x\naccess_tier: owner\n' > "$TMPDIR/tasks/$OWNER-2.txt"
+expect_deferred longer-id
+rm -f "$TMPDIR/tasks/$OWNER-2.txt"
+ok "an answered id does not vouch for a longer one"
+
+mv "$TMPDIR/tasks/$OWNER.txt" "$TMPDIR/tasks/$OWNER.claimed-core-1.txt"
+expect_clear answered-claimed
+mv "$TMPDIR/tasks/$OWNER.claimed-core-1.txt" "$TMPDIR/tasks/$OWNER.txt"
+ok "an answered task under a claimed name does not trigger deferral"
+
+printf 'id: %s\naccess_tier: owner\nwake_episode: 2\ntask: more\n' "$OWNER" > "$TMPDIR/tasks/$OWNER.txt"
+touch -t 202601010000 "$TMPDIR/results/$OWNER.txt"
+expect_deferred resumed-task
+printf 'done again\n' > "$TMPDIR/results/$OWNER.txt"
+touch -t 202601010000 "$TMPDIR/tasks/$OWNER.txt"
+expect_clear resumed-task-answered
+ok "an earlier turn's answer does not settle a resumed task"
+
+LONG="$OWNER.claimed-review"
+mv "$TMPDIR/tasks/$OWNER.txt" "$TMPDIR/tasks/keep"
+printf 'id: %s\naccess_tier: owner\ntask: another task\n' "$LONG" > "$TMPDIR/tasks/$LONG.txt"
+expect_deferred id-that-looks-claimed
+rm -f "$TMPDIR/tasks/$LONG.txt"; mv "$TMPDIR/tasks/keep" "$TMPDIR/tasks/$OWNER.txt"
+ok "a task whose own id looks like a claimed name is not settled by the shorter id's answer"
+
+if [ "$(id -u)" -ne 0 ]; then
+  chmod 000 "$TMPDIR/tasks/$OWNER.txt"
+  expect_deferred unreadable-task
+  chmod 600 "$TMPDIR/tasks/$OWNER.txt"
+  ok "an unreadable task file still defers, although an answer exists"
+  chmod 000 "$TMPDIR/results/$OWNER.txt"
+  expect_deferred unreadable-result
+  chmod 600 "$TMPDIR/results/$OWNER.txt"
+  ok "an unreadable result still defers"
+fi
+
+# The gate finds its helpers beside itself, so a copied tree lets the lookup be replaced.
+FAKE="$TMPDIR/fake"
+mkdir -p "$FAKE/scripts" "$FAKE/src"
+cp "$GATE" "$FAKE/scripts/cron-gate.sh"
+cat > "$FAKE/scripts/sutando-config.sh" <<SHIM
+case "\$1" in workspace) echo "$TMPDIR" ;; *) exit 1 ;; esac
+SHIM
+GATE_UNDER_TEST="$FAKE/scripts/cron-gate.sh"
+expect_deferred no-lookup
+for body in 'raise SystemExit(3)' 'print("something-new '"$OWNER"'.txt")' 'print("answered")'; do
+  printf '%s\n' "$body" > "$FAKE/src/task_disposition.py"
+  expect_deferred "unknown-disposition"
+done
+ok "a missing, failing or unknown disposition still defers"
+
+# One lookup however many files are queued: the count, not a clock, is what stays fixed.
+n=0; while [ "$n" -lt 200 ]; do : > "$TMPDIR/tasks/task-17863013980$n.txt"; n=$((n + 1)); done
+cat > "$FAKE/src/task_disposition.py" <<'STUB'
+import os, sys
+with open(os.path.join(sys.argv[sys.argv.index("--workspace") + 1], "calls"), "a") as f:
+    f.write("x")
+for line in sys.stdin:
+    print("answered", os.path.basename(line.strip()))
+STUB
+expect_clear many-answered
+[ "$(cat "$TMPDIR/calls")" = "x" ] || fail "expected one lookup, got '$(cat "$TMPDIR/calls")'"
+ok "a long queue of answered tasks costs one lookup"
+unset GATE_UNDER_TEST
+rm -rf "$TMPDIR/tasks" "$TMPDIR/results" "$FAKE" "$TMPDIR/calls"
+
 echo "OK — $PASSED/$PASSED cron-gate tests passed"

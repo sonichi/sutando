@@ -26,16 +26,20 @@ Run: python3 tests/account-card.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
 import base64
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -60,6 +64,8 @@ DM, ROOM, OWNER = "!dm:s.space", "!team:s.space", "@owner:s.space"
 CORE = {"instance": "s_dspace", "owner_mxid": OWNER, "agent_mxid": "@owner-mini.agent:s.space"}
 SECRET_A, SECRET_B, SECRET_C = "tok-SECRET-alpha", "tok-SECRET-bravo", "tok-SECRET-charlie"
 
+
+TASKS = itertools.count(1)      # each tap is a message, and a task, of its own
 
 def jwt(claims: dict) -> str:
     def part(d):
@@ -146,7 +152,7 @@ class Launch:
 
     def __call__(self, argv, **kw):
         self.calls.append((argv, kw))
-        return mock.Mock(pid=4242)
+        return mock.Mock(pid=os.getpid())      # a worker that still runs; a made-up number may be a process that ends
 
 
 def codex_read_from(home_holder):
@@ -213,20 +219,43 @@ def run(args, items):
         items.remove(hit[0])
         return 0
     return 1
-with open(LOG, "a") as f:
-    f.write(json.dumps(sys.argv[1:]) + "\n")
-items, rc = load(), 0
-if sys.argv[1:] == ["-i"]:
-    for line in sys.stdin:
-        if len(line.encode()) > 4096:
-            rc = 1
-            continue
-        rc = run(shlex.split(line), items)
-else:
-    rc = run(sys.argv[1:], items)
-json.dump(items, open(STORE, "w"))
-sys.exit(rc)
+def main(argv, stdin):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(argv) + "\n")
+    items, rc = load(), 0
+    if argv == ["-i"]:
+        for line in stdin:
+            if len(line.encode()) > 4096:
+                rc = 1
+                continue
+            rc = run(shlex.split(line), items)
+    else:
+        rc = run(argv, items)
+    with open(STORE, "w") as f:
+        json.dump(items, f)
+    return rc
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin))
 '''
+
+REAL_RUN = subprocess.run
+
+
+def security_in_process(fake: Path, source: str):
+    """`subprocess.run` that answers `security` with the fake's own code, with no process of its own:
+    the suite asks it thousands of times. Anything else, or another `security` on PATH, runs as before."""
+    scope = {"__name__": "fake_security"}
+    exec(compile(source, str(fake), "exec"), scope)
+
+    def run(*args, **kw):
+        argv = args[0] if args else kw["args"]
+        if not (isinstance(argv, list) and argv[:1] == ["security"] and shutil.which("security") == str(fake)):
+            return REAL_RUN(*args, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = scope["main"](list(argv[1:]), io.StringIO(kw.get("input") or ""))
+        return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+    return run
 
 
 class Base(unittest.TestCase):
@@ -244,8 +273,12 @@ class Base(unittest.TestCase):
         self.keychain, self.security_log = root / "keychain.json", root / "security-argv.log"
         (root / "bin").mkdir()
         fake = root / "bin" / "security"
-        fake.write_text(FAKE_SECURITY % (str(self.keychain), str(self.security_log)))
+        source = FAKE_SECURITY % (str(self.keychain), str(self.security_log))
+        fake.write_text(source)
         fake.chmod(0o700)
+        patch = mock.patch.object(subprocess, "run", security_in_process(fake, source))
+        patch.start()
+        self.addCleanup(patch.stop)
         self.agent_homes = []      # local Codex agents' homes on this computer
         self.fake, self.launch, self.restarts, self.outputs = Fake(), Launch(), [], []
         self.restart_rc, self.restart_writes = 0, None
@@ -313,7 +346,7 @@ class Base(unittest.TestCase):
     def tap(self, label, *, event="$card1", card_id=acc.CARD_ID, **kw):
         kw.setdefault("reply_to_event", event)
         kw.setdefault("card_click", json.dumps({"card_id": card_id, "action": label}))
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task(label, **kw))
         return self.run_(["reply", "--task-file", str(path)])
 
@@ -776,7 +809,7 @@ class RemoteTaps(Base):
         self.assertEqual([r["outcome"] for r in self.audited()], ["refused:gone"])
 
     def test_a_key_the_card_did_not_offer_is_audited(self):
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task("x", reply_to_event="$card1"))
         with mock.patch.object(acc.ac, "click_verdict", return_value=acc.ac.Click(
                 acc.ac.COMMAND, acc.ac.parse_reply(acc.ac.reply(acc.KIND, acc.TARGET, "0" * 16)))):
@@ -1008,7 +1041,7 @@ class ChoiceRows(Base):
         self.assertEqual(self.launch.calls[0][0][self.launch.calls[0][0].index("--key") + 1], key_of("acct-b"))
 
     def run_tap_raw(self, label):
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task(label, reply_to_event="$card1",
                              card_click=json.dumps({"card_id": acc.CARD_ID, "action": label})))
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1390,7 +1423,7 @@ class Edges(Base):
     def test_reply_without_a_core_row_and_to_another_target(self):
         self.signed_in(A)
         self.post()
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task("Use x", reply_to_event="$card1",
                              card_click=json.dumps({"card_id": acc.CARD_ID, "action": "Use x"})))
         verdict = mock.Mock(command=mock.Mock(target="worker", verb="add"))
@@ -1531,7 +1564,8 @@ ACCT_A = {"accountUuid": "11111111-aaaa-4aaa-8aaa-111111111111", "emailAddress":
           "organizationUuid": "22222222-bbbb-4bbb-8bbb-222222222222", "organizationName": "Acme",
           "organizationRole": "admin"}
 ACCT_B = {"accountUuid": "33333333-cccc-4ccc-8ccc-333333333333", "emailAddress": "bob@work.io",
-          "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444"}  # no organisation name: email alone
+          "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444",
+          "organizationName": "bob@work.io's Organization"}  # personal: email alone
 FAR = 4102444800000  # 2100: a saved sign-in no switch needs to check
 OAUTH_A = {"accessToken": SECRET_A, "refreshToken": SECRET_A + "-r", "expiresAt": FAR, "scopes": ["user:inference"]}
 OAUTH_B = {"accessToken": SECRET_B, "refreshToken": SECRET_B + "-r", "expiresAt": FAR + 1, "scopes": ["user:inference"]}
@@ -1554,6 +1588,14 @@ class SelfRunBase(Base):
         who.start()
         self.addCleanup(who.stop)
         self.sign_in(ACCT_A, OAUTH_A)
+
+    def tap(self, label, *, confirm=True, **kw):
+        """A tap; the question a switch asks first is answered "Switch" unless `confirm` is False."""
+        rc, out = super().tap(label, **kw)
+        if not confirm or out.get("status") != "asked":
+            return rc, out
+        return super().tap(acc.SWITCH_WORDS, event=out["event_id"], card_id=acc.CORE_CONFIRM_ID,
+                           source_message_id=f"$confirm{len(self.fake.calls)}")
 
     def no_network(self, body):
         raise AssertionError("an unexpired saved sign-in was checked over the network")
@@ -1670,8 +1712,8 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual((self.launch.calls, self.restarts), ([], []))
         # One fresh card tells the outcome and names the account now in use, offering the way back.
         card = self.fake.cards()[-1]
-        self.assertEqual(len(self.fake.calls), 3)
-        self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card2"))
+        self.assertEqual(len(self.fake.calls), 4)  # two cards, the question, the outcome
+        self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card3"))
         # The outcome is the card's one line; its Account row names the account now in use.
         self.assertEqual((card["text"], card["groups"][0]["rows"][0]["subtitle"]), (out["say"], "alice@example.com · Acme"))
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
@@ -1679,7 +1721,7 @@ class SelfRunClaude(SelfRunBase):
 
     def session_account(self, *extra, rc=0):
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cdir)}), contextlib.redirect_stdout(buf):
+        with mock.patch.dict(os.environ, seat_env(self.cdir, self.ws)), contextlib.redirect_stdout(buf):
             self.assertEqual(acc.main(["--workspace", str(self.ws), "session-account", *extra]), rc)
         return json.loads(buf.getvalue())
 
@@ -1687,9 +1729,11 @@ class SelfRunClaude(SelfRunBase):
         self.both_saved()
         self.tap("Use alice@example.com · Acme", event="$card2")
         pair = ["--start", "bob@work.io", "--dest", "alice@example.com", "--org", "Acme"]
-        self.assertFalse(self.session_account(*pair)["approved"])
-        self.assertEqual(self.session_account(*pair, "--approve"), {"status": "approved"})
-        self.assertTrue(self.session_account(*pair)["approved"])
+        other = ["--start", "carol@example.net", "--dest", "alice@example.com", "--org", "Acme"]
+        self.assertFalse(self.session_account(*other)["approved"], "a session started elsewhere is asked")
+        self.assertEqual(self.session_account(*other, "--approve"), {"status": "approved"})
+        self.assertTrue(self.session_account(*other)["approved"])
+        self.assertTrue(self.session_account(*pair)["approved"], "the switch the owner tapped approved its own pair")
         self.assertFalse(self.session_account(*pair[:-1], "Other")["approved"], "another organisation")
         self.assertNotIn("approved", self.session_account(), "no pair asked about, none answered")
         self.assertEqual(self.session_account("--approve", rc=1), {"status": "not-approved"})
@@ -1701,12 +1745,350 @@ class SelfRunClaude(SelfRunBase):
         moves = json.loads((self.ws / "state" / "claude-signin-moves.json").read_text())
         entry = moves["folders"][acc.signins.signin_moves.folder_key(self.cdir)]
         self.assertEqual((entry["to"], entry["by"]), (acc.signins.current_key(self.cdir), "tap"))
-        self.assertNotIn("@", json.dumps(moves), "identifiers only: no address in the record")
+        self.assertNotIn("@", json.dumps(moves["folders"]), "identifiers only: no address in a move record")
         got = self.session_account()
         self.assertEqual((got["status"], got["email"], got["label"], got["by"]),
                          ("expected", "alice@example.com", "alice@example.com · Acme", "tap"))
         self.sign_in(ACCT_B, OAUTH_B)  # signed in elsewhere since: the record no longer holds
         self.assertEqual(self.session_account(), {"status": "none", "why": "moved"})
+
+    PAIR = ("bob@work.io", "alice@example.com", "Acme")
+    USE = "Use alice@example.com · Acme"
+
+    def approved(self, *pair):
+        return acc.signins.signin_moves.approved(self.ws, *(pair or self.PAIR))
+
+    def ask(self):
+        """The question a "Use" posts: (its card, its event)."""
+        self.post()
+        rc, out = self.tap(self.USE, confirm=False, event=f"$card{len(self.fake.calls)}",
+                           source_message_id=f"$ask{len(self.fake.calls)}")
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        return self.fake.cards()[-1], out["event_id"]
+
+    def answer(self, words, event, tap="$yes", **kw):
+        return self.tap(words, confirm=False, event=event, card_id=acc.CORE_CONFIRM_ID, source_message_id=tap, **kw)
+
+    def test_the_owner_reads_what_a_switch_shares_before_the_tap_that_approves_it(self):
+        self.both_saved()
+        card, event = self.ask()
+        self.assertEqual((self.identity()["emailAddress"], self.approved()), ("bob@work.io", False), "nothing yet")
+        self.assertEqual(card["text"], (
+            "Switch to alice@example.com · Acme? Your open sessions here, workers included, will continue on "
+            "alice@example.com · Acme. That copies their history and the files they read to that account, and its "
+            "organization's admins may be able to read it. This can't be undone. It also applies each time this "
+            "computer switches from bob@work.io to alice@example.com · Acme, automatic switches included. Nothing has "
+            "changed yet. Tap \"Switch\" within 5 minutes, or keep the account in use."))
+        self.assertEqual([b["label"] for b in card["buttons"]], [acc.SWITCH_WORDS, acc.KEEP_WORDS])
+        rc, out = self.answer(acc.SWITCH_WORDS, event)
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"))
+        pairs = acc.signins.signin_moves.pairs(self.ws)
+        self.assertEqual([(p["start"], p["dest"], p["org"]) for p in pairs], [self.PAIR], "exactly the pair it named")
+        self.assertEqual(self.answer(acc.SWITCH_WORDS, event, "$again")[1]["say"], acc.WORKER_NOT_OPEN, "good once")
+
+    def test_an_approved_switch_is_not_asked_again_and_an_account_with_no_organisation_names_no_admins(self):
+        self.both_saved()
+        _, event = self.ask()
+        self.answer(acc.SWITCH_WORDS, event)
+        self.post()
+        rc, out = self.tap("Use bob@work.io", confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id="$b")
+        self.assertEqual(out["status"], "asked", "the way back is another pair")
+        self.assertNotIn("admins", self.fake.cards()[-1]["text"])
+        self.answer(acc.SWITCH_WORDS, out["event_id"], "$b2")
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+        self.post()
+        rc, out = self.tap(self.USE, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id="$c")
+        self.assertEqual((out["status"], self.identity()["emailAddress"]), ("done", "alice@example.com"))
+
+    def test_a_switch_from_or_to_an_account_whose_organisation_is_not_known_is_confirmed_every_time(self):
+        with mock.patch.dict(ACCT_B):
+            del ACCT_B["organizationName"]
+            self.both_saved()
+            for n, use in enumerate((self.USE, "Use bob@work.io", self.USE, "Use bob@work.io")):
+                self.post()
+                rc, out = self.tap(use, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id=f"$u{n}")
+                self.assertEqual(out["status"], "asked", (n, out))
+                self.assertEqual(self.answer(acc.SWITCH_WORDS, out["event_id"], f"$y{n}")[1]["status"], "done")
+                self.assertEqual(acc.signins.signin_moves.pairs(self.ws), [], "the yes was for this switch only")
+
+    def test_a_kept_approval_is_not_used_once_an_organisation_is_no_longer_on_record(self):
+        def left_unknown():
+            self.put_identity_name("")
+
+        def to_unknown():
+            self.rename("bob@work.io", "")
+        back = ("alice@example.com (Acme)", "bob@work.io", "")
+        for name, there, use, pair, forget in (
+                ("the account left", ACCT_B, self.USE, self.PAIR, left_unknown),
+                ("the account moved to", ACCT_A, "Use bob@work.io", back, to_unknown)):
+            with self.subTest(name):
+                self.both_saved()
+                self.sign_in(there, OAUTH_B if there is ACCT_B else OAUTH_A)
+                self.assertTrue(acc.signins.signin_moves.approve_pair(self.ws, *pair))
+                forget()
+                self.assertTrue(self.approved(*pair), "the approval itself is still kept")
+                self.post()
+                rc, out = self.tap(use, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id=f"$g{name}")
+                self.assertEqual((rc, out["status"]), (0, "asked"), out)
+                self.assertEqual(self.identity()["emailAddress"], there["emailAddress"], "nothing switched yet")
+
+    def own_menu(self):
+        """A menu card of its own: two posted within one second would otherwise be one send, answered once."""
+        return self.run_(["post", "--room", DM, "--reply-to", f"$menu{next(TASKS)}"])[1]["event_id"]
+
+    def two_under_one_address(self, left_org, to_org):
+        """The folder on one account of alice's address and another one saved: (its key, the other's, the menu's event)."""
+        there, other = ({k: v for k, v in dict(ACCT_A, accountUuid=f"uuid-{n}", organizationUuid=f"org-{n}",
+                                               organizationName=org).items() if v is not None}
+                        for n, org in (("there", left_org), ("other", to_org)))
+        self.sign_in(other, OAUTH_A)
+        self.own_menu()
+        self.sign_in(there, OAUTH_B)
+        return acc.signins.account_digest(there), acc.signins.account_digest(other), self.own_menu()
+
+    def asked_every_time(self, left_org, to_org, why):
+        """Two accounts under alice's address that no pair tells apart: each "Use" asks, and its yes approves nothing."""
+        sg, moves = acc.signins, acc.signins.signin_moves
+        for again in range(2):
+            was, key, event = self.two_under_one_address(left_org, to_org)
+            self.assertEqual(sg.pairs_drawn(self.ws, self.cdir, key), [], "no pair tells them apart")
+            names = {k: v["label"] for k, v in sg._index(self.ws).items()}
+            rc, out = self.tap(f"Use {names[key]}", confirm=False, event=event, source_message_id=f"$k{again}")
+            self.assertEqual((rc, out["status"]), (0, "asked"), out)
+            self.assertEqual(sg.current_key(self.cdir), was, "nothing switched yet")
+            text = self.fake.cards()[-1]["text"]
+            self.assertIn(why, text)
+            self.assertNotEqual(names[was], names[key])
+            self.assertIn(f"in use now, {names[was]}, and the one you picked, {names[key]},", text)
+            self.assertNotIn("automatic switches included", text, "no approval is kept, so none is promised")
+            self.assertEqual("admins" in text, to_org == "Acme")
+            self.assertEqual(self.answer(acc.SWITCH_WORDS, out["event_id"], f"$l{again}")[1]["status"], "done")
+            self.assertEqual(sg.current_key(self.cdir), key)
+            self.assertEqual(moves.pairs(self.ws), [], "the yes was for this switch only")
+            self.assertNotIn("confirmed", moves.read(self.ws)[moves.folder_key(self.cdir)],
+                             "a session's own question is not answered by it")
+
+    OWN = "alice@example.com's Organization"
+
+    def test_two_accounts_with_no_organisation_on_record_are_asked_every_time(self):
+        self.asked_every_time(None, None, "neither has an organization on record")
+
+    def test_two_accounts_with_a_blank_organisation_are_asked_every_time(self):
+        self.asked_every_time("", "", "neither has an organization on record")
+
+    def test_from_no_organisation_on_record_to_the_personal_account_is_asked_every_time(self):
+        self.asked_every_time(None, self.OWN, "the one in use now has no organization on record")
+
+    def test_from_the_personal_account_to_no_organisation_on_record_is_asked_every_time(self):
+        self.asked_every_time(self.OWN, None, "the one you picked has no organization on record")
+
+    def test_two_organisations_of_the_same_name_are_asked_every_time(self):
+        self.asked_every_time("Acme", "Acme", "their organizations have the same name")
+
+    def asked_as_before(self, left_org, to_org):
+        _, key, event = self.two_under_one_address(left_org, to_org)
+        rc, out = self.tap(f"Use {acc.signins._index(self.ws)[key]['label']}", confirm=False, event=event,
+                           source_message_id="$m")
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        self.assertIn("will continue on", self.fake.cards()[-1]["text"])
+
+    def test_to_a_team_from_no_organisation_on_record_keeps_its_question(self):
+        self.asked_as_before(None, "Acme")
+
+    def test_from_a_team_to_no_organisation_on_record_keeps_its_question(self):
+        self.asked_as_before("Acme", None)
+
+    def test_from_the_personal_account_to_a_team_keeps_its_question(self):
+        self.asked_as_before(self.OWN, "Acme")
+
+    def test_from_one_team_to_another_keeps_its_question(self):
+        self.asked_as_before("Beta", "Acme")
+
+    def test_keeping_the_account_switches_nothing_and_approves_nothing(self):
+        self.both_saved()
+        _, event = self.ask()
+        rc, out = self.answer(acc.KEEP_WORDS, event)
+        self.assertEqual((rc, out["say"]), (0, acc.CORE_KEPT))
+        self.assertEqual((self.identity()["emailAddress"], self.approved()), ("bob@work.io", False))
+        self.assertNotEqual(self.answer(acc.SWITCH_WORDS, event, "$late")[1]["status"], "done")
+
+    def test_a_question_that_could_not_be_shown_still_switches_and_approves_nothing(self):
+        self.both_saved()
+        real = acc._post
+        post = lambda ws, room, body, card, *a, **k: (  # noqa: E731
+            {"status": "failed", "why": "not shown"} if card["id"] == acc.CORE_CONFIRM_ID else real(ws, room, body, card, *a, **k))
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.tap(self.USE, confirm=False, event="$card2")
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"))
+        self.assertEqual((self.approved(), acc.signins.signin_moves.pairs(self.ws)), (False, []))
+
+    def worker_on(self, acct, oauth, wid="1" * 32):
+        """A worker's own folder, signed in to `acct`."""
+        folder = Path(f"{self.cdir}-workers") / wid
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+        service = acc.signins.keychain_service(str(folder))
+        items = [i for i in self.items() if i["s"] != service]
+        self.keychain.write_text(json.dumps([*items, {"s": service, "a": "me", "p": json.dumps({"claudeAiOauth": oauth})}]))
+
+    LEAVES = "Worker 11111111 is on bob@work.io too. If I leave it, I can't go back while that worker is on it."
+    STAYS = "Worker 11111111 is still on bob@work.io, so I can't go back to it until that worker leaves it."
+
+    def test_leaving_an_account_a_worker_is_on_is_said_first_also_for_an_approved_switch(self):
+        self.both_saved()
+        self.worker_on(ACCT_B, OAUTH_B)
+        card, event = self.ask()
+        self.assertTrue(card["text"].startswith(f"Switch to alice@example.com · Acme? {self.LEAVES} Your open sessions "),
+                        card["text"])
+        self.assertEqual(self.answer(acc.KEEP_WORDS, event)[1]["say"], acc.CORE_KEPT)
+        self.assertEqual((self.identity()["emailAddress"], self.approved()), ("bob@work.io", False))
+        acc.signins.signin_moves.approve_pair(self.ws, *self.PAIR, now=time.time())
+        card, event = self.ask()
+        self.assertEqual(card["text"], (
+            f"Switch to alice@example.com · Acme? {self.LEAVES} Nothing has changed yet. Tap \"Switch\" within 5 "
+            "minutes, or keep the account in use."), "only the way back is new")
+        pairs = acc.signins.signin_moves.pairs(self.ws)
+        rc, out = self.answer(acc.SWITCH_WORDS, event, "$yes2")
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"), out)
+        self.assertNotIn("Worker", out["say"], "said before; not twice")
+        self.assertEqual(acc.signins.signin_moves.pairs(self.ws), pairs, "and it approved nothing more")
+        ok, words = acc.signins.switch(self.ws, self.cdir, acc.signins.account_digest(ACCT_B))
+        self.assertIs(ok, False, "what the line says is so")
+        self.assertIn("in use by worker 11111111", words)
+
+    def test_a_worker_on_another_account_or_on_the_one_picked_adds_no_line(self):
+        self.both_saved()
+        for acct, oauth in ((dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net"),
+                             dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r")), (ACCT_A, OAUTH_A)):
+            self.worker_on(acct, oauth)
+            self.assertNotIn("Worker", self.ask()[0]["text"])
+
+    def test_the_line_is_in_the_outcome_when_the_question_could_not_be_shown(self):
+        self.both_saved()
+        self.worker_on(ACCT_B, OAUTH_B)
+        with mock.patch.object(acc, "ask_confirm", return_value={"why": "not shown"}):
+            rc, out = self.tap(self.USE, confirm=False, event="$card2")
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"))
+        self.assertIn(self.STAYS, out["say"])
+
+    def test_an_account_left_meanwhile_is_not_switched_away_from_on_the_old_answer(self):
+        self.both_saved()
+        self.worker_on(ACCT_B, OAUTH_B)
+        acc.signins.signin_moves.approve_pair(self.ws, *self.PAIR, now=time.time())
+        _, event = self.ask()
+        self.sign_in(dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net"),
+                     dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r"))
+        rc, out = self.answer(acc.SWITCH_WORDS, event)
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "asked", "carol@example.net"), out)
+        self.assertNotIn("Worker", self.fake.cards()[-1]["text"], "asked again with what is so now")
+
+    def rename(self, email, org):
+        """The saved sign-in of `email` now names the organisation `org` ("" for none)."""
+        sg = acc.signins
+        accounts = sg._index(self.ws)
+        key = next(k for k, v in accounts.items() if v["account"]["emailAddress"] == email)
+        account = dict(accounts[key]["account"], organizationName=org)
+        sg._write_index(self.ws, {**accounts, key: dict(accounts[key], account=account, label=sg.label_of(account))})
+
+    def test_only_what_the_words_said_is_approved_and_a_name_learned_since_is_asked_again(self):
+        carol = dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net",
+                     organizationName="carol@example.net's Organization")
+        carols = dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r")
+        new_org = functools.partial(self.rename, "alice@example.com", "Acme")
+        old_org = functools.partial(self.sign_in, dict(ACCT_B, organizationName="Beta"), OAUTH_B)
+        other_start = functools.partial(self.sign_in, carol, carols)
+        for name, before, change, says, pairs in (
+                ("the new account's organisation", lambda: self.rename("alice@example.com", ""), new_org,
+                 "its organization's admins may be able to read it", [self.PAIR]),
+                ("the organisation of the account left", None, old_org, "switches from",
+                 [("bob@work.io (Beta)", "alice@example.com", "Acme")]),
+                ("the account left", None, other_start, "from carol@example.net",
+                 [("carol@example.net", "alice@example.com", "Acme")])):
+            with self.subTest(name):
+                self.setUp()
+                self.both_saved()
+                if before:
+                    before()
+                use = "Use " + acc.saved_names(self.ws)[next(k for k, v in acc.signins._index(self.ws).items()
+                                                             if v["account"]["emailAddress"] == "alice@example.com")]
+                self.post()
+                out = self.tap(use, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id="$u")[1]
+                first = self.fake.cards()[-1]["text"]
+                if before:
+                    self.assertNotIn("admins", first)
+                change()
+                was = self.identity()
+                rc, out = self.answer(acc.SWITCH_WORDS, out["event_id"])
+                self.assertEqual((rc, out["status"]), (0, "asked"), out)
+                self.assertEqual((self.identity(), acc.signins.signin_moves.pairs(self.ws)), (was, []),
+                                 "nothing switched, nothing approved")
+                again = self.fake.cards()[-1]
+                self.assertEqual(again["id"], acc.CORE_CONFIRM_ID)
+                self.assertTrue(again["text"].startswith("What I know about these accounts changed since I asked, so I "
+                                                         "didn't switch to alice@example.com"), again["text"])
+                self.assertIn(says, again["text"])
+                rc, out = self.answer(acc.SWITCH_WORDS, out["event_id"], "$yes2")
+                self.assertEqual((out["status"], self.identity()["emailAddress"]), ("done", "alice@example.com"))
+                self.assertEqual([(p["start"], p["dest"], p["org"]) for p in acc.signins.signin_moves.pairs(self.ws)], pairs)
+
+    def test_words_that_changed_and_cannot_be_asked_again_switch_nothing(self):
+        self.both_saved()
+        _, event = self.ask()
+        self.sign_in(dict(ACCT_B, organizationName="Beta"), OAUTH_B)
+        with mock.patch.object(acc, "ask_confirm", return_value={"why": "no connection"}):
+            rc, out = self.answer(acc.SWITCH_WORDS, event)
+        self.assertEqual((rc, out["status"]), (2, "refused"))
+        self.assertIn("Ask me for the account card again.", out["say"])
+        self.assertEqual((self.identity()["emailAddress"], acc.signins.signin_moves.pairs(self.ws)), ("bob@work.io", []))
+
+    def test_a_name_that_changes_while_the_switch_is_made_approves_nothing(self):
+        self.both_saved()
+        moves, sg = acc.signins.signin_moves, acc.signins
+        alice = next(k for k, v in sg._index(self.ws).items() if v["account"]["emailAddress"] == "alice@example.com")
+        read, real = sg.pairs_drawn(self.ws, self.cdir, alice), sg._write
+
+        def renamed_meanwhile(*a, **kw):
+            real(*a, **kw)
+            self.put_identity_name("Beta")
+        with mock.patch.object(sg, "_write", renamed_meanwhile):
+            self.assertTrue(sg.switch(self.ws, self.cdir, alice, approve=read)[0])
+        self.assertEqual(moves.pairs(self.ws), [])
+
+    def put_identity_name(self, org):
+        cfg = self.cdir / ".claude.json"
+        data = json.loads(cfg.read_text())
+        data["oauthAccount"]["organizationName"] = org
+        cfg.write_text(json.dumps(data))
+
+    def test_only_the_confirmed_switch_approves_never_an_automatic_one_or_a_caller_that_showed_no_words(self):
+        self.both_saved()
+        moves, sg = acc.signins.signin_moves, acc.signins
+        alice = next(k for k, v in sg._index(self.ws).items() if v["account"]["emailAddress"] == "alice@example.com")
+        for kw in ({"by": moves.AUTO, "approve": [self.PAIR]}, {"by": moves.AUTO}, {}):
+            self.sign_in(ACCT_B, OAUTH_B)
+            self.assertTrue(sg.switch(self.ws, self.cdir, alice, **kw)[0], kw)
+            self.assertEqual(moves.pairs(self.ws), [], kw)
+        # An automatic switch uses a pair the owner approved before.
+        self.assertTrue(moves.approve_pair(self.ws, *self.PAIR))
+        got = self.session_account("--start", self.PAIR[0], "--dest", self.PAIR[1], "--org", self.PAIR[2])
+        self.assertEqual((got["status"], got["approved"]), ("expected", True))
+        for start, dest, org in (("bob@work.io", "alice@example.com", ""), ("bob@work.io", "alice@example.com", "Other"),
+                                 ("someone@example.net", "alice@example.com", "Acme"),
+                                 ("bob@work.io", "carol@example.net", "Acme")):
+            self.assertFalse(self.approved(start, dest, org), (start, dest, org))
+
+    def test_a_tapped_switchs_approval_covers_a_worker_on_the_cores_folder_and_no_other_folder(self):
+        import core_limit_hold as clh
+        self.both_saved()
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        clh.record_launch_account(self.ws, "k", seat="sutando-worker-a", config_dir=str(self.cdir))
+        clh.record_launch_account(self.ws, "k", seat="sutando-worker-b", config_dir=str(self.ws / "own-folder"))
+        pair = ["--start", "bob@work.io", "--dest", "alice@example.com", "--org", "Acme"]
+        core = self.session_account(*pair)
+        self.assertEqual((core["status"], core["approved"]), ("expected", True))
+        self.assertEqual(self.session_account("--seat", "sutando-worker-a", *pair), core, "one approval, one switch")
+        self.assertEqual(self.session_account("--seat", "sutando-worker-b", *pair)["status"], "none",
+                         "a worker with a folder of its own was not moved, so its screen goes to the owner")
 
     def test_a_record_that_cannot_be_written_never_fails_the_switch(self):
         self.both_saved()
@@ -1999,8 +2381,10 @@ class SelfRunClaudeEdges(SelfRunBase):
         with self.assertRaises(ValueError):
             self.sg._put_identity(self.cdir, ACCT_A)
         self.assertEqual(self.item(self.service), before)
+        wrote = json.dumps({"claudeAiOauth": OAUTH_A})
+        self.put_raw(wrote)
         with mock.patch.object(self.sg, "_write", side_effect=self.sg.KeychainError("x")):
-            self.assertIn("could not be put back", self.sg._undo(self.service, "me", before, "W."))
+            self.assertIn("could not be put back", self.sg._undo(self.service, "me", before, "W.", wrote))
 
     def test_a_folder_with_no_claude_code_item_is_refused_and_none_is_created(self):
         self.both_saved()
@@ -2010,7 +2394,8 @@ class SelfRunClaudeEdges(SelfRunBase):
         ok, words = self.sg.switch(self.ws, self.cdir, ka)
         self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: this core's folder has no "
                                               "Claude Code sign-in in the Keychain for me to replace, so its sessions "
-                                              "may not read one there. Nothing changed."))
+                                              "may not read one there. Nothing changed. Sign out in the app, then pick "
+                                              "the account."))
         self.assertIsNone(self.item(self.service))
         self.assertEqual((self.cdir / ".claude.json").read_text(), cfg)
 
@@ -2287,7 +2672,10 @@ class SelfRunClaudeRotation(SelfRunBase):
         self.assertEqual((self.live_oauth()["accessToken"], self.identity()), (SECRET_B + "-3", ACCT_B))
 
     def test_without_the_proof_the_stale_copy_is_what_a_switch_back_finds(self):
-        rc, out = self.use("Use alice@example.com · Acme", "$t1")          # the profile is unreachable
+        rc, out = self.use("Use alice@example.com · Acme", "$t0")          # the profile is unreachable
+        self.assertEqual((rc, out["status"], self.live_oauth()), (0, "asked", self.rotated))
+        self.profile_asks.clear()
+        rc, out = self.use("Use alice@example.com · Acme", "$t1")          # picked again on the card that asks
         self.assertEqual(rc, 0)
         self.assertIn("The sign-in you left wasn't saved, so going back to bob@work.io may need a new sign-in.",
                       out["say"])
@@ -2400,6 +2788,7 @@ class SelfRunClaudeRotation(SelfRunBase):
         got = self.sg.save_current(self.ws, self.cdir)
         self.assertEqual((got["current"], got["replace"], got["seen"]), (self.kb, self.kb, self.sg._fp(self.rotated)))
         self.assertIn("This sign-in isn't saved yet", got["note"])
+        self.assertEqual(self.use("Use alice@example.com · Acme", "$t0")[1]["status"], "asked")
         rc, out = self.use("Use alice@example.com · Acme", "$t1")
         self.assertIn("The sign-in you left wasn't saved", out["say"])
         self.assertEqual((self.saved_oauth(self.kb), self.saved_oauth(self.ka)), (OAUTH_B, OAUTH_A))
@@ -2654,7 +3043,8 @@ class SelfRunClaudeRows(SelfRunBase):
         self.post()
         self.sign_in(ACCT_A, OAUTH_A)
         labels = [i["label"] for i in picks(self.card())]
-        self.assertEqual(labels[:2], ["bob@work.io #1", "bob@work.io #2"])
+        self.assertEqual(labels[:2], ["bob@work.io · bob@work.io's Organization #1",
+                                      "bob@work.io · bob@work.io's Organization #2"])
 
     def test_a_sign_in_the_endpoint_refused_is_offered_as_a_new_sign_in_not_a_switch(self):
         self.expire(self.ka)
@@ -2725,6 +3115,22 @@ class SelfRunClaudeRows(SelfRunBase):
         self.assertIn("The sign-in you left wasn't saved, so going back to bob@work.io may need a new sign-in.",
                       out["say"])
 
+    def test_a_sign_in_that_stopped_being_saved_after_the_card_was_posted_is_asked_about_on_a_fresh_one(self):
+        self.card()
+        asked_nothing = f"$card{len(self.fake.calls)}"
+        later = dict(OAUTH_B, refreshToken=SECRET_B + "-new-r")
+        self.put_raw(json.dumps({"claudeAiOauth": later, **MCP}))
+        rc, out = self.tap("Use alice@example.com · Acme", event=asked_nothing, source_message_id="$t1")
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        self.assertIn("I didn't switch", out["say"])
+        self.assertEqual((self.live_oauth(), self.identity()), (later, ACCT_B))
+        fresh = self.fake.cards()[-1]
+        self.assertIn(acc.REPLACE_WORDS, [b["label"] for b in fresh["buttons"]])
+        self.assertIn(acc.UNSAVED_CONFIRM, [i.get("confirm") for i in account_menu(fresh)])
+        rc, out = self.use("Use alice@example.com · Acme", "$t2")          # asked there, so this one goes through
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.assertEqual(self.live_oauth(), OAUTH_A)
+
 
 WID, WDM = "w1", "!worker-dm:s.space"
 WROW = {"instance": "s-space-aaaaaaaa", "worker": WID, "owner_mxid": OWNER, "agent_mxid": "@w.agent:s.space"}
@@ -2775,7 +3181,7 @@ class WorkerBase(SelfRunBase):
         kw.setdefault("card_click", json.dumps({"card_id": card_id, "action": label}))
         self.taps = getattr(self, "taps", 0) + 1
         kw.setdefault("source_message_id", f"$tap{self.taps}")
-        path = self.ws / "wtask.txt"
+        path = self.ws / f"wtask-{next(TASKS)}.txt"
         path.write_text(task(label, **kw))
         return self.run_w(["reply", "--task-file", str(path)])
 
@@ -2918,7 +3324,8 @@ class WorkerSwitchConfirmation(WorkerBase):
         self.assertEqual(len(self.fake.calls), before + 1)
         card = self.fake.cards()[-1]
         self.assertEqual((card["id"], card["state"], self.fake.calls[-1][3]), (acc.WORKER_CONFIRM_ID, "pending", WDM))
-        for part in ("the core and every worker", "alice@example.com · Acme", "Nothing has changed yet"):
+        for part in ("the core and every worker", "alice@example.com · Acme", "Nothing has changed yet",
+                     "That copies their history and the files they read to that account", "This can't be undone"):
             self.assertIn(part, card["text"])
         asked = self.open_asks()[WID]
         self.assertEqual([(b["reply"], b["command"]) for b in card["buttons"]],
@@ -2950,6 +3357,8 @@ class WorkerSwitchConfirmation(WorkerBase):
         rc, out = self.answer(acc.CONFIRM_WORDS, event)
         self.assertEqual((rc, out["status"]), (0, "done"), out)
         self.assertEqual(self.on(), "alice@example.com")
+        self.assertTrue(acc.signins.signin_moves.approved(self.ws, "bob@work.io", "alice@example.com", "Acme"),
+                        "the words were on the card he confirmed")
         self.assertEqual(self.fake.calls[-1][3], WDM, "its outcome is told in the worker's DM")
         self.assertEqual(self.fake.cards()[-1]["id"], acc.WORKER_CARD_ID)
         self.assertEqual(self.open_asks(), {})
@@ -2977,7 +3386,7 @@ class WorkerSwitchConfirmation(WorkerBase):
         want = {"nonce": "ab" * 8, "worker": WID, "room": WDM, "owner": OWNER, "event": "$e"}
         for age, key in ((acc.CONFIRM_TTL_S - 1, "k"), (acc.CONFIRM_TTL_S, ""), (-1, "")):
             acc.stage_confirm(self.ws, dict(want, key="k", ts=1000.0))
-            self.assertEqual(acc.take_confirm(self.ws, want, 1000.0 + age), key, age)
+            self.assertEqual(acc.take_confirm(self.ws, want, 1000.0 + age), (key, {}), age)
 
     def test_a_nonce_issued_in_another_workers_dm_is_refused(self):
         _, event, nonce = self.ask()
@@ -2998,7 +3407,7 @@ class WorkerSwitchConfirmation(WorkerBase):
                 _, event, nonce = self.ask()
                 rec = self.open_asks()[WID]
                 want = {k: rec[k] for k in ("nonce", "worker", "room", "owner", "event")}
-                self.assertEqual(acc.take_confirm(self.ws, dict(want, **{field: other}), rec["ts"]), "")
+                self.assertEqual(acc.take_confirm(self.ws, dict(want, **{field: other}), rec["ts"]), ("", {}))
                 rc, out = self.answer(acc.CONFIRM_WORDS, event)            # a nonce presented wrongly is closed
                 self.assertEqual((out["status"], self.on()), ("refused", "bob@work.io"))
 
@@ -3125,7 +3534,7 @@ class WorkerUnresolved(WorkerBase):
 
     def test_the_cores_own_row_never_answers_a_workers_card(self):
         _, event, _ = self.ask()
-        path = self.ws / "wtask.txt"
+        path = self.ws / f"wtask-{next(TASKS)}.txt"
         click = json.dumps({"card_id": acc.WORKER_CONFIRM_ID, "action": acc.CONFIRM_WORDS})
         path.write_text(task(acc.CONFIRM_WORDS, room=WDM, reply_to_event=event, card_click=click))
         before, out = len(self.fake.calls), io.StringIO()
@@ -3167,7 +3576,7 @@ class WorkerUnresolved(WorkerBase):
         _, event, _ = self.ask()
         before = len(self.fake.calls)
         for verb in (acc.ADD, acc.KEY_ADD):
-            with self.subTest(verb), mock.patch.object(acc, "worker_tap", lambda *a, **k: (None, verb)), \
+            with self.subTest(verb), mock.patch.object(acc, "worker_tap", lambda *a, **k: (None, verb, {})), \
                     mock.patch.object(acc, "add_reply", side_effect=AssertionError("the core's add ran")), \
                     mock.patch.object(acc, "key_reply", side_effect=AssertionError("the core's key box ran")):
                 self.assertEqual(self.answer(acc.CONFIRM_WORDS, event), (2, {"status": "refused", "say": acc.GONE}))
@@ -3511,10 +3920,10 @@ class SelfRunClaudeHealth(SelfRunBase):
     def test_a_renewed_sign_in_that_cannot_be_saved_back_is_still_switched_to(self):
         real = self.sg._keep
 
-        def keep(ws, accounts, key, acct, oauth):
+        def keep(ws, accounts, key, acct, oauth, **kw):
             if oauth["accessToken"] == SECRET_A + "-fresh":
                 raise self.sg.KeychainError("x")
-            return real(ws, accounts, key, acct, oauth)
+            return real(ws, accounts, key, acct, oauth, **kw)
         with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 28800}), \
                 mock.patch.object(self.sg, "_keep", side_effect=keep):
             ok, words = self.sg.switch(self.ws, self.cdir, self.ka)

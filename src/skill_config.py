@@ -78,10 +78,31 @@ def enabled(key: str, manifest: Path, environ: Optional[Mapping[str, str]] = Non
         return False
 
 
-if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]`: the shell scripts' lookups
+def defer_to_dotenv(records: bytes, repo_root: Optional[Path] = None) -> bytes:
+    """NUL-framed `KEY=default` records, each key the host `.env` sets reduced to a bare `KEY`.
+
+    A launcher exports a `KEY=default` record's default when the env lacks the key, and exports
+    nothing for a bare `KEY` (it still forwards a value the env already has). The `.env` value is
+    never returned: an exported value would sit at env rank, and copying it would let a manifest
+    (third-party input) choose host data to put in the environment. Readers already take that
+    key from the `.env` (`config_value`)."""
+    out = []
+    for rec in records.split(b"\0"):
+        key, sep, _default = rec.partition(b"=")
+        if not sep:
+            continue
+        deferred = dotenv_value(key.decode("utf-8", "surrogateescape"), repo_root)
+        out.append((key if deferred else rec) + b"\0")
+    return b"".join(out)
+
+
+if __name__ == "__main__":  # `dotenv KEY [REPO]` / `value KEY MANIFEST [REPO]` / `dotenv-defer [REPO]`
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    if len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
+    if len(sys.argv) >= 2 and sys.argv[1] == "dotenv-defer":
+        sys.stdout.buffer.write(defer_to_dotenv(
+            sys.stdin.buffer.read(), Path(sys.argv[2]) if len(sys.argv) > 2 else None))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "dotenv":
         sys.stdout.write(dotenv_value(sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None))
     elif len(sys.argv) >= 4 and sys.argv[1] == "value":
         sys.stdout.write(config_value(sys.argv[2], Path(sys.argv[3]),

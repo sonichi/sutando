@@ -132,7 +132,7 @@ try:
     out = run(f"[channel: {TARGET}]\nbody\n[file: {refused}]\n")
     check("REJECTED file" in out and "not in allowlist" in out,
           "an allowlist-refused attachment is LOGGED")
-    check(any("file not allowed" in str(a) for a, _ in sends),
+    check(any("I couldn't attach" in str(a) for a, _ in sends),
           "and the refusal is SURFACED to the target, not swallowed")
 
     # ---- EMPTY: a CALLER must ACT on it, not merely receive it -------------
@@ -142,7 +142,7 @@ try:
     oute = run(f"[channel: {TARGET}]\nbody\n[file: ]\n")
     check("EMPTY path" in oute,
           "an EMPTY attachment path is LOGGED, not silently dropped")
-    check(any("had no path" in str(a) for a, _ in sends),
+    check(any("didn't say which one" in str(a) for a, _ in sends),
           "and the malformed marker is SURFACED to the target")
 
     # ---- SEND: an allowlisted file ----------------------------------------
@@ -177,7 +177,7 @@ try:
     fbout = buf.getvalue()
     check("REJECTED file" in fbout and "dm-fallback" in fbout,
           "dm-fallback: an allowlist-refused attachment is LOGGED")
-    check(any("file not allowed" in str(a) for a, _ in sends),
+    check(any("I couldn't attach" in str(a) for a, _ in sends),
           "dm-fallback: and the refusal is SURFACED to the target")
 
     # dm-fallback EMPTY: the other call site, driven the same way.
@@ -194,7 +194,7 @@ try:
     feout = buf.getvalue()
     check("EMPTY path" in feout and "dm-fallback" in feout,
           "dm-fallback: an EMPTY attachment path is LOGGED")
-    check(any("had no path" in str(a) for a, _ in sends),
+    check(any("didn't say which one" in str(a) for a, _ in sends),
           "dm-fallback: and the malformed marker is SURFACED")
 
     # dm-fallback MISSING TASK: no originating task file anywhere, so the tier

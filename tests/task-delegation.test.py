@@ -248,11 +248,58 @@ class Marker(unittest.TestCase):
         bare = importlib.util.module_from_spec(spec)
         with mock.patch.dict(sys.modules, {"fcntl": None}):
             spec.loader.exec_module(bare)
-        self.assertIsNone(bare.fcntl)
+        self.assertIs(bare.lock_fd, m.lock_fd)
         self.task_file("task-x")
         token = bare.acquire(self.ws, "task-x", 60)
         self.assertIsNone(bare.acquire(self.ws, "task-x", 60))
         self.assertTrue(bare.release(self.ws, "task-x", token))
+
+    def test_windows_renewal_waits_for_a_reader_under_the_store_lock(self):
+        import file_lock
+
+        lease = m.acquire(self.ws, TID, 60)
+        marker = m.marker_path(self.ws, TID)
+        replace = os.replace
+
+        def publish(source, target):
+            if os.name != "nt" and not reader.closed:
+                raise PermissionError
+            replace(source, target)
+
+        def wait(seconds):
+            self.assertEqual(seconds, 0.02)
+            with marker.parent.with_suffix(".lock").open("r+b") as probe:
+                self.assertFalse(file_lock.try_lock_fd(probe))
+            self.assertEqual(json.load(reader)["lease_token"], lease)
+            reader.close()
+
+        with marker.open("rb") as reader, mock.patch.object(m, "_MARKER_RETRIES", 3, create=True), \
+                mock.patch.object(os, "replace", publish), mock.patch.object(m.time, "sleep", wait):
+            m.mark(self.ws, TID, 120)
+            self.assertTrue(reader.closed)
+        self.assertFalse(m.release(self.ws, TID, lease))
+        self.assertEqual(json.loads(marker.read_text())["ttl_s"], 120)
+
+    def test_windows_release_waits_briefly_for_a_reader(self):
+        lease = m.acquire(self.ws, TID, 60)
+        marker = m.marker_path(self.ws, TID)
+        with mock.patch.object(m, "_MARKER_RETRIES", 3), mock.patch.object(m.time, "sleep") as sleep:
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    m.release(self.ws, TID, lease)
+            self.assertEqual(sleep.call_count, 3)
+            self.assertTrue(marker.exists())
+            unlink = Path.unlink
+            busy = [True, False]
+
+            def release_reader(path):
+                if busy.pop(0):
+                    raise PermissionError
+                unlink(path)
+
+            with mock.patch.object(Path, "unlink", release_reader):
+                self.assertTrue(m.release(self.ws, TID, lease))
+            self.assertFalse(marker.exists())
 
     def test_two_acquirers_racing_on_one_task_get_one_token(self):
         # A pauses right after its "is anyone holding it" check; B must not get past its own check meanwhile.
@@ -458,6 +505,65 @@ class WorkspaceResolversAgree(unittest.TestCase):
                     subprocess.run([sys.executable, str(REPO / "src" / "task_delegation.py"), "mark", TID],
                                    env=env, capture_output=True, check=True)
                     self.assertTrue((hook_ws / m.SUBDIR / f"{TID}.json").is_file())
+
+
+
+class BeforeATaskGoesOutAgain(unittest.TestCase):
+    setUp, tearDown, task_file = Marker.setUp, Marker.tearDown, Marker.task_file
+
+    """agent_may_be_at_work, and what `task_disposition.py --held` says to the session that asks."""
+
+    def asked(self, **k):
+        return m.agent_may_be_at_work(self.ws, TID, **k)
+
+    def says(self, *flags):
+        # This process stands for the session: the script's parent.
+        return subprocess.run([sys.executable, str(REPO / "src" / "task_disposition.py"), *flags, "--workspace", str(self.ws), "--", TID],
+                              capture_output=True, text=True, timeout=60).stdout.strip()
+
+    def test_a_live_agent_holds_it_an_expired_marker_and_none_do_not(self):
+        self.assertFalse(self.asked())
+        m.mark(self.ws, TID, 600)
+        self.assertTrue(self.asked())
+        self.assertFalse(self.asked(now=time.time() + 601), "an agent that ended without a result: the marker runs out")
+
+    def test_an_agent_of_a_session_that_died_holds_nothing(self):
+        path = m.mark(self.ws, TID, 600)
+        self.assertTrue(self.asked(since=time.time() - 60))
+        os.utime(path, (time.time() - 120,) * 2)
+        self.assertFalse(self.asked(since=time.time() - 60))
+
+    def test_a_marker_that_cannot_be_read_holds_for_half_an_hour_and_not_for_ever(self):
+        path = m.mark(self.ws, TID, 600)
+        for text in ("{", "[]", "{}", json.dumps({"task_id": TID, "delegated_at": "x", "ttl_s": 5})):
+            with self.subTest(text):
+                path.write_text(text)
+                self.assertTrue(self.asked())
+                self.assertFalse(self.asked(now=time.time() + m.DEFAULT_TTL_S + 1))
+
+    def test_a_store_that_cannot_be_looked_into_is_an_error_not_a_no(self):
+        with mock.patch.object(Path, "stat", side_effect=PermissionError("no")), self.assertRaises(PermissionError):
+            self.asked()
+
+    def test_held_goes_by_when_the_sessions_process_began(self):
+        import task_disposition as td
+        path = m.mark(self.ws, TID, 600)
+        self.assertTrue(td.held(self.ws, TID, os.getpid()))
+        os.utime(path, (1_000_000_000,) * 2)
+        self.assertFalse(td.held(self.ws, TID, os.getpid()), "from before the process began: a dead agent's")
+        with mock.patch.object(td.holder_lock, "start_time", return_value=None):
+            self.assertTrue(td.held(self.ws, TID, os.getpid()), "a process that can't be looked up: rather wait")
+
+    def test_the_word_for_the_session_that_asks(self):
+        self.assertEqual(self.says("--held"), "pending")
+        path = m.mark(self.ws, TID, 600)
+        self.assertEqual((self.says("--held"), self.says()), ("held", "pending"), "only for one who asks")
+        os.utime(path, (1_000_000_000,) * 2)
+        self.assertEqual(self.says("--held"), "pending", "from before this session's process began")
+        m.mark(self.ws, TID, 600)
+        (self.ws / "results").mkdir(exist_ok=True)
+        (self.ws / "results" / f"{TID}.txt").write_text("done")
+        self.assertEqual(self.says("--held"), "answered")
 
 
 if __name__ == "__main__":

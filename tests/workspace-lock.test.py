@@ -24,6 +24,8 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from _helpers.os_probes import symlink_or_skip
+
 REPO = Path(__file__).parent.parent
 SCRIPT = REPO / "src" / "workspace_lock.py"
 HOST = "testhost"
@@ -87,10 +89,10 @@ class LockTest(unittest.TestCase):
         (proc / "77").mkdir()
         rest = " ".join(["S"] + ["0"] * 18 + ["12345", "0"])
         (proc / "77" / "stat").write_bytes(f"77 (a) b) {rest}".encode())
-        self.assertEqual(self.mod.proc_start(77, proc), "b-1:12345")
-        self.assertIsNone(self.mod.proc_start(78, proc), "a gone process has none")
         with unittest.mock.patch.object(self.mod, "_darwin_sysctl", lambda mib: None), \
                 unittest.mock.patch.object(self.mod, "_IS_WINDOWS", False):
+            self.assertEqual(self.mod.proc_start(77, proc), "b-1:12345")
+            self.assertIsNone(self.mod.proc_start(78, proc), "a gone process has none")
             self.assertIsNone(self.mod.proc_start(77, self.ws / "absent"), "no proc root and no platform fallback")
         start = self.mod.proc_start(os.getpid())
         if sys.platform in ("linux", "darwin"):
@@ -439,12 +441,26 @@ class LeaseBindingTest(unittest.TestCase):
             self.assertIn(cause, str(cm.exception))
         beta.write_text(json.dumps(dict(rec, role="beta")))
         self.assertEqual(self.mod.read_lease("beta", self.ws)["pid"], os.getpid(), "bound to beta, it reads")
-        linked = Path(self._tmp.name + "-link")
-        os.symlink(self.ws, linked)
-        try:
+
+    def test_a_workspace_symlink_names_the_same_lease(self):
+        self._written("alpha")
+        with tempfile.TemporaryDirectory() as tmp:
+            linked = Path(tmp) / "link"
+            symlink_or_skip(linked, self.ws)
             self.assertEqual(self.mod.read_lease("alpha", linked)["pid"], os.getpid(), "the same directory by another path")
-        finally:
-            linked.unlink()
+
+    def test_only_a_missing_symlink_privilege_skips_the_fixture(self):
+        link = unittest.mock.Mock()
+        denied = OSError()
+        denied.winerror = 1314
+        link.symlink_to.side_effect = [denied, FileExistsError()]
+        with self.assertRaises(unittest.SkipTest):
+            symlink_or_skip(link, self.ws)
+        try:
+            with self.assertRaises(FileExistsError):
+                symlink_or_skip(link, self.ws)
+        except unittest.SkipTest:
+            self.fail("another error than the missing privilege skipped the fixture")
 
     def test_an_unreadable_lease_file_is_indeterminate(self):
         self._lock_path("r").mkdir(parents=True)

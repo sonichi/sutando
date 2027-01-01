@@ -220,6 +220,37 @@ assert_eq "--init fails" "nonzero" "$([ "$t96_rc" -ne 0 ] && echo nonzero || ech
 assert_eq "it pushes no branch" "absent" "$(git --git-dir="$T_VAULT" rev-parse -q --verify "refs/heads/host/t96hostA/t96c" >/dev/null && echo present || echo absent)"
 
 echo
+echo "==== Test 98: a push refused for its deletions counts as failed, and the owner is told ===="
+_two_hosts t98 "$PUB_REPO"
+SYNC_MODE=(--pull-only); _sync_a; echo keep > "$T_A/notes/two.md"; SYNC_MODE=(--push-only); _sync_a
+t98_tip="$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+rm "$T_A/notes/a.md" "$T_A/notes/two.md"
+t98_alerts=$(_alerts_a)
+t98_push() { t98_rc=0; env "${t_a[@]}" "$@" bash "$SYNC" --vault-url "$T_VAULT" --push-only >/dev/null 2>&1 || t98_rc=$?; }
+for t98_i in 1 2; do t98_push SUTANDO_SYNC_MAX_DELETE=1; done
+assert_eq "the refused push fails" "1" "$t98_rc"
+assert_eq "no alert before the third" "$t98_alerts" "$(_alerts_a)"
+t98_push SUTANDO_SYNC_MAX_DELETE=1; t98_push SUTANDO_SYNC_MAX_DELETE=1
+assert_eq "one alert at the third, none at the fourth" "$((t98_alerts + 1))" "$(_alerts_a)"
+assert_eq "it says how many files are gone" "1" "$(grep -l '2 backed-up files are gone' "$T_A"/results/proactive-* 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "the vault is unchanged" "$t98_tip" "$(git --git-dir="$T_VAULT" rev-parse "$T_BR_A")"
+t98_push SUTANDO_SYNC_MAX_DELETE=1 SUTANDO_FORCE_SYNC=1
+assert_eq "the override pushes" "0" "$t98_rc"
+assert_eq "and clears the count" "absent" "$([ -e "$T_A/.git/sutando-push-failures" ] && echo present || echo absent)"
+t98_text="$(cat "$T_A"/results/proactive-*)"
+assert_eq "it says to look at the files before the override" "yes" "$([[ "$t98_text" == *"ls-files --deleted"*SUTANDO_FORCE_SYNC=1* ]] && echo yes || echo no)"
+# A kept hand-edited exclude file is refused on every run, while the rest is pushed: no failure.
+echo '!mine/' >> "$T_A/.git/info/exclude"; t98_alerts=$(_alerts_a); t98_kept=0
+for t98_i in 1 2 3; do
+  echo "$t98_i" > "$T_A/notes/k$t98_i.md"
+  t98_out="$(env "${t_a[@]}" bash "$SYNC" --vault-url "$T_VAULT" --push-only 2>&1)" || true
+  [[ "$t98_out" != *"Refusing to overwrite"*"pushed to"* ]] || t98_kept=$((t98_kept + 1))
+done
+assert_eq "three runs refuse the exclude file and push the rest" "3" "$t98_kept"
+assert_eq "none counts as a failed push" "absent" "$([ -e "$T_A/.git/sutando-push-failures" ] && echo present || echo absent)"
+assert_eq "and no alert is sent" "$t98_alerts" "$(_alerts_a)"
+
+echo
 echo "==== Test 97: a lock that cannot be created is an error, not 'another instance' (#5107) ===="
 _two_hosts t97 "$PUB_REPO"
 t97_rc=0; t97_out="$(env "${t_a[@]}" SUTANDO_SYNC_LOCK_DIR=/nonexistent-parent/lock.d bash "$SYNC" --vault-url "$T_VAULT" --push-only 2>&1)" || t97_rc=$?

@@ -40,6 +40,14 @@ UA = "DiscordBot (https://github.com/sonichi/sutando, 1.0)"
 # Discord's message-create/edit response names its receipt `id`. Pinned per
 # classify_response's instruction: a broad default widens what counts as proof.
 _DISCORD_ID_KEYS = ("id",)
+# In place of a body, and as a receipt's detail: no connection was made, so nothing can have arrived.
+NEVER_LEFT = "no connection was made"
+
+
+def _classified(status, body) -> DeliveryReceipt:
+    if status is None and body == NEVER_LEFT:
+        return DeliveryReceipt(DeliveryOutcome.NOT_DELIVERED, detail=NEVER_LEFT)
+    return classify_response(status, body, id_keys=_DISCORD_ID_KEYS)
 
 
 def _default_transport(req, timeout):
@@ -137,9 +145,10 @@ class DiscordRestClient:
             except Exception:
                 body = None
             return e.code, body
-        except Exception:
+        except Exception as e:
             # timeout / connection reset / DNS: no status reached us.
-            return None, None
+            from unsent_message import never_connected
+            return None, NEVER_LEFT if never_connected(e) else None
 
     def send_message(self, channel_id, payload: dict) -> DeliveryReceipt:
         return self.send_message_with_response(channel_id, payload)[0]
@@ -156,7 +165,7 @@ class DiscordRestClient:
             f"{API}/channels/{channel_id}/messages",
             data=json.dumps(payload).encode(), headers=self._headers(), method="POST")
         status, body = self._deliver(req)
-        return classify_response(status, body, id_keys=_DISCORD_ID_KEYS), status, body
+        return _classified(status, body), status, None if body == NEVER_LEFT else body
 
     def edit_message(self, channel_id, message_id, payload: dict) -> DeliveryReceipt:
         return self.edit_message_with_response(channel_id, message_id, payload)[0]
@@ -170,7 +179,7 @@ class DiscordRestClient:
             f"{API}/channels/{channel_id}/messages/{message_id}",
             data=json.dumps(payload).encode(), headers=self._headers(), method="PATCH")
         status, body = self._deliver(req)
-        receipt = classify_response(status, body, id_keys=_DISCORD_ID_KEYS)
+        receipt = _classified(status, body)
         # The target id is fixed: a repeat cannot create a second message, so
         # the caller's budget MAY retry. The attempt itself is still single.
         return dataclasses.replace(receipt, safety=RetrySafety.SAFE), status, body
@@ -200,4 +209,4 @@ class DiscordRestClient:
             headers=self._headers(f"multipart/form-data; boundary={boundary}"),
             method="POST")
         status, body = self._deliver(req)
-        return classify_response(status, body, id_keys=_DISCORD_ID_KEYS)
+        return _classified(status, body)

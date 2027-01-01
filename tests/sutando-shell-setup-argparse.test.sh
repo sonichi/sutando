@@ -15,7 +15,7 @@
 #   7. user_defined_function_present catches all 7 fixture shapes.
 #   8. user_defined_function_present does NOT catch 3 negative fixtures.
 #
-# Runs offline, uses /tmp, leaves no trace.
+# Runs offline with a home folder and a workspace of its own (lib/own-home.sh).
 
 set -euo pipefail
 
@@ -23,14 +23,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 SETUP="$REPO/src/agent/claude/cli/sutando-shell-setup.sh"
 
-# The script resolves this checkout's target before it parses --from, so the
-# suite provides it: created only when absent, removed again at exit.
-_target="$(bash "$REPO/scripts/sutando-config.sh" claude-sutando-config-dir 2>/dev/null || true)"
-_made_target=""
-if [ -n "$_target" ] && [ ! -d "$_target" ]; then
-  mkdir -p "$_target" && _made_target="$_target"
+# shellcheck source=tests/lib/own-home.sh
+. "$SCRIPT_DIR/lib/own-home.sh"
+_target="$SUTANDO_WORKSPACE/.claude-sutando"
+mkdir -p "$_target"
+echo '{"from": "the test home"}' > "$HOME/.claude/settings.json"
+_resolved="$(bash "$REPO/scripts/sutando-config.sh" claude-sutando-config-dir 2>/dev/null || true)"
+if [ "$_resolved" != "$_target" ]; then
+  echo "FATAL: the import would go to '$_resolved', not to this test's own folder" >&2
+  exit 1
 fi
-trap '[ -n "$_made_target" ] && rm -rf "$_made_target"; true' EXIT
 
 pass=0
 fail=0
@@ -55,7 +57,7 @@ assert_contains() {
   local needle="$3"
   # `--` terminates flag parsing so needles starting with `--` (like
   # `--from=...`) aren't mistaken for grep options. macOS BSD grep needs it.
-  if printf '%s' "$haystack" | grep -qF -- "$needle"; then
+  if grep -qF -- "$needle" <<<"$haystack"; then
     assert_pass "$label"
   else
     assert_fail "$label" "expected to contain: $needle"
@@ -259,7 +261,7 @@ echo "Import-UX (--import / --migrate alias / weight-reduction excludes):"
 # (a) --import is the canonical flag — invocation should NOT print
 #     deprecation warning.
 out=$(bash "$SETUP" --import 2>&1 </dev/null) || true
-if printf '%s' "$out" | grep -qF -- "--migrate is deprecated"; then
+if grep -qF -- "--migrate is deprecated" <<<"$out"; then
   assert_fail "--import does NOT print deprecation warning" "found warning in output"
 else
   assert_pass "--import does NOT print deprecation warning"
@@ -275,12 +277,18 @@ assert_contains "--migrate routes to --import flow (header line)" "$out" "sutand
 out=$(bash "$SETUP" --import 2>&1 </dev/null) || true
 assert_contains "--import echoes --import in status line" "$out" "sutando-shell-setup --import"
 
+if cmp -s "$HOME/.claude/settings.json" "$_target/settings.json"; then
+  assert_pass "--import copied this test's own home into this test's own workspace"
+else
+  assert_fail "--import copied this test's own home into this test's own workspace" "$_target/settings.json is missing or differs"
+fi
+
 # (d) Weight-reduction excludes are present in the rsync-filter
 #     declaration block (grep the source, not the runtime, since the dry-run
 #     preview is truncated to 50 lines and may not show every filter).
 filters_block=$(sed -n "/RSYNC_FILTERS+=(/,/^    )/p" "$SETUP")
 for excl in "shell-snapshots/" "history.jsonl" "file-history/"; do
-  if printf '%s' "$filters_block" | grep -qF -- "--exclude='$excl'"; then
+  if grep -qF -- "--exclude='$excl'" <<<"$filters_block"; then
     assert_pass "exclude '$excl' present in RSYNC_FILTERS"
   else
     assert_fail "exclude '$excl' missing from RSYNC_FILTERS" "see src/agent/claude/cli/sutando-shell-setup.sh"
@@ -291,7 +299,7 @@ done
 #     exclude list (the (B) copy + warn shift). The pre-fix versions had
 #     these as excludes; reverting them is the core of this PR.
 for not_excl in "channels/*/*.env" "channels/*/access.json.bak"; do
-  if printf '%s' "$filters_block" | grep -qF -- "--exclude='$not_excl"; then
+  if grep -qF -- "--exclude='$not_excl" <<<"$filters_block"; then
     assert_fail "exclude '$not_excl' should be ABSENT (copy + warn policy)" "see filter block"
   else
     assert_pass "exclude '$not_excl' absent (copy + warn policy)"

@@ -86,7 +86,7 @@ def _read(path, cwd):
         path = os.path.join(cwd, path)
     # O_NONBLOCK + S_ISREG: a FIFO the same command feeds would otherwise block the hook.
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     except OSError:
         return None
     try:

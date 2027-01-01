@@ -44,6 +44,18 @@ be captured reliably. A dead Codex worker starts a fresh conversation under
 the same worker ID and inbox; `--resume` refuses rather than claim continuity it
 cannot prove. Pending deliveries remain assigned to that worker.
 
+Claude can also copy a running conversation into a new session id, which nobody
+chose. A restart follows the copy: the seat's runtime observation names the
+session it was last in, and the copy's transcript names the one it came from
+(`forkedFrom`). When that trail reaches the worker's lineage, every copy on it is
+recorded as `forked` and the newest is resumed. A session with no such trail is
+never adopted, nor is one named by an observer older than the worker's last run, and a copy whose transcript is gone gives way to its nearest
+ancestor on disk, with the reason in `session_notes`.
+Any restart into another session than the recorded one says so there too.
+Whenever a restart has to leave the later conversation, the worker's first prompt
+says so (`SUTANDO_RESUME_NOTE`). When only an older observer names another session,
+it isn't known which one the worker was in last, and the prompt says that instead.
+
 **A worker has an id, a base label, and an optional display override.** The id is
 the worker's identity, opaque, never changed or reused; every path, filename,
 roster key and header names it. The base `label` is a mutable routing alias,
@@ -420,8 +432,13 @@ exit 0 counts as sent, and only an exit the sender gives before typing anything 
 refusal; after typing, the sender re-reads the pane and withholds Enter unless the composer holds
 exactly the line on a pane still stopped (exit 9), and any later failure is 125. An outcome nobody
 confirmed (exit 1, 9, 75, 124, 125, an undocumented exit, or a sender that did not finish) keeps
-its claim, is never typed again, and the card says continue may not have gone
-through while the seat still shows its limit. Claude Code's usage-limit menu takes no typed
+its claim, and the card says continue may not have gone through while the seat still shows its limit. It is
+typed once more, and never a third time, when the seat still stands there at an empty composer 20 seconds later; a
+word left in the composer is taken out by the seat's monitor first. The same holds for a confirmed one while the CLI
+still shows its stopped-continue line below the last turn: none ran since. The card remembers each seat that
+stood at its limit, and the core, and closes only once each was seen at work or at its prompt afterwards: one that is
+closed, signed out, back at a shell, or stopped with a person's words in its box keeps it open, and its row says which.
+After a day it closes with "I stopped tracking this". Claude Code's usage-limit menu takes no typed
 line: within `SWITCH_FRESH_S` of a switch it gets at most one Escape per switch (no option chosen;
 the switch is the owner's answer to that limit). The pane is read just before the send, and the
 Escape goes through the fenced key sender: the tmux server sends it only while each row of that menu,
@@ -550,8 +567,9 @@ to now; nothing here stores or copies a sign-in. With a stored sign-in file, unt
 has moved the worker's status line names the account it launched on and "restart to use
 <new>" (or "previous account · restart to switch"), never the folder's new account. With
 none, it reads "next request uses <new>" until two requests have finished since the change,
-then names the new account; its usage is filed under the new account only once a reading
-shows that account's own usage windows. The adoption relies on Claude Code's
+then names the new account; its usage is filed under the new account only once the folder's
+sign-in has read the same for 15 minutes and the session's transcript records a served
+reply to a request started after that. The adoption relies on Claude Code's
 behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
 otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
 next task.
@@ -638,6 +656,17 @@ request; the recipient gets an ordinary delivery and cannot tell submitters apar
 One honest limit: two live sessions on a machine can reach each other through the
 *runtime's* inter-session messaging. That carries no envelope, no attested submitter
 and no record, so it cannot place work — a debugging affordance, not a path.
+
+**The front door's actual command is `pool_ask.py`** (`skills/worker-pool/scripts/pool_ask.py`;
+see its skill's "Talking to the other instances" section). Use it to reach another instance (core
+or worker) sharing this host. **Unless a worker has its own agent id,** it shares one bot identity
+with the core on every chat bridge, so a room post or @-mention from one is indistinguishable,
+bridge-side, from the sender's own output: it reaches no one and triggers nothing, however it is
+addressed. `pool_ask.py --workspace "$WS" --to <label|id|core> --ask "..."` writes a real task into
+the recipient's own inbox instead. **None of this limits agents that have their own id:** two of
+them can post in a room and @-mention each other as usual, whether or not they share a host. For a
+core-to-worker ask, `pool_ask.py` itself posts there when the hand-off flag is on: see "s.space
+hand-off for a worker with its own agent" below.
 
 ## Sets
 
@@ -949,7 +978,9 @@ dialog); refusals consume an attempt
 and retain the queued task. The worker is never restarted for this action.
 
 Still-limited observations back off for 15, 30, 60 and 120 minutes, with at most
-four delivery requests before escalation. The attempt count survives supervisor
+four delivery requests before escalation. A worker whose session is older than its own folders can't be woken
+by any of them: the owner gets a card with **Restart this worker** at the first one. A press restarts it once, and only while it stands at its
+limit or is idle with no background work; when it doesn't work, the card says why. The attempt count survives supervisor
 restarts and every non-limit observation except an idle pane: a recovery
 submission can show a spinner before the same refusal returns, so only a turn
 that finished without a limit starts a new episode. Paused workers and workers without outstanding work receive no request.

@@ -443,6 +443,7 @@ class PersistedSweepKeepsTheEpisode(unittest.TestCase):
                 patch.object(rem, "ensure_supervisors", return_value={}), \
                 patch.object(rem, "ensure_input_watches", return_value={}), \
                 patch.object(wc, "drive_escapes", return_value={}), \
+                patch.object(wc, "drive_restarts", return_value={}), \
                 patch.object(rem.time, "time", return_value=self.now), \
                 patch.object(rem.subprocess, "run", side_effect=AssertionError("unexpected subprocess")), \
                 patch("sys.stdout", new=io.StringIO()):

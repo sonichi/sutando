@@ -28,6 +28,7 @@ isolate_os_environ()
 PKG_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC_DIR = PKG_ROOT.parents[1] / "src"
 STALE_S = 3
+EXIT_BOUND_S = 4     # the child's; the real one is checked in test_the_real_exit_bound_is_30_seconds
 
 _CHILD = '''
 import os, pathlib, sys, time
@@ -38,6 +39,7 @@ from ag2_sparrow import remote_gateway_bridge as m
 started = pathlib.Path(os.environ["PROBE_STARTED"])
 gate = pathlib.Path(os.environ["PROBE_GATE"])
 m._LOCK_STALE_S = %d
+m._EXIT_HOOKS_BOUND_S = %d
 m._LOCK_PASS_MAX_S = float(os.environ["PROBE_PASS_MAX"])
 
 warmup = float(os.environ.get("PROBE_WARMUP", "0"))
@@ -98,7 +100,7 @@ def _spawn(base, pass_max, warmup=0, hang_release=False, fill_output=False):
            "PROBE_HANG_RELEASE": "1" if hang_release else "",
            "PROBE_FILL_OUTPUT": "1" if fill_output else ""})
     env.pop("SUTANDO_BRIDGE_LOCK", None)
-    child = subprocess.Popen([sys.executable, "-c", _CHILD % (str(PKG_ROOT), str(SRC_DIR), STALE_S)],
+    child = subprocess.Popen([sys.executable, "-c", _CHILD % (str(PKG_ROOT), str(SRC_DIR), STALE_S, EXIT_BOUND_S)],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True)
     deadline = time.time() + 20 + warmup
@@ -231,6 +233,13 @@ def test_a_lost_lock_still_stops_the_poller():
         print("PASS test_a_lost_lock_still_stops_the_poller")
 
 
+def test_the_real_exit_bound_is_30_seconds():
+    with tempfile.TemporaryDirectory() as d:
+        bound = _load(pathlib.Path(d))._EXIT_HOOKS_BOUND_S
+    assert bound == 30, f"a hung exit hook would hold a lost holder for {bound:g}s"
+    print("PASS test_the_real_exit_bound_is_30_seconds")
+
+
 def test_a_hung_exit_hook_cannot_keep_a_lost_holder_alive():
     """The lost-lock exit runs exit hooks that wait without a bound; one that
     never returns still ends the process, with the same code, within the bound."""
@@ -239,14 +248,14 @@ def test_a_hung_exit_hook_cannot_keep_a_lost_holder_alive():
         child, gate, m2, lock = _lose_lock(pathlib.Path(d), hang_release=True)
         try:
             try:
-                child.wait(m2._EXIT_HOOKS_BOUND_S + 15)
+                child.wait(EXIT_BOUND_S + 15)
             except subprocess.TimeoutExpired:
                 raise AssertionError(f"the holder was still alive {time.monotonic() - t0:.0f}s "
                                      "after losing its lock: a hung exit hook kept it open")
             out = child.stdout.read()
             assert child.returncode == 70, (child.returncode, out)
             assert "singleton: lost workspace poller lock" in out, out
-            assert "forced after 30s if an exit hook or shutdown hangs" in out, out
+            assert f"forced after {EXIT_BOUND_S}s if an exit hook or shutdown hangs" in out, out
             assert json.loads(lock.read_text())["pid"] == os.getpid(), \
                 "the old holder overwrote the new owner's lock"
         finally:
@@ -263,7 +272,7 @@ def test_a_full_output_pipe_cannot_block_the_forced_exit():
         t0 = time.monotonic()
         try:
             try:
-                child.wait(m2._EXIT_HOOKS_BOUND_S + 2)  # stdout stays unread until it exits
+                child.wait(EXIT_BOUND_S + 2)  # stdout stays unread until it exits
             except subprocess.TimeoutExpired:
                 raise AssertionError(f"the holder was still alive {time.monotonic() - t0:.1f}s after "
                                      "losing its lock: the forced exit blocked on a full output pipe")
@@ -281,6 +290,7 @@ if __name__ == "__main__":
     test_a_hung_loop_pass_lets_a_successor_reap_the_holder()
     test_a_late_long_pass_is_covered_by_the_loop_stamp()
     test_a_lost_lock_still_stops_the_poller()
+    test_the_real_exit_bound_is_30_seconds()
     test_a_hung_exit_hook_cannot_keep_a_lost_holder_alive()
     test_a_full_output_pipe_cannot_block_the_forced_exit()
     print("all ok")

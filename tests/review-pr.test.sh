@@ -12,11 +12,12 @@ check(){ if [ "$2" = "$3" ]; then printf 'ok   - %s\n' "$1"; else printf 'FAIL -
 STUB="$(mktemp -d)"
 trap 'rm -rf "$STUB"' EXIT
 
-# stub `gh`: `gh pr diff <N>` prints a fake diff for N!=999, empty for 999
+# stub `gh`: the compare API prints a fake diff; empty when the test says so
 cat > "$STUB/gh" <<'SH'
 #!/usr/bin/env bash
-if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
-  [ "$3" = "999" ] && exit 0   # empty diff
+. "$(dirname "$0")/confined_stub.sh"
+if [ "$1" = "api" ]; then
+  [ -f "$(dirname "$0")/empty" ] && exit 0
   printf 'diff --git a/x b/x\n+added line\n'
   exit 0
 fi
@@ -27,6 +28,7 @@ chmod +x "$STUB/gh"
 # stub `codex`: find `-o <path>`, write a fake verdict there, exit 0
 cat > "$STUB/codex" <<'SH'
 #!/usr/bin/env bash
+. "$(dirname "$0")/confined_stub.sh"
 out=""
 while [ $# -gt 0 ]; do [ "$1" = "-o" ] && { out="$2"; shift 2; continue; }; shift; done
 [ -n "$out" ] && printf -- '- STUB VERDICT: no blocking issues\n' > "$out"
@@ -35,6 +37,8 @@ SH
 chmod +x "$STUB/codex"
 
 PATH="$STUB:$PATH"
+cp "$ROOT/tests/_helpers/confined_stub.sh" "$STUB/"
+export CODEX_API_KEY=test-only
 
 # 1. usage error when no PR number
 bash "$HELPER" >/dev/null 2>&1; check "no arg → exit 2 (usage)" 2 "$?"
@@ -43,7 +47,7 @@ bash "$HELPER" >/dev/null 2>&1; check "no arg → exit 2 (usage)" 2 "$?"
 bash "$HELPER" 1754 --bogus >/dev/null 2>&1; check "unknown flag → exit 2" 2 "$?"
 
 # 3. empty diff (#999) → exit 2 with message
-bash "$HELPER" 999 >/dev/null 2>&1; check "empty diff → exit 2" 2 "$?"
+touch "$STUB/empty"; bash "$HELPER" 999 >/dev/null 2>&1; check "empty diff → exit 2" 2 "$?"; rm -f "$STUB/empty"
 
 # 4. happy path: prints the stubbed verdict, exit 0
 out="$(bash "$HELPER" 1754 2>/dev/null)"; rc=$?

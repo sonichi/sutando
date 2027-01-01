@@ -83,6 +83,7 @@ class EngineMatch(unittest.TestCase):
         self.assertIn(f"not this app's engine ({os.path.realpath(self.core)})", got["detail"])
         self.assertIn("Restart it from the desktop app", got["detail"])
 
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a permission there")
     def test_symlinked_same_engine_is_ok(self):
         link = self.tmp / "engine-link"
         link.symlink_to(self.core)
@@ -188,32 +189,30 @@ class EngineMatch(unittest.TestCase):
             self.assertEqual(got["detail"], "no bridge running", tool)
 
     def test_case_variant_of_the_engine_does_not_warn_on_a_case_insensitive_volume(self):
-        variant = Path(str(self.core).replace("/desktop/", "/DESKTOP/"))
-        argv = ["python3", f"{variant}/src/slack-bridge.py"]
-        for insensitive, status in ((True, "ok"), (False, "warn")):
-            with mock.patch.object(bridge_engine.os.path, "samefile",
-                                   lambda a, b, _r=insensitive: _r):
-                got = self._probe({"19": argv})
-            self.assertEqual(got["status"], status, (insensitive, got))
+        for insensitive in (True, False):
+            with mock.patch.object(bridge_engine.os.path, "samefile", return_value=insensitive), \
+                    mock.patch.object(bridge_engine.os.path, "normcase", str.lower):
+                self.assertIs(bridge_engine._same_dir("desktop", "DESKTOP"), insensitive)
         with mock.patch.object(bridge_engine.os.path, "samefile", side_effect=OSError("gone")):
-            self.assertEqual(self._probe({"19": argv})["status"], "warn")
+            self.assertFalse(bridge_engine._same_dir("desktop", "DESKTOP"))
         with mock.patch.object(bridge_engine.os.path, "samefile", side_effect=AssertionError):
             got = self._probe({"19": ["python3", f"{self.old}/src/slack-bridge.py"]})
         self.assertEqual(got["status"], "warn", got)  # spellings that differ beyond case
 
     def test_case_variant_against_the_real_volume(self):
-        variant = Path(str(self.core).replace("/desktop/", "/DESKTOP/"))
+        variant = self.tmp / "DESKTOP" / "engine" / "sutando"
         insensitive = variant.exists()
         got = self._probe({"20": ["python3", f"{variant}/src/slack-bridge.py"]})
         self.assertEqual(got["status"], "ok" if insensitive else "warn", (insensitive, got))
 
-    def test_windows_is_unknown_and_says_why(self):
+    def test_windows_scan_failure_is_unknown(self):
         def never(script):
-            raise AssertionError("no scan on Windows")
-        got = bridge_engine.check_bridge_engine_match(self.core, never, platform="win32")
-        self.assertEqual(got, {"name": "bridge-engine-match", "status": "unknown",
-                               "detail": "not checked on Windows: there is no reader here for a "
-                                         "process's argv vector or working directory"})
+            raise AssertionError("no pgrep on Windows")
+        with mock.patch("sutando_platform.windows_process_rows", return_value=None) as scan:
+            got = bridge_engine.check_bridge_engine_match(self.core, never, platform="win32")
+        scan.assert_called_once_with()
+        self.assertEqual(got["status"], "unknown")
+        self.assertIn("slack-bridge: process scan failed", got["detail"])
 
     def test_no_bridge(self):
         got = self._probe({})
@@ -229,6 +228,7 @@ class Readers(unittest.TestCase):
         self.assertIsNone(op(["python3", "-u", "-X"]))
         self.assertEqual(op(["python3", "--", "/e/src/slack-bridge.py"]), "/e/src/slack-bridge.py")
         self.assertIsNone(op(["python3", "--"]))
+        self.assertEqual(op(["python3", "--check-hash-based-pycs", "always", "/e/src/slack-bridge.py"]), "/e/src/slack-bridge.py")
         self.assertEqual(op(["python3", "/e/src/slack-bridge.py", "--foo"]), "/e/src/slack-bridge.py")
 
     def test_read_argv_is_the_vector_and_never_ps(self):
@@ -239,10 +239,12 @@ class Readers(unittest.TestCase):
             for none in (None, []):
                 with mock.patch.object(bridge_engine, "_argv_vector", lambda pid, _n=none: _n):
                     self.assertIsNone(bridge_engine.read_argv(me))
-        vec = bridge_engine.read_argv(me)
-        self.assertIsInstance(vec, list)
-        self.assertIn(Path(__file__).name, " ".join(vec))
+        if os.name != "nt":  # Windows has no reader for another process's arguments
+            vec = bridge_engine.read_argv(me)
+            self.assertIsInstance(vec, list)
+            self.assertIn(Path(__file__).name, " ".join(vec))
 
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a permission there")
     def test_read_cwd_from_proc(self):
         root = Path(tempfile.mkdtemp())
         (root / "41").mkdir()
@@ -266,6 +268,12 @@ class Readers(unittest.TestCase):
 
 
 class HealthCheckWiring(unittest.TestCase):
+    def setUp(self):
+        # These fixtures supply the Unix process probe.
+        platform = mock.patch.object(bridge_engine, "sys", platform="linux")
+        platform.start()
+        self.addCleanup(platform.stop)
+
     def test_a_crashing_probe_is_unknown_not_ok(self):
         health = self._health()
         with mock.patch.object(bridge_engine, "check_bridge_engine_match",

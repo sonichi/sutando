@@ -70,7 +70,7 @@ add_task_watch_mod "${SUTANDO_TASK_WATCH_MOD_WORKER:-1}"
 # The plugin dirs the owner recorded for this worker (pool_manage.py plugins). Used as given:
 # spawn_worker.plan() is what checks them, so a launch outside it gets no check here.
 while IFS= read -r _plugin_dir; do
-  if [ -n "$_plugin_dir" ]; then SURFACE_ARGS+=(--plugin-dir "$_plugin_dir"); fi
+  if [ -n "$_plugin_dir" ]; then add_plugin_dir "$_plugin_dir" || true; fi
 done <<< "${SUTANDO_WORKER_PLUGIN_DIRS:-}"
 unset _plugin_dir
 if [ "${1:-}" = "--print-surface-args" ]; then
@@ -83,6 +83,8 @@ BOOT_PROMPT="/startup --worker"
 SESSION_ARGS=()
 if [ -n "${SUTANDO_CLAUDE_RESUME:-}" ]; then
   SESSION_ARGS=(--resume "$SUTANDO_CLAUDE_RESUME")
+  # The worker can't notice by itself that it came back without its latest turns.
+  if [ -n "${SUTANDO_RESUME_NOTE:-}" ]; then BOOT_PROMPT="$BOOT_PROMPT $SUTANDO_RESUME_NOTE"; fi
 elif [ -n "${SUTANDO_CLAUDE_SESSION_ID:-}" ]; then
   SESSION_ARGS=(--session-id "$SUTANDO_CLAUDE_SESSION_ID")
 fi

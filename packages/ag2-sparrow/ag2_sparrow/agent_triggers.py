@@ -21,6 +21,11 @@ This module is the one owner of that vocabulary:
 - resolve_task also reads a room message's mention facts: one the broker says addresses
   neither this agent nor its owner (an agent appointed to watch the room sees every message)
   runs UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
+- One the platform marks `watch_mode: observe` is only read: OBSERVE_PLAYBOOK, and nothing goes to the
+  room. So is every message of a watched room (`room_watch: observe`) without `sender_may_ask: true`,
+  one that addresses the agent included. A watch_mode this engine does not know, or an empty one, is read the
+  same way.
+  Without these headers, and with `watch_mode: answer`, nothing is different.
 
 Stdlib plus the vendored local_task_protocol (for --task-file), copied verbatim into
 ag2-sparrow by tools/sync_from_src.py.
@@ -59,6 +64,10 @@ REGISTRY_PLAYBOOKS = frozenset(EVENT_PLAYBOOKS.values())
 
 # A room message that addresses neither this agent nor its owner: a watcher's view, not an event.
 UNADDRESSED_PLAYBOOK = "room-watch"
+# The platform's `watch_mode` on a room message: `answer`, or `observe` (read it, never answer it in the room).
+WATCH_ANSWER, WATCH_OBSERVE = "answer", "observe"
+_NO_WORD = "unknown"     # stands for a watch_mode that came empty
+OBSERVE_PLAYBOOK = "room-observe"
 # Any of these exactly "true" means the message is a reply, thread turn or owner mention to answer.
 _ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread", "owner_mentioned")
 
@@ -136,8 +145,70 @@ def unaddressed_room_message(headers) -> bool:
     return all(flag(key) != "true" for key in _ADDRESSED_FLAGS)
 
 
+def _watch_mode(headers) -> str:
+    """"" only where the platform says nothing: a value that is there but empty is an unknown word."""
+    mode = headers.get("watch_mode")
+    return "" if mode is None or headers.get("channel_kind") == "dm" else str(mode).strip() or _NO_WORD
+
+
+def served_facts(task) -> dict:
+    """The words read_only_message goes by, from a task as the platform serves it, as its task file carries them."""
+    facts = {}
+    if "watch_mode" in task:
+        facts["watch_mode"] = " ".join(str(task["watch_mode"] or "").split()) or _NO_WORD
+    if task.get("room_watch") == WATCH_OBSERVE:     # its one value; any other says nothing
+        facts["room_watch"] = WATCH_OBSERVE
+    if "sender_may_ask" in task:        # only the JSON true is a yes: a string, a number or null is not
+        facts["sender_may_ask"] = "true" if task["sender_may_ask"] is True else "false"
+    return facts
+
+
+def read_only_served(task) -> bool:
+    """read_only_message for a task as the platform serves it, before it has a file."""
+    return read_only_message({**served_facts(task), "channel_kind": task.get("channel_kind")})
+
+
+def read_only_message(headers) -> bool:
+    """Whether this room message is context only: it starts no request, and nothing is posted in the room for it.
+    So is one the platform marks `watch_mode: observe` (or with a word this engine does not know), and, in a room
+    it says is watched, one whose sender it does not say may ask. Without either header nothing is different."""
+    if _watch_mode(headers) not in ("", WATCH_ANSWER):
+        return True
+    return (headers.get("channel_kind") != "dm" and headers.get("room_watch") == WATCH_OBSERVE
+            and headers.get("sender_may_ask") != "true")
+
+
+def owner_may_hear(headers) -> bool:
+    """False for a `watch_mode` this engine does not know, which allows no word to anyone, the owner included,
+    whatever else the message carries."""
+    return _watch_mode(headers) in ("", WATCH_ANSWER, WATCH_OBSERVE)
+
+
+def observed_message(headers) -> bool:
+    """Whether a message that is only read may be told to the owner."""
+    return read_only_message(headers) and owner_may_hear(headers)
+
+
+def for_owner(headers, owner: str, read_only: bool = False) -> bool:
+    """The one check of whether anything about this message may reach `owner`, the owner checked now. A message
+    that is only read is for the owner the server wrote on it when it arrived (`watched_for`), and for nobody when
+    that is missing, not readable or somebody else. Any other message is not limited here.
+    `read_only`: it is known to be one, whatever is left of its headers."""
+    if not (read_only or read_only_message(headers)):
+        return True
+    return owner_may_hear(headers) and bool(owner) and headers.get("watched_for") == owner
+
+
+def observes(skills_root: Path) -> bool:
+    """Whether OBSERVE_PLAYBOOK is installed under skills_root: an observed message has somewhere to go."""
+    return _skill_file(skills_root, OBSERVE_PLAYBOOK) is not None
+
+
 def resolve_task(headers, skills_root: Path) -> Optional[Path]:
-    """resolve_playbook for a task's own headers, then UNADDRESSED_PLAYBOOK for an unaddressed message."""
+    """OBSERVE_PLAYBOOK, and no other, for a message that is only read, whatever event or playbook it names; else
+    resolve_playbook for the task's own headers, then UNADDRESSED_PLAYBOOK for an unaddressed message."""
+    if read_only_message(headers):
+        return _skill_file(skills_root, OBSERVE_PLAYBOOK)
     path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
     if path is None and unaddressed_room_message(headers):
         path = _skill_file(skills_root, UNADDRESSED_PLAYBOOK)
@@ -150,6 +221,14 @@ def _task_headers(task_file: Path) -> dict:
     except ImportError:
         from local_task_protocol import parse_task_headers
     return parse_task_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
+
+
+def read_only_task(task_file: Path) -> bool:
+    """read_only_message for a task file; False for one that cannot be read, which nobody answers either."""
+    try:
+        return read_only_message(_task_headers(Path(task_file)))
+    except OSError:
+        return False
 
 
 def _main(argv) -> int:

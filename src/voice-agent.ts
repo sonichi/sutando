@@ -30,7 +30,7 @@
 import 'dotenv/config';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { z } from 'zod';
-import { existsSync, readFileSync, unlinkSync, mkdirSync, copyFileSync, appendFileSync, writeFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, unlinkSync, mkdirSync, copyFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { notify as platformNotify } from './platform.js';
 import { inlineTools, personalSkillSetups, personalVoiceSurface, describeVoiceTasks, voiceTaskCounts, voiceTaskStatusSnapshot, heardByUser, resultsNotYetTold } from './inline-tools.js';
 import { createClientFrameHub } from './client-frame-hub.js';
@@ -40,9 +40,11 @@ import { clearActiveArtifact } from './artifact-cache-tools.js';
 import { injectText, injectSilentContext } from './browser-tools.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
+import { liveTranscriptInUse, onLiveTranscriptReleased } from './recording-tools.js';
+import { voiceTranscriptPath,startLiveTranscript, appendLiveTranscript, removeLiveFile, removeLeftoverTranscripts } from './live-transcript.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
-import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
+import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, MEETING_NOT_STARTED_SAY, MEETING_RESTARTED_SAY, noteAudioForEntry, restoreAfterFreshConnection } from './meeting-dictation.js';
+import { transcriberSignIn } from './meeting-transcriber.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
 function assertMacOS() {
@@ -67,18 +69,25 @@ import { deliverWithRetry } from './inject-delivery.js';
 import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
+import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
+import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
+import { cleanVaultTurns } from './vault-set-clean.js';
+import { textSize } from './text-size.js';
 import { ConversationLogStore } from './conversation-log-store.js';
+import { sessionLog } from './voice-session-log.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
+import { createVoiceReturn, type ReturnSession } from './voice-return.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer, resultsOnTheirWay } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { answeringToolNames, reportActions, SCREEN_ACTION_TOOLS, type ReportAction } from './voice-answering-tools.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
-import { createGeminiTurnClassifier, createGeminiWorkCheck, WORK_CHECK_MODEL } from './work-request-check.js';
+import { WORK_CHECK_MODEL } from './work-request-check.js';
+import { relayChecksFor } from './work-request-rules.js';
 import {
 	classifyTransportClose,
 	fatalCloseForRecovery,
@@ -322,7 +331,7 @@ const VOICE_SHADOW_STT = VOICE_AGENT_CONFIG.shadowStt === true;
 // "divergenceCorrection": true additionally speaks a self-correction when
 // the shadow pass disagrees. Requires shadowStt.
 const VOICE_DIVERGENCE_CORRECTION = VOICE_AGENT_CONFIG.divergenceCorrection === true;
-// The relay agent's text-model checks: on by default; "relayCheck": false turns them off, {"model": …} picks the model.
+// The relay agent's checks: local rules by default; {"judge": "gemini"} opts in to the Gemini judge; "relayCheck": false turns them off.
 const RELAY_CHECK = resolveRelayCheck(VOICE_AGENT_CONFIG, WORK_CHECK_MODEL);
 // Phase 0.5 seams (design §2.1/§2.2): OFF unless configured — with nothing
 // set the VoiceSession config carries neither key and the wire behaviour is
@@ -368,6 +377,7 @@ if (CARTESIA_API_KEY) {
 // their own key or routing to `createGoogleGenerativeAI({apiKey:GEMINI_API_KEY})`.
 const google = createGoogleGenerativeAI({ apiKey: GEMINI_VOICE_API_KEY });
 let sessionRef: VoiceSession | null = null;
+let emptyVoiceTranscript: () => void = () => {};
 
 function ts(): string { return new Date().toISOString().slice(11, 23); }
 
@@ -389,9 +399,10 @@ function enterMeetingDictation() {
 	const seq = ++meetingEntrySeq;
 	meetingDictation?.enter().catch((err) => {
 		console.error(`${ts()} [MeetingDictation] enter failed: ${err?.message ?? err}`);
-		if (seq !== meetingEntrySeq) return;
+		if (seq !== meetingEntrySeq || !meetingActive) return;
 		noteMeetingState(false);
 		writeVoiceModeSentinel();
+		void meetingDictation?.tell(MEETING_NOT_STARTED_SAY);
 	});
 }
 // Third base mode (mirrors discord-voice PR #39: active ⊕ meeting ⊕ presenter,
@@ -449,6 +460,12 @@ function applyModeRequest() {
 }
 setInterval(applyModeRequest, 1_000);
 
+// The last process still said "meeting" when it ended, so a restart cut that meeting short.
+// The marker stays until that is said, also over further restarts.
+const MEETING_CUT_SHORT = join(WORKSPACE_DIR, 'state', 'meeting-cut-short');
+try {
+	if (readFileSync(join(WORKSPACE_DIR, 'state', 'voice-mode.txt'), 'utf-8').trim() === 'meeting') writeFileSync(MEETING_CUT_SHORT, '');
+} catch { /* no earlier process */ }
 writeVoiceModeSentinel();
 
 // =============================================================================
@@ -544,7 +561,9 @@ let userHasInterrupted = false;
 // post-goodbye farewell turn ("Farewell. Talk to you next time.")
 // accumulates in items AFTER the end_session clear and contaminates
 // the next reconnect.
-let sessionEnding = false;
+const goodbyeWindow = createGoodbyeWindow();
+/** Items said while a goodbye closed the session: marked when their turn ends, read by the log store when it writes. */
+const closingItems = new WeakSet<object>();
 
 // Intentionally unused: kept out of the tool list on purpose — see the
 // "endSession intentionally NOT in the tool list" note at the tools: field below.
@@ -556,7 +575,7 @@ const endSession: ToolDefinition = {
 	execution: 'inline',
 	execute: async (_args, ctx) => {
 		console.log(`${ts()} [end_session] firing (userTurnCount=${userTurnCount}, userHasInterrupted=${userHasInterrupted})`);
-		sessionEnding = true;
+		goodbyeWindow.goodbye();
 		// Write a session-boundary marker to conversation.log so the next
 		// getRecentConversation(N) call trims at this point and doesn't
 		// replay goodbye text from this session into the reconnect
@@ -610,6 +629,8 @@ let voiceSessionRef: VoiceSession | null = null;
 // the sessionEnding turn.end sweep.
 // Runs right before a clear: the call's report keeps what is about to go.
 let beforeConversationClear: () => void = () => {};
+// The goodbye window's hand-over (flush the waiting transcript, mark): first thing before every clear we make.
+let handOverWords: () => void = () => {};
 // Skills told each time the user's speech is transcribed (onUserSpoke).
 const userSpokeHandlers: Array<() => void> = [];
 // The compressed summary of the older conversation (bodhi keeps the slot, sutando fills it).
@@ -621,6 +642,7 @@ const conversationSummary = createConversationSummarizer({
 });
 const itemsClear = createConversationClearHelper(
 	(reason) => {
+		handOverWords();
 		beforeConversationClear();
 		const cleared = voiceSessionRef?.resetConversationContext(reason).cleared ?? 0;
 		conversationSummary.clear();
@@ -633,7 +655,8 @@ const itemsClear = createConversationClearHelper(
 const conversationLogStore = new ConversationLogStore({
 	log: (role, text, sessionId, at) => logConversationAsync(role, text, sessionId, at),
 	boundary: (reason) => logSessionBoundaryAsync(reason),
-	suppress: () => sessionEnding,
+	suppress: (item) => closingItems.has(item),
+	settled: async () => { await (voiceSessionRef as any)?.historyWriter?.drain?.(); },
 });
 // P7 D7.3 stale-repeat goodbye guard (Tranche A engine-side). The guard
 // compares against userTurnCount, which resets per logical session — every
@@ -643,7 +666,7 @@ let goodbyeGuard = initialGoodbyeGuard();
 function resetSessionGateState(): void {
 	userTurnCount = 0;
 	userHasInterrupted = false;
-	sessionEnding = false;
+	goodbyeWindow.reset();
 	goodbyeGuard = initialGoodbyeGuard();
 }
 
@@ -671,6 +694,13 @@ const answeringTools = answeringToolNames(personalVoiceSurface.answeringTools);
 // Injection seam for the tuned factories in voice-agent-config.ts: this
 // module owns the session-gate + mode state; the config module owns the
 // prompt strings (CLAUDE.md: prompts preserved exactly).
+const voiceReturn = createVoiceReturn({
+	conversationGoesOn: () => getRecentConversation(1) !== '',
+	mustStayQuiet: () => { const mode = resolveCurrentMode(); return mode.isMeeting || mode.isPresenter; },
+	modelIsBusy: () => resultsOnTheirWay() > 0,
+	secondsSinceLastTurn: getSecondsSinceLastTurn,
+	log: (m) => console.log(`${ts()} ${m}`),
+});
 const _configCtx: VoiceConfigContext = {
 	resolveCurrentMode,
 	isMeetingActive: () => meetingActive,
@@ -679,7 +709,7 @@ const _configCtx: VoiceConfigContext = {
 	resetSessionGates: () => { resetSessionGateState(); },
 	resetNoteViewingDebounce,
 	getRecentConversation,
-	getSecondsSinceLastTurn,
+	getSecondsAway: () => voiceReturn.secondsAway(),
 };
 
 const mainAgent: MainAgent = {
@@ -756,7 +786,7 @@ const mainAgent: MainAgent = {
 			const turns = ctx.getRecentTurns(2) as Array<{ role?: string; content?: string }>;
 			const lastAssistant = turns.filter(t => t?.role === 'assistant').pop();
 			const lastText = (lastAssistant?.content || '').trim();
-			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length} "${lastText.slice(0, 50)}"`);
+			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length}`);
 			if (lastText.length === 0 || lastText.length >= 80) return;
 			const FAREWELL_START = /^(goodbye|bye\b|farewell|good\s*bye|see you)/i;
 			if (!FAREWELL_START.test(lastText)) return;
@@ -770,15 +800,25 @@ const mainAgent: MainAgent = {
 			}
 			goodbyeGuard = verdict.next;
 			console.log(`${ts()} [Agent] Strict goodbye detected — closing client in 3s`);
+			goodbyeWindow.goodbye();
 			conversationLogStore.markBoundary('voice_goodbye');
 			(ctx as any).sendJsonToClient?.({ type: 'session_end', reason: 'user_goodbye' });
-			setTimeout(() => {
-				try {
-					itemsClear.clear('voice_goodbye');
-					const ct = (voiceSessionRef as any)?.clientTransport;
-					ct?.client?.close(4000, 'goodbye');
-				} catch {}
-			}, 3000);
+			scheduleGoodbyeClose({
+				win: goodbyeWindow,
+				client: () => (voiceSessionRef as any)?.clientTransport?.client,
+				now: Date.now,
+				after: (ms, fn) => { setTimeout(fn, ms); },
+				close: () => {
+					try {
+						goodbyeWindow.clientClosed();
+						// No stall recovery for a session that ended: it would reconnect and ask the model to answer.
+						(voiceSessionRef as any)?.reconnector?.disarmResponseWatchdog?.();
+						itemsClear.clear('voice_goodbye');
+						const ct = (voiceSessionRef as any)?.clientTransport;
+						ct?.client?.close(4000, 'goodbye');
+					} catch {}
+				},
+			});
 		} catch (e) {
 			console.error(`${ts()} [Agent] goodbye-detector error:`, e);
 		}
@@ -1007,7 +1047,8 @@ async function main() {
 	});
 
 	const meetingTranscriber = new GeminiLiveTranscribeSTTProvider({
-		apiKey: GEMINI_VOICE_API_KEY,
+		...transcriberSignIn(GEMINI_VOICE_API_KEY),
+		onFatal: () => { void meetingDictation?.transcriberGaveUp(); },
 		// The exit phrase names Sutando; without the hint it transcribes as "Siddhartha"/"Sutanu".
 		customVocabulary: ['Sutando'],
 		log: (m) => console.log(`${ts()} ${m}`),
@@ -1032,20 +1073,22 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		inject: (text) => { void sessionRef?.injectText(text, { mode: 'live' }); },
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
+	// Gemini only when the owner chose it; the turn check exists only then.
+	const relayChecks = relayChecksFor(RELAY_CHECK, { apiKey: () => GEMINI_VOICE_API_KEY, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules });
 	const relayAgent = new RelayAgent({
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
 		store: voiceTaskStore,
 		speech: speechGate,
-		// A text model, not the voice model, decides whether a request is complete enough to submit.
-		check: RELAY_CHECK ? createGeminiWorkCheck({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`) }) : undefined,
+		// The relay, not the voice model, decides whether a request is complete enough to submit.
+		check: relayChecks.check,
 		// From the live conversation, not conversation.log: the log is written asynchronously, so a check that
 		// starts right after a turn would miss the voice model's own reply (2026-10-12 00:06: it missed "哪一个餐馆？"
 		// and sent "那个餐馆的 menu" with the blank in it).
 		recentConversation: () => recentConversationLines(sessionRef?.conversationContext.items ?? [], 8) || getRecentConversation(8),
-		// Every finished user turn too, whatever tool the voice model chose: is it a request for the core?
+		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
-		classify: RELAY_CHECK ? createGeminiTurnClassifier({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules }) : undefined,
+		classify: relayChecks.classify,
 		notice: (text) => { sessionRef?.tryPublishSystemNotification(text); },
 		// A question for the user is said as live input once the model stops speaking, not queued as a notification.
 		ask: (text) => { relayAsk.ask(text); },
@@ -1064,6 +1107,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
+			emptyVoiceTranscript();
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
@@ -1080,6 +1124,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	voiceTaskStatus.changed();
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: SESSION_ID,
 		userId: 'user',
 		apiKey: GEMINI_VOICE_API_KEY,
@@ -1119,8 +1164,11 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// Frames the core does not own are offered to optional skills' handlers.
 		onClientCommand: (message) => clientFrames.dispatch(message),
 		onClientConnected: () => callEnd.clientConnected(),
+		suppressClientAutoActions: () => voiceReturn.holdsAutoGreeting(),
 		onClientDisconnected: () => {
 			callEnd.clientDisconnected();
+			voiceReturn.clientDisconnected();
+			goodbyeWindow.clientClosed();
 			// An origin belongs to the client that announced it; the next client announces its own.
 			if (getVoiceSessionOrigin()) console.log(`${ts()} [SessionOrigin] client gone — origin released`);
 			endVoiceClientSession();
@@ -1154,7 +1202,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 					}),
 					divergenceCorrection: VOICE_DIVERGENCE_CORRECTION,
 					onTranscriptionDivergence: (live: string, shadow: string, turnId?: number) => {
-						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): live="${live}" shadow="${shadow}"`);
+						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): live=${textSize(live)} shadow=${textSize(shadow)}`);
 					},
 				}
 			: {}),
@@ -1248,9 +1296,22 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			writeVoiceModeSentinel();
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
+		clientConnected: () => session.clientConnected,
 	});
 	// A fresh provider connection keeps only the recent conversation: meeting dictation restores the rest.
 	restoreAfterFreshConnection(session.eventBus, meetingDictation);
+	noteAudioForEntry(session as any, meetingEntry);
+	let shuttingDown = false;
+	if (existsSync(MEETING_CUT_SHORT)) {
+		// After the first turn, so the sentence does not cut into the greeting.
+		const off = session.eventBus.subscribe('turn.end', () => {
+			off();
+			void meetingDictation?.tell(MEETING_RESTARTED_SAY, () => {
+				// Closing the session also ends a turn, one that may not have been heard.
+				if (!shuttingDown) rmSync(MEETING_CUT_SHORT, { force: true });
+			});
+		});
+	}
 
 	// P7 D7.1: install the session-layer ledger wraps (audio ingress count +
 	// ingress-RMS speech tracker, audio_health heartbeat intercept, egress
@@ -1487,7 +1548,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				tm.flush = () => { try { reset(); } catch {} origFlush(); };
 			},
 			onBlocked: (buffered) =>
-				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${buffered.slice(0, 120)}`),
+				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${textSize(buffered)}`),
 			log: (m) => console.log(`${ts()} ${m}`),
 		});
 	})();
@@ -1520,8 +1581,18 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 
 	// P7 D7.3: the transcript cursor lives in the clear helper so every clear
 	// path rebases it with the items array (G-P7-8).
-	const liveTranscriptPath = VOICE_TRANSCRIPT_PATH;
-	try { writeFileSync(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\n\n`); } catch {}
+	removeLeftoverTranscripts('voice');
+	const liveTranscriptPath = voiceTranscriptPath();
+	const liveTranscriptHeader = () => `--- Live Transcript: ${new Date().toISOString()} ---\n\n`;
+	startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	// A conversation's words leave the file when it ends, unless a subtitle recording still reads it.
+	let emptyAfterRecording = false;
+	emptyVoiceTranscript = () => {
+		if (liveTranscriptInUse()) { emptyAfterRecording = true; return; }
+		emptyAfterRecording = false;
+		startLiveTranscript(liveTranscriptPath, liveTranscriptHeader());
+	};
+	onLiveTranscriptReleased(() => { if (emptyAfterRecording) emptyVoiceTranscript(); });
 	// The bridge reads the live turns when the work tool runs, so a task carries the
 	// owner's verbatim words; conversation.log is only written at turn end (below).
 	// Session-scoped, not client-scoped: the next session's registration replaces it.
@@ -1549,27 +1620,24 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		summary: session.conversationContext.summary,
 	}));
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
+	// The goodbye window follows the session's own events: after bodhi's history writer and the call report, before the logger below.
+	handOverWords = wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear }).handOver;
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
-		// If end_session fired this session, keep clearing items so
-		// bodhi's reconnect replay path has nothing goodbye-flavored
-		// to inject on the next reconnect. Items re-accumulate during
-		// the post-goodbye "Farewell. Talk to you next time." turns.
-		if (sessionEnding && Array.isArray(items) && items.length > 0) {
-			itemsClear.clear('session-ending-turn-end');
-			return;
-		}
-		for (const item of items.slice(itemsClear.cursor.index)) {
+		const cleaned = cleanVaultTurns(items).texts;
+		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
 			if (item.role === 'user' || item.role === 'assistant') {
-				console.log(`${ts()}   [${item.role}] ${item.content}`);
+				const said = cleaned[n];
+				console.log(`${ts()}   [${item.role}] ${textSize(said)}${said.startsWith('[System:') ? ' (system message)' : ''}`);
 				const evtRole = item.role === 'user' ? 'user' : 'sutando';
 				// utterance event push removed per #1052 — canonical record is
 				// the voice-table row ConversationLogStore writes
 				// (kind='user'/'agent', ts_unix). session_events keeps only
 				// lifecycle entries to stop triple-encoding the same atom.
-				recorder.transcript.push({ role: evtRole, text: item.content || '' });
+				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${item.content}\n`); } catch {}
+				emptyAfterRecording = false;
+				appendLiveTranscript(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`);
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get
 				// role='user' from bodhi's sendContent/transport but their
@@ -1578,14 +1646,14 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				if (item.role === 'user' && item.content && !item.content.startsWith('[System:')) {
 					userTurnCount++;
 					// The relay agent looks at every request, not only the ones the voice model sent with work.
-					relayAgent.onUserTurn(item.content);
+					relayAgent.onUserTurn(said);
 				}
 			}
 		}
 		itemsClear.cursor.index = items.length;
 	});
 	// After the logger: a summary moves items, and the cursor moves with them (onEvicted).
-	session.eventBus.subscribe('turn.end', () => { if (!sessionEnding) void conversationSummary.onTurnEnd(); });
+	session.eventBus.subscribe('turn.end', () => { if (!goodbyeWindow.ending()) void conversationSummary.onTurnEnd(); });
 
 	// Track user interruption events as a secondary signal for the
 	// end_session gate. bodhi fires turn.interrupted whenever the user's
@@ -1637,12 +1705,14 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	session.eventBus.subscribe('turn.interrupted', () => _duck('off'));
 
 	const shutdown = async () => {
+		shuttingDown = true;
 		console.log(`\n${ts()} Shutting down...`);
 		recorder.flush();
 		setVisionSession(null);
 		setSessionToolUpdater(null, []);
 		stopVisionControlServer();
 		await session.close('user_hangup');
+		removeLiveFile(liveTranscriptPath);
 		process.exit(0);
 	};
 	process.on('SIGINT', shutdown);
@@ -1736,6 +1806,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			// P7 D7.1: final ledger row for the departing epoch — written NOW
 			// (the crash-evidence rule: end-of-session-only flushes lose it).
 			audioHealth.onClientDisconnected();
+			meetingDictation?.sayingCutOff();
 			audioHealth.persistTick('final', false);
 			// Step 12/A9: client detach is a lifecycle transition (and may
 			// flip upstream backoff→idle now that no client is attached).
@@ -1768,7 +1839,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			}
 			// P7 D7.1: new client connection = new (pending) ledger epoch; the
 			// epoch value is minted on first heartbeat sight (nonce mapping).
+			goodbyeClientConnecting({ win: goodbyeWindow, itemsClear });
 			audioHealth.onClientConnected();
+			// The greeting's turn end says it first; this covers a greeting that stays silent.
+			setTimeout(() => { void meetingDictation?.sayUnsaid(); }, 5_000);
 			// Z3 fence: a REAL connection invalidates any pending
 			// probe/verifier idle-restore — the restore must never tear the
 			// upstream down under this client.
@@ -1784,7 +1858,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			if (/^(UPSTREAM_LOST|CONNECTING|RECONNECTING)$/.test(String(session.sessionManager.state)) && clearRouteRefusalForAttempt()) {
 				console.log(`${ts()} [VoiceFailure] client attached: region refusal cleared, its dial asks again`);
 			}
-			origConnect();
+			resetNoteViewingDebounce();
+			voiceReturn.clientConnecting(session as unknown as ReturnSession, origConnect);
 			// Step 12: immediate `agent.state` frame on every accepted real
 			// connection (after origConnect so `clientAttached` reads true),
 			// then repeats ride the upstream-transition subscription. Also
@@ -1818,7 +1893,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			console.log(`${ts()} [CallResult] Queueing call result for the conversation`);
 			// Same queue as task results, so a call that lands with them is spoken in turn, not over them.
 			durable.enqueue({ text: `[System: The phone call just completed. Tell the user this result naturally.]\n\nCall transcript:\n${transcript}`, framed: true });
-		} catch (err) { console.error(`${ts()} [CallResult] Error:`, err); }
+		} catch (err) {
+			// Only its name: a JSON error quotes the file, which holds the call's transcript.
+			console.error(`${ts()} [CallResult] Error: ${(err as Error)?.name ?? 'unknown'}`);
+		}
 	}, 2000);
 
 	// L2 initialized (Step 12): tools are loaded, the VoiceSession is

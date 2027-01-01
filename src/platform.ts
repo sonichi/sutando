@@ -17,8 +17,7 @@
  */
 
 import { execSync, execFile, execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, existsSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync } from 'node:fs';
 import { resolveMacosNotifications } from './sutando_config.js';
 
 export type SupportedPlatform = 'darwin' | 'win32' | 'linux';
@@ -114,17 +113,29 @@ export function notify(message: string, title = 'Sutando'): void {
 
 // ---------- Clipboard ----------
 
+function runWindowsClipboard(command: string, input?: string): string {
+	const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = "Stop"; ${command}`], {
+		input,
+		timeout: 3_000,
+		encoding: 'utf-8',
+		windowsHide: true,
+	});
+	// First: a command that fails before it reads a long text sets an EPIPE error as well.
+	if (r.status) throw new Error(r.stderr?.trim().split(/\r?\n/)[0] || `PowerShell exit code ${r.status}`);
+	if (r.error || r.status === null) {
+		const reason = r.error?.message ?? 'PowerShell was stopped';
+		const stopped = !r.error || (r.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
+		throw new Error(input !== undefined && stopped ? `${reason}. The text may have been copied anyway.` : reason);
+	}
+	return r.stdout;
+}
+
 export function clipboardRead(): string {
 	if (isMacOS()) {
 		return execSync('pbpaste', { encoding: 'utf-8', timeout: 2_000 });
 	}
 	if (isWindows()) {
-		const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::Out.Write((Get-Clipboard -Raw))'], {
-			timeout: 3_000,
-			encoding: 'utf-8',
-			windowsHide: true,
-		});
-		return r.stdout || '';
+		return runWindowsClipboard('[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::Out.Write((Get-Clipboard -Raw))');
 	}
 	try { return execSync('xclip -selection clipboard -o', { encoding: 'utf-8', timeout: 2_000 }); } catch { return ''; }
 }
@@ -136,12 +147,9 @@ export function clipboardWrite(text: string): void {
 	}
 	if (isWindows()) {
 		// Read stdin as UTF-8 without normalizing newlines or interpolating text.
-		spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())'], {
-			input: text,
-			encoding: 'utf-8',
-			timeout: 3_000,
-			windowsHide: true,
-		});
+		// Set-Clipboard refuses an empty text, and $null clears the clipboard.
+		if (text === '') runWindowsClipboard('Set-Clipboard -Value $null', text);
+		else runWindowsClipboard('[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Console]::InputEncoding; Set-Clipboard -Value ([Console]::In.ReadToEnd())', text);
 		return;
 	}
 	try { execSync('xclip -selection clipboard', { input: text, encoding: 'utf-8', timeout: 2_000 }); } catch {}
@@ -211,43 +219,6 @@ export function isPortInUse(port: number): boolean {
 		const r = spawnSync('netstat', ['-ano'], { timeout: 5_000, encoding: 'utf-8', windowsHide: true });
 		const needle = `:${port} `;
 		return (r.stdout || '').split('\n').some(line => line.includes(needle) && line.toUpperCase().includes('LISTENING'));
-	}
-	return false;
-}
-
-// ---------- Screen capture ----------
-
-/**
- * Capture the entire primary display to `outPath`. Returns true on success.
- * `format` is 'png' or 'jpg'. The Windows backend uses System.Drawing via
- * PowerShell; the macOS backend uses /usr/sbin/screencapture.
- */
-export function captureScreen(outPath: string, format: 'png' | 'jpg' = 'png'): boolean {
-	try {
-		mkdirSync(dirname(outPath), { recursive: true });
-	} catch {}
-	if (isMacOS()) {
-		const typeFlag = format === 'jpg' ? 'jpg' : 'png';
-		const r = spawnSync('screencapture', ['-x', '-t', typeFlag, outPath], { timeout: 5_000 });
-		return r.status === 0 && existsSync(outPath);
-	}
-	if (isWindows()) {
-		const fmt = format === 'jpg' ? 'Jpeg' : 'Png';
-		const safe = outPath.replace(/'/g, "''");
-		const script =
-			`Add-Type -AssemblyName System.Windows.Forms; ` +
-			`Add-Type -AssemblyName System.Drawing; ` +
-			`$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; ` +
-			`$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; ` +
-			`$g = [System.Drawing.Graphics]::FromImage($bmp); ` +
-			`$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); ` +
-			`$bmp.Save('${safe}', [System.Drawing.Imaging.ImageFormat]::${fmt}); ` +
-			`$g.Dispose(); $bmp.Dispose();`;
-		const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-			timeout: 10_000,
-			windowsHide: true,
-		});
-		return r.status === 0 && existsSync(outPath);
 	}
 	return false;
 }
