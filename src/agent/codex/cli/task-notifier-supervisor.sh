@@ -184,6 +184,37 @@ session_role_verdict() {
   fi
 }
 
+# What the watchers' stamps in the state folder $1 say, in WATCHER_STAMPS; starts no program.
+read_watcher_stamps() {
+  local f line
+  WATCHER_STAMPS=""
+  for f in "$1"/watch-tasks-stream*.pid; do
+    line=""
+    { IFS= read -r line < "$f"; } 2>/dev/null
+    WATCHER_STAMPS+="$f=$line;"
+  done
+}
+
+# run_notifier_once's look at the role. Windows: every ROLE_POLL, and at once when a watcher stamped itself,
+# since a session watcher waits only 15 s for the standby to leave. Elsewhere: each time it is asked.
+session_watcher_took_over() {
+  local verdict
+  if [ -n "$ROLE_STATE_DIR" ]; then
+    read_watcher_stamps "$ROLE_STATE_DIR"
+    [ "$SECONDS" -ge "$ROLE_LOOK_AT" ] || [ "$WATCHER_STAMPS" != "$ROLE_STAMPS" ] || return 1
+  fi
+  verdict="$(session_role_verdict)"
+  if [ "$verdict" != unknown ]; then  # an unknown answer is asked again next time
+    ROLE_STAMPS="${WATCHER_STAMPS:-}"
+    ROLE_LOOK_AT=$((SECONDS + ${ROLE_POLL%%.*}))
+  fi
+  [ "$verdict" = yes ]
+}
+ROLE_STATE_DIR="" ROLE_STAMPS="" ROLE_LOOK_AT=0
+if sutando_host_windows && [ -n "$TASKS_DIR" ]; then
+  ROLE_STATE_DIR="$(workspace_dir_for_inbox "$TASKS_DIR")/state"
+fi
+
 stop_child() {
   [ -n "$child_pid" ] || return 0
   # The Python child calls setsid(), so its PID is also the notifier process
@@ -213,6 +244,7 @@ run_notifier_once() {
     "$NOTIFIER" &
   fi
   child_pid=$!
+  ROLE_LOOK_AT=0
   # Watch the role verdict while the child runs, UNCONDITIONALLY -- a
   # session-role watcher can arm at any moment and must end this notifier's
   # turn whether or not a pane/window was declared. Target liveness is only
@@ -224,7 +256,7 @@ run_notifier_once() {
       stop_child
       return 1
     fi
-    [ "$(session_role_verdict)" = "yes" ] && { stop_child; return 2; }
+    session_watcher_took_over && { stop_child; return 2; }
     sleep "$TARGET_POLL"
   done
   wait "$child_pid"
