@@ -77,7 +77,7 @@ const WHICH = { says: null as string | null }
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; checkDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; which?: string; noTmux?: boolean; kept?: Map<string, boolean>; keeperFails?: boolean | number; keeperSlow?: number } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; checkDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; typedDies?: boolean; which?: string; noTmux?: boolean; kept?: Map<string, boolean>; keeperFails?: boolean | number; keeperSlow?: number } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -125,6 +125,11 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
         // Input of its own: the engine lets go of the Stop, and a turn runs with it.
         w.promptSubmitted('composer')
         w.turnStart(undefined, argv[7])
+        if (opts.typedDies) {
+          w.turnIdle(undefined, { reason: 'error', answer: '' })
+          void w.flush()
+          return 'rc=0\n'
+        }
         w.toolBegan(); w.toolEnded()
         dispositions[argv[7].replace('TASK_FILE: ', '')] = 'answered'
         w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
@@ -2692,6 +2697,59 @@ test('session end kills only the spawned child and nothing restarts; /clear and 
   expect(h.spawns.length).toBe(1)
 })
 
+// A turn that ended with no Stop heard, then a refused submit. Which reason a "thrashing" end carries was never recorded:
+// 'error' is what the engine's types give for the context limit.
+async function cutOff(h: ReturnType<typeof setup>, opts: { hears?: boolean; stop?: boolean; reason?: string } = {}) {
+  h.w.hearsStops = opts.hears ?? true
+  await h.clock.advance(0)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'a long job')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  if (opts.stop) h.w.stopPressed()
+  h.w.turnIdle(undefined, { reason: opts.reason ?? 'error', answer: '' })
+  void h.w.flush()
+  await h.clock.advance(60_000)
+}
+
+test('a turn that died with nobody pressing Stop: the refused task is typed once, and no notice goes out', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await cutOff(h)
+  expect(h.typed).toEqual(['TASK_FILE: task-1.txt'])
+  await h.clock.advance(3_600_000)
+  expect(h.typed.length).toBe(1)
+  expect(h.publishes).toEqual([])
+})
+
+test('a real Stop after such an error still holds, and so does an engine that cannot tell', async () => {
+  for (const opts of [{ stop: true }, { hears: false }, { stop: true, reason: 'aborted' }]) {
+    const h = setup({ dropSubmits: 1 })
+    await cutOff(h, opts)
+    await h.clock.advance(3_600_000)
+    expect(h.typed).toEqual([])
+    expect(h.publishes.length).toBe(1)
+    expect(h.publishes[0].join(' ')).toContain('(Esc or Stop)')
+  }
+})
+
+test('a turn cut off as aborted with no Stop heard: nothing is typed, and the notice blames nobody', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await cutOff(h, { reason: 'aborted' })
+  await h.clock.advance(3_600_000)
+  expect(h.typed).toEqual([])
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0].join(' ')).toContain('I saw nobody press Esc or Stop')
+})
+
+test('the typed line dies the same way: nothing is typed a second time, and the owner is told the real cause', async () => {
+  const h = setup({ dropSubmits: 50, typedDies: true })
+  await cutOff(h)
+  await h.clock.advance(3_600_000)
+  expect(h.typed.length).toBe(1)
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0].join(' ')).toContain('I saw nobody press Esc or Stop')
+})
+
 // The register() glue, under the engine harness.
 function engine(on: On, opts: { env?: Record<string, string>; version?: string } = {}) {
   const logs: string[] = []
@@ -2770,3 +2828,51 @@ test('through the real entry point: a session refused for another account tells 
   await clock.advance(120_000)
   expect(published.map((p) => p[1]).slice(1)).toEqual(['My core session is running again and takes messages.'])
 })
+
+for (const [version, word] of [['2.1.354', 'yes'], ['2.1.353', 'not known']]) {
+  test(`through the real entry point: a Stop pressed on Claude Code ${version} is ${word === 'yes' ? 'heard' : 'not asked about'}`, async ($, on) => {
+    const clock = mock.clock(on)
+    const trail: string[] = []
+    const watcher = fakeChild()
+    const said = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    try {
+      on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+    } catch {
+      return // The harness runs on an engine without the event: nothing to hear.
+    }
+    on('session.version', () => ({ value: { version, base: version } }))
+    on('ui.log', () => ({ value: undefined }))
+    on('ui.status', () => ({ value: undefined }))
+    on('ui.toast', () => ({ value: undefined }))
+    on('turn.start', (_, e) => ({ turnId: e.turnId }))
+    on('turn.complete', (_, e) => ({ text: String(e.answer ?? '') }))
+    mock.env(on, { SUTANDO_TASK_WATCH_MOD: '1' })
+    on('process.run', (_, e) => {
+      const argv = [...e.argv]
+      trail.push(argv.join(' '))
+      if (argv[2] === 'python-bin') return said('/py\n')
+      if (argv[2] === 'workspace') return said('/ws\n')
+      if (argv[2] === 'watch-argv') return said(WATCH_ARGV.join('\n') + '\n')
+      if (argv[2] === 'role-present') return said('no\n')
+      if (argv[1]?.endsWith('/task_disposition.py')) return said('pending\n')
+      return said('')
+    })
+    on('process.spawn', async function* () {
+      for (;;) {
+        const r = await watcher.child.next()
+        if (r.done) return r.value
+        yield r.value
+      }
+    })
+    on('prompt.submit', () => ({ drop: STOP_DROP }))
+    await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+    await $.turn.start({ turnId: 't1', text: 'work' } as never)
+    watcher.out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await clock.advance(2_000)
+    await $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' } as never)
+    await $.turn.complete({ turnId: 't1', reason: 'error', answer: '', durationMs: 1, isAborted: false } as never)
+    await clock.advance(30_000)
+    expect(trail.join('\n')).toContain(`the last turn ended as error; a Stop pressed since: ${word}`)
+  })
+}
