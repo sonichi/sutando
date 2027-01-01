@@ -348,6 +348,16 @@ class AnswerGoesToItsAsker(_Room):
                 self.assertEqual(result_publish.main(["x", str(self.ws / "results" / f"{tid}.txt")]), 0)
             self.assertEqual([c.args[1] for c in ack.call_args_list], acked)
 
+    def test_a_press_whose_card_cannot_be_closed_never_fails_the_publish(self):
+        import result_publish  # noqa: PLC0415
+        with mock.patch.object(reader, "_adapter", return_value=(None, "no store")):
+            self.assertFalse(reader.ack_event(self.ws, "$card-a")[0])
+        with mock.patch.object(reader, "_adapter", return_value=(room_db, "")), \
+                mock.patch.object(room_db, "ack_event", side_effect=OSError("disk")):
+            self.assertEqual(reader.ack_event(self.ws, "$card-a"), (False, "not acknowledged: adapter failed (OSError: disk)"))
+        with mock.patch("local_task_protocol.find_archived_task", side_effect=OSError("disk")):
+            result_publish._ack_pressed_card(self.ws / "results" / "task-none.txt")
+
     def test_another_sessions_answer_is_named_but_not_handed_out_or_owed(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
         before = self.m.get(card).subject
