@@ -112,6 +112,10 @@ What closes a stop, for the engine and for a reader:
   or another: no second card is sent, and the stop stays open, under the same id and marks, until every model
   it was met on is confirmed working. `recovered_stops` lists it only then. The whole account's limit covers
   every model and still ends on any.
+- A limit read again that cannot be shown to be the open stop's closes nothing and names nothing. The engine
+  logs it and keeps it with the stop (`doubts` in `state/core-quota-card.json`, not sent): the account could
+  not be read, the model could not be read, the stop's own first model is not known, or the text may be left
+  over on the screen. In the last case the stop still waits for that model to work.
 - A reset time closes nothing, whether it has passed or not. It is only a reason to look again.
 - An account or a model that cannot be read now closes no stop.
 - A stop whose account could not be read when it started has no proof of its end, and neither has a limit

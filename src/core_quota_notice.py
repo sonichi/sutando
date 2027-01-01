@@ -43,6 +43,10 @@ OWED_KEEP = 50
 RECOVERED_FILE = ("state", "core-quota-recovered.json")
 RECOVERED_KEEP = 20
 RECOVERED_S = 24 * 3600.0
+# Why a reading taken for a stop already told is not proof that it is that one (`doubts`, for whoever looks into it).
+NO_ACCOUNT, NO_MODEL = "account not confirmed", "model not read"
+FIRST_UNKNOWN, FROM_SCREEN = "first model not known", "may be left over on the screen"
+DOUBTS_KEEP = 10
 OTHERS_TOLD = 4     # how many other open stops the heartbeat names beside the newest; the record keeps all
 SEND_TIMEOUT_S = 90.0
 AGAIN_TRIES = 5     # a follow-up card that failed is tried again, RETRY_S doubling this many times, then at that pace
@@ -466,6 +470,29 @@ class QuotaNotice:
             return rec
         return dict(rec, unsure=[*(rec.get("unsure") or []), model])
 
+    def _doubted(self, rec: dict, others: list, on: str, of: Optional[str], fresh: bool) -> dict:
+        """`rec`, a stop already told, with what this reading of a limit leaves unproven kept in `doubts`: evidence
+        for whoever looks into it. It names no model for the stop and closes nothing; where the reading may be this
+        account's, `_unsure` keeps the stop open. `fresh`: a turn was really refused now, so it is no old text."""
+        model, met = of or self._model(), self._met(rec)
+        rows = [r for r in rec.get("doubts") or [] if not (fresh and on and on == rec.get("on") and r[:2] == [model, FROM_SCREEN])]
+        if not on or on != rec.get("on"):
+            why = NO_ACCOUNT
+        elif rec.get("of") == "" or of == "":
+            why = ""                    # the whole account's limit, on this account, covers every model
+        elif not model:
+            why = NO_MODEL
+        elif not met:
+            why = FIRST_UNKNOWN
+        else:
+            known = any(model in self._met(r) for r in (dict(rec, unsure=[]), *others) if r.get("on") == on)
+            why = "" if fresh or known or model in (rec.get("unsure") or []) else FROM_SCREEN
+        if why and [model, why] not in [r[:2] for r in rows]:
+            self.log("limit reading not proven to be stop %s: %s (model %s)" % (rec.get("stop"), why, model or "not read"))
+            rows = [*rows, [model, why, self.now()]][-DOUBTS_KEEP:]
+        out = {k: v for k, v in rec.items() if k != "doubts"}
+        return dict(out, doubts=rows) if rows else out
+
     def _rest(self, rec: dict, model: str) -> Optional[dict]:
         """What is left of `rec`, still open, now that `model` is proven to work; None when that was all of it.
         Its marks stay as the card was sent."""
@@ -474,6 +501,8 @@ class QuotaNotice:
             return None
         gone = ("back", "by", "unsure") + (() if rec.get("of") == left[0] else ("of", "ran"))
         out = {k: v for k, v in rec.items() if k not in gone}
+        if out.get("doubts"):           # that model works: nothing left over from it is in doubt any more
+            out["doubts"] = [r for r in out["doubts"] if r[:2] != [model, FROM_SCREEN]]
         return {**out, **({} if out.get("of") else {"ran": left[0]}), **({"unsure": left[1:]} if left[1:] else {})}
 
     @staticmethod
@@ -771,11 +800,13 @@ class QuotaNotice:
         return out
 
     def hit(self, reset: str = "", reset_at=None, tasks: Sequence[str] = (), why: str = "quota",
-            credits: bool = False, note: str = "", switched: bool = False, model: Optional[str] = None) -> str:
+            credits: bool = False, note: str = "", switched: bool = False, model: Optional[str] = None,
+            fresh: bool = False) -> str:
         """The runtime said it is out of usage (`why` SIGNED_OUT: it is signed out, told the same way). 'quota-card' (posted to the owner's DM), 'quota-not-posted'
         (tried again later), or '' (told already this episode, or tried too recently). `tasks`: the
         owner's messages now waiting on the limit; each gets the card once ('quota-card-again').
         `model`: the one whose own limit it is, "" for the whole account's, None when that is not known.
+        `fresh`: a turn was refused just now; without it the limit is read off a screen or a hold and may be old.
         The limit or sign-out of another account, or another model's limit, is a stop of its own; the one told
         stays open."""
         self._reopen_owed()
@@ -816,7 +847,8 @@ class QuotaNotice:
             others = self._put_aside(r, others)
         if not all([self._end(ended) for ended in over if ended not in aside]):
             return "quota-not-posted"    # its close is not on disk: the record stays, and this comes again
-        if not rec.get("since"):
+        known = bool(rec.get("since"))
+        if not known:
             # One id for this limit or sign-out, from its first sight to its end: every card, retry and
             # close of it names this and nothing else, so a later one of the same cause is never touched.
             rec = {"since": at, "stop": new_stop_id()}
@@ -829,6 +861,8 @@ class QuotaNotice:
             rec.update(self._marks(on, rec.get("of")))
         elif not rec.get("stop") and not rec.get("events"):
             rec = dict(rec, stop=new_stop_id())     # told before stops had ids and still on: one from now on
+        if known and why != SIGNED_OUT:
+            rec = self._doubted(rec, others, on, of, fresh)
         if of is None:
             rec = self._unsure(rec, others)
         if others:

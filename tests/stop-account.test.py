@@ -562,6 +562,103 @@ class Recovered(Stops):
         self.works_on("opus")
         self.assertEqual(self.told(), ([], [stop]))
 
+    def doubts(self):
+        """What the newest stop's record holds as unproven: (model, why)."""
+        rec = self.notice().load()
+        return [tuple(r[:2]) for r in (rec if rec.get("since") else rec.get("last") or (rec.get("others") or [{}])[0]).get("doubts", [])]
+
+    def test_a_first_limit_without_a_model_gets_none_from_a_later_reading_which_is_kept_as_evidence(self):
+        """The same limit may be read again as Sonnet's, named or not: nobody can show it is the first one's model."""
+        for named in (None, "sonnet"):
+            with self.subTest(named=named):
+                self.setUp()
+                [stop] = self.met(("", None), ("sonnet", named), ("sonnet", named))
+                self.assertEqual(self.doubts(), [("sonnet", cqn.FIRST_UNKNOWN)], "kept once")
+                for model in ("opus", "sonnet"):
+                    self.works_on(model)
+                    self.assertEqual((self.told(), self.closed), (([(stop, None)], []), []), model)
+                self.assertEqual(self.doubts(), [("sonnet", cqn.FIRST_UNKNOWN)], "still there for whoever looks into it")
+
+    def test_an_account_not_read_is_no_part_of_the_accounts_limit_and_is_kept_as_evidence(self):
+        for first, switched in (("", False), ("opus", False), ("", True)):
+            with self.subTest(first=first, switched=switched):
+                self.setUp()
+                self.met(("opus", first))
+                self.model, self.on = "sonnet", A if switched else ""
+                self.notice().hit("3pm", NOW + 7200, switched=switched)
+                self.assertEqual((self.doubts(), len(self.sent)), ([("sonnet", cqn.NO_ACCOUNT)], 1))
+                self.on = B
+                for model in ("opus", "sonnet"):
+                    self.works_on(model)
+                self.assertEqual(self.told(), ([(self.stops[0], first or None)], []), "another account's work is no proof")
+                self.assertEqual(self.doubts(), [("sonnet", cqn.NO_ACCOUNT)])
+
+    def test_the_whole_accounts_limit_covers_its_own_account_and_no_stop_told_apart(self):
+        sonnet, whole = self.met(("sonnet", "sonnet"), ("opus", ""), ("sonnet", None))
+        self.assertEqual(self.doubts(), [], "the same account, read: covered")
+        self.on = B
+        other = self.met(("sonnet", None))[-1]
+        self.on = A
+        self.works_on("opus")
+        self.assertEqual(self.told(), ([(other, None), (sonnet, "sonnet")], [whole]))
+
+    def test_text_that_may_be_left_over_is_kept_as_such_until_a_turn_is_refused_or_that_model_works(self):
+        [stop] = self.met(("opus", "opus"), ("sonnet", None))
+        self.assertEqual(self.doubts(), [("sonnet", cqn.FROM_SCREEN)])
+        self.works_on("opus")
+        self.assertEqual((self.told(), self.doubts()), (([(stop, "opus")], []), [("sonnet", cqn.FROM_SCREEN)]), "kept open")
+        self.setUp()
+        [stop] = self.met(("opus", "opus"), ("sonnet", None))
+        self.notice().hit("3pm", NOW + 7200, fresh=True)
+        self.assertEqual(self.doubts(), [], "a turn was refused on Sonnet")
+        self.works_on("sonnet")
+        self.assertEqual(self.told(), ([(stop, "opus")], []))
+        self.setUp()
+        self.met(("opus", "opus"), ("sonnet", None))
+        self.works_on("sonnet")
+        self.assertEqual(self.doubts(), [], "Sonnet works: nothing of it is in doubt")
+
+    def test_a_turn_refused_on_a_second_model_is_no_doubt_and_an_unread_model_is_one(self):
+        self.met(("opus", "opus"))
+        self.model = "sonnet"
+        self.notice().hit("3pm", NOW + 7200, fresh=True)
+        self.assertEqual((self.doubts(), self.notice().load()["unsure"]), ([], ["sonnet"]))
+        self.model = ""
+        self.notice().hit("3pm", NOW + 7200, fresh=True)
+        self.assertEqual(self.doubts(), [("", cqn.NO_MODEL)])
+        self.on, self.model = "", "sonnet"
+        self.notice().hit("3pm", NOW + 7200, fresh=True)
+        self.assertEqual(self.doubts(), [("", cqn.NO_MODEL), ("sonnet", cqn.NO_ACCOUNT)], "fresh says nothing of whose it is")
+
+    def test_a_reading_that_is_covered_leaves_no_doubt(self):
+        for limits in ([("opus", None), ("sonnet", "")],                              # the whole account's, read later
+                       [("sonnet", "sonnet"), ("opus", "opus"), ("sonnet", None)]):   # Sonnet has a stop of its own
+            with self.subTest(limits=limits):
+                self.setUp()
+                self.met(*limits)
+                self.assertEqual(self.doubts(), [])
+
+    def test_a_refused_turn_of_an_account_not_read_settles_no_doubt(self):
+        self.met(("opus", "opus"), ("sonnet", None))
+        self.on = ""
+        self.notice().hit("3pm", NOW + 7200, fresh=True)
+        self.assertEqual(self.doubts(), [("sonnet", cqn.FROM_SCREEN), ("sonnet", cqn.NO_ACCOUNT)])
+
+    def test_what_is_in_doubt_is_logged_once_without_the_account_and_stays_out_of_the_heartbeat(self):
+        said = []
+        q = self.notice()
+        q.log = lambda *a: said.append(" ".join(map(str, a)))
+        q.hit("3pm", NOW + 7200, model="opus")
+        self.on = ""
+        for self.model in ("sonnet", "sonnet"):
+            q.hit("3pm", NOW + 7200)
+        self.assertEqual(said, [f"limit reading not proven to be stop {self.stops[0]}: {cqn.NO_ACCOUNT} (model sonnet)"])
+        self.assertNotIn("doubts", json.dumps(self.record(account=A)))
+        for n in range(cqn.DOUBTS_KEEP + 5):
+            self.model = f"made-up-{n}"
+            q.hit("3pm", NOW + 7200)
+        self.assertEqual(len(self.doubts()), cqn.DOUBTS_KEEP)
+
     def test_the_whole_accounts_limit_is_over_on_any_model_also_when_met_again_without_a_name(self):
         self.notice().hit("3pm", NOW + 7200, model="")
         self.t, self.model = self.t + 120, "sonnet"

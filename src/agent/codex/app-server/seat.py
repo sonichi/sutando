@@ -1306,7 +1306,7 @@ class Seat:
                 reset = (core_quota_notice.reset_from_epoch(at) if at else
                          core_quota_notice.reset_from_text(limit.get("message")))
                 owner = payload is not None and core_quota_notice.is_owner_task(payload)
-                done = self.quota.hit(reset, at, tasks=[filename[:-4]] if owner and filename else ())
+                done = self.quota.hit(reset, at, tasks=[filename[:-4]] if owner and filename else (), fresh=True)
                 if str(done).startswith("quota-card"):
                     self.told_limit = True  # the owner saw a limit card: told when it is over
             else:

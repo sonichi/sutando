@@ -2877,6 +2877,13 @@ class AdvisoryFailures(SeatCase):
         self.assertIn("model card failed", self.out.getvalue())
         notify.assert_called_once()
 
+    def test_a_refused_turn_is_told_as_a_limit_met_just_now(self):
+        s = self.make()
+        s.quota = mock.Mock(hit=mock.Mock(return_value=""))
+        s.turn_limit = {"message": "You've hit your usage limit."}
+        s.quota_step("failed", "task-4.txt")
+        self.assertIs(s.quota.hit.call_args.kwargs["fresh"], True)
+
     def test_a_quota_notice_that_raises_is_logged(self):
         s = self.make()
         s.quota = mock.Mock(hit=mock.Mock(side_effect=RuntimeError))
