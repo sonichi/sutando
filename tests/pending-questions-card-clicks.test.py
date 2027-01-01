@@ -1753,6 +1753,13 @@ class NoteWithTheTap(_Room):
         self.assertIn("vault set FAKE_KEY [", printed)
         self.assertNotIn("not-a-real", printed + buf.getvalue())
 
+    def test_words_the_filter_cannot_read_are_not_printed(self):
+        with mock.patch.dict("sys.modules", {"chat_redaction": None}):
+            self.assertEqual(reader._filtered("plain words"), "[not shown: the secret filter could not run]")
+
+    def test_a_quoted_run_that_is_not_a_string_stays_as_it_is(self):
+        self.assertEqual(reader._filtered_line('a "\\q" b'), 'a "\\q" b')
+
     def test_the_json_output_is_filtered_too(self):
         buf = io.StringIO()
         entry = {"ask_id": self.ask_id, "words": "vault set FAKE_KEY not-a-real-value-123"}
