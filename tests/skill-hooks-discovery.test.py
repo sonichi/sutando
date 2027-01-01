@@ -48,6 +48,24 @@ class SkillHookDiscovery(unittest.TestCase):
             (d / "hooks" / "g.py").write_text(hook_body)
         return d
 
+    def test_a_hook_with_a_switch_is_registered_only_while_it_is_on(self):
+        entry = {"event": "PreToolUse", "command": "./hooks/g.py", "only_when": "DEMO_CHECK"}
+        for name, config, env, dotenv, found in (
+                ("off", {"DEMO_CHECK": "off"}, {}, "", 0), ("unset", {}, {}, "", 0),
+                ("shipped-on", {"DEMO_CHECK": "on"}, {}, "", 1),
+                ("by-env", {"DEMO_CHECK": "off"}, {"DEMO_CHECK": "on"}, "", 1),
+                ("by-dotenv", {"DEMO_CHECK": "off"}, {}, "DEMO_CHECK=on\n", 1)):
+            with self.subTest(name=name), mock.patch.dict(os.environ, env):
+                shutil.rmtree(self.repo / "skills", ignore_errors=True)
+                (self.repo / ".env").write_text(dotenv)
+                self._skill("demo", {"name": "demo", "hooks": [entry], "config": config})
+                self.assertEqual(len(discover(self.repo)), found)
+
+    def test_a_malformed_switch_is_off_and_hides_no_other_hook(self):
+        plain = {"event": "PreToolUse", "command": "./hooks/g.py"}
+        self._skill("demo", {"name": "demo", "hooks": [{**plain, "only_when": ["x"]}, plain]})
+        self.assertEqual(len(discover(self.repo)), 1)
+
     def test_a_declared_present_hook_is_discovered(self):
         self._skill("demo", {"name": "demo", "hooks": [
             {"event": "PreToolUse", "command": "./hooks/g.py"}]})
