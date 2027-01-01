@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -23,6 +24,7 @@ for _p in (REPO / "src", HERE):
 
 LINE = re.compile(r"^[ \t]*owner-ask:[^\n]*(?:\n|$)", re.M)
 VALID = re.compile(r"^[ \t]*owner-ask:[ \t]*(none|link|card[ \t]+\S+|none-possible[ \t]+\S[^\n]*?)[ \t]*(?:\n|$)", re.M)
+NOTED_CARDS = 3  # the newest ones: a long backlog must not bury the reply
 EXEMPT_HEADERS = ("hitl_click", "card_click", "event_type", "playbook")
 FIX = "ask with a question card (room.question.ask) or give one link and detect completion yourself"
 FORMS = ("`owner-ask: card <question_id>`, `owner-ask: link`, `owner-ask: none` (nothing is asked of "
@@ -92,8 +94,44 @@ def _proactive_to_owner(name: str, text: str) -> bool:
                    for a in result_markers.parse_markers(text).actions)
 
 
+def _note_open_cards(headers: dict, workspace: Path) -> None:
+    """Name the sender's cards the owner may just have answered, each with the command that closes it: after the task
+    of a press, its own card; after a message, those asked, or pressed, before it."""
+    import pending_questions_reader as reader  # noqa: PLC0415
+    try:
+        wrote = datetime.fromisoformat(headers["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return
+    cards = reader.open_cards(workspace)
+    if headers.get("hitl_click") == "true":
+        cards = [c for c in cards if c["pressed_at"] and c["event_id"] == headers.get("reply_to_event")]
+    else:
+        cards = [c for c in cards if max(c["asked_at"], c["pressed_at"] or 0) < wrote]
+    for c in cards[-NOTED_CARDS:]:
+        asks, ends = (("The owner pressed it. Have you acted on it (leave it if its task is still to come)?",
+                        "ack {} --acted") if c["pressed_at"] else
+                      ("Did the owner just answer it in words?", "resolve {} --answered --how chat"))
+        _note(f"your card is still open: {c['question'][:80]!r}. {asks} Then: "
+              f"python3 src/pending_questions_reader.py {ends.format(c['ask_id'])}")
+
+
 def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
-    """(refusal or "", the body to publish)."""
+    """(refusal or "", the body to publish). The note on open cards needs no switch: it refuses nothing."""
+    refusal, body = _declared(path, text, workspace)
+    if not refusal:
+        try:
+            ws = _workspace(workspace)
+            _, headers = _task_headers(Path(path), ws)
+            press = (headers or {}).get("hitl_click") == "true"
+            if headers and _owner_dm({**headers, "hitl_click": ""}) and (press or not _skipped(text)):
+                _note_open_cards(headers, ws)
+        except Exception:  # noqa: BLE001 — a reminder never holds a result
+            pass
+    return refusal, body
+
+
+def _declared(path, text: str, workspace: Optional[Path]) -> Tuple[str, str]:
+    """`check` for the `owner-ask:` line alone, when its switch is on."""
     path = Path(path)
     stripped = VALID.sub("", text)
     try:

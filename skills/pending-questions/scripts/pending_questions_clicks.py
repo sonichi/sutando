@@ -252,6 +252,19 @@ def answered_cards(manager) -> list:
     return out
 
 
+def open_cards(workspace: Path, manager=None, caller: Optional[str] = None) -> list:
+    """[{ask_id, question, asked_at, pressed_at, event_id}]: this session's own cards that are still open, oldest
+    first: unanswered (`pressed_at` None), or pressed and never handed out by a clicks pass. Local and read-only."""
+    from hitl.schema import STATUS_PENDING  # noqa: PLC0415
+    caller, manager = caller or session_asker(), manager or manager_for(workspace)
+    pressed = {c["hitl_id"]: c["tapped_at"] for c in answered_cards(manager) if c["claim"].get("state") != HANDED}
+    return [{"ask_id": (r.subject or {}).get("ask_id") or r.guard, "question": r.message.split("\n", 1)[0],
+             "asked_at": r.created_at, "pressed_at": pressed.get(r.id), "event_id": manager.projection_target(r.id)}
+            for r in sorted(manager.active(), key=lambda r: r.created_at)
+            if r.runtime == CARD_RUNTIME and (r.status == STATUS_PENDING or r.id in pressed)
+            and (r.subject or {}).get("asker") == caller]
+
+
 def cards_of(manager, ask_id: str) -> tuple:
     """(every card of this question, live or archived, oldest first; ids of records that would not
     load, skipped so one bad record hides no other question). Read-only."""
