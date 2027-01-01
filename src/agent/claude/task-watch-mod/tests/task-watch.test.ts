@@ -873,6 +873,40 @@ test('the refusal arrives while that turn still runs and ends a second later: on
   expect(h.typed.length).toBe(2)
 })
 
+test('a line that already waited when the person stopped the turn runs, and the engine still refuses: the next task goes out', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await h.clock.advance(0)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'the long job')
+  h.w.promptSubmitted('composer')
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.turnStart(undefined, 'the line that waited')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.attempts.length).toBe(1)
+  expect(h.typed).toEqual(['TASK_FILE: task-1.txt'])
+  expect(h.publishes).toEqual([])
+})
+
+test('a line that waited at one Stop is no go-on after a second, plain Stop: nothing is typed, and the owner is told', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'the long job')
+  h.w.promptSubmitted('composer')
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.turnStart(undefined, 'the line that waited')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.typed).toEqual([])
+  expect(h.publishes.length).toBe(1)
+})
+
 test('nobody typed after the Stop, or they stopped again after it: nothing is typed for them', async () => {
   const again = setup({ dropSubmits: 1 })
   await typesDuringATurn(again, { reason: 'aborted', answer: '' })
@@ -2739,6 +2773,25 @@ test('a turn cut off as aborted with no Stop heard: nothing is typed, and the no
   expect(h.typed).toEqual([])
   expect(h.publishes.length).toBe(1)
   expect(h.publishes[0].join(' ')).toContain('I saw nobody press Esc or Stop')
+})
+
+test('a line that waited at a real Stop, whose own turn then dies: the Stop still counts as heard, and the notice says so', async () => {
+  const h = setup({ dropSubmits: 1, senderExits: [null] })
+  h.w.hearsStops = true
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'the long job')
+  h.w.promptSubmitted('composer')
+  h.w.stopPressed()
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.turnStart(undefined, 'the line that waited')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  h.w.turnIdle(undefined, { reason: 'error', answer: '' })
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.typed.length).toBe(1)
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0].join(' ')).toContain('(Esc or Stop)')
 })
 
 test('the typed line dies the same way: nothing is typed a second time, and the owner is told the real cause', async () => {

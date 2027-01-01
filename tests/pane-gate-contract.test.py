@@ -2200,6 +2200,16 @@ class DialogBelow(unittest.TestCase):
             for below in (f"  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"{bypass}\n\n  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"  {head}\n  ◯ Delete\n{bypass}\n"):
                 self.assertIn("'◯ Delete", pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), "choices, not helpers: no two spaces before a description")
 
+    def test_the_task_watch_mods_own_waiting_row_does_not_hold_up_its_line(self):
+        source = (REPO / "src/agent/claude/task-watch-mod/hooks/register.ts").read_text()
+        for tail in ("waiting — type anything to resume", "waiting — type once more to resume"):
+            self.assertIn(tail, source)
+        for row in ("1 task waiting — type anything to resume", "12 tasks waiting — type anything to resume", "3 waiting — type once more to resume"):
+            below = f"  ⚠ task-watch: {row}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+            self.assertIsNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), row)
+        for row in ("⚠ task-watch: 1 task waiting — type anything to resume · Delete it?", "⚠ other-mod: 1 task waiting — type anything to resume"):
+            self.assertIsNotNone(pg.unknown_below(self.BOX + f"  {row}\n", pg.CLAUDE, 100), row)
+
     # Notes and hints Claude Code 2.1.353 has in its own text for the rows below its box.
     NOTES = (REPO / "tests/fixtures/claude-below-box-notes.txt").read_text().splitlines()
 
