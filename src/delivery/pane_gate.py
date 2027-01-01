@@ -1013,6 +1013,24 @@ def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> 
                 and any(row.startswith("──") and BORDER_LINE.match(row) for row in rows[at + 1:]))
 
 
+def box_holds(capture: Optional[str], staged: str) -> str:
+    """What Codex's input box holds next to the line `staged`, blanks aside: "exact", "part" (a beginning of it), "more"
+    (it and text behind it), "other", "empty" or "unread" (no box seen). The box runs from the prompt row to the first
+    blank one. A taller text shows its end under a `↑`; a paste over Codex's limit shows as its length."""
+    row = prompt_row(capture, CODEX)
+    if row is None:
+        return "unread"
+    if not prompt_line(capture, CODEX).text:
+        return "empty"
+    rows = [_SGR.sub("", raw).strip() for raw in capture.splitlines()[row:]]
+    rows = rows[:rows.index("")] if "" in rows else rows
+    cut = rows[0].endswith("↑")
+    held, line = (re.sub(r"\s", "", t) for t in ("".join([rows[0].rstrip("↑")[1:], *rows[1:]]), staged))
+    if held in (line, "[PastedContent%dchars]" % len(staged)) or (cut and line.endswith(held)):
+        return "exact"
+    return "more" if held.startswith(line) else "part" if line.startswith(held) else "other"
+
+
 def what_stands(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE, width: int = 0) -> str:
     """What a line would meet at the last prompt row: "empty", "text" (somebody's, in the box), "dialog" (a question or a
     menu in the box's place, whose caret row only reads like text) or "unseen" (no input box can be read)."""
@@ -1207,6 +1225,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             p.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
             p.add_argument("--session", default=None, help="the seat the record must vouch for")
             p.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
+    bh = sub.add_parser("box-holds", help="what Codex's input box holds next to --staged")
+    bh.add_argument("--staged", required=True)
     lo = sub.add_parser("leftover")
     lo.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
@@ -1273,6 +1293,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if a.cmd == "idle-ok":
         clear_idle_timeouts(a.workspace, a.seat)
+        return 0
+    if a.cmd == "box-holds":
+        print(box_holds(_read_stdin(), a.staged))
         return 0
     adapter = ADAPTERS[a.runtime]
     if a.cmd == "classify":

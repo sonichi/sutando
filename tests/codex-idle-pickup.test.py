@@ -360,7 +360,7 @@ pane_incarnation() { printf '7:start'; }
 core_incarnation() { if [ -f "$WORKSPACE_DIR/replacement" ]; then printf '8:new'; else printf '7:start'; fi; }
 tmux() { printf '%%7'; }
 wait_for_composer() { return 0; }
-prompt_is_staged() { [ -f "$WORKSPACE_DIR/staged" ]; }
+composer_holds() { if [ -f "$WORKSPACE_DIR/staged" ]; then echo exact; else echo empty; fi; }
 has_result() { return 1; }
 log_notifier() { :; }
 """ + functions + "\ndeliver_prompt task-a.txt 'Sutando task ready: task-a.txt. synthetic'\n"

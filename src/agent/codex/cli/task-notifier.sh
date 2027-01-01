@@ -303,18 +303,13 @@ log_notifier() {
   printf '%s\n' "$msg" >&2
 }
 
-# The task prompt is still sitting UNSENT in Codex's composer. Ask the shared
-# pane parser for the current draft: a long task prompt wraps beyond the last
-# eight pane lines, and Codex versions use either › or » as the composer glyph.
-prompt_is_staged() {
-  local pane pending target
-  target="$(core_target)" || return 1
-  pane="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" || return 1
-  pending="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" pending --runtime codex 2>/dev/null)" || return 1
-  case "$pending" in
-    "Sutando task ready: $1."*) return 0 ;;
-    *) return 1 ;;
-  esac
+# What the composer holds next to our prompt ($1): exact, part, more, other, empty or unread (pane_gate.py box-holds).
+composer_holds() {
+  local pane target
+  target="$(core_target)" \
+    && pane="$(tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null)" \
+    && printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" box-holds --staged "$1" 2>/dev/null \
+    || echo unread
 }
 
 # The composer is accepting input: the empty-composer placeholder is on
@@ -360,7 +355,7 @@ deliver_prompt() {
 }
 
 deliver_prompt_owned() {
-  local filename="$1" prompt="$2" type_tries=0 attempt=0 waited staged=0 final_state stage_checks target type_rc=0 submit_rc=0 delivery_incarnation="" delivery_target=""
+  local filename="$1" prompt="$2" type_tries=0 attempt=0 waited staged=0 holds="" final_state stage_checks target type_rc=0 submit_rc=0 delivery_incarnation="" delivery_target=""
   # Verification is ADVISORY only when the pane hands us NO information at all --
   # a harness or Codex build we cannot read, where wait_for_composer's own poll
   # never had anything to key on (pane_state fails outright: capture-pane errored).
@@ -401,19 +396,22 @@ deliver_prompt_owned() {
     stage_checks=0
     while [ "$stage_checks" -lt 4 ]; do
       sleep "$POLL_INTERVAL"
-      if prompt_is_staged "$filename"; then staged=1; break; fi
+      holds="$(composer_holds "$prompt")"
+      if [ "$holds" = exact ]; then staged=1; break; fi
       stage_checks=$((stage_checks + 1))
     done
     [ "$staged" = 1 ] && break
     type_tries=$((type_tries + 1))
     [ "$type_tries" -ge 2 ] && break
+    # Typed again only into an empty composer: behind any text it would be added to it.
+    [ "$holds" = empty ] || break
     log_notifier "typed prompt for $filename did not stage; re-typing (2/2)"
     sleep "$POLL_INTERVAL"
   done
   [ "$staged" = 1 ] && [ "$type_tries" -gt 0 ] \
     && log_notifier "prompt staged for $filename after $((type_tries + 1)) attempts"
-  if [ "$staged" != 1 ] && [ "$type_rc" != 0 ]; then
-    log_notifier "prompt did not stage for $filename after a typing failure; not pressing C-m"
+  if [ "$staged" != 1 ]; then
+    log_notifier "prompt did not stage for $filename (composer: $holds, typing rc $type_rc); not pressing C-m"
     return 1
   fi
   if [ "${TRACK_INFLIGHT:-0}" = 1 ]; then
@@ -426,22 +424,27 @@ deliver_prompt_owned() {
   send_prompt_keys "$target" "$delivery_incarnation" C-m || submit_rc=$?
   [ "$submit_rc" = 0 ] || log_notifier "C-m for $filename failed (rc $submit_rc)"
   [ "$submit_rc" != 125 ] || { log_notifier "delivery of $filename blocked pending socket recovery; not retrying"; return 125; }
-  # Nothing observable staged: the submit is sent and unverifiable — never
-  # re-press C-m blind into a live session.
-  [ "$staged" = 1 ] || return "$submit_rc"
   while :; do
     waited=0
     while [ "$waited" -lt "$SUBMIT_CONFIRM_TIMEOUT" ]; do
-      if has_result "$filename" || ! prompt_is_staged "$filename"; then
-        [ "$attempt" -gt 0 ] && log_notifier "submit confirmed for $filename after $((attempt + 1)) attempts"
-        return 0
-      fi
+      holds=empty
+      has_result "$filename" || holds="$(composer_holds "$prompt")"
+      case "$holds" in
+        empty|other)
+          [ "$attempt" -gt 0 ] && log_notifier "submit confirmed for $filename after $((attempt + 1)) attempts"
+          return 0 ;;
+      esac
       sleep 1
       waited=$((waited + 1))
     done
     attempt=$((attempt + 1))
     if [ "$attempt" -ge "$SUBMIT_RETRIES" ]; then
       log_notifier "submit NOT confirmed for $filename after $attempt attempts; prompt still staged (core may need attention)"
+      [ "$submit_rc" = 0 ] || return 1
+      return 0
+    fi
+    if [ "$(composer_holds "$prompt")" != exact ]; then
+      log_notifier "composer no longer holds exactly the prompt for $filename; not re-pressing C-m"
       [ "$submit_rc" = 0 ] || return 1
       return 0
     fi
