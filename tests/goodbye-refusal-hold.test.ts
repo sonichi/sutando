@@ -1,7 +1,7 @@
 // Run: npx tsx --test --test-force-exit tests/goodbye-refusal-hold.test.ts
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createGoodbyeWindow, mayCloseNow, scheduleGoodbyeClose, REFUSAL_ANSWER_WAIT_MS } from '../src/goodbye-window.js';
+import { createGoodbyeWindow, mayCloseNow, scheduleGoodbyeClose, ANSWER_PLAY_WAIT_MS, REFUSAL_ANSWER_WAIT_MS } from '../src/goodbye-window.js';
 import { wireGoodbye } from '../src/goodbye-wiring.js';
 import { createAskDelivery } from '../src/relay-agent.js';
 
@@ -60,6 +60,62 @@ describe('the close of a goodbye after a refused tool', () => {
 		c.advance(2_000 + REFUSAL_ANSWER_WAIT_MS + 250);
 		assert.notEqual(c.closedAt(), undefined);
 		assert.ok(c.closedAt()! <= 2_000 + REFUSAL_ANSWER_WAIT_MS + 250);
+	});
+
+	it('waits until the client has played the answer, which arrives faster than it plays', () => {
+		const c = closing();
+		c.advance(2_000);
+		c.win.refused(c.now());
+		c.advance(3_000);
+		c.win.speechSent(5_000);
+		c.advance(3_500);
+		c.win.turnEnded();
+		c.advance(7_999);
+		assert.equal(c.closedAt(), undefined, 'the client is still playing it');
+		c.advance(8_250);
+		assert.notEqual(c.closedAt(), undefined);
+	});
+
+	it('speech still playing holds the close past the cap for an answer, up to its own cap', () => {
+		const c = closing();
+		c.advance(2_000);
+		c.win.refused(c.now());
+		c.advance(7_000);
+		c.win.speechSent(60_000);
+		c.advance(2_000 + ANSWER_PLAY_WAIT_MS - 1);
+		assert.equal(c.closedAt(), undefined);
+		c.advance(2_000 + ANSWER_PLAY_WAIT_MS + 250);
+		assert.notEqual(c.closedAt(), undefined);
+	});
+
+	it('speech the client dropped is not waited for, and an ordinary goodbye is not held by speech', () => {
+		const dropped = closing();
+		dropped.advance(2_000);
+		dropped.win.refused(dropped.now());
+		dropped.win.speechSent(9_000);
+		dropped.advance(3_000);
+		dropped.win.speechDropped();
+		dropped.win.turnEnded();
+		dropped.advance(3_250);
+		assert.notEqual(dropped.closedAt(), undefined);
+		const plain = closing();
+		plain.win.speechSent(9_000);
+		plain.advance(3_000);
+		assert.equal(plain.closedAt(), 3_000);
+	});
+
+	it('the session tells the window how long the speech it sends will play', () => {
+		const sent: number[] = [], handlers: Record<string, () => void> = {};
+		let dropped = 0, passed = 0;
+		const win = { ...createGoodbyeWindow(() => 0), speechSent: (ms: number) => { sent.push(ms); }, speechDropped: () => { dropped++; } };
+		const session = {
+			eventBus: { subscribe: (e: string, fn: () => void) => { handlers[e] = fn; } }, conversationContext: { items: [] },
+			handleAudioOutput(this: unknown, _data: string) { assert.equal(this, session); passed++; },
+		};
+		wireGoodbye(session, { win, closingItems: new WeakSet(), itemsClear: { cursor: { index: 0 }, clear: () => 0 } });
+		session.handleAudioOutput(Buffer.alloc(48_000).toString('base64'));
+		handlers['turn.interrupted']();
+		assert.deepEqual([sent, dropped, passed], [[1_000], 1, 1]);
 	});
 
 	it('a second refusal does not extend the cap', () => {

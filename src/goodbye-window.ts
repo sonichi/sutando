@@ -12,6 +12,8 @@ export const LATE_TRANSCRIPT_MS = 5_000;
 
 /** How long after the first refusal in the window the close waits, at most, for the answer to it. */
 export const REFUSAL_ANSWER_WAIT_MS = 6_000;
+/** How long after that first refusal the close waits, at most, for speech the client is still playing: it arrives faster than it plays, and the close stops it. */
+export const ANSWER_PLAY_WAIT_MS = 14_000;
 
 export interface GoodbyeWindow {
 	/** A tool was refused in the window: the close waits for the answer to it (the next turn's end), within the cap. */
@@ -22,7 +24,11 @@ export interface GoodbyeWindow {
 	released(): void;
 	/** A request is being handed to the core in the window: the close waits for `refused` (what to say about it is known), within the same cap. */
 	handingOver(now: number): void;
-	/** The close is waiting for the answer to a refusal, or for a request to be handed over. */
+	/** `ms` of the assistant's speech went to the client, which plays it after what it already has. */
+	speechSent(ms: number): void;
+	/** The client dropped the speech it had not played. */
+	speechDropped(): void;
+	/** The close is waiting for the answer to a refusal or for its speech to be played, or for a request to be handed over. */
 	holdClose(now: number): boolean;
 	/** A goodbye was recognized (either path). */
 	goodbye(): void;
@@ -59,6 +65,7 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 	let handing = 0; // requests on their way to the core
 	let owed = false;
 	let undelivered = false;
+	let playedAt = 0; // when the client has played all speech sent so far
 	const clearHold = () => { refusedAt = undefined; answered = false; handing = 0; owed = false; undelivered = false; };
 	const closeAll = () => { open = false; carry = false; connectedAt = undefined; freshSpeech = false; late = false; clearHold(); };
 	const waiting = () => carry && connectedAt !== undefined && !freshSpeech && clock() - connectedAt <= LATE_TRANSCRIPT_MS;
@@ -68,7 +75,13 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 		delivered() { undelivered = false; },
 		released() { if (handing > 0) handing--; },
 		handingOver(now) { if (!open) return; refusedAt ??= now; handing++; },
-		holdClose(now) { return refusedAt !== undefined && (handing > 0 || (owed && !answered)) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS; },
+		speechSent(ms) { playedAt = Math.max(playedAt, clock()) + ms; },
+		speechDropped() { playedAt = 0; },
+		holdClose(now) {
+			if (refusedAt === undefined) return false;
+			const waiting = (handing > 0 || (owed && !answered)) && now < refusedAt + REFUSAL_ANSWER_WAIT_MS;
+			return waiting || (owed && now < Math.min(playedAt, refusedAt + ANSWER_PLAY_WAIT_MS));
+		},
 		goodbye() {
 			const held = open ? { refusedAt, answered, handing, owed, undelivered } : undefined;
 			closeAll(); open = true; pending = speaking;

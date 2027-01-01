@@ -23,6 +23,7 @@ interface WirableSession {
 	conversationContext: { items: readonly object[] };
 	transport?: { onInputTranscription?: (text: string) => void };
 	transcriptManager?: { flush(): void };
+	handleAudioOutput?: (data: string) => void;
 }
 
 export interface GoodbyeWiring {
@@ -43,6 +44,10 @@ export function wireGoodbye(session: WirableSession, d: GoodbyeWiringDeps): Good
 	// The transcript is noticed when it arrives, not when its turn ends.
 	const heard = session.transport?.onInputTranscription;
 	if (session.transport && typeof heard === 'function') session.transport.onInputTranscription = (text) => { d.win.transcriptArrived(); heard(text); };
+	// Speech on its way to the client: base64 of 24 kHz, 16-bit mono, so 48 bytes play for a millisecond.
+	const speak = session.handleAudioOutput;
+	if (typeof speak === 'function') session.handleAudioOutput = (data) => { speak.call(session, data); d.win.speechSent(Buffer.byteLength(data, 'base64') / 48); };
+	session.eventBus.subscribe('turn.interrupted', () => d.win.speechDropped());
 	// A turn's end: the window advances and the turn's items are marked; a turn of the closed session is swept.
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
