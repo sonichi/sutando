@@ -31,7 +31,6 @@ import sys
 import tempfile
 import time
 import unittest
-import unittest.mock
 from unittest import mock
 from pathlib import Path
 
@@ -484,7 +483,7 @@ class TestRolePresentEdges(unittest.TestCase):
         me = os.getpid()
         ps_output = f"  {me} 1 {CORE_SESSION_FLAT}\nPID PPID\n\n"
         vec = vector_for({str(me): CORE_SESSION_ARGS})
-        with unittest.mock.patch.object(wid, "WINDOWS", False):  # the listing there never holds this process
+        with mock.patch.object(wid, "WINDOWS", False):  # the listing there never holds this process
             self.assertIs(wid.role_present("session", inbox=INBOX, ps_output=ps_output, argv_vector=vec), False)
 
     def test_a_caller_supplied_is_watcher_veto_skips_the_line(self):
@@ -719,7 +718,7 @@ class TestStandbyPresentEdges(unittest.TestCase):
     def test_short_lines_this_process_and_non_watchers_are_skipped(self):
         ps = f"  1 0\n  {os.getpid()} 1 {GENUINE}\n  200 1 python3 something.py\n"
         vec = vector_for({"200": ["python3", "something.py"]})
-        with unittest.mock.patch.object(wid, "WINDOWS", False):  # the listing there never holds this process
+        with mock.patch.object(wid, "WINDOWS", False):  # the listing there never holds this process
             self.assertIs(wid.standby_present(INBOX, ps_output=ps, argv_vector=vec), False)
 
     def test_an_undecidable_line_for_another_inbox_is_skipped(self):
