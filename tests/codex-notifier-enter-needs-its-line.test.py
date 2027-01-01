@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """The Codex notifier presses Enter only while the input box shows exactly its prompt; otherwise the task stays queued."""
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -9,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -73,6 +76,13 @@ class WhatTheBoxHolds(unittest.TestCase):
         self.assertEqual(self.holds("› [Pasted Content 1100 chars]" + FOOT, long), "exact")
         self.assertEqual(self.holds("› [Pasted Content 1101 chars]" + FOOT, long), "other")
         self.assertEqual(self.holds("› [Pasted Content 1100 chars][Pasted Content 1100 chars]" + FOOT, long), "other")
+
+    def test_the_command_prints_the_answer(self):
+        for capture, want in (("› " + LINE + FOOT, "exact"), ("no box here\n", "unread")):
+            with mock.patch.object(gate, "_read_stdin", return_value=capture), \
+                    contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(gate.main(["box-holds", "--staged", LINE]), 0)
+            self.assertEqual(said.getvalue(), want + "\n")
 
 
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
