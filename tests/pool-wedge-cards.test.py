@@ -691,6 +691,43 @@ class AWorkerWithNoSessionLeft(unittest.TestCase):
         self.end_run()
         self.assertEqual(self.sweep(), [])
 
+    def during_tmux(self, change):
+        """tmux says the session is gone, and `change` happens while it is being asked."""
+        gone, asked = set(), []
+
+        def tmux(argv, **kw):
+            if not asked:
+                change()
+            asked.append(argv)
+            return NoSession()(argv, **kw)
+        closed = self.sweep(tmux, gone=gone)
+        self.assertTrue(asked, "tmux was asked")
+        return closed, gone
+
+    def test_a_button_pressed_while_tmux_is_asked_is_kept(self):
+        req = self.pool_card("frozen", FROZEN)
+        self.end_run()
+        self.assertEqual(self.during_tmux(lambda: press(self.ws, req, wc.ESCAPE_ACTION)), ([], set()))
+        kept = manager(self.ws).get(req.id)
+        self.assertEqual((kept.status, kept.chosen_action), ("in_progress", wc.ESCAPE_ACTION))
+
+    def test_a_card_closed_or_changed_while_tmux_is_asked_is_not_counted_as_closed_here(self):
+        def revise():
+            m = manager(self.ws)
+            with m.store.locked():
+                cur = m.store.load(req.id)
+                cur.revision += 1
+                m.store.save(cur)
+        for change, status in ((lambda: manager(self.ws).resolve(req.id), "resolved"), (revise, "pending")):
+            with self.subTest(left=status):
+                self.setUp()
+                req = self.pool_card()
+                self.end_run()
+                self.assertEqual(self.during_tmux(change), ([], set()))
+                self.assertEqual(manager(self.ws).get(req.id).status, status)
+        gone = set()
+        self.assertEqual((self.sweep(gone=gone), gone), ([req.id], {WID}), "the next sweep closes the changed card")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -487,6 +487,19 @@ def nothing_left(workspace, req, runner=None) -> bool:
         return False
 
 
+def cancel_unchanged(manager, seen) -> bool:
+    """Cancel the card only if it is still pending and as it was when `seen` was read; True when this call closed it.
+    A press takes the same lock, so one made since then is kept. Not resolved: that tells the owner the work went on."""
+    from hitl.schema import STATUS_PENDING
+    with manager.store.locked():
+        live = manager.store.load(seen.id)
+        if (live is None or live.status != STATUS_PENDING
+                or (live.revision, live.guard) != (seen.revision, seen.guard)):
+            return False
+        manager.cancel(seen.id)
+        return True
+
+
 def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observations=None, recovered=None,
                     runner=None, gone=None) -> list:
     """Close the pending cards of seats that are no longer wedged, and of seats still
@@ -508,10 +521,10 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
         subj = r.subject or {}
         w = subj.get("worker_id")
         if r.status != STATUS_IN_PROGRESS and card_worker(r) not in alive and nothing_left(workspace, r, runner):
-            manager.cancel(r.id)        # not resolved: that tells the owner the work went on
-            closed.append(r.id)
-            if gone is not None:
-                gone.add(card_worker(r))
+            if cancel_unchanged(manager, r):
+                closed.append(r.id)
+                if gone is not None:
+                    gone.add(card_worker(r))
             continue
         if subj.get("source") == SOURCE and subj.get("wedge") == ps.CARD_RESTART:
             # Its pane says nothing about it: it closes once the session has the worker's own inbox, however it got there.
