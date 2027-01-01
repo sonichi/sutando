@@ -48,6 +48,7 @@ sup = _sibling("pool_supervise")
 sw = _sibling("spawn_worker")
 pd = _sibling("pool_delivery")
 wc = _sibling("pool_wedge_cards")
+sc = _sibling("pool_stuck_cards")
 ps, wi = sup.ps, sup.wi
 
 RECOVERED, ALREADY_RUNNING, INDETERMINATE, PAUSED, NO_SESSION, FAILED = (
@@ -797,7 +798,7 @@ def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None, redelive
     dead session is ever respawned, and a logged-out one is carded for its /login
     because a fresh session meets the same expired login. Each worker in `redeliveries` (beside
     its decision, never instead of it) gets one fresh task for the limit release it is owed.
-    `escalate` is returned untouched, because asking the owner is the core's, not a timer's."""
+    `escalate` is returned untouched: its card is read off the saved ladder (`pool_stuck_cards`)."""
     done = {}
     rearms = {}
     cards = {}
@@ -900,6 +901,22 @@ def _repair_human_cards(workspace, tick) -> None:
             tick["decisions"][w] = ps.CARD_HUMAN
 
 
+def stuck_cards_step(workspace, repo, tick, runner=None) -> dict:
+    """The owner's cards for workers the ladder has given up on. A sample taken after a sleep decides nothing."""
+    if tick.get("resumed"):
+        return {}
+
+    def restart_ended(worker_id):
+        got = recover(workspace, repo, worker_id, runner=runner)
+        if got["outcome"] == RECOVERED:
+            _reset_ladders(workspace, forget=[worker_id])
+        return got
+    try:
+        return sc.run(workspace, tick["observations"], recover=restart_ended, runner=runner)
+    except Exception as e:  # noqa: BLE001 - one step of the sweep: reported, the rest still runs
+        return {"result": "failed", "why": f"{type(e).__name__}: {e}"}
+
+
 def account_move_step(workspace, repo) -> dict:
     """Sessions on the core's folder move onto the account it is signed in to now (pool_account_move)."""
     try:
@@ -952,6 +969,8 @@ def _sweep(a, runner=None) -> int:
         acted["cards_closed"] = wc.resolve_cleared(
             a.workspace, clear, wedges=now_asks, observations=tick["observations"], recovered=recovered,
             runner=runner)
+        acted["stuck_cards"] = stuck_cards_step(a.workspace, a.repo, tick, runner)
+        acted["doubles_closed"] = wc.close_doubles(a.workspace)
         acted["account_move"] = account_move_step(a.workspace, a.repo)
     if tick.get("sentinels_deferred"):
         acted["sentinels_deferred"] = tick["sentinels_deferred"]

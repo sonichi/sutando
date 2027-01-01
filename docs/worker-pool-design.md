@@ -849,8 +849,14 @@ pool_remedy.py --workspace WS --repo REPO --resume             # lifts it, then 
 - The marker never expires; only `--resume` lifts it. health-check warns (`pool-suspended`) when it is still present while a core is running. It is separate from the owner's
   per-worker `paused` marker, which the host must not use.
 
-**Owner restart.** Once the ladder escalates, sweeps only report that worker. The owner brings
-it back with one command, which an app may put behind a button:
+**Owner card.** What the ladder gives up on reaches the owner as one card per worker and cause
+(`pool_stuck_cards.py`), read off the saved ladder on every sweep and only while work is owed: a
+session that ended and was not brought back, a lost watcher, a usage limit after its last automatic
+try (on the limit's shared card). Every pool card starts with what is recommended. A cause the seat's own
+monitor has already carded gets no second card, and a card closes by itself once the worker runs again.
+
+**Owner restart.** After that, sweeps restart the worker only when the owner presses the card's
+restart button. The owner can also bring it back with one command:
 
 ```
 pool_remedy.py --workspace WS --repo REPO --restart <worker-id>

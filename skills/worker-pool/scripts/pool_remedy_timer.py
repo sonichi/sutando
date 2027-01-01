@@ -5,8 +5,8 @@
 when something calls it. A session cron dies with the session and fires only
 while the core is idle, which is exactly when a stalled core cannot help. So the
 caller is the OS: a per-user LaunchAgent that needs no session, no quota and no
-core at all. It runs the sweep and nothing else; `escalate` decisions are still
-returned to whoever reads the log, never acted on.
+core at all. It runs the sweep and nothing else; what the sweep gives
+up on reaches the owner as a card (pool_stuck_cards).
 
     python3 pool_remedy_timer.py install   --workspace WS --repo REPO [--interval 300]
     python3 pool_remedy_timer.py uninstall --workspace WS
