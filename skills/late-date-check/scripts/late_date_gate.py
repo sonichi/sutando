@@ -30,8 +30,9 @@ for _p in (REPO / "src", HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-ROOM_TTL_S = 10 * 60
-RESULT_TTL_S = 24 * 3600
+PLACE_TTL_S = 10 * 60    # how long the next send to a place counts as the answer
+TEXT_TTL_S = 24 * 3600   # how long a text is remembered
+LOCK_S = 2               # a record held longer than this asks nothing
 SEND_TOOL = re.compile(r"room_action_execute(?:_safe)?$")
 
 
@@ -76,10 +77,15 @@ def _files(workspace: Path) -> Tuple[Path, Path]:
     return folder / f"asked-{_instance()}.json", folder / f"log-{_instance()}.jsonl"
 
 
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
 def _load(path: Path, now: float) -> dict:
     try:
         rows = json.loads(path.read_text(encoding="utf-8"))
-        return {k: v for k, v in rows.items() if now - v["at"] < RESULT_TTL_S}
+        return {k: {**v, "bodies": list(v["bodies"]), "where": v["where"], "sent": bool(v["sent"])}
+                for k, v in rows.items() if now - v["at"] < TEXT_TTL_S}
     except (OSError, ValueError, AttributeError, KeyError, TypeError):
         return {}
 
@@ -98,37 +104,46 @@ def _log(path: Path, **row) -> None:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _answered(rows: dict, where: str, body: str, kind: str, now: float):
+    """(the question this send answers, or None; whether the text goes out unasked)."""
+    for row in rows.values():
+        if body in row["bodies"]:
+            return (None if row["sent"] else row), True
+    for row in rows.values():
+        if row["where"] == where and not row["sent"] and (kind == "task" or now - row["at"] < PLACE_TTL_S):
+            return row, True
+    return None, kind == "task" and any(row["where"] == where for row in rows.values())
+
+
 def ask(where: str, text: str, *, kind: str, workspace: Optional[Path] = None,
         now: Optional[float] = None) -> str:
-    """The question to put to the sender, or "" to let the text go. A result file is asked about
-    once, whatever it says later; a room is asked about again for its next message."""
+    """The question to put to the sender, or "" to let the text go. The same text is never asked about
+    twice in a day, wherever it goes; a task's result never twice, whatever it says later; elsewhere the
+    next send to the same place is the answer."""
     try:
         if not _on():
             return ""
+        from file_lock import locked_file  # noqa: PLC0415
         from late_date import late  # noqa: PLC0415
         now = time.time() if now is None else now
         found = late(text, dt.datetime.fromtimestamp(now).astimezone(), _minutes())
         asked_path, log_path = _files(_workspace(workspace))
-        rows = _load(asked_path, now)
-        key = hashlib.sha256(f"{kind}\0{where}".encode()).hexdigest()[:24]
-        body = hashlib.sha256(text.strip().encode()).hexdigest()[:24]
-        row = rows.get(key)
-        ttl = RESULT_TTL_S if kind == "result" else ROOM_TTL_S
-        if row and now - row["at"] < ttl:
-            if not row.get("sent"):
-                outcome = "unchanged" if body == row["body"] else "still dated" if found else "changed"
-                rows[key] = {**row, "sent": True, "body": body}
+        with locked_file(asked_path.with_suffix(".lock"), create_mode=0o600, timeout=LOCK_S):
+            rows = _load(asked_path, now)
+            place, body = _hash(f"{kind}\0{where}"), _hash(" ".join(text.split()))
+            row, passes = _answered(rows, place, body, kind, now)
+            if row:
+                outcome = "unchanged" if body in row["bodies"] else "still dated" if found else "changed"
+                row["sent"] = True
+                row["bodies"] = sorted({*row["bodies"], body})
                 _save(asked_path, rows)
                 _log(log_path, at=now, event="sent", kind=kind, id=row["id"], outcome=outcome)
+            if passes or not found:
                 return ""
-            if kind == "result" or body == row["body"]:
-                return ""
-        if not found:
-            return ""
-        ident = f"{int(now)}-{key[:6]}"
-        rows[key] = {"at": now, "body": body, "id": ident}
-        _save(asked_path, rows)
-        _log(log_path, at=now, event="asked", kind=kind, id=ident, sentence=found[0][:300])
+            ident = f"{int(now)}-{_hash(place + body)[:8]}"
+            rows[ident] = {"id": ident, "at": now, "where": place, "bodies": [body], "sent": False}
+            _save(asked_path, rows)
+            _log(log_path, at=now, event="asked", kind=kind, id=ident, sentence=found[0][:300])
         return _question(found)
     except Exception as exc:  # noqa: BLE001 - a fault here must never hold a message
         print(f"late-date-check: not checked ({type(exc).__name__})", file=sys.stderr)
@@ -148,7 +163,10 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
             return "", text
     except Exception:  # noqa: BLE001
         return "", text
-    return ask(Path(path).name, text, kind="result", workspace=workspace), text
+    name = Path(path).name
+    if name.startswith("proactive-"):  # a retry often carries a new time in its file name
+        return ask(re.sub(r"\d+", "#", name), text, kind="proactive", workspace=workspace), text
+    return ask(name, text, kind="task", workspace=workspace), text
 
 
 def hook(payload, workspace: Optional[Path] = None) -> str:

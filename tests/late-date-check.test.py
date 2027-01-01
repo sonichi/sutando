@@ -113,24 +113,59 @@ class _Ws(unittest.TestCase):
 
 class Once(_Ws):
     def test_the_second_send_passes_whatever_it_says(self):
-        for where, text, outcome in (("a", FAR, "unchanged"), ("b", "I start it now.", "changed"),
-                                     ("c", FAR + " Yes.", "still dated")):
+        for where, change, outcome in (("a", lambda t: t, "unchanged"), ("b", lambda t: "I start it now.", "changed"),
+                                       ("c", lambda t: t + " Yes.", "still dated")):
             with self.subTest(outcome=outcome):
-                self.assertIn("January 1, 2099", self.ask(FAR, where))
-                self.assertEqual(self.ask(text, where), "")
-                self.assertEqual(self.ask(text, where), "")  # a resend after another failure
+                first = f"{FAR} ({where})"
+                self.assertIn("January 1, 2099", self.ask(first, where))
+                self.assertEqual(self.ask(change(first), where), "")
+                self.assertEqual(self.ask(change(first), where), "")  # a resend after another failure
                 self.assertEqual(self.outcomes()[-2:], ["asked", outcome])
 
-    def test_a_result_is_asked_about_once_and_a_room_again_for_its_next_message(self):
-        for kind, again in (("result", False), ("room", True)):
-            with self.subTest(kind=kind):
-                self.assertTrue(self.ask(FAR, kind=kind))
-                self.assertEqual(self.ask(FAR, kind=kind), "")
-                self.assertEqual(bool(self.ask("Another one is due January 2, 2099.", kind=kind)), again)
+    def test_sends_at_the_same_moment_are_each_asked_about_once(self):
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+        texts = [f"{FAR} ({n})" for n in range(24)]
+        for wanted in (True, False):
+            with ThreadPoolExecutor(8) as pool:
+                said = list(pool.map(lambda n: bool(self.ask(texts[n], where=str(n))), range(24)))
+            self.assertEqual(said, [wanted] * 24)
 
-    def test_an_old_question_is_not_an_answer_for_a_later_message(self):
+    def test_a_lock_that_stays_held_holds_no_message(self):
+        from file_lock import locked_file  # noqa: PLC0415
+        record = gate._files(self.ws)[0]
+        with locked_file(record.with_suffix(".lock")), mock.patch.object(gate, "LOCK_S", 0.1):
+            self.assertEqual(self.ask(FAR), "")
+        self.assertTrue(self.ask(FAR))
+
+    def test_a_task_is_asked_about_once_and_a_room_again_for_its_next_message(self):
+        for kind, again in (("task", False), ("proactive", True), ("room", True)):
+            with self.subTest(kind=kind):
+                text = f"{FAR} {kind}"
+                self.assertTrue(self.ask(text, kind=kind))
+                self.assertEqual(self.ask(text, kind=kind), "")
+                self.assertEqual(bool(self.ask(f"{kind} two is due January 2, 2099.", kind=kind)), again)
+
+    def test_the_same_text_is_never_asked_about_twice_wherever_and_whenever_it_goes(self):
+        self.assertTrue(self.ask(FAR))
+        self.assertEqual(self.ask("Something else, no date.", now=1e9 + 5), "")  # another send in between
+        for where, kind, later in (("a", "room", 10), ("a", "room", 3600), ("b", "room", 3700),
+                                   ("c", "task", 3800), ("d", "proactive", 23 * 3600)):
+            with self.subTest(where=where, kind=kind, later=later):
+                self.assertEqual(self.ask("  " + FAR + "\n", where, kind, now=1e9 + later), "")
+        self.assertTrue(self.ask(FAR, now=1e9 + gate.TEXT_TTL_S + 1))
+
+    def test_a_proactive_result_with_a_new_time_in_its_name_is_not_asked_again(self):
+        def check(name, text):
+            return gate.check(self.ws / "results" / name, text, self.ws)[0]
+        self.assertTrue(check("proactive-1767000001.txt", FAR))
+        self.assertEqual(check("proactive-1767000002.txt", FAR), "")
+        self.assertTrue(check("proactive-1767000003.txt", "It is due January 2, 2099."))
+        self.assertEqual(check("proactive-1767000004.txt", "It is due January 2, 2099, I checked."), "")
+        self.assertEqual(self.outcomes()[-1], "still dated")
+
+    def test_an_old_question_is_not_answered_by_a_later_message(self):
         self.assertTrue(self.ask(FAR, now=1e9))
-        self.assertTrue(self.ask(FAR, now=1e9 + gate.ROOM_TTL_S + 1))
+        self.assertTrue(self.ask("It is due January 2, 2099.", now=1e9 + gate.PLACE_TTL_S + 1))
 
     def test_what_cannot_be_recorded_is_not_asked(self):
         (self.ws / "state" / "late-date-check").write_text("in the way")
@@ -141,13 +176,13 @@ class Once(_Ws):
     def test_a_damaged_record_is_started_over(self):
         folder = self.ws / "state" / "late-date-check"
         folder.mkdir()
-        for text in ("{", "[]", '{"x": 1}'):
+        for text in ("{", "[]", '{"x": 1}', '{"x": {"at": 1e9}}'):
             (folder / "asked-core.json").write_text(text)
             self.assertTrue(self.ask(FAR, where=text))
             self.assertEqual(self.ask(FAR, where=text), "")
 
     def test_the_report_counts_and_shows_the_sentences(self):
-        self.ask(FAR, "a"), self.ask(FAR, "a"), self.ask(FAR, "b")
+        self.ask(FAR, "a"), self.ask(FAR, "a"), self.ask(FAR + " B.", "b")
         text = gate.report(self.ws, 7, now=1e9 + 60)
         self.assertIn("core: 2 asked (1 not sent again, 1 unchanged)", text)
         self.assertEqual(text.count("[unchanged] You get the draft"), 1)
