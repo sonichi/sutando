@@ -127,6 +127,29 @@ class ReadingAWrappedLine(unittest.TestCase):
         full = pane_composer.joined("\u203a " + line + "\n" + foot, pg.CODEX, line, 20)
         self.assertEqual(pg.after_prompt(full[0], pg.CODEX), pg.after_prompt("\u203a " + foot, pg.CODEX))
 
+    def test_a_line_of_any_length_leaves_what_stands_below_codexs_box_as_it_was(self):
+        foot = "\n\n  gpt-5 \u00b7 ~/x"
+        for width in (61, 80):
+            full, empty = width - 3, pg.after_prompt("\u203a " + foot, pg.CODEX)
+            for rows in (1, 2):
+                for last in range(full - 3, full + 1):
+                    parts = ["y" * full] * (rows - 1) + ["x" * last]
+                    line, own_row = " ".join(parts), "\n" if last == full else ""      # only a full row gives the cursor one
+                    screen = "\u203a " + "\n  ".join(parts) + own_row + foot
+                    seen = pane_composer.joined(screen, pg.CODEX, line, width)[0]
+                    self.assertEqual(pane_composer.pending_text(seen, pg.CODEX), line, (width, rows, last))
+                    self.assertEqual(pg.after_prompt(seen, pg.CODEX), empty, (width, rows, last))
+
+    def test_each_check_alone_keeps_rows_apart(self):
+        rule, line, first = "\u2500" * 20, "abcdefghijklmnop qrst", "abcdefghijklmnop"
+        box = f"{rule}\n\u276f {first}\n%s\n{rule}"
+        self.assertEqual(pane_composer.joined(box % "  qrst", pg.CLAUDE, line, 20)[1], 1)
+        foot, bare = "\n\n  gpt-5 \u00b7 ~/x", "\n\n  \u23f5\u23f5 bypass permissions on (shift+tab to cycle)"
+        for why, screen, adapter, width in (
+                ("grey", box % "  \x1b[2mqrst\x1b[0m", pg.CLAUDE, 20), ("no indent", box % "myqrst", pg.CLAUDE, 20),
+                ("no width", f"\u203a {first}\n  qrst{foot}", pg.CODEX, 0), ("no rule", f"\u276f {first}\n  qrst{bare}", pg.CLAUDE, 20)):
+            self.assertEqual(pane_composer.joined(screen, adapter, line, width), (screen, 0, 0), why)
+
     def test_claudes_grey_prompt_sign_and_its_cut_words_are_read(self):
         rule, word = "\u2500" * 20, "abcdefghijklmnopqrstuv"
         for text, line in (("please review\n  this file", "please review this file"), ("check abcdefghij\n  klmnopqrstuv", "check " + word)):
@@ -156,6 +179,7 @@ def draw(typed):
     if kind == "claude":
         out, at = ["hello", rule, "\u276f\u00a0" + "\r\n  ".join(rows), rule, "  \u23f5\u23f5 bypass permissions on (shift+tab to cycle)"], 3
     else:
+        rows += [""] if len(rows[-1]) == width - 3 else []
         out, at = ["hello", "\x1b[1m\u203a\x1b[0m " + ("\r\n  ".join(rows) if typed else "\x1b[2mAsk Codex to do anything\x1b[0m"), "", "  gpt-5 \u00b7 90% left"], 2
     os.write(1, ("\x1b[2J\x1b[H" + "\r\n".join(out) + "\x1b[%d;%dH" % (at + len(rows) - 1, 3 + len(rows[-1]))).encode())
 typed = ""
@@ -174,8 +198,9 @@ while True:
 class SendingALongLine(unittest.TestCase):
     def test_both_programs_get_the_whole_line_and_its_enter(self):
         self.assertGreater(len(textwrap.wrap(TASK, WIDTH - 4)), 2)
-        for runtime in ("claude", "codex"):
-            with self.subTest(runtime), tempfile.TemporaryDirectory(prefix="lng") as top:
+        short = "y" * (WIDTH - 3) + " " + "x" * (WIDTH - 4)        # its last row ends one column before the edge
+        for runtime, line in (("claude", TASK), ("codex", TASK), ("codex", short), ("codex", short + "x")):
+            with self.subTest(runtime, line=line), tempfile.TemporaryDirectory(prefix="lng") as top:
                 sock, box = f"{top}/s", Path(top, "box.py")
                 box.write_text(BOX, encoding="utf-8")
                 def tmux(*args):
@@ -185,13 +210,13 @@ class SendingALongLine(unittest.TestCase):
                     end = time.monotonic() + 15
                     while "hello" not in tmux("capture-pane", "-p", "-t", "c") and time.monotonic() < end:
                         time.sleep(0.05)
-                    done = subprocess.run(["bash", str(REPO / "scripts/tmux-send-line.sh"), "c", TASK, "--socket", sock, "--runtime", runtime],
+                    done = subprocess.run(["bash", str(REPO / "scripts/tmux-send-line.sh"), "c", line, "--socket", sock, "--runtime", runtime],
                                           capture_output=True, text=True, timeout=60)
                     self.assertEqual(done.returncode, 0, done.stderr)
                     end = time.monotonic() + 5
                     while not Path(top, "sent").exists() and time.monotonic() < end:
                         time.sleep(0.05)
-                    self.assertEqual(Path(top, "sent").read_text(), TASK + "\n")
+                    self.assertEqual(Path(top, "sent").read_text(), line + "\n")
                 finally:
                     tmux("kill-server")
 

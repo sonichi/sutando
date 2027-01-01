@@ -307,8 +307,11 @@ def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
     full = width - (1 if codex else 2)
     while len(block) > 1 and not block[-1]:
         block.pop()
-    spare = width > 0 and _columns(block[-1]) + 1 >= full and not shown[at + len(block)]
-    if at + len(block) + spare < end:
+    under = at + len(block)
+    spare = width > 0 and _columns(block[-1]) + 1 >= full and not shown[under]
+    if under == end:        # no frame: a single blank row is the gap above Codex's footer, not the cursor's own row
+        spare = spare and shown[under + 1:under + 2] == [""]
+    if under + spare < end:
         block.append("")        # rows somebody opened below the text
     cells[at] = _behind_glyph(cells[at], glyph)
     hinted = [any(hint for ch, hint in row if ch.strip()) for row in cells[at:at + len(block)]]
