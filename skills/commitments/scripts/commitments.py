@@ -676,7 +676,7 @@ def due(ws: Path, hooks: Hooks) -> dict:
             out["errors"].append(f"{rec['id']}: trigger {rec['trigger']}: {type(exc).__name__}: {exc}")
             continue
         if hit and _set(ws, rec["id"], lambda r: r.get("status") == "open", status="due",
-                        fired_at=store.now_iso()):
+                        fired_at=store.now_iso(), **({"waits_on": hit} if hit == triggers.CLOSED else {})):
             out["fired"].append(rec["id"])
     now, grace, lead_sec = hooks.env.now(), hooks.grace(), hooks.reminder_lead()
 
@@ -896,7 +896,7 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
         elif a.cmd == "due":
             out = due(ws, hooks)
             for r in out["due"]:
-                print(f"{r['id']}\t{r['holder']}\t{r['action']}" + (f"\t({NOT_POSTED})" if r.get("notified_at_kept") else ""))
+                print(f"{r['id']}\t{r['holder']}\t{r['action']}" + (f"\t({r['waits_on']})" if r.get("waits_on") else "") + (f"\t({NOT_POSTED})" if r.get("notified_at_kept") else ""))
             for rid in out["shared_due"]:
                 print(f"Shared commitment {rid} is due; see the room table."
                       + (f" ({NOT_POSTED})" if rid in out.get("shared_kept", ()) else ""))
