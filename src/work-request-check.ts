@@ -125,9 +125,9 @@ export type TurnClassifier = (input: TurnInput, signal?: AbortSignal) => Promise
 
 /** Added only when the voice model acted on this computer in the turn; without that the prompt is unchanged. */
 const ACTION_RULES: readonly string[] = [
-	'- The assistant can also act on this computer. What it already did for this turn is listed below. Never ask the core to do a listed action that worked. If the listed actions that worked are all the user asked for, decide none.',
+	'- The assistant can also act on this computer. What it did just before or during this turn is listed below. Never ask the core to do a listed action that worked. If the listed actions that worked are all the user asked for, decide none.',
 	'- If the user also asked for something the listed actions did not do, decide work, and write only that remaining part, complete and self-contained.',
-	'- A listed action whose outcome says it failed or found nothing did not do its part: that part is still to be done, unless the assistant is asking the user about it.',
+	'- A listed action whose outcome starts with "failed" or "not done" did not do its part, also when it is still running or its result is unknown: that part is still to be done, unless the assistant is asking the user about it.',
 ];
 
 /** @param extraRules rule lines from the voice surface: what the voice model answers itself (a skill's tools), so the core is not asked too. */
@@ -159,7 +159,7 @@ export function turnClassifierPrompt(i: TurnInput, extraRules: readonly string[]
 		'',
 		'Open tasks (sent, not answered yet):',
 		openTasksBlock(i.openTasks),
-		...(i.actions?.length ? ['', 'Already done by the assistant on this computer for this turn (tool, arguments: outcome):', ...i.actions.map((a) => `${a.name} ${a.args}: ${a.outcome}`)] : []),
+		...(i.actions?.length ? ['', 'What the assistant did on this computer just before or during this turn (tool, arguments: outcome):', ...i.actions.map((a) => `${a.name} ${a.args}: ${a.outcome}`)] : []),
 		'',
 		'What the user just said:',
 		i.utterance.trim(),

@@ -14,7 +14,7 @@ process.env.SUTANDO_TEST_MODE = '1';
 const MONTH = new Date().toISOString().slice(0, 7);
 for (const d of ['tasks', 'results', join('tasks', 'archive', MONTH), join('results', 'archive', MONTH), join('state', 'activity')]) mkdirSync(join(TMP, d), { recursive: true });
 
-const { RelayAgent, ACTION_WINDOW_MS, createHandoffPacer, requestMarks, relayAgentSubagentConfig, createVoiceTaskStore, frameResult, planReconcile, NOT_PICKED_MS, MAX_REPLAYS, SAY_WHICH_ONE, SAY_WHICH_EACH, createSpeechGate } = await import('../src/relay-agent.js');
+const { RelayAgent, ACTION_WINDOW_MS, ACTION_PASSES, createHandoffPacer, requestMarks, relayAgentSubagentConfig, createVoiceTaskStore, frameResult, planReconcile, NOT_PICKED_MS, MAX_REPLAYS, SAY_WHICH_ONE, SAY_WHICH_EACH, createSpeechGate } = await import('../src/relay-agent.js');
 const { frameTaskResult } = await import('../src/inject-framing.js');
 const tb = await import('../src/task-bridge.js');
 const { _pendingTasksForTest, voiceTaskStore, MISSED_RESULT_NOTE, _forwardOfflineThenArchive, reconcileVoiceTasks, voiceTaskRows, voiceTasksAhead } = tb;
@@ -613,7 +613,54 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		relay.noteInlineAction('scroll', '{}', new Promise(() => {}));
 		relay.onUserTurn('scroll down');
 		await tick(30);
-		assert.deepEqual(seen, [[{ name: 'scroll', args: '{}', outcome: 'still running' }]]);
+		assert.deepEqual(seen, [[{ name: 'scroll', args: '{}', outcome: 'not done: still running' }]]);
+	});
+
+	it('an action still running when the wait ends is told as not done, so its part still goes to the core', async () => {
+		const seen: Array<Array<{ outcome: string }> | undefined> = [];
+		const submitted: string[] = [];
+		const store = createVoiceTaskStore();
+		const relay = new RelayAgent({
+			store, actionWaitMs: 5,
+			classify: (async (i: { utterance: string; actions?: Array<{ outcome: string }> }) => {
+				seen.push(i.actions);
+				return i.actions?.every((a) => !/^(failed|not done)/.test(a.outcome)) ? { action: 'none' } : { action: 'work', task: i.utterance };
+			}) as never,
+			submit: async (args) => { submitted.push(String(args.task)); return { status: 'pending', taskId: 'task-s1', queuedAhead: 0, watcherOnline: true, message: 'm' }; },
+		});
+		relay.noteInlineAction('type_text', '{"text":"hello"}', new Promise<string>(() => {}));
+		relay.onUserTurn('type hello');
+		await tick(40);
+		assert.deepEqual(seen, [[{ name: 'type_text', args: '{"text":"hello"}', outcome: 'not done: still running' }]]);
+		assert.deepEqual(submitted, ['type hello']);
+	});
+
+	it('an unread action from before the turn checked last is not told to a later turn', async () => {
+		const { relay, seen } = seenActions();
+		relay.onUserTurn('hello', Date.now() + 5_000);
+		await tick(10);
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
+		relay.onUserTurn('open Slack', Date.now() + 6_000);
+		await tick(10);
+		assert.deepEqual(seen.map((a) => a?.length ?? 0), [0, 0]);
+	});
+
+	it('a turn is checked again for new actions a bounded number of times, and a later turn is not told of the rest', async () => {
+		let asked = 0;
+		const told: number[] = [];
+		const { relay } = agent(async (i) => {
+			asked++;
+			told.push((i as { actions?: unknown[] }).actions?.length ?? 0);
+			await tick(2); // an action starts after the turn ended, as a real one does
+			if (asked <= ACTION_PASSES) relay.noteInlineAction('scroll', '{"direction":"down"}', Promise.resolve('scrolled'));
+			return { action: 'none' };
+		});
+		relay.onUserTurn('scroll down');
+		await tick(40);
+		assert.equal(asked, ACTION_PASSES, 'no more passes than the cap');
+		relay.onUserTurn('thanks');
+		await tick(40);
+		assert.deepEqual(told, [0, 1, 2, 0], 'the action left over at the cap is dropped');
 	});
 
 	it('the turn check prompt lists the actions and their outcomes, and is unchanged when there are none', async () => {
@@ -626,6 +673,10 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		const body = checkRequestBody(told) as { systemInstruction: { parts: Array<{ text: string }> }; contents: Array<{ parts: Array<{ text: string }> }> };
 		assert.match(body.contents[0].parts[0].text, /switch_app \{"app":"Slack"\}: failed: not installed/, 'what was done goes with the turn, not with the rules');
 		assert.doesNotMatch(body.systemInstruction.parts[0].text, /not installed/);
+		// A miss that is not worded "failed" is named by the rule the model reads.
+		const missed = turnClassifierPrompt({ utterance: 'click Send', recentConversation: '', actions: [{ name: 'click_control', args: '{"name":"Send"}', outcome: 'not done: no_window' }] });
+		assert.match(missed, /outcome starts with "failed" or "not done" did not do its part, also when it is still running or its result is unknown/);
+		assert.match((checkRequestBody(missed) as typeof body).contents[0].parts[0].text, /click_control \{"name":"Send"\}: not done: no_window/);
 	});
 
 	it('chit-chat and task-list questions send nothing; an ask is put to the user; a repeat is sent', async () => {

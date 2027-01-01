@@ -104,7 +104,7 @@ the **web voice session only** (`VoiceSurfaceContribution`):
 | `promptRules` | lines added to the voice prompt's RULES block |
 | `contextLines()` | lines added to the voice context, re-evaluated at every prompt build |
 | `answeringTools` | names of tools that fetch the whole answer: a turn handled with one is not also sent to the core |
-| `actionTools` | names of tools that act on this computer: the relay's turn check is told each one's outcome and sends the core only the rest |
+| `actionTools` | names of tools that act on this computer: the relay's turn check is told each one's outcome and sends the core only the rest. A result counts as done only when its `status` is one of `WORKED_STATUSES` (`src/voice-answering-tools.ts`); an `error`, any other word or no `status` is told as not done |
 
 With no contribution the voice prompt is byte-identical to the default.
 

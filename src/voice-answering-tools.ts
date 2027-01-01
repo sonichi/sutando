@@ -18,17 +18,27 @@ export function answeringToolNames(fromSkills: readonly string[]): Set<string> {
 export interface InlineAction {
 	name: string;
 	args: string;
-	/** The tool's own status word, or `failed: <why>`. */
+	/** A status word that means it worked, `failed: <why>`, or `not done: <word>`. */
 	outcome: string;
 }
 
 const clip = (s: string, max: number) => { const t = s.replace(/\s+/g, ' ').trim(); return t.length > max ? `${t.slice(0, max)}…` : t; };
 
-/** A tool result in one line. The tool's word is passed on as it is, so "not_found" never reads as done. */
+/** The status words with which a screen action says it did its part. Any other word, or none, is not done. */
+export const WORKED_STATUSES: ReadonlySet<string> = new Set([
+	'switched', 'opened', 'reused', 'closed', 'typed', 'pressed', 'clicked', 'scrolled', 'focused', 'selected', 'raised', 'ok',
+]);
+
+/** An action still running when the turn check stops waiting for it. */
+export const STILL_RUNNING = 'not done: still running';
+
+/** A tool result in one line. Whether it worked is decided here, from the closed list, never by the reader of the word. */
 export function actionOutcome(result: unknown): string {
 	const r = (result && typeof result === 'object' ? result : {}) as { error?: unknown; status?: unknown };
 	if (r.error) return `failed: ${clip(String(r.error), 160)}`;
-	return typeof r.status === 'string' && r.status ? clip(r.status, 60) : 'finished, result unknown';
+	const word = typeof r.status === 'string' ? clip(r.status, 60) : '';
+	if (WORKED_STATUSES.has(word)) return word;
+	return `not done: ${word || 'finished, result unknown'}`;
 }
 
 /** Told of an action the moment it starts; `outcome` settles with how it went and never rejects. */

@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SCREEN_ACTION_TOOLS, actionOutcome, answeringToolNames, reportActions } from '../src/voice-answering-tools.js';
+import { SCREEN_ACTION_TOOLS, actionOutcome, answeringToolNames, reportActions, STILL_RUNNING, WORKED_STATUSES } from '../src/voice-answering-tools.js';
 
 const src = (f: string) => readFileSync(join(import.meta.dirname ?? '.', '..', 'src', f), 'utf-8');
 
@@ -25,11 +25,16 @@ describe('answering tools', () => {
 });
 
 describe('actions on this computer', () => {
-	it('pass the tool\'s own word on, so a miss never reads as done', () => {
+	it('say in code whether it worked: only a word from the closed list reads as done', () => {
 		assert.equal(actionOutcome({ status: 'switched', app: 'Slack' }), 'switched');
-		assert.equal(actionOutcome({ status: 'not_found' }), 'not_found');
 		assert.equal(actionOutcome({ status: 'failed', error: 'no  such\napp' }), 'failed: no such app');
-		for (const odd of [undefined, null, 'ok', {}, { status: 3 }]) assert.equal(actionOutcome(odd), 'finished, result unknown');
+		// A miss that is not worded "failed": the tool answered, and the action did not go through.
+		for (const miss of ['not_found', 'no_window', 'setup_required', 'ambiguous', 'at_limit', 'user_must_press', 'found', 'disabled']) {
+			assert.equal(actionOutcome({ status: miss }), `not done: ${miss}`);
+		}
+		for (const odd of [undefined, null, 'ok', {}, { status: 3 }, { status: '' }]) assert.equal(actionOutcome(odd), 'not done: finished, result unknown');
+		for (const word of WORKED_STATUSES) assert.equal(actionOutcome({ status: word }), word);
+		assert.match(STILL_RUNNING, /^not done: /);
 		assert.ok(actionOutcome({ error: 'x'.repeat(900) }).length < 180);
 	});
 
