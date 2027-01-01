@@ -87,8 +87,8 @@ export const WORKED_STATUSES: ReadonlySet<string> = new Set([
 	'switched', 'opened', 'reused', 'closed', 'typed', 'pressed', 'clicked', 'scrolled', 'focused', 'selected', 'raised', 'ok',
 ]);
 
-/** An action still running when the turn check stops waiting for it. */
-export const STILL_RUNNING = 'not done: still running';
+/** An action still running when the turn check stops waiting for it. It may yet be done, so it is final for the check: never work for the core. */
+export const STILL_RUNNING = 'left to the user: still running';
 
 /** A tool result in one line. Whether it worked is decided here, from the closed list, never by the reader of the word. */
 export function actionOutcome(result: unknown): string {

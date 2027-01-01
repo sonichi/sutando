@@ -536,8 +536,11 @@ export const OPEN_TASK_WINDOW_MS = 30 * 60_000;
 
 /** An action this long before a turn ended is not part of it: a turn's transcript can trail its tool call by several seconds. */
 export const ACTION_WINDOW_MS = 30_000;
-/** How long the turn check waits for a running action to say how it went: longer than any screen action's own limit. Past it the turn is not sent. */
+/** How long the turn check waits for a running action to say how it went: longer than any screen action's own limit. Past it only the rest of the turn may be sent. */
 export const ACTION_WAIT_MS = 20_000;
+/** Added to a request whose turn had a screen action still running: the core does the rest and leaves that action alone. */
+export const unfinishedNote = (names: readonly string[]): string =>
+	`[Note from the voice assistant: it started ${names.join(', ')} on this computer for this request, and that had not finished when this was sent. It may still finish. Do not do that part; do only what is asked above.]`;
 /** How many times one turn is checked again for actions that started during its check. */
 export const ACTION_PASSES = 3;
 
@@ -640,12 +643,8 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				const actions: InlineAction[] = [];
 				let verdict: Awaited<ReturnType<TurnClassifier>> | undefined;
 				let passes = 0;
-				let running = false;
 				do {
-					const read = await this.takeActions(taken[0].at, since);
-					// Its part may still be done: nothing tells what is left, and asking the core could do it twice.
-					if ((running = read.some((a) => a.outcome === STILL_RUNNING))) break;
-					actions.push(...read);
+					actions.push(...await this.takeActions(taken[0].at, since));
 					let answered = true;
 					const next = await this.deps.classify!({
 						utterance: taken.map((x) => x.text).join(' '),
@@ -660,12 +659,10 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				} while (++passes < ACTION_PASSES && this.actions.length && !this.turns.length && this.lastTakenAt <= since);
 				// Past the last pass the verdict stands without the newest actions: the core may repeat one, and no later turn is told of them.
 				if (passes >= ACTION_PASSES && !this.turns.length) this.actions = [];
-				if (running || !verdict) {
-					this.deps.log?.('[RelayAgent] turn not sent by the turn check: an action on this computer had not finished');
-					continue;
-				}
 				if (this.lastTakenAt > since) continue; // the voice model's own call came in while the check ran
-				await this.actOnTurn(verdict, taken[0].origin, taken.map((x) => x.text).join(' '));
+				// One still running may yet be done: the core is told to leave it, and does only the rest.
+				const unfinished = [...new Set(actions.filter((a) => a.outcome === STILL_RUNNING).map((a) => a.name))];
+				await this.actOnTurn(verdict, taken[0].origin, taken.map((x) => x.text).join(' '), unfinished);
 			}
 		} catch (err) {
 			this.deps.log?.(`[RelayAgent] turn check failed: ${errorForLog(err)}`);
@@ -674,7 +671,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		}
 	}
 
-	private async actOnTurn(verdict: Awaited<ReturnType<TurnClassifier>>, origin: O | undefined, utterance: string): Promise<void> {
+	private async actOnTurn(verdict: Awaited<ReturnType<TurnClassifier>>, origin: O | undefined, utterance: string, unfinished: readonly string[] = []): Promise<void> {
 		if (verdict.action === 'none') return;
 		if (verdict.action === 'ask') {
 			this.deps.log?.(`[RelayAgent] turn not sent, asking the user (${textSize(verdict.question)})`);
@@ -684,7 +681,8 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 			(this.deps.ask ?? this.deps.notice)?.(line);
 			return;
 		}
-		const task = verdict.action === 'duplicate' ? utterance : verdict.task;
+		const asked = verdict.action === 'duplicate' ? utterance : verdict.task;
+		const task = unfinished.length ? `${asked}\n\n${unfinishedNote(unfinished)}` : asked;
 		const submitted = await this.deps.submit(verdict.action === 'duplicate' ? { task, possible_repeat_of: verdict.of } : { task }, origin);
 		const taskId = submitted.taskId;
 		if (submitted.status !== 'pending' || typeof taskId !== 'string') {
@@ -693,7 +691,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		}
 		this.deps.log?.(`[RelayAgent] ${taskId}: sent by the turn check (the voice model had not called work): ${textSize(task)}`);
 		// Its result comes like any other with no call waiting: handed to the model when it can speak.
-		this.deps.notice?.(framedSystem(`This request was sent to the core for the user: "${task.replace(/"/g, "'")}". If you have not already, tell the user in one short sentence that it is being looked into. Do not call work for it.`));
+		this.deps.notice?.(framedSystem(`This request was sent to the core for the user: "${asked.replace(/"/g, "'")}". If you have not already, tell the user in one short sentence that it is being looked into. Do not call work for it.`));
 	}
 
 	/**

@@ -34,7 +34,7 @@ describe('actions on this computer', () => {
 		}
 		for (const odd of [undefined, null, 'ok', {}, { status: 3 }, { status: '' }]) assert.equal(actionOutcome(odd), 'not done: finished, result unknown');
 		for (const word of WORKED_STATUSES) assert.equal(actionOutcome({ status: word }), word);
-		assert.match(STILL_RUNNING, /^not done: /);
+		assert.match(STILL_RUNNING, /^left to the user: /);
 		assert.ok(actionOutcome({ error: 'x'.repeat(900) }).length < 180);
 	});
 
