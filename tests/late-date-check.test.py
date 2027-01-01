@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""skills/late-date-check: one question before a late date goes out, and never a second one.
+
+Covers the rule, the once-only record, and both real callers: src/result_publish.py and the
+declared hook run as a command with a tool payload on stdin.
+
+Run: python3 tests/late-date-check.test.py
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
+
+isolate_os_environ()
+
+REPO = Path(__file__).resolve().parents[1]
+SKILL = REPO / "skills" / "late-date-check"
+sys.path.insert(0, str(REPO / "src"))
+sys.path.insert(0, str(SKILL / "scripts"))
+
+import late_date  # noqa: E402
+import late_date_gate as gate  # noqa: E402
+
+UTC = dt.timezone.utc
+MONDAY = dt.datetime(2026, 3, 2, 17, 0, tzinfo=UTC)
+TASK = "id: {tid}\nsource: ag2space\nchannel_id: !r:hs\nchannel_kind: room\naccess_tier: team\ntask: hi\n"
+FAR = "You get the draft by January 1, 2099."
+
+
+class Rule(unittest.TestCase):
+    def late(self, text, now=MONDAY):
+        return late_date.late(text, now)
+
+    def test_a_date_for_work_is_found(self):
+        for text in ("Please look by Wednesday noon.", "**You get the draft by tomorrow 9 AM.**",
+                     "The review is due Friday.", "Could you read it by 8 PM today?",
+                     "I post it no later than Mar 4, 5 PM."):
+            with self.subTest(text=text):
+                self.assertEqual(len(self.late(text)), 1)
+
+    def test_a_near_time_a_past_time_and_no_time_are_not(self):
+        for text in ("Done by 6:30 PM.", "Please look by 9 AM.", "I start it now.",
+                     "Written by Monday Night Press.", "Sorted by date."):
+            with self.subTest(text=text):
+                self.assertEqual(self.late(text), [])
+
+    def test_two_hours_is_the_edge_and_the_limit_can_be_set(self):
+        self.assertEqual(self.late("Done by 7 PM."), [])
+        self.assertEqual(len(self.late("Done by 7:01 PM.")), 1)
+        self.assertEqual(late_date.late("Done by 7:01 PM.", MONDAY, minutes=180), [])
+
+    def test_a_named_wait_in_the_same_or_next_sentence_is_enough(self):
+        for text in ("Done by Friday, since it waits for the store's review.",
+                     "Done by Friday. It waits for the store's review.",
+                     "Done by Friday, once the release is out.", "No change until Robin answers, by Friday.",
+                     "By Friday noon, before the meeting."):
+            with self.subTest(text=text):
+                self.assertEqual(self.late(text), [])
+        self.assertEqual(len(self.late("Done by Friday. Nothing else. It waits for the review.")), 1)
+        self.assertEqual(len(self.late("I do it before Monday, by Sunday noon.")), 1)
+
+    def test_history_quotes_code_and_links_are_left_out(self):
+        for text in ("It was promised by Friday.", "> by Friday noon", "He wrote \"by Friday noon\".",
+                     "`by Friday noon`", "```\nby Friday noon\n```", "https://example.com/by%20Friday"):
+            with self.subTest(text=text):
+                self.assertEqual(self.late(text), [])
+
+    def test_the_zone_in_the_text_counts(self):
+        # 17:00 UTC is 9 AM Pacific: 11 AM PT is two hours ahead, 11 AM UTC is over.
+        self.assertEqual(self.late("Done by 11 AM PT."), [])
+        self.assertEqual(len(self.late("Done by 11:30 AM PT.")), 1)
+        self.assertEqual(self.late("Done by 11:30 AM UTC."), [])
+
+    def test_a_january_date_in_december_is_next_year(self):
+        at = late_date.when("Jan 5, noon", dt.datetime(2026, 12, 31, 12, tzinfo=UTC))
+        self.assertEqual((at.year, at.month, at.day, at.hour), (2027, 1, 5, 12))
+
+    def test_no_text_breaks_it(self):
+        for text in ("", "by Feb 30, 5 PM", "by " * 5000, "due 99 PM", "\x00by Friday"):
+            self.late(text)
+
+
+class _Ws(unittest.TestCase):
+    ENV = {"LATE_DATE_CHECK": "on"}
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name)
+        for d in ("tasks", "results", "state"):
+            (self.ws / d).mkdir()
+        env = mock.patch.dict(os.environ, self.ENV)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def ask(self, text, where="a", kind="room", now=1e9):
+        return gate.ask(where, text, kind=kind, workspace=self.ws, now=now)
+
+    def outcomes(self):
+        log = self.ws / "state" / "late-date-check" / "log-core.jsonl"
+        rows = [json.loads(x) for x in log.read_text().splitlines()]
+        return [r.get("outcome", r["event"]) for r in rows]
+
+
+class Once(_Ws):
+    def test_the_second_send_passes_whatever_it_says(self):
+        for where, text, outcome in (("a", FAR, "unchanged"), ("b", "I start it now.", "changed"),
+                                     ("c", FAR + " Yes.", "still dated")):
+            with self.subTest(outcome=outcome):
+                self.assertIn("January 1, 2099", self.ask(FAR, where))
+                self.assertEqual(self.ask(text, where), "")
+                self.assertEqual(self.ask(text, where), "")  # a resend after another failure
+                self.assertEqual(self.outcomes()[-2:], ["asked", outcome])
+
+    def test_a_result_is_asked_about_once_and_a_room_again_for_its_next_message(self):
+        for kind, again in (("result", False), ("room", True)):
+            with self.subTest(kind=kind):
+                self.assertTrue(self.ask(FAR, kind=kind))
+                self.assertEqual(self.ask(FAR, kind=kind), "")
+                self.assertEqual(bool(self.ask("Another one is due January 2, 2099.", kind=kind)), again)
+
+    def test_an_old_question_is_not_an_answer_for_a_later_message(self):
+        self.assertTrue(self.ask(FAR, now=1e9))
+        self.assertTrue(self.ask(FAR, now=1e9 + gate.ROOM_TTL_S + 1))
+
+    def test_what_cannot_be_recorded_is_not_asked(self):
+        (self.ws / "state" / "late-date-check").write_text("in the way")
+        self.assertEqual(self.ask(FAR), "")
+        with mock.patch.object(gate, "_save", side_effect=OSError):
+            self.assertEqual(self.ask(FAR), "")
+
+    def test_a_damaged_record_is_started_over(self):
+        folder = self.ws / "state" / "late-date-check"
+        folder.mkdir()
+        for text in ("{", "[]", '{"x": 1}'):
+            (folder / "asked-core.json").write_text(text)
+            self.assertTrue(self.ask(FAR, where=text))
+            self.assertEqual(self.ask(FAR, where=text), "")
+
+    def test_the_report_counts_and_shows_the_sentences(self):
+        self.ask(FAR, "a"), self.ask(FAR, "a"), self.ask(FAR, "b")
+        text = gate.report(self.ws, 7, now=1e9 + 60)
+        self.assertIn("core: 2 asked (1 not sent again, 1 unchanged)", text)
+        self.assertEqual(text.count("[unchanged] You get the draft"), 1)
+        self.assertIn("core: 0 asked", gate.report(self.ws, 7, now=1e9 + 30 * 86400))
+
+    def test_the_record_is_for_this_user_only(self):
+        self.ask(FAR)
+        for f in (self.ws / "state" / "late-date-check").iterdir():
+            self.assertEqual(f.stat().st_mode & 0o077, 0, f.name)
+
+
+class Switch(_Ws):
+    ENV = {}
+
+    def test_off_unless_turned_on(self):
+        self.assertEqual(json.loads((SKILL / "manifest.json").read_text())["config"]["LATE_DATE_CHECK"], "off")
+        self.assertEqual(self.ask(FAR), "")
+        self.assertEqual(list((self.ws / "state").iterdir()), [])
+
+    def test_it_can_be_limited_to_some_agents(self):
+        for only, me, asked in (("one core", "", True), ("one", "", False), ("one,two", "two", True),
+                                ("one", "on", False), ("", "any", True)):
+            with self.subTest(only=only, me=me), mock.patch.dict(os.environ, {
+                    "LATE_DATE_CHECK": "on", "LATE_DATE_CHECK_ONLY": only, "SUTANDO_INSTANCE_ID": me}):
+                self.assertEqual(bool(self.ask(FAR, where=only + me)), asked)
+
+    def test_a_bad_limit_falls_back(self):
+        with mock.patch.dict(os.environ, {"LATE_DATE_CHECK": "on", "LATE_DATE_MINUTES": "soon"}):
+            self.assertTrue(self.ask(FAR))
+
+
+class Callers(_Ws):
+    def child(self, args, text):
+        env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), **self.ENV)
+        return subprocess.run(args, input=text, capture_output=True, text=True, env=env, timeout=60)
+
+    def test_result_publish_asks_once_then_publishes_the_same_words(self):
+        (self.ws / "tasks" / "task-1.txt").write_text(TASK.format(tid="task-1"))
+        target = self.ws / "results" / "task-1.txt"
+        args = [sys.executable, str(REPO / "src" / "result_publish.py"), str(target)]
+        first = self.child(args, FAR + "\ncommitment: none\n")
+        self.assertEqual((first.returncode, target.exists()), (4, False), first.stderr)
+        self.assertIn("start it now", first.stderr)
+        second = self.child(args, FAR + "\ncommitment: none\n")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn(FAR, target.read_text())
+
+    def test_a_silent_result_is_not_asked_about(self):
+        for lead in ("[no-send]", "[REPLIED]", "[deduped: task-2]"):
+            self.assertEqual(gate.check(self.ws / "results" / "task-3.txt", f"{lead}\n{FAR}", self.ws)[0], "")
+
+    def send(self, **changes):
+        call = {"action": "room.message.send", "room_id": "!r:hs", "arguments": {"body": FAR}, **changes}
+        return {"hook_event_name": "PreToolUse", "tool_name": "mcp__s-space__room_action_execute_safe",
+                "tool_input": call}
+
+    def test_the_declared_hook_turns_a_room_message_back_once(self):
+        entry = json.loads((SKILL / "manifest.json").read_text())["hooks"][0]
+        hook = ["bash", str(SKILL / entry["command"])]
+        first = self.child(hook, json.dumps(self.send()))
+        said = json.loads(first.stdout)["hookSpecificOutput"]
+        self.assertEqual((said["hookEventName"], said["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertIn("start it now", said["permissionDecisionReason"])
+        for payload in (json.dumps(self.send()), "not json room.message.send", "{}"):
+            again = self.child(hook, payload)
+            self.assertEqual((again.returncode, again.stdout), (0, ""))
+
+    def test_the_hook_looks_at_room_messages_only(self):
+        other = self.send()
+        other["tool_name"] = "Bash"
+        for payload in (other, self.send(action="room.reaction.add"), self.send(arguments=None),
+                        self.send(arguments={"body": None}), {"tool_input": "x"}, [], None):
+            self.assertEqual(gate.hook(payload, self.ws), "")
+        self.assertTrue(gate.hook(self.send(), self.ws))
+
+    def test_another_sender_gets_exit_4_then_0(self):
+        args = [sys.executable, str(SKILL / "scripts" / "late_date_gate.py"), "ask", "--where", "!r:hs"]
+        self.assertEqual([self.child(args, FAR).returncode for _ in range(2)], [4, 0])
+
+
+if __name__ == "__main__":
+    unittest.main()
