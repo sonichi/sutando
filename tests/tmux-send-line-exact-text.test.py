@@ -4,15 +4,19 @@ would refuse blocks nobody after it. On a real tmux server.
 
 Run: python3 tests/tmux-send-line-exact-text.test.py
 """
+import contextlib
+import io
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.claude_pane import HAS_TMUX, REPO, SENDER, OnTmux  # noqa: E402
 
 sys.path.insert(0, str(REPO / "src"))
+import tmux_pane_keys  # noqa: E402
 from pane_key_policy import refused_option  # noqa: E402
 
 LINES = ("--help", "-x and more", "-", "two; words;", "ends with \\;", "plain")
@@ -78,6 +82,12 @@ class ExactText(OnTmux):
         self.assertEqual(self.box(), "")
         self.assertEqual(keys("-l", "--", "next").returncode, 0)
         self.until(lambda: self.box() == "next")
+
+    def test_it_is_refused_before_the_lock_is_touched(self):
+        with mock.patch.object(tmux_pane_keys, "prepare_guard", side_effect=AssertionError("claimed")), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(tmux_pane_keys.run_guarded("/nowhere.sock", ["-t", "a", "--", "-l", "--help me"]), 2)
+        self.assertIn("'--help me' is no option of send-keys", said.getvalue())
 
 
 if __name__ == "__main__":
