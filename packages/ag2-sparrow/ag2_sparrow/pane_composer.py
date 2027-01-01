@@ -26,6 +26,7 @@ Imports nothing outside the standard library: the package bundles this file alon
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -263,6 +264,108 @@ def pending_text(capture: str, adapter, width: int = 0) -> Optional[str]:
     """Text typed at the current prompt; "" when the composer is empty; None when no prompt is seen."""
     line = prompt_line(capture, adapter, width)
     return None if line is None else line.text
+
+
+# What Codex moves to the next row in one piece (Unicode line breaking): a word, and behind a blank also a closing sign,
+# a comma, a "/" and the like with what hangs on it, or the word behind an opening bracket.
+_CODEX_PIECE = re.compile(
+    r"""[^ ]*(?:\ +(?=[/}!?)\],.:;\u3001\u3002\uff01\uff09\uff0c\uff1a\uff1b\uff1f])[/}!?\u3001\u3002\uff01\uff09\uff0c\uff1a\uff1b\uff1f]*
+    (?:[)\],.:;][^ ]*|(?<=/)[0-9][^ ]*)?|(?<=[(\[{])\ +[^ ]*|(?<=["'\u00ab\u00bb\u2018-\u201d])\ +(?=[(\[{])[^ ]*)*""", re.X)
+# Where it also breaks inside a word: behind one of these, and on both sides of a Chinese letter or a dash.
+_CODEX_BREAKS = re.compile(r"[/\-}!?|\u2026].|.?[\u2014\u2e80-\uffef].?", re.S)
+
+
+def _columns(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
+def _box_rows(shown, at: int, adapter) -> Optional[int]:
+    """The row after the last one that belongs to the input box opened by the prompt row `at`; None when no whole box is
+    seen: Claude Code's stands between two rules, Codex's too or else above its own footer."""
+    if _prompt_glyph(shown[at], adapter, allow_indent=False) is None:
+        return None
+    if at > 0 and shown[at - 1].startswith("\u2500\u2500"):
+        return next((i for i in range(at + 1, len(shown)) if shown[i].startswith("\u2500\u2500")), None)
+    if not adapter.composer_requires_single_line:
+        return None
+    def footer(row):
+        return adapter.idle_ready.search(row) or box_hint_row(row)
+    end = next((i for i in range(at + 1, len(shown)) if not shown[i] or footer(shown[i])), len(shown))
+    menu = _CODEX_CHOICE.match(shown[at]) and any(_NUMBERED_ROW.match(row) for row in shown[at + 1:end])
+    return end if not menu and footer(next((row for row in shown[end:] if row), "")) else None
+
+
+def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
+    """(`capture` with the rows a program wrapped `line` onto put back into its prompt row, how many rows went into it, how
+    many rows below it the cursor may stand). Both programs wrap between words, indent the next row by two and cut a long
+    word at their edge; the blanks at a break are gone. Only `line` can say what stood there. So every row of a whole box
+    must be one of its pieces, and each break one where the next word did not fit: anything else is left as it is."""
+    asis, rows = (capture, 0, 0), capture.split("\n")
+    at = prompt_index(rows, adapter)
+    if at is None or not line:
+        return asis
+    try:
+        cells = [[(ch, style.hint) for ch, style in row] for row in styled_cells(capture)]
+    except ValueError:      # a code no terminal writes
+        return asis
+    shown = ["".join(ch for ch, _hint in row).rstrip() for row in cells]
+    end, glyph = _box_rows(shown, at, adapter), _prompt_glyph(rows[at], adapter)
+    if end is None:
+        return asis
+    block, codex = shown[at:end], adapter.composer_requires_single_line
+    full = width - (1 if codex else 2)
+    while len(block) > 1 and not block[-1]:
+        block.pop()
+    under = at + len(block)
+    spare = width > 0 and _columns(block[-1]) + 1 >= full and not shown[under]
+    if under == end:        # no frame: a single blank row is the gap above Codex's footer, not the cursor's own row
+        spare = spare and shown[under + 1:under + 2] == [""]
+    if under + spare < end:
+        block.append("")        # rows somebody opened below the text
+    cells[at] = _behind_glyph(cells[at], glyph)
+    hinted = [any(hint for ch, hint in row if ch.strip()) for row in cells[at:at + len(block)]]
+    held = "".join(ch for ch, _hint in cells[at]).rstrip()
+    for i, row in enumerate(block[1:], 1):
+        rest = line[len(held):].lstrip(" ") if line.startswith(held) else ""
+        gap, body = len(line) - len(held) - len(rest), row[2:]
+        if not rest and held.startswith(line):
+            if not (body and all(hint for ch, hint in cells[at + i] if ch.strip())):
+                held += " \u23ce " + body      # somebody's row below ours
+            continue
+        word, room = _columns(_CODEX_PIECE.match(rest)[0] if codex else rest.split(" ")[0]), full - _columns(block[i - 1]) - gap
+        # Claude Code may move a word down that would have ended at the very edge; one longer than a row only to save a cut.
+        fits = word < room + codex or not codex and word > full - 2 and gap and (word - room - 1) // (full - 2) < (word - 1) // (full - 2)
+        # Elsewhere a word is cut only where the row is full.
+        early = not gap and _columns(block[i - 1] + rest[:1]) <= full and not (codex and _CODEX_BREAKS.fullmatch(held[-1:] + rest[:1]))
+        if (hinted[i - 1] or hinted[i] or width <= 0 or fits or early or not (rest and body and row.startswith("  "))
+                or not (rest.startswith(body) or body.startswith(rest))):
+            return asis
+        held += " " * gap + body
+    taken = len(block) - 1
+    if taken or spare:
+        rows = self_contained(capture).split("\n")
+    if taken:
+        rows[at:at + taken + 1] = [rows[at][:rows[at].find(glyph) + len(glyph)] + "\x1b[0m " + held]
+    if spare:       # the cursor's own row, which a full one is given
+        del rows[at + 1]
+    return "\n".join(rows), taken, taken + spare
+
+
+def holds_only(capture: str, adapter, line: str, cursor_row: int) -> bool:
+    """Whether the input box holds nothing but `line`, or what came through of it: a beginning, or at least half of its
+    letters, in their order, however it is wrapped. The cursor must stand in it, so that a key acts on this text."""
+    rows = capture.split("\n")
+    at = prompt_index(rows, adapter)
+    shown = [_SGR.sub("", row).rstrip() for row in rows]
+    end = None if at is None else _box_rows(shown, at, adapter)
+    if end is None or not at <= cursor_row <= end:
+        return False
+    held = "".join(shown[at:end]).split(_prompt_glyph(rows[at], adapter), 1)[1]
+    held, whole = "".join(held.split()), "".join(line.split())
+    if not held or whole.startswith(held):
+        return bool(held)
+    letters = iter(whole)
+    return len(held) * 2 >= len(whole) and all(ch in letters for ch in held)
 
 
 def after_prompt(capture: str, adapter, width: int = 0) -> str:

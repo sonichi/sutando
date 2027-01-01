@@ -922,7 +922,7 @@ class SendBoundary(unittest.TestCase):
         k = tmux_pane_keys
         shapes = [[s] for s in self.SPELLINGS] + [["-H", "1b"], ["-H", "0d"], ["-l", "\x1b"], ["-l", "x\r"],
                                                   ["-N", "2", "escape"], ["-K", "Escape"], ["-X", "cancel"],
-                                                  ["-Z", "x"], ["-F", "#{e|:x}"]]
+                                                  ["-F", "#{e|:x}"]]
         for keys in shapes:
             for rows, later in ((DIALOG_ROWS, None), (IDLE_ROWS, DIALOG_ROWS)):
                 self.screen(rows, later)
@@ -931,6 +931,9 @@ class SendBoundary(unittest.TestCase):
                 self.assertEqual(self.sent(), [], keys)
             self.screen(IDLE_ROWS)
             self.assertEqual(self.run_argv(k.argv(self.sock, "%3", *keys)).returncode, 0, keys)
+        self.screen(IDLE_ROWS)
+        r = self.run_argv(k.argv(self.sock, "%3", "-Z", "x"))      # no option of tmux: refused on any screen
+        self.assertEqual((r.returncode, self.sent()), (2, []), r.stderr)
 
     def test_the_key_reading_follows_tmux_and_fails_closed(self):
         from pane_key_policy import key_needs_guard, send_needs_guard

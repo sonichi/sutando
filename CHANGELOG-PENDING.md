@@ -10,6 +10,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Added
 
+- late-date-check: a new optional skill, off by default (`LATE_DATE_CHECK=on` in `.env` or the environment turns it on; `LATE_DATE_CHECK_ONLY` limits it to some agents). When an agent is about to write that work is due more than two hours from now and names nothing it waits for, the first send is turned back with one question: start it now, ask for it now, or say what it waits for. The second send goes out, changed or not, and the text is never rewritten. It covers results published with `result_publish.py` and, in Claude Code, messages sent with the room tools. `late_date_gate.py report` counts what it asked and what became of it.
 - shell-trap-guard: a third rule for commands Claude Code cannot read, `dollar_brace`: `$$` directly before `{`, also inside a heredoc, is refused with the fix instead of stopping at a permission card.
 - Voice: installs without a `relayCheck` setting use local rules by default, with no turn check; suspected repeats are marked for the core instead of dropped. ([#7045])
 - quota-tracker: when an agent's usage is not sent because its account changed and the new one is not confirmed for its session yet, the gateway heartbeat says so (`health.quota_state`, capability `quota_state.v1`: `{"v": 1, "state": "unconfirmed", "reason": "account_changed"}`) instead of sending nothing. It carries no number and no account, and a client that does not know it behaves as before. ([#7485])
@@ -105,6 +106,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 - cron-gate: a task that already has its answer no longer defers gated cron jobs while its file is still in `tasks/`. A task whose state cannot be read still defers them.
 - health-check: `cron-blocked` names every scheduler-owned prompt job blocked by an answered task, with the task file; the daily check says the same instead of "the schedule itself did not fire".
 - worker-pool: the card and the message after an approval name a worker once when its agent has the same name ("Pylon now has its own agent." instead of "pylon is Pylon's own agent now."). ([#7928])
+- task-watch Mod: a message queued in the core's terminal before Esc runs, and the waiting tasks now go out after it instead of being held until someone types there. Esc with nothing queued holds them as before. ([#7884])
 - ag2-sparrow (claude-local, Codex): an agent whose session starts slowly gets its bridge. When the session took its work root just after the install's 30-second limit, the install counted it as started but had already removed the bridge's unit file, and ended with "its bridge is not installed". ([#7693])
 - pending-questions: a status change that is stopped or killed no longer blocks every later one until a folder is removed by hand. ([#7793])
 - Voice: a plain screen recording with subtitles now also takes the voice agent's words; before, only a phone call's words became subtitles.

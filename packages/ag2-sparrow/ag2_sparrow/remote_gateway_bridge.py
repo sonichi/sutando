@@ -4190,6 +4190,9 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 "room_agent_members", "room_members", "room_member_count", "channel_kind",
                 # The broker's agent-chain run for an agent-sent message (branch below).
                 "agent_chain_run",
+                # The app the message was sent from, and the browser beside `web` (branch below). Above "task":
+                # a body cannot claim either.
+                "sent_from", "sent_browser",
                 "task",
                 # Context enrichment (AG2 broker writer side): human room/sender
                 # names + reply reference. Serialized only when the gateway sends
@@ -4205,6 +4208,15 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
 # engine without Sutando's skills. Anything else keeps the default, so a typo never drops it.
 _TASK_PRELUDE_RAW = str(os.environ.get("SPARROW_TASK_PRELUDE") or "").strip().lower()
 TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
+
+# The apps the server may name as the one a message was sent from.
+SENT_FROM = ("web", "desktop", "iphone")
+
+
+def _sent_browser(value) -> bool:
+    """Whether the browser the server names is one plain word; the list of words is the server's."""
+    return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,31}", value) is not None
+
 
 # A card click's bounds: the card id as the backend forwards it, the action as the client caps a reply.
 _CARD_CLICK_MAX = {"card_id": 200, "action": 1000}
@@ -9051,6 +9063,12 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             if (isinstance(_run, str) and 0 < len(_run) <= 6 and _run.isascii()
                     and _run.isdigit() and int(_run) > 0):
                 lines.append(f"agent_chain_run: {int(_run)}")
+        elif f == "sent_from":
+            if task.get(f) in SENT_FROM:  # one of the server's words; anything else says nothing
+                lines.append(f"sent_from: {task[f]}")
+        elif f == "sent_browser":
+            if task.get("sent_from") == "web" and _sent_browser(task.get(f)):
+                lines.append(f"sent_browser: {task[f]}")
         elif f in ("watch_mode", "room_watch", "sender_may_ask"):
             lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
             if f == "sender_may_ask" and agent_triggers.read_only_served(task):
@@ -9337,6 +9355,8 @@ _SERVED_AS_IS = {
     ("room_watch",): frozenset({agent_triggers.WATCH_OBSERVE}).__contains__,
     ("interaction_type",): _INTERACTION_TYPES.__contains__,
     ("agent_chain_run",): _SHAPE_COUNT,
+    ("sent_from",): frozenset(SENT_FROM).__contains__,
+    ("sent_browser",): _sent_browser,
     **{(k,): (lambda v, ok=ok: ok(v) == v) for k, ok in _TRIGGER_SANITIZERS.items()},
     ("source_room_id",): _SHAPE_ROOM,
     ("mentions", "id"): _SHAPE_ACCOUNT,

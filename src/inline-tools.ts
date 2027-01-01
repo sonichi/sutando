@@ -51,7 +51,7 @@ const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
 // Re-export recording/screen/browser tools from browser-tools
 export { describeScreenTool, clickTool, clickControlTool, scrollAndDescribeTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, switchTabTool, closeTabTool, scrollTool, openUrlTool } from './browser-tools.js';
-import { keystrokeOutcome } from './osascript-setup-hint.js';
+import { keystrokeOutcome, setupHint } from './osascript-setup-hint.js';
 import { describeScreenTool, clickTool, clickControlTool, pointAtTool, scrollAndDescribeTool, screenRecordTool, playVideoTool, pauseVideoTool, resumeVideoTool, replayVideoTool, closeVideoTool, switchTabTool, closeTabTool, scrollTool, openUrlTool } from './browser-tools.js';
 
 // Vision: one-shot frame + start/stop live screen-to-Gemini video.
@@ -215,7 +215,14 @@ export const pressKeyTool: ToolDefinition = {
 		// escape pattern as `safeKey` below and `safeApp` in switchAppTool.
 		if (app) {
 			const safeApp = app.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-			try { execFileSync('osascript', ['-e', `tell application "${safeApp}" to activate`], { timeout: 3_000 }); await new Promise(r => setTimeout(r, 300)); } catch {}
+			try {
+				execFileSync('osascript', ['-e', `tell application "${safeApp}" to activate`], { timeout: 3_000 });
+			} catch (err) {
+				// The key would land in whatever app is in front instead.
+				const hint = setupHint(err instanceof Error ? err.message : String(err));
+				return { error: `press_key: could not switch to ${app}, so no key was pressed.${hint ? ` ${hint}` : ''}` };
+			}
+			await new Promise(r => setTimeout(r, 300));
 		}
 		const keyMap: Record<string, number> = {
 			'enter': 36, 'return': 36, 'escape': 53, 'esc': 53, 'tab': 48,

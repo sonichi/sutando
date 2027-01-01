@@ -557,6 +557,7 @@ class TheDarwinArgvParseIsExercisedOnAnyPlatform(unittest.TestCase):
         blob = (argc.to_bytes(4, sys.byteorder) + lead + exec_path + b"\0" + pad
                 + b"\0".join(argv) + b"\0")
         with patch.object(Path, "read_bytes", side_effect=OSError("not linux")), \
+             patch.dict(_HOST_ARGV_VECTOR.__globals__, WINDOWS=False), \
              patch.object(ctypes, "CDLL", return_value=self._fake_libc(blob)):
             # The real reader is the subject here, not the module-wide fabrication.
             return _HOST_ARGV_VECTOR(4242)

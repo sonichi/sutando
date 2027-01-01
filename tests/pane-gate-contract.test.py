@@ -338,6 +338,8 @@ class CodexBoxedComposer(unittest.TestCase):
         for on in ("1", "3", "4", "4:3", "21", "44", "48;5;17", "1;31", "38;5;1;1"):
             ends = f"\x1b[{on}mwords\x1b[39m\x1b[0m\nmore"      # this reset ends something, so it stays
             self.assertEqual(pg.without_spent_resets(ends), ends)
+        for colour in ("38;5;1", "38;5;4", "38;2;1;7;40", "38:5:1", "38:2::1:7:40"):     # its numbers are no bold or background
+            self.assertEqual(pg.without_spent_resets(f"\x1b[{colour}mwords\x1b[39m\x1b[0m more"), f"\x1b[{colour}mwords\x1b[39m more")
         link = "\x1b]8;;https://example.com\x07a"   # not a style: stays as it is
         self.assertEqual(pg.without_spent_resets(link), link)
         self.assertEqual(pg.without_spent_resets("\x1b[0;38;5;151ma\x1b[0;1mb\x1b[0mc\x1b[0m"), "\x1b[38;5;151ma\x1b[0;1mb\x1b[0mc")
@@ -2199,6 +2201,16 @@ class DialogBelow(unittest.TestCase):
         for head in ("↑ 3 more", "⏺ main", "⏺ main menu"):
             for below in (f"  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"{bypass}\n\n  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"  {head}\n  ◯ Delete\n{bypass}\n"):
                 self.assertIn("'◯ Delete", pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), "choices, not helpers: no two spaces before a description")
+
+    def test_the_task_watch_mods_own_waiting_row_does_not_hold_up_its_line(self):
+        source = (REPO / "src/agent/claude/task-watch-mod/hooks/register.ts").read_text()
+        for tail in ("waiting — type anything to resume", "waiting — type once more to resume"):
+            self.assertIn(tail, source)
+        for row in ("1 task waiting — type anything to resume", "12 tasks waiting — type anything to resume", "3 waiting — type once more to resume"):
+            below = f"  ⚠ task-watch: {row}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+            self.assertIsNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), row)
+        for row in ("⚠ task-watch: 1 task waiting — type anything to resume · Delete it?", "⚠ other-mod: 1 task waiting — type anything to resume"):
+            self.assertIsNotNone(pg.unknown_below(self.BOX + f"  {row}\n", pg.CLAUDE, 100), row)
 
     # Notes and hints Claude Code 2.1.353 has in its own text for the rows below its box.
     NOTES = (REPO / "tests/fixtures/claude-below-box-notes.txt").read_text().splitlines()

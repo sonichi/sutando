@@ -113,7 +113,7 @@ look() {
   # One command list, so that the cursor belongs to the screen; bounded, since a server in trouble may not answer.
   out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
   first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW <<< "$first"; AT="${first%"${ROW:+ $ROW}"}"
-  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" --holds "$1" --below "$2" ${args[@]+"${args[@]}"})"
+  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" "--holds=$1" --below "$2" ${args[@]+"${args[@]}"})"
   [ -n "$said" ] || { AT=""; return 1; }
   read -r SEEN COUNT WHY <<< "$said"
   [ "${AT%% *}" = "$PANE0" ] || { SEEN=away; WHY="another pane stands in its place"; }
@@ -191,6 +191,9 @@ if [ -n "$CLEAROWN" ]; then
   clear_own && { echo "'$LINE' is out of the composer of $SESSION"; exit 0; }
   echo "tmux-send-line: the composer is left as it is: $WHY" >&2; exit 5
 fi
+# tmux reads a ';' at the very end as its command separator; '\;' is how one sends it.
+TYPE=(-l "$LINE"); case "$LINE" in *';') TYPE=(-l "${LINE%;}\;") ;; esac
+case "$LINE" in -*) TYPE=(-l -- "${TYPE[1]}") ;; esac      # else it is read as an option
 # A write that failed: what it may have left in a composer that was empty is taken out again.
 write_failed() { echo "tmux-send-line: send-keys failed" >&2; MAYBE=1
   case "$1" in 75|124) exit "$1" ;; esac
@@ -200,7 +203,7 @@ if [ -n "$STRICT" ]; then
   # Looked at anew, in full, for a moment: a screen is read while it is drawn too, and a growing list of helpers moves it.
   # Exit 1 of a fenced write is that nothing went, so what stands in the box then is somebody else's.
   T0=$SECONDS; tries=0
-  until key_when "" "$BELOW" "$LIMIT" -l "$LINE"; do
+  until key_when "" "$BELOW" "$LIMIT" "${TYPE[@]}"; do
     RC=$?; tries=$((tries + 1))
     [ "$RC" = 1 ] || write_failed "$RC"
     case "$SEEN" in
@@ -268,7 +271,7 @@ fi
 # The plain sends: Codex, looked at again before its Enter; and for Claude a line behind a text that stands there already,
 # or into a pane that shows no input box.
 plain() { still || no_longer; send_keys ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; }
-plain -l "$LINE" || write_failed "$?"
+plain "${TYPE[@]}" || write_failed "$?"
 TYPED=1
 # Codex reads an Enter within 120ms of a typed burst as a pasted newline (PASTE_ENTER_SUPPRESS_WINDOW), not a submit.
 [ "$RUNTIME" = codex ] && sleep 0.25
@@ -283,11 +286,11 @@ enter_withheld() {
 }
 if [ "$RUNTIME" = codex ]; then
   RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "=$SESSION:" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
-  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}" --staged="$LINE")" || { enter_withheld "prompt unknown or unparseable"; }
   if [ "$RECHECK" != "$LINE" ]; then enter_withheld "pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE')"; fi
   # A matching prompt LINE is not proof the composer is still live: it can be a stale line
   # from before a gate/dialog appeared beneath it. Nothing may have changed below it either.
-  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}" --staged="$LINE")" || { enter_withheld "prompt unknown or unparseable"; }
   if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then enter_withheld "pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}')"; fi
 fi
 # Once the line is in the composer, a failure leaves it there: never a "nothing sent" exit.

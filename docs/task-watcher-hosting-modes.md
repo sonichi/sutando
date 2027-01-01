@@ -70,7 +70,7 @@ did).
    untagged standby watcher. The inbox is now announced through the pane.
 3. **Stand down.** The moment the verdict is `yes` (a session watcher has proved readiness), stop the
    notifier and its watcher. The session watcher does not kill anything itself; it waits up to
-   `SUTANDO_STANDBY_STOP_TIMEOUT` (15 s) for the standby to be gone, then runs its startup sweep.
+   `SUTANDO_STANDBY_STOP_TIMEOUT` (15 s; 45 s on Windows) for the standby to be gone, then runs its startup sweep.
 4. **Re-arm.** If the verdict returns to `no` for `GRACE_PERIOD` again (the session watcher died, the
    `Monitor` expired), arm again. The supervisor is the recovery owner; its pid does not change
    across handoffs.
@@ -150,7 +150,10 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   `/proactive-loop`, `task-notification` or `plugin`) does not clear the engine's Stop, so it never
   lifts the hold. Any other main turn, or one with no origin, may try the held tasks once per hold;
   refused for the Stop again, the hold stays until the person's input, so a recurring cron cannot
-  make it resubmit and re-hold on every fire. A hold that keeps tasks waiting for more than 5 minutes
+  make it resubmit and re-hold on every fire. A line the person had queued before they stopped the
+  turn runs next, but the engine does not count it as input after the Stop: at the next refusal the
+  Mod types the held announcement for them, as it does for a line typed during a turn. A Stop with
+  nothing queued is held as above. A hold that keeps tasks waiting for more than 5 minutes
   (`SUTANDO_TASK_WATCH_HOLD_NOTICE_S` sets another number of seconds) writes one owner message,
   `results/proactive-<ms>.txt` through `result_publish.py`, saying messages are held and that typing
   anything into the core terminal releases them; nothing more is sent for that hold, and nothing
