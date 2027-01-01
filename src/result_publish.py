@@ -635,6 +635,26 @@ def _seat_refusal(path: Path) -> "tuple[str | None, int]":
     return None, 0
 
 
+def _ack_pressed_card(path: Path) -> None:
+    """The card whose press started this task closes with it, should the agent have left out its `ack`."""
+    try:
+        import local_task_protocol as protocol
+        import pending_questions_reader as questions
+        import task_archive as archive
+        import workspace_default
+        ws = workspace_default.resolve_workspace(migrate=False)
+        found = (archive.find_task_file(path.parent.parent / "tasks", path.stem)
+                 or protocol.find_archived_task(path.parent.parent / "tasks", path.stem))
+        headers = protocol.parse_task_headers_by_layout(found.read_text(encoding="utf-8")).headers if found else {}
+        if headers.get("hitl_click") != "true" or not headers.get("reply_to_event"):
+            return
+        done, message = questions.ack_event(ws, headers["reply_to_event"])
+    except Exception:  # noqa: BLE001 - the result is out; an unclosed card is offered again as before
+        return
+    if done:
+        print(f"result_publish: {message}", file=sys.stderr)
+
+
 def main(argv: list[str]) -> int:
     try:
         return _main(argv)
@@ -748,6 +768,7 @@ def _main(argv: list[str]) -> int:
             print("result_publish: warning: no result_labels module; published without "
                   "--title/--outcome/--parent", file=sys.stderr)
         publish_text(path, text)
+        _ack_pressed_card(Path(path))
         return 0
     labels, notes = result_labels_for(text, title, outcome, parent)
     for note in notes:
@@ -758,6 +779,7 @@ def _main(argv: list[str]) -> int:
         print(f"result_publish: warning: published without --title/--outcome/--parent: {exc}",
               file=sys.stderr)
     publish_text(path, text)
+    _ack_pressed_card(Path(path))
     return 0
 
 

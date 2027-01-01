@@ -668,6 +668,21 @@ def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     return False, f"no handed-out click for {ask_id} to acknowledge"
 
 
+def ack_event(workspace: Path, event_id: str, manager=None, caller: Optional[str] = None) -> tuple:
+    """(done, message): the task started by the press on card message `event_id` is finished, so that card is.
+    Only a choice a pass handed to `caller`: one nobody picked up stays, and is offered again."""
+    manager = manager or manager_for(workspace)
+    caller = caller or session_asker()
+    with _store_wait(manager, LOCK_WAIT_SEC), manager.store.locked():
+        for c in answered_cards(manager):
+            if (manager.projection_target(c["hitl_id"]) == event_id and c["claim"].get("state") == HANDED
+                    and is_callers(workspace, c["asker"], caller)):
+                manager.resolve(c["hitl_id"])
+                _archive_if_laneless(manager, Path(workspace), c, time.time())
+                return True, f"acknowledged {c['ask_id']} ({c['hitl_id']}): its task is finished"
+    return False, "no handed-out click on that message"
+
+
 def settle_acted(workspace: Path, ask_id: str, record, manager=None, caller: Optional[str] = None) -> tuple:
     """(done, message): `caller` acted on this click from an ordinary message, so no pass may offer it.
     `record(card)` -> (recorded, message) keeps the question's close locally; no store call is made and

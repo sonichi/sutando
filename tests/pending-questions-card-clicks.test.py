@@ -319,6 +319,35 @@ class AnswerGoesToItsAsker(_Room):
                 for ask_id, card in ((a, card_a), (b, card_b)):
                     self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
 
+    def test_a_finished_press_task_closes_its_own_picked_up_card_and_no_other(self):
+        pressed = {}
+        for name in ("a", "b"):
+            ask_id, card = self.ask_and_answer(self.W1, f"Ship {name}?")
+            self.m.record_projection(card, self.m.get(card).revision, f"$card-{name}")
+            pressed[name] = card
+        with self.session(self.W1):
+            self.assertFalse(reader.ack_event(self.ws, "$card-a", ADAPTER)[0], "nobody has picked it up: offered again")
+        self.assertEqual(len(self.chosen(self.W1)), 2)
+        with self.session(self.W2):
+            self.assertFalse(reader.ack_event(self.ws, "$card-a", ADAPTER)[0], "another session's card")
+        with self.session(self.W1):
+            self.assertTrue(reader.ack_event(self.ws, "$card-a", ADAPTER)[0])
+            self.assertFalse(reader.ack_event(self.ws, "$card-a", ADAPTER)[0], "an ack before it makes it a no-op")
+        self.assertEqual([self.m.get(pressed[n]).status for n in "ab"], [STATUS_RESOLVED, STATUS_IN_PROGRESS])
+
+    def test_publishing_the_result_of_a_press_task_acks_by_its_cards_message(self):
+        import result_publish  # noqa: PLC0415
+        for d in ("tasks", "results"):
+            (self.ws / d).mkdir(exist_ok=True)
+        head = "id: {0}\nsource: ag2space\n{1}task_layout: mid\ntask: Approve\nreply_to_event: $card-a\naccess_tier: owner\n"
+        for tid, click_line, acked in (("task-p1", "hitl_click: true\n", ["$card-a"]), ("task-p2", "", [])):
+            (self.ws / "tasks" / f"{tid}.txt").write_text(head.format(tid, click_line))
+            with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws)}), \
+                    mock.patch.object(result_publish, "read_stdin", return_value="[no-send]\ncommitment: none\n"), \
+                    mock.patch.object(reader, "ack_event", return_value=(True, "done")) as ack:
+                self.assertEqual(result_publish.main(["x", str(self.ws / "results" / f"{tid}.txt")]), 0)
+            self.assertEqual([c.args[1] for c in ack.call_args_list], acked)
+
     def test_another_sessions_answer_is_named_but_not_handed_out_or_owed(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
         before = self.m.get(card).subject
