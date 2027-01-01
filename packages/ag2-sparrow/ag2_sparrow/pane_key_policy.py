@@ -30,6 +30,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _NAME_SHAPED = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 # tmux send-keys flags: -N and its count may be sent; any other flag changes what a key means, or where.
 _COUNT_FLAG, _LITERAL_FLAG = "N", "l"
+_PLAIN_FLAGS, _VALUE_FLAGS = "FHKlMRX", "Nct"
 # Fenced actions that send nothing to the pane's program; any other action is guarded.
 UNGUARDED_ACTIONS = frozenset({"kill-session", "kill-pane", "kill-window", "copy-mode", "display-message",
                                "wait-for"})
@@ -61,6 +62,23 @@ def _confirms(s: str) -> bool:
     if len(s) == 1:
         return not s.isprintable()
     return bool(_NAME_SHAPED.fullmatch(s))
+
+
+def refused_option(args) -> str:
+    """The first option in `args`, as given to `send-keys` after its target, that tmux would refuse; "" when there is none."""
+    args, i = [str(a) for a in args], 0
+    while i < len(args) and args[i] != "--" and args[i].startswith("-") and len(args[i]) > 1:
+        for j, c in enumerate(args[i][1:], 2):
+            if c in _VALUE_FLAGS:
+                if j == len(args[i]):       # its value is the next word
+                    if i + 1 == len(args):
+                        return args[i]
+                    i += 1
+                break
+            if c not in _PLAIN_FLAGS:
+                return args[i]
+        i += 1
+    return ""
 
 
 def send_needs_guard(args) -> bool:

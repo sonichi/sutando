@@ -191,6 +191,9 @@ if [ -n "$CLEAROWN" ]; then
   clear_own && { echo "'$LINE' is out of the composer of $SESSION"; exit 0; }
   echo "tmux-send-line: the composer is left as it is: $WHY" >&2; exit 5
 fi
+# tmux reads a ';' at the very end as its command separator; '\;' is how one sends it.
+TYPE=(-l "$LINE"); case "$LINE" in *';') TYPE=(-l "${LINE%;}\;") ;; esac
+case "$LINE" in -*) TYPE=(-l -- "${TYPE[1]}") ;; esac      # else it is read as an option
 # A write that failed: what it may have left in a composer that was empty is taken out again.
 write_failed() { echo "tmux-send-line: send-keys failed" >&2; MAYBE=1
   case "$1" in 75|124) exit "$1" ;; esac
@@ -200,7 +203,7 @@ if [ -n "$STRICT" ]; then
   # Looked at anew, in full, for a moment: a screen is read while it is drawn too, and a growing list of helpers moves it.
   # Exit 1 of a fenced write is that nothing went, so what stands in the box then is somebody else's.
   T0=$SECONDS; tries=0
-  until key_when "" "$BELOW" "$LIMIT" -l "$LINE"; do
+  until key_when "" "$BELOW" "$LIMIT" "${TYPE[@]}"; do
     RC=$?; tries=$((tries + 1))
     [ "$RC" = 1 ] || write_failed "$RC"
     case "$SEEN" in
@@ -268,7 +271,7 @@ fi
 # The plain sends: Codex, looked at again before its Enter; and for Claude a line behind a text that stands there already,
 # or into a pane that shows no input box.
 plain() { still || no_longer; send_keys ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; }
-plain -l "$LINE" || write_failed "$?"
+plain "${TYPE[@]}" || write_failed "$?"
 TYPED=1
 # Codex reads an Enter within 120ms of a typed burst as a pasted newline (PASTE_ENTER_SUPPRESS_WINDOW), not a submit.
 [ "$RUNTIME" = codex ] && sleep 0.25

@@ -34,11 +34,11 @@ TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 try:  # the package's layout, then src/ (or this file run as a script)
     from .pane_composer import box_text
-    from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard
+    from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, refused_option, send_needs_guard
     from .tmux_probe import tty_unread
 except ImportError:
     from pane_composer import box_text
-    from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard  # noqa: F401
+    from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, refused_option, send_needs_guard  # noqa: F401
     from tmux_probe import tty_unread
 ACCOUNT_ANSWER = "--account-answer"
 SCREEN_ENV = "TMUX_PANE_KEYS_SCREEN_GUARD"
@@ -610,6 +610,11 @@ def _run_guarded(socket, args):
     guard = screen_guard(args)
     if guard is None:
         print("tmux-pane-keys: an account answer is one fenced Enter; nothing sent", file=sys.stderr)
+        return 2
+    # tmux refuses it only after the claim, where nothing tells a refused send from a lost one.
+    bad = refused_option(args[args.index("--") + 1:]) if "--" in args else ""
+    if bad:
+        print(f"tmux-pane-keys: {bad!r} is no option of send-keys (text goes after `-l --`); nothing sent", file=sys.stderr)
         return 2
     if WINDOWS:
         args = windows_keys(args)
