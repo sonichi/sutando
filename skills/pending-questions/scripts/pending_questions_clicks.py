@@ -679,7 +679,8 @@ def ack_event(workspace: Path, event_id: str, manager=None, caller: Optional[str
                     and is_callers(workspace, c["asker"], caller)):
                 manager.resolve(c["hitl_id"])
                 _archive_if_laneless(manager, Path(workspace), c, time.time())
-                return True, f"acknowledged {c['ask_id']} ({c['hitl_id']}): its task is finished"
+                return True, (f"closed the card {c['label']!r} was pressed on ({c['ask_id']}) with this result; "
+                              "if you haven't acted on it yet, do it now: it isn't offered again")
     return False, "no handed-out click on that message"
 
 
