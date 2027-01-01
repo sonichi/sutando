@@ -137,7 +137,7 @@ class WriterAppendsTheInstruction(_Base):
         text = self.write("om-ins", owner_mentioned="true")
         tail = text.rsplit(FENCE, 1)[1]
         self.assertIn("mentioned your OWNER", tail)
-        self.assertIn("Do not reply in the room", tail)
+        self.assertIn("By default, do not reply in the room. If your owner has told you to answer for them in that room, answer there, and still tell your owner.", tail)
         self.assertIn("scripts/ask-owner.py", tail)
         self.assertIn("--task-file", tail)
         self.assertIn("[no-send]", tail)
