@@ -30,9 +30,9 @@ for _p in (REPO / "src", HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-PLACE_TTL_S = 10 * 60    # how long the next send to a place counts as the answer
-TEXT_TTL_S = 24 * 3600   # how long a text is remembered
-LOCK_S = 2               # a record held longer than this asks nothing
+# The next send to a place counts as the answer for this long; a text itself is remembered for a day.
+PLACE_TTL_S, TEXT_TTL_S = 10 * 60, 24 * 3600
+LOCK_S = 2
 SEND_TOOL = re.compile(r"room_action_execute(?:_safe)?$")
 
 
