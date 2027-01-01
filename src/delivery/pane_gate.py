@@ -1039,7 +1039,9 @@ def box_holds(capture: Optional[str], staged: str, width: int = 0, below: str = 
             now, before = (codex_below(text).splitlines()
                            for text in (after_prompt(shown, CODEX, 0 if wrapped else width), below))
             if not any(CODEX.idle_ready.search(row) for row in before):      # a starting Codex draws its box before its footer
-                now = [row for row in now if not CODEX.idle_ready.search(row)]
+                last = max((i for i, row in enumerate(now) if row and not pane_composer.box_hint_row(row)), default=None)
+                if last is not None and CODEX.idle_ready.search(now[last]):
+                    now = now[:last]
             now, before = ({re.sub(r"\d+", "#", row) for row in rows} for rows in (now, before))
             return "more" if now - before - {""} else "exact"
     state = may_key(capture, CODEX, staged, width, below="dialog")[0]

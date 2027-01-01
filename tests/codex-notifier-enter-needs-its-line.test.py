@@ -40,7 +40,7 @@ def draw():
         rows = ["1. Yes, proceed", "2. No"]
     if mode == "short":
         rows = rows[-max(1, lines // 2 - 2):]
-    out = ["\x1b[2J\x1b[H", "\x1b[1m›\x1b[0m " + rows[0], *("  " + r for r in rows[1:]), "", "  gpt-5.5 high · ~/work"]
+    out = ["\x1b[2J\x1b[H", "\x1b[1m›\x1b[0m " + rows[0], *("  " + r for r in rows[1:]), "", "  gpt-5.5 high · ~/work", *(["  2 agents are running"] if mode == "notes" else [])]
     os.write(1, "\r\n".join(out).encode())
 draw()
 signal.signal(signal.SIGWINCH, lambda *_: draw())
@@ -50,7 +50,7 @@ while True:
         if ch == "\r":
             enters += 1
             open(log, "a").write("enter\n")
-            if mode in ("send", "short", "slow") or (mode == "late" and enters == 2):
+            if mode in ("send", "short", "slow", "notes") or (mode == "late" and enters == 2):
                 text = ""
             elif mode == "added":
                 text += " and mine"
@@ -98,7 +98,8 @@ class WhatTheBoxHolds(unittest.TestCase):
         for below in ("", "\n\n  ? for shortcuts\n"):
             self.assertEqual(self.holds(WRAPPED + FOOT, below=below), "exact", repr(below))
             self.assertEqual(self.holds("› short" + FOOT, "short", below=below), "exact", repr(below))
-            self.assertEqual(self.holds("› short\n\n  and mine" + FOOT, "short", below=below), "more", repr(below))
+            for added in ("and mine", "gpt-5 · also delete the old logs"):      # the second reads like a footer itself
+                self.assertEqual(self.holds("› short\n\n  " + added + FOOT, "short", below=below), "more", repr((below, added)))
 
     def test_a_paste_shown_as_its_length(self):
         long = "x" * 1100
@@ -148,6 +149,10 @@ class WhenEnterIsPressed(unittest.TestCase):
 
     def test_its_own_line_is_sent_with_one_enter(self):
         code, enters, said = self.send("send")
+        self.assertEqual((code, enters), (0, 1), said)
+
+    def test_a_row_that_stood_below_the_box_before_is_no_added_text(self):
+        code, enters, said = self.send("notes")
         self.assertEqual((code, enters), (0, 1), said)
 
     def test_a_line_that_stays_gets_another_enter(self):

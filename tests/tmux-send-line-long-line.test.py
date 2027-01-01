@@ -109,9 +109,13 @@ class ReadingAWrappedLine(unittest.TestCase):
                 (a + b[:7] + " Read /", "", "Users/x/a.txt"), (a + b[:11], " ", "Read /Users/x/a.txt"),
                 (a + b[:10], " ", "done ,b and more"), (a + b[:11], " ", "done , and more"), (a + b[:9], " ", "to /2026/a.txt"),
                 (a + b[:10], " ", "f( here and there"), (a + b[:12], " ", "say } then more"), (a + b[:10] + " go", " ", "(h ] and more"),
-                (a + b[:9], " ", "is } } } ok now"), (a + b[:11] + " wow !", "", "x and more"), (a + b[:13] + " x}", "", "yy and more"),
+                (a + b[:11], " ", '"q" (h and more'), (a + b[:9], " ", "is } } } ok now"), (a + b[:11] + " wow !", "", "x and more"), (a + b[:13] + " x}", "", "yy and more"),
                 (a + b[:10] + " ok \u4efb", "", "\u52a1 and more"), (a + b[:12] + " ok", " ", "\u4efb\u52a1 and more")):
             self.assertEqual(self.ask(pg.CODEX, codex([first, second]), first + blank + second, width=40), "may", (first, second))
+        # Claude Code breaks between any two words, so there the same rows aren't its own.
+        first, second = a + b[:10], "Read /Users/x/a.txt"
+        self.assertEqual(self.ask(pg.CODEX, codex([first + "c", second]), first + "c " + second, width=40), "may")
+        self.assertNotEqual(self.ask(pg.CLAUDE, claude([first, second]), first + " " + second, width=40), "may")
         # The same signs where the piece would still have fit: somebody else broke the row there.
         for first, blank, second in ((a + b[:3], " ", "Read /Users/x/a.txt"), (a + b[:3], " ", "done ,b and more"), (a + b[:5], " ", "f( here and there"),
                                      (a + b[:9], " ", "done and , more"), (a + "wo", "", "rd and more")):
