@@ -61,6 +61,7 @@ NO_ONES_WORDS = {
     "src/agent/graceful-restart.sh": "a fixed sentence with the reason the restart command was given",
     "src/health-check.py": "the names and details of failed checks",
     "src/inline-tools.ts": "a fixed sentence with a task id",
+    "src/switch_card_intercept.py": "a fixed notice with a task id and the sender's tier",
     "src/task_workstreams.py": "a fixed sentence with a hash",
     "src/web-client.ts": "a fixed sentence",
 }

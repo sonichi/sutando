@@ -539,6 +539,16 @@ class NotOwner(Intercept):
         (self.ws / "tasks").write_text("not a folder")
         self.assertEqual(self.ask("which account are you on", tier="team"), sci.ACCOUNT_OWNER_ONLY)
 
+    def test_a_notice_that_cannot_be_stamped_is_still_queued(self):
+        def broken(*_):
+            raise RuntimeError("no key")
+        real, task_envelope.stamp_text = task_envelope.stamp_text, broken
+        try:
+            self.assertTrue(sci.tell_core("task-abc", "team", self.ws))
+        finally:
+            task_envelope.stamp_text = real
+        self.assertIn("task-abc", (self.ws / "tasks" / "task-notice-abc.txt").read_text())
+
     def test_the_owners_card_queues_no_notice(self):
         self.assertTrue(self.run_with("switch core"))
         self.assertFalse((self.ws / "tasks").exists())
