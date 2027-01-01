@@ -1415,8 +1415,7 @@ def escalation_message(state, detail, kind, prompt, session=None, runtime=None, 
         lines += ["", "Tap Restart core to start it fresh. To answer the prompt itself, use the "
                       "Runtime panel in the s.space app on the Mac it runs on."]
     else:
-        lines += ["", "Open the Runtime panel (or the core's terminal) and answer it. "
-                      "Nothing else I do can clear this one."]
+        lines += ["", _CORE_TERMINAL_LINE]
     return "\n".join(lines)
 
 
@@ -1546,6 +1545,12 @@ def host_reports(state, kind, states=(), kinds=()):
     return state in states or (kind is not None and kind in kinds)
 
 
+#: Prompts of a worker whose card says first where to answer; a limit, a sign-out and a refused turn have their own words.
+_PROMPT_KINDS = ("permission", "selection", "press-enter", "unknown")
+_CORE_TERMINAL_LINE = ("Open the Runtime panel (or the core's terminal) and answer it. "
+                       "Nothing else I do can clear this one.")
+
+
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
              workspace=None, account=None, history=None, command=None, note="", pane=None):
     """Raise ONE requirement per episode. The Manager dedups on
@@ -1553,7 +1558,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
     prompt returns the same record, a different one mints a new card. A usage
     limit is keyed on the session instead, whatever its screen shows.
     With `workspace`, the card carries recovery buttons for its session (core or seat),
-    and a worker's usage limit is shown on the card it shares with the other workers at it.
+    and a worker's usage limit or sign-out is shown on the card it shares with the other workers at it.
 
     Returns the requirement, or None when nothing could be raised.
     """
@@ -1561,6 +1566,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
         return None
     try:
         from hitl import core_card, tui_gate
+        from hitl.manager import AUTH_KIND
         limit = core_card.is_limit_episode(kind, prompt)
         controls = None
         if workspace is not None:
@@ -1594,9 +1600,17 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
             req = _name_seat(req, session, seat)
+            if kind in _PROMPT_KINDS and not limit and workspace is not None and session.startswith(recovery_actions.WORKER_SESSION):
+                import worker_prompt_advice
+                here = bool(req.subject.get("option_for_action")) or any(a.kind == "continue" for a in req.actions)
+                body = req.message.replace(_CORE_TERMINAL_LINE, "").rstrip()
+                req.message = f"{worker_prompt_advice.lead(seat, prompt, here)}\n\n{body}"
         if limit and seat and workspace is not None and session.startswith(recovery_actions.WORKER_SESSION):
             import worker_limit_card
             got = worker_limit_card.raise_member(manager, workspace, req, seat, prompt, pane)
+        elif req.kind == AUTH_KIND and seat and workspace is not None and session.startswith(recovery_actions.WORKER_SESSION):
+            import worker_sign_in_card
+            got = worker_sign_in_card.raise_member(manager, workspace, req, seat)
         else:
             got = manager.create(req)
         if got.id == req.id:
@@ -1667,7 +1681,9 @@ def resolve_escalations(manager, session, pane=None, runtime=None, workspace=Non
             done.append(r.id)
         if done:
             import worker_limit_card
+            import worker_sign_in_card
             worker_limit_card.sync(manager)
+            worker_sign_in_card.sync(manager)
         return done
     except Exception as exc:  # noqa: BLE001
         print(f"hitl resolve failed: {exc}", file=_sys.stderr)

@@ -520,8 +520,12 @@ class TheSweepClosesAStoppedWorkersCards(unittest.TestCase):
             self.assertEqual(rem._sweep(self.args, runner=tmux), 0)
         self.now += 300
 
+    def own(self):
+        """The worker's own cards; for a sign-in the owner sees one shared card beside them."""
+        return [r for r in manager(self.ws).active() if (r.subject or {}).get("source") == wc.SOURCE]
+
     def cards(self):
-        return [(r.subject or {}).get("wedge") for r in manager(self.ws).active()]
+        return [r.subject.get("wedge") for r in self.own()]
 
     def until_carded(self, tmux):
         for _ in range(6):
@@ -548,18 +552,18 @@ class TheSweepClosesAStoppedWorkersCards(unittest.TestCase):
                 self.setUp()
                 tmux = StoppedTmux(PANES[pane])
                 self.assertEqual(self.until_carded(tmux), [which])
-                first = manager(self.ws).active()[0].id
+                first = self.own()[0].id
                 self.sweep(tmux)
                 self.assertEqual(self.cards(), [which], "a worker the sweep sees keeps its card")
                 self.assertIn(WID, sup.load_state(self.ws).workers)
                 self.stop(tmux)
                 self.sweep(tmux)
-                self.assertEqual(self.cards(), [])
+                self.assertEqual(manager(self.ws).active(), [], "also no card the owner sees")
                 self.assertEqual(manager(self.ws).get(first).status, "cancelled")
                 self.assertNotIn(WID, sup.load_state(self.ws).workers, "what it remembered went with the card")
                 self.come_back(tmux)
                 self.assertEqual(self.until_carded(tmux), [which], "the same problem on its next session")
-                self.assertNotEqual(manager(self.ws).active()[0].id, first)
+                self.assertNotEqual(self.own()[0].id, first)
 
     def test_a_stopped_worker_that_owes_work_keeps_its_card_and_what_is_remembered(self):
         tmux = StoppedTmux(PANES["logged-out"])

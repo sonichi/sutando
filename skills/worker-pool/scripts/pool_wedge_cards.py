@@ -216,9 +216,10 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             [_jump(session)], tui_gate.limit_guard(session), subject, runtime=runtime,
             title=f"{seat} · usage limit", device=device, kind="core-blocked", turn_on_action=False)
     elif which == ps.CARD_HUMAN:
+        import worker_prompt_advice
         req = choice_request(
-            (f"{seat} (tmux session {session}) owes work and is waiting at a gate "
-             "or usage limit. Open its terminal to review the decision."),
+            (f"{worker_prompt_advice.lead(seat, text, here=False)}\n\n"
+             f"{seat} (tmux session {session}) owes work and is waiting at a gate or usage limit."),
             [_jump(session)], f"{SOURCE}:{session}:human", subject, runtime=runtime,
             title=f"{seat} · needs your decision", device=device, kind="core-blocked",
             turn_on_action=False)
@@ -305,6 +306,9 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
     if subject.get("episode"):
         import worker_limit_card
         made = worker_limit_card.raise_member(manager, Path(workspace), req, seat, text, text)
+    elif which == ps.CARD_LOGIN and not subject.get("remedy"):      # a proxy restart is one seat's own button
+        import worker_sign_in_card
+        made = worker_sign_in_card.raise_member(manager, Path(workspace), req, seat)
     else:
         made = manager.create(req)
     return {"worker_id": worker_id, "outcome": "carded", "hitl_id": made.id, "wedge": which}
@@ -558,5 +562,7 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
             manager.resolve(r.id)
             closed.append(r.id)
     import worker_limit_card
+    import worker_sign_in_card
+    worker_sign_in_card.sync(manager)
     worker_limit_card.sync(manager)         # also after a monitor that stopped between its record and the card
     return closed

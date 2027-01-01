@@ -19,6 +19,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "skills" / "worker-pool" / "scripts"))
 
 import pool_remedy as rem  # noqa: E402
+from hitl.manager import ON_SHARED_CARD  # noqa: E402
 
 sup, ps, wc, wi = rem.sup, rem.ps, rem.wc, rem.wi
 WORKERS = ("7c54b230a8d94ea9b86f52d70134ac68", "8d65c341b9ea4fbac97f63e81245bd79")
@@ -99,8 +100,11 @@ class LoginCardMigration(unittest.TestCase):
         return json.loads(output.getvalue())
 
     def assert_login_cards(self, count):
-        cards = wc.manager_for(self.ws).active()
+        """`count` workers' records, and as many cards the owner sees: none of these accounts can be read."""
+        active = wc.manager_for(self.ws).active()
+        cards = [r for r in active if r.subject["source"] == wc.SOURCE]
         self.assertEqual(len(cards), count)
+        self.assertEqual(len([r for r in active if not r.subject.get(ON_SHARED_CARD)]), count)
         for card in cards:
             self.assertIn("needs-login", card.subject["cause"])
             self.assertIn("Please run /login", card.message)
