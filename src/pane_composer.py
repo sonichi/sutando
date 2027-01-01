@@ -351,6 +351,23 @@ def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
     return "\n".join(rows), taken, taken + spare
 
 
+def holds_only(capture: str, adapter, line: str, cursor_row: int) -> bool:
+    """Whether the input box holds nothing but `line`, or what came through of it: a beginning, or at least half of its
+    letters, in their order, however it is wrapped. The cursor must stand in it, so that a key acts on this text."""
+    rows = capture.split("\n")
+    at = prompt_index(rows, adapter)
+    shown = [_SGR.sub("", row).rstrip() for row in rows]
+    end = None if at is None else _box_rows(shown, at, adapter)
+    if end is None or not at <= cursor_row <= end:
+        return False
+    held = "".join(shown[at:end]).split(_prompt_glyph(rows[at], adapter), 1)[1]
+    held, whole = "".join(held.split()), "".join(line.split())
+    if not held or whole.startswith(held):
+        return bool(held)
+    letters = iter(whole)
+    return len(held) * 2 >= len(whole) and all(ch in letters for ch in held)
+
+
 def after_prompt(capture: str, adapter, width: int = 0) -> str:
     """Everything BELOW the current prompt line, colour stripped -- a fingerprint of the
     rest of the pane. A prompt line matching a staged payload is not proof the composer

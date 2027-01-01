@@ -319,6 +319,26 @@ composer_holds() {
     || echo unread
 }
 
+# Takes our line ($1) out of the box again: 0 once the box is empty. Only while the box holds nothing else, and the server
+# compares pane, process and cursor with that look as the keys go, so what a person typed in between stays.
+take_back() {
+  local target out first id pid x y mode tries=0
+  target="$(core_target)" || return 1
+  out="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$target" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}' \; \
+    capture-pane -e -p -t "$target" 2>/dev/null)" || return 1
+  first="${out%%$'\n'*}"; read -r id pid x y mode <<< "$first"
+  [ "$mode" = 0 ] && [ "$id" = "${delivery_target:-$id}" ] || return 1
+  printf '%s' "${out#*$'\n'}" | "$NOTIFIER_PY" "$PANE_GATE_PY" box-only --staged="$1" --cursor-row="$y" 2>/dev/null || return 1
+  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$id" \
+    --fence-keys "#{&&:#{==:#{pane_id} #{pane_pid},$id $pid},#{==:#{cursor_x} #{cursor_y},$x $y}}" -- C-a C-k || return 1
+  while [ "$tries" -lt "$STAGE_CHECKS" ]; do
+    sleep "$POLL_INTERVAL"
+    [ "$(composer_holds "$1" "")" != empty ] || return 0
+    tries=$((tries + 1))
+  done
+  return 1
+}
+
 rows_below() {
   local pane
   pane="$(core_screen)" && printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" after --runtime codex 2>/dev/null
@@ -425,7 +445,7 @@ deliver_prompt_owned() {
     type_tries=$((type_tries + 1))
     [ "$type_tries" -ge 2 ] && break
     # Typed again only into an empty composer: behind any text it would be added to it.
-    [ "$holds" = empty ] || break
+    [ "$holds" = empty ] || { take_back "$prompt" && holds=empty && log_notifier "took back what stood of $filename"; } || break
     log_notifier "typed prompt for $filename did not stage; re-typing (2/2)"
     sleep "$POLL_INTERVAL"
   done
@@ -433,11 +453,13 @@ deliver_prompt_owned() {
     && log_notifier "prompt staged for $filename after $((type_tries + 1)) attempts"
   if [ "$staged" != 1 ]; then
     log_notifier "prompt did not stage for $filename (composer: $holds, typing rc $type_rc); not pressing C-m"
+    # Left there, it would keep every later task waiting; a person's text in the box stays.
+    [ "$holds" = empty ] || ! take_back "$prompt" || log_notifier "took back what stood of $filename"
     return 1
   fi
   if [ "${TRACK_INFLIGHT:-0}" = 1 ]; then
     [ "$delivery_incarnation" = "$(core_incarnation)" ] || return 1
-    printf '%s' "$prompt" | "$NOTIFIER_PY" "$PICKUP_PY" mark "$WORKSPACE_DIR" "$filename" "$delivery_incarnation" || return 1
+    printf '%s' "$prompt" | "$NOTIFIER_PY" "$PICKUP_PY" mark "$WORKSPACE_DIR" "$filename" "$delivery_incarnation" || { take_back "$prompt"; return 1; }
   fi
   log_notifier "submitting $filename: C-m (attempt 1)"
   submit_rc=0

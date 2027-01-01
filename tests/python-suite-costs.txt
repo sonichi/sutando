@@ -267,6 +267,8 @@
 4 tests/codex-home.test.py
 1 tests/codex-host-instructions.test.py
 26 tests/codex-idle-pickup.test.py
+40 tests/codex-notifier-enter-needs-its-line-part2.test.py
+25 tests/codex-notifier-enter-needs-its-line.test.py
 2 tests/codex-post-turn-frames.test.py
 5 tests/codex-project-trust.test.py
 1 tests/codex-recovery.test.py

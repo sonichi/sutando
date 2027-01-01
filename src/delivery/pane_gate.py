@@ -1252,6 +1252,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     bh.add_argument("--staged", required=True)
     bh.add_argument("--width", type=int, default=0)
     bh.add_argument("--below", default="", help="the rows under the box before the typing")
+    bo = sub.add_parser("box-only", help="exit 0 when Codex's input box holds nothing but --staged, or what came through of it")
+    bo.add_argument("--staged", required=True)
+    bo.add_argument("--cursor-row", type=int, required=True)
     lo = sub.add_parser("leftover")
     lo.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
@@ -1322,6 +1325,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "box-holds":
         print(box_holds(_read_stdin(), a.staged, a.width, a.below))
         return 0
+    if a.cmd == "box-only":
+        return 0 if pane_composer.holds_only(_read_stdin(), CODEX, a.staged, a.cursor_row) else 1
     adapter = ADAPTERS[a.runtime]
     if a.cmd == "classify":
         v = classify_pane(_read_stdin(), adapter, getattr(a, "workspace", None),

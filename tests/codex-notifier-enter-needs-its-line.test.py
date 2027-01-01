@@ -32,7 +32,7 @@ import os, sys, textwrap, tty
 mode, log = sys.argv[1], sys.argv[2]
 import shutil, signal, time
 tty.setraw(0)
-text, enters = "", 0
+text, enters, lost = "", 0, 0
 def draw():
     cols, lines = shutil.get_terminal_size()
     rows = textwrap.wrap(text, cols - 3, break_on_hyphens=False) or ["\x1b[2mAsk Codex to do anything\x1b[22m"]
@@ -41,7 +41,8 @@ def draw():
     if mode == "short":
         rows = rows[-max(1, lines // 2 - 2):]
     out = ["\x1b[2J\x1b[H", "\x1b[1m›\x1b[0m " + rows[0], *("  " + r for r in rows[1:]), "", "  gpt-5.5 high · ~/work", *(["  2 agents are running"] if mode == "notes" else [])]
-    os.write(1, "\r\n".join(out).encode())
+    at = "\x1b[%d;%dH" % (len(rows), 3 + len(rows[-1]) if text else 3)      # the cursor stands behind the text
+    os.write(1, ("\r\n".join(out) + at).encode())
 draw()
 signal.signal(signal.SIGWINCH, lambda *_: draw())
 while True:
@@ -50,10 +51,14 @@ while True:
         if ch == "\r":
             enters += 1
             open(log, "a").write("enter\n")
-            if mode in ("send", "short", "slow", "notes") or (mode == "late" and enters == 2):
+            if mode in ("send", "short", "slow", "notes", "loses") or (mode == "late" and enters == 2):
                 text = ""
             elif mode == "added":
                 text += " and mine"
+        elif ch == "\x0b":
+            text = ""
+        elif mode == "loses" and ch == "." and lost < 2 and text == "Sutando task ready: task-1.txt":
+            lost += 1
         elif ch >= " " and mode != "deaf":
             text += ch
     if mode == "slow" and text:
@@ -101,6 +106,20 @@ class WhatTheBoxHolds(unittest.TestCase):
             for added in ("and mine", "gpt-5 · also delete the old logs"):      # the second reads like a footer itself
                 self.assertEqual(self.holds("› short\n\n  " + added + FOOT, "short", below=below), "more", repr((below, added)))
 
+    def test_only_our_line_or_what_came_through_of_it_may_be_taken_back(self):
+        def ours(box, row=0, foot=FOOT):
+            return gate.pane_composer.holds_only("› " + box + foot, gate.CODEX, LINE, row)
+        half = len(LINE) // 2
+        for box, row in ((LINE, 0), (LINE[:30], 0), (LINE.replace("t", "", 1), 0), (LINE[:40] + LINE[90:], 0), (LINE[:50] + "\n  " + LINE[50:], 1)):
+            self.assertTrue(ours(box, row), box)
+        for box, row in (("", 0), ("my own draft", 0), (LINE + " and mine", 0), ("x" + LINE, 0), (LINE[:half] + " and mine" + LINE[half:], 0),
+                         (LINE[1:half - 10], 0), ("1. Yes, proceed\n  2. No", 0), (LINE, 3), (LINE + "\n\n  and mine", 2), (LINE + "\n\n  and mine", 0)):
+            self.assertFalse(ours(box, row), (box, row))
+        self.assertFalse(ours(LINE, foot=""))      # no whole box seen
+        for row, want in ((0, 0), (5, 1)):
+            with mock.patch.object(sys, "stdin", io.StringIO("› " + LINE + FOOT)):
+                self.assertEqual(gate.main(["box-only", "--staged", LINE, "--cursor-row", str(row)]), want)
+
     def test_a_paste_shown_as_its_length(self):
         long = "x" * 1100
         self.assertEqual(self.holds("› [Pasted Content 1100 chars]" + FOOT, long), "exact")
@@ -117,8 +136,8 @@ class WhatTheBoxHolds(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
 class WhenEnterIsPressed(unittest.TestCase):
-    def send(self, mode, size=(100, 30)):
-        """(the notifier's exit code, how often Enter reached the program, its log) for one task."""
+    def send(self, mode, size=(100, 30), runs=1):
+        """(the notifier's last exit code, how often Enter reached the program, its log) for one task."""
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
             root = Path(d)
             (root / "draw.py").write_text(PROGRAM)
@@ -139,13 +158,17 @@ class WhenEnterIsPressed(unittest.TestCase):
                            SUTANDO_TASKS_DIR=f"{d}/tasks", SUTANDO_RESULTS_DIR=f"{d}/results",
                            SUTANDO_NOTIFIER_POLL_INTERVAL="0.3", SUTANDO_NOTIFIER_COMPOSER_READY_TIMEOUT="5",
                            SUTANDO_NOTIFIER_SUBMIT_CONFIRM_TIMEOUT="1", SUTANDO_NOTIFIER_SUBMIT_RETRIES="3", SUTANDO_NOTIFIER_STAGE_CHECKS="14")
-                r = subprocess.run(["/bin/bash", str(REPO / "src/agent/codex/cli/task-notifier.sh"), "--event", "task-1.txt"],
-                                   env=env, capture_output=True, text=True, timeout=60)
+                said = ""
+                for _ in range(runs):
+                    r = subprocess.run(["/bin/bash", str(REPO / "src/agent/codex/cli/task-notifier.sh"), "--event", "task-1.txt"],
+                                       env=env, capture_output=True, text=True, timeout=60)
+                    said += r.stderr
+                self.screen = subprocess.run([*tmux, "capture-pane", "-p", "-t", "t"], capture_output=True, text=True, timeout=5).stdout
                 self.rows = subprocess.run([*tmux, "display-message", "-p", "-t", "t", "#{window_height}"],
                                            capture_output=True, text=True, timeout=5).stdout.strip()
             finally:
                 subprocess.run([*tmux, "kill-server"], capture_output=True, timeout=10)
-            return r.returncode, len(log.read_text().split()) if log.exists() else 0, r.stderr
+            return r.returncode, len(log.read_text().split()) if log.exists() else 0, said
 
     def test_its_own_line_is_sent_with_one_enter(self):
         code, enters, said = self.send("send")
@@ -166,6 +189,12 @@ class WhenEnterIsPressed(unittest.TestCase):
                 self.assertEqual((code, enters), (1, 0), said)
                 self.assertIn("not pressing C-m", said)
                 self.assertEqual(said.count("typing prompt"), 2 if mode == "deaf" else 1, said)
+                if mode in ("changed", "behind"):      # somebody's words: nothing is taken out
+                    self.assertIn("and mine", self.screen)
+
+    def test_a_line_that_lost_a_letter_is_taken_back_and_the_next_run_sends_it(self):
+        code, enters, said = self.send("loses", runs=2)
+        self.assertEqual((code, enters, said.count("took back"), said.count("typing prompt")), (0, 1, 2, 3), said)
 
     def test_a_window_too_small_for_the_line_grows_while_it_is_sent(self):
         code, enters, said = self.send("short", size=(40, 10))
@@ -182,4 +211,5 @@ class WhenEnterIsPressed(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)
