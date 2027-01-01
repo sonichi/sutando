@@ -958,9 +958,13 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
     Claude Code is known to draw (`below` "known"; "dialog": no dialog) and the `cursor` (x, y) is in it. Else "unread",
     "empty", "part" (a beginning of `holds`), "more" (`holds` and letters behind it), "other", "ended" (the pane waits no
     more), "away" (the cursor is elsewhere) or "below"."""
+    capture, wrapped, rows = pane_composer.joined(capture, adapter, holds, width)
+    width = 0 if wrapped else width
     line, row = prompt_line(capture, adapter, width), prompt_row(capture, adapter)
     if line is None or row is None:
         return "unread", "no input box is seen", None, ""
+    if cursor is not None and row < cursor[1] <= row + rows:
+        cursor = (cursor[0], row)
     text = line.text
     if text != holds:
         state = ("other" if not holds else "empty" if not text else "more" if text.startswith(holds)
@@ -1221,6 +1225,12 @@ def idle_stalls(workspace) -> dict:
     return out
 
 
+def _joined(a, adapter: RuntimeAdapter) -> tuple:
+    """The capture on stdin for a command that was told the line a sender typed: its wrapped rows put together."""
+    capture, wrapped, _rows = pane_composer.joined(_read_stdin(), adapter, a.staged, a.width)
+    return capture, adapter, 0 if wrapped else a.width
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1229,7 +1239,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
-        if name == "unknown-below":
+        if name in ("pending", "after", "unknown-below"):
             p.add_argument("--staged", default="", help="the line already typed into the composer")
         if name == "classify":
             p.add_argument("--json", action="store_true")
@@ -1321,7 +1331,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "pending":
         # None (no prompt line) and "" (empty composer) are opposite answers; printing
         # both as "" let a caller's `[ -n "$PENDING" ]` authorize a send. Unknown exits 3.
-        text = pending_text(_read_stdin(), adapter, getattr(a, "width", 0))
+        text = pending_text(*_joined(a, adapter))
         if text is None:
             print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
             return EXIT_UNSAFE
@@ -1384,7 +1394,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(v.state)
         return 0
     if a.cmd == "after":
-        below = after_prompt(_read_stdin(), adapter, getattr(a, "width", 0))
+        below = after_prompt(*_joined(a, adapter))
         print(codex_below(below) if adapter is CODEX else below)
         return 0
     if a.cmd in ("dialog-below", "unknown-below"):
