@@ -380,8 +380,9 @@ def _marks_of(rec: dict) -> dict:
 
 
 def _carded(rec: dict) -> bool:
-    """Whether `rec` tells of a stop whose card was posted."""
-    return bool(rec.get("since") and rec.get("told") and rec.get("via") != "notice")
+    """Whether `rec` tells of a stop whose card was posted, or may have been: one sent without an answer (`tried`)
+    can be there, also where the caller's own notice told the limit after that."""
+    return bool(rec.get("since") and (rec.get("tried") or (rec.get("told") and rec.get("via") != "notice")))
 
 
 def _others(rec: dict) -> list:
@@ -742,7 +743,7 @@ class QuotaNotice:
             over, rec = over + [rec], {}     # another runtime's limit (the core switched): this one is new
         if rec.get("since") and (rec.get("why") or "quota") != why:
             over, rec = over + [rec], {}     # signed out after a limit, or the other way: a new episode
-        if rec.get("told") and self._other_limit(rec, on, of):
+        if _carded(rec) and self._other_limit(rec, on, of):
             over, rec = over + [rec], {}     # another account's, or another model's limit
         last = rec.get("last")
         if isinstance(last, dict) and last.get("since") and last.get("name") == self.name and last.get("why") == why \

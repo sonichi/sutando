@@ -633,11 +633,12 @@ class OpenStop(unittest.TestCase):
         self.assertIsNone(self.tick(), "no stop, no id")
         self.posts = False
         self.assertEqual(self.notice.hit("3pm", NOW + 7200), "quota-not-posted")
-        self.assertIsNone(self.tick(), "no card yet, so no id")
+        sent = self.tick()
+        self.assertTrue(sent, "its card may be there: the answer alone can be lost")
         self.posts, self.t = True, self.t + self.cqn.RETRY_S + 1
         self.assertEqual(self.notice.hit("3pm", NOW + 7200), "quota-card")
         minted = self.notice.load()["stop"]
-        self.assertEqual(self.tick(), minted)
+        self.assertEqual((self.tick(), sent), (minted, minted))
         self.notice.cleared(by_screen=True)
         for state in ("idle-ready", "running"):
             self.assertEqual(self.tick(state), minted, "the core reads healthy, recovery is not confirmed")
@@ -656,10 +657,12 @@ class OpenStop(unittest.TestCase):
         self.assertTrue(first and second)
         self.assertNotEqual(first, second)
 
-    def test_a_stop_told_without_a_card_has_no_id(self):
+    def test_a_stop_told_by_another_notice_has_an_id_only_when_its_card_was_sent(self):
         self.posts = False
         self.notice.hit("3pm", NOW + 7200)
         self.notice.yield_to_notice()
+        self.assertEqual(self.tick(), self.notice.load()["stop"], "sent, no answer: the card may be there")
+        self.notice.save({k: v for k, v in self.notice.load().items() if k != "tried"})
         self.assertIsNone(self.tick())
 
     def test_an_unreadable_notice_keeps_the_last_id(self):

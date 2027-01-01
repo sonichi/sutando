@@ -466,6 +466,40 @@ class Recovered(Stops):
         for self.on in (B, A, ""):
             self.assertEqual((self.works(), self.works(False), self.open(), self.over()), ([], [], [self.stops[0]], None))
 
+    def test_a_stop_whose_card_got_no_answer_stays_open_until_its_own_account_works(self):
+        for how in ({"model": ""}, {"model": None}, {"why": cqn.SIGNED_OUT}):
+            for by_notice in (False, True):         # the monitor's own notice told it once the card did not go
+                with self.subTest(how=how, by_notice=by_notice):
+                    self.setUp()
+                    with patch.object(cqn.QuotaNotice, "_send", return_value=False):
+                        self.assertEqual(self.notice().hit(**how), "quota-not-posted")
+                    if by_notice:
+                        self.notice().yield_to_notice()
+                    first = self.open()[0]
+                    self.on = B
+                    self.assertEqual((self.works(), self.works(False), self.open(), self.over()), ([], [], [first], None))
+                    second = self.stopped(model="")
+                    self.assertEqual(self.open(), [second, first], "another account's limit is its own stop")
+                    self.assertEqual(self.works(), [second])
+                    self.on = A
+                    self.assertEqual((self.works(), self.open(), self.over()), ([second, first], [None], [first, second]))
+
+    def test_another_accounts_limit_right_after_a_card_without_an_answer_is_its_own_stop(self):
+        with patch.object(cqn.QuotaNotice, "_send", return_value=False):
+            self.notice().hit("3pm", self.t + 7200, model="")
+        first, self.on, self.t = self.open()[0], B, self.t + cqn.RETRY_S
+        second = self.stopped(model="")
+        self.assertNotEqual(second, first)
+        self.assertEqual((self.open(), self.works(), self.open()), ([second, first], [second], [first]))
+
+    def test_a_card_that_got_no_answer_is_sent_again_under_its_own_stop_when_its_account_stops_again(self):
+        with patch.object(cqn.QuotaNotice, "_send", return_value=False):
+            self.notice().hit("3pm", self.t + 7200, model="")
+        first, self.on = self.open()[0], B
+        self.works()
+        self.on, self.t = A, self.t + cqn.RETRY_S
+        self.assertEqual((self.stopped(model=""), self.open()), (first, [first]))
+
     def older(self, **how):
         """A stop as an earlier engine left it: its account and what the limit said, not the model it was met on."""
         first = self.stopped(**how)

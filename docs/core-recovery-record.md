@@ -71,11 +71,11 @@ keep the rest of the record.
 
 `stop_id` names the limit or sign-out whose card is still open in the owner's DM: `stop_` + 16 hex,
 minted by the notice (`src/core_quota_notice.py`) and only copied here. It does not follow `state`.
-It is in every record, `running` and `idle` included, from the moment the card is posted until the
+It is in every record, `running` and `idle` included, from the moment the card is sent until the
 recovery is confirmed, so a core that reads healthy with a `stop_id` is not yet known to be back.
 A later stop has another id, even one for the same cause in the same second; the id is random, so two
-agents never share one, and it says nothing of when or why. It is absent before the card is posted, and for a stop that was told
-without a card. When the notice's record cannot be read, the last id reported is kept; with none to
+agents never share one, and it says nothing of when or why. It is absent before the card is sent, and for a stop that was told
+without one. A card that was sent and got no answer may be there or not, so its stop is named too. When the notice's record cannot be read, the last id reported is kept; with none to
 keep, no record is written. An older server ignores the field.
 
 `original_event_id` is the event id of the message that carries that stop's first card. It stands beside
@@ -120,6 +120,8 @@ What closes a stop, for the engine and for a reader:
 - A closing edit an older engine noted and could not send is sent only when that engine also listed the
   stop as recovered. Otherwise it is held, and the stop is open again and named as such. Its account is
   not in that note, so `stop_account` is left out and nothing closes it.
+- A stop whose card was sent and got no answer is open like any other, also when the card never arrived.
+  It ends when its own account is proven working. Nothing else ends it; a "Dismiss" is not built.
 - A sign-out closes once the account that was signed out is confirmed working, or runs into a limit. Another
   account's sign-in leaves it open.
 
