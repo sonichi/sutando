@@ -832,7 +832,7 @@ export class TaskWatch {
       if (rc !== last || rc === null) this.note(`${alone ? `the last turn ended by itself and nobody pressed Stop: typing ${name} once` : `the person typed during a turn, which the engine does not count: typing ${name} for them`} (${rc === null ? 'not possible here' : `exit ${rc}`})`)
       last = rc
       if (rc === '0') return
-      if (!over()) this.host.status(`${this.ann.count()} waiting — type ${alone ? 'anything' : 'once more'} to resume`)
+      if (!over()) this.host.status(alone ? `${this.ann.count()} waiting — type anything to resume` : `${this.ann.count()} waiting — type once more to resume`)
       if (rc === null || GO_ON_UNSURE.has(rc)) return
       if (alone) {          // a definite "not typed"
         this.aloneSpent = false
