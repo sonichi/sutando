@@ -469,12 +469,14 @@ def drive_restarts(workspace, repo, *, runner=None, dispatch=None, manager=None)
 
 
 def card_worker(req) -> "str | None":
-    """The worker a blocked card is about: a pool card names it; the session monitor's card names only its session."""
+    """The worker a blocked card is about: a pool card names it; the session monitor's card, of any kind, names
+    only its session."""
     subj = req.subject or {}
     if subj.get("source") == SOURCE:
         return subj.get("worker_id")
     prefix, session = sup.wi.tmux_session_name(""), str(subj.get("session") or "")
-    return session[len(prefix):] or None if req.kind in ("core-blocked", "auth") and session.startswith(prefix) else None
+    from hitl import tui_gate
+    return session[len(prefix):] or None if subj.get("source") == tui_gate.SOURCE and session.startswith(prefix) else None
 
 
 def nothing_left(workspace, req, runner=None) -> bool:
@@ -493,27 +495,44 @@ def nothing_left(workspace, req, runner=None) -> bool:
         return False
 
 
+def cancel_unchanged(manager, seen) -> bool:
+    """Cancel the card only if it is still pending and as it was when `seen` was read; True when this call closed it.
+    A press takes the same lock, so one made since then is kept. Not resolved: that tells the owner the work went on."""
+    from hitl.schema import STATUS_PENDING
+    with manager.store.locked():
+        live = manager.store.load(seen.id)
+        if (live is None or live.status != STATUS_PENDING
+                or (live.revision, live.guard) != (seen.revision, seen.guard)):
+            return False
+        manager.cancel(seen.id)
+        return True
+
+
 def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observations=None, recovered=None,
-                    runner=None) -> list:
+                    runner=None, gone=None) -> list:
     """Close the pending cards of seats that are no longer wedged, and of seats still
     wedged whose card is not the one their pane asks for now (`wedges`: worker ->
     that card). Pressed proxy cause cards require positive recovery evidence
     (`recovered`, defaulting to `worker_ids`); Escape stays with `drive_escapes`.
     A usage-limit card stays while `limit_holds`: an unwedged seat may still be limited.
-    A pending card whose worker has no session and owes nothing closes whatever it says (`nothing_left`)."""
+    A pending card whose worker has no session and owes nothing closes whatever it says (`nothing_left`);
+    `gone`, a set, receives each such worker, whose remembered wedge says a card is up that no longer is."""
     from hitl.schema import STATUS_IN_PROGRESS
     manager = manager or manager_for(workspace)
     wedges = wedges or {}
     recovered = worker_ids if recovered is None else recovered
     closed = []
+    # `wedges` is remembered, also for a stopped worker: with `observations`, only a session they saw is alive.
+    seen = wedges if observations is None else (w for w, o in observations.items() if o.get("session_alive") is True)
+    alive = {*worker_ids, *seen}
     for r in manager.active():
         subj = r.subject or {}
         w = subj.get("worker_id")
-        # A worker in either list has a session: this sweep read its pane.
-        if (r.status != STATUS_IN_PROGRESS and card_worker(r) not in {*worker_ids, *wedges}
-                and nothing_left(workspace, r, runner)):
-            manager.cancel(r.id)        # not resolved: that tells the owner the work went on
-            closed.append(r.id)
+        if r.status != STATUS_IN_PROGRESS and card_worker(r) not in alive and nothing_left(workspace, r, runner):
+            if cancel_unchanged(manager, r):
+                closed.append(r.id)
+                if gone is not None:
+                    gone.add(card_worker(r))
             continue
         if subj.get("source") == SOURCE and subj.get("wedge") == ps.CARD_RESTART:
             # Its pane says nothing about it: it closes once the session has the worker's own inbox, however it got there.
