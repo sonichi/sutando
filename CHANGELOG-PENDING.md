@@ -99,6 +99,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- A message from someone other than the owner that the task watcher answers with one line about the account or model is no longer invisible to the core: a `task-notice-*` task names it, so a work report answered by mistake reaches the owner. ([#7334])
 - Voice: meeting mode takes notes with the app's built-in voice key. That key is a temporary token, which the note-taking connection sent as a permanent one, so Google refused it. And meeting mode no longer ends without a word: if note-taking can't start, stops by itself, or a restart cuts the meeting short, the agent says so in one sentence. ([#7978])
 - Voice: the meeting note starts right after the spoken confirmation, also when the voice model switches and confirms in one turn. Before, it could start up to 15 seconds later.
 - ag2-sparrow: a `vault set` command is acted on only in the sender's own words. A task the server builds (one with an event type other than `room.mention`, or another server mark) stores nothing, and only the command's own JSON string, line or quoted value is removed, or the rest of the text when the value cannot be read. A `room.mention` counts as a person's message, as do ordinary messages and quoted replies, which are unchanged; a message served again after a question is cleaned as before and stores nothing. ([#7980])

@@ -16,7 +16,7 @@ the CLI: `python3 src/result_publish.py <path>` with the body on stdin.
 Publishing a task's live `results/` body clears that task's delegation marker
 (`task_delegation`), best effort: the hand-off it recorded has ended.
 
-The CLI refuses a `source: cron` task's result that names no destination and
+The CLI refuses a `source: cron` (or `switch-card` notice) task's result that names no destination and
 carries no skip marker: no bridge routes it, a `[channel:]` redirect included, so it would be archived unsent.
 Owner-facing cron output goes through a channel-bound result instead (a task
 with a destination header, or a proactive result routed to the owner's channel);
@@ -75,6 +75,10 @@ __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED"
            "retire_task_file", "held_back", "result_labels_for", "read_stdin", "NoStdin", "main"]
 
 STAGED_SUFFIX = ".tmp"
+
+# Task sources the engine writes with no destination, so no bridge ever reads or retires them.
+NOTICE_SOURCE = "switch-card"
+UNROUTED_SOURCES = ("cron", NOTICE_SOURCE)
 EXIT_PUBLISHED_UNCONFIRMED = 3
 EXIT_RESULT_GATE_REFUSED = 4
 EXIT_RESULT_GATE_UNAVAILABLE = 5
@@ -274,7 +278,7 @@ def _task_home(task_id: str, workspace: Path) -> dict:
 
 
 def _unrouted_cron_task(path: str | Path) -> str | None:
-    """The task id when `path` is the live result of a `source: cron` task naming no destination.
+    """The task id when `path` is the live result of an UNROUTED_SOURCES task naming no destination.
 
     Fails open: an unknown name, a missing task file or a helper that will not load reads as routed."""
     try:
@@ -298,7 +302,7 @@ def _unrouted_cron_task(path: str | Path) -> str | None:
         headers = protocol.parse_task_headers(task_file.read_text(encoding="utf-8")).headers
     except (OSError, UnicodeDecodeError, ValueError):
         return None
-    if (headers.get("source") or "").strip().casefold() != "cron":
+    if (headers.get("source") or "").strip().casefold() not in UNROUTED_SOURCES:
         return None
     if any((headers.get(k) or "").strip() for k in ("channel_id", "chat_id")):
         return None
@@ -318,7 +322,7 @@ def undeliverable_reason(path: str | Path, text: str) -> str | None:
     # A [channel:] redirect does not count: no consumer reads a channel-less cron result to see it.
     if task_id is None or _skips_delivery(text):
         return None
-    return f"{task_id} is a cron task with no channel_id or chat_id"
+    return f"{task_id} is a cron or switch-card task with no channel_id or chat_id"
 
 
 def retired_path(path: str | Path, text: str) -> Path | None:
@@ -737,7 +741,7 @@ def _main(argv: list[str]) -> int:
         publish_text(dest, text)
         retire_task_file(path, log=lambda m: print(m, file=sys.stderr))
         print(f"result_publish: published {Path(path).name} to {dest.parent} instead of results/: "
-              "a cron task with no channel_id or chat_id has no bridge, so nothing would retire "
+              "a cron or switch-card task with no channel_id or chat_id has no bridge, so nothing would retire "
               "this skipped body from the live directory")
         return 0
     try:

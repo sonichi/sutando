@@ -3,8 +3,8 @@
 take them, and where a given task stands in that order.
 
 `pending(workspace)` lists <workspace>/tasks/task-*.txt minus the core's own bookkeeping files
-(task-cron-*, task-bench-*, task-workstream-*, task-project-grouping-*) and canonical tasks with
-ready results, sorted like the consumer (task_priority: urgent → normal → low, then oldest first).
+(task-cron-*, task-bench-*, task-workstream-*, task-project-grouping-*, task-notice-*) and canonical
+tasks with ready results, sorted like the consumer (task_priority: urgent → normal → low, then oldest first).
 `position(workspace, id)`
 is {depth, position}: how many are pending and this task's 1-based rank (0 when it is not pending).
 `write_snapshot(workspace)` publishes the same list to <workspace>/state/task-queue.json — the
@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from task_priority import parse_priority_from_file, sort_tasks_by_priority  # noqa: E402
 from workspace_default import resolve_workspace, write_status  # noqa: E402
 
-BOOKKEEPING_PREFIXES = ("task-cron-", "task-bench-", "task-workstream-", "task-project-grouping-")
+BOOKKEEPING_PREFIXES = ("task-cron-", "task-bench-", "task-workstream-", "task-project-grouping-", "task-notice-")
 SNAPSHOT_NAME = "task-queue.json"
 
 

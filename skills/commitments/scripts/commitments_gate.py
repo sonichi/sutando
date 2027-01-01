@@ -4,7 +4,7 @@
 Declared as this skill's `result_gate` (skills/MANIFEST.md); `src/result_publish.py` runs
 `check(path, text)` before publishing. It decides on structured signals only, never on the
 message's words: the result is a `task-*` result, its task file is the owner's (`access_tier`
-owner or absent) and an ordinary message (no cron source, card click or event playbook header).
+owner or absent) and an ordinary message (no cron or switch-card source, card click or event playbook header).
 Headers come from `task_envelope.attested_task_headers`: the strict task-last parse, or the
 gateway's trailing headers only when the file declares `task_layout: mid` above `task:` and its
 envelope HMAC verifies. An unsigned, invalid or tampered file is read strictly, so its trailing tier
@@ -29,7 +29,7 @@ for _p in (REPO / "src", HERE):
 
 MARKER = re.compile(r"^[ \t]*commitment:[ \t]*(none|cm-[0-9a-f]{8})[ \t]*(?:\n|$)", re.M)
 EXEMPT_HEADERS = ("hitl_click", "card_click", "event_type", "playbook")
-EXEMPT_SOURCES = ("cron",)
+EXEMPT_SOURCES = ("cron", "switch-card")
 
 
 def _workspace(workspace: Optional[Path]) -> Path:

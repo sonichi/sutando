@@ -284,6 +284,18 @@ class RefuseUndeliverable(unittest.TestCase):
         self.assertEqual(len(archived), 4, [p.name for p in archived])
         self.assertEqual([p.read_text(encoding="utf-8") for p in archived], bodies)
 
+    def test_a_switch_card_notice_is_retired_and_takes_no_plain_body(self):
+        notice = ("id: {tid}\nsource: switch-card\naccess_tier: owner\npriority: low\ntask: answered in code\n")
+        self._task("task-notice-1", notice)
+        proc, target = self._publish("task-notice-1", "a reply nobody would read\n")
+        self.assertNotEqual(proc.returncode, 0, "no bridge would deliver it")
+        self.assertFalse(target.exists())
+        proc, target = self._publish("task-notice-1", "[no-send]\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(target.exists())
+        self.assertFalse((self.ws / "tasks" / "task-notice-1.txt").exists(), "a live notice is re-announced")
+        self.assertIsNotNone(find_ready_result(self.ws / "results", "task-notice-1"))
+
     def test_non_cron_skip_marker_publishes_live(self):
         self._task("task-chat-skip", "id: task-chat-skip\nsource: chat\ntask: do it\n")
         proc, target = self._publish("task-chat-skip", "[no-send] nothing to say\ncommitment: none\n")
