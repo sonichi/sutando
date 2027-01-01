@@ -306,19 +306,6 @@ class AnswerGoesToItsAsker(_Room):
         self.assertIsNone(why)
         return [c["ask_id"] for c in got if c["actionable"]]
 
-    def test_two_sessions_two_answers_each_gets_only_its_own(self):
-        for first, second in ((self.W1, self.W2), (None, self.W1), (self.W2, None)):
-            with self.subTest(first=first, second=second):
-                (a, card_a), (b, card_b) = (self.ask_and_answer(w, f"Ship {first} {second} {i}?")
-                                            for i, w in enumerate((first, second)))
-                self.assertEqual(self.chosen(first), [a])
-                self.assertNotIn("claim", self.m.get(card_b).subject, "not claimed, leased or offered")
-                self.assertNotEqual(self.store.status_of(b), "Answered", "its row is still the asker's to close")
-                self.assertEqual(self.chosen(second), [b])
-                self.assertEqual((self.chosen(first), self.chosen(second)), ([], []))
-                for ask_id, card in ((a, card_a), (b, card_b)):
-                    self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
-
     def press(self, name):
         ask_id, card = self.ask_and_answer(self.W1, f"Ship {name}?")
         self.m.record_projection(card, self.m.get(card).revision, f"$card-{name}")
@@ -391,6 +378,19 @@ class AnswerGoesToItsAsker(_Room):
             self.assertEqual(reader.ack_event(self.ws, "$card-a"), (False, "not acknowledged: adapter failed (OSError: disk)"))
         with mock.patch("local_task_protocol.find_archived_task", side_effect=OSError("disk")):
             result_publish._ack_pressed_card(self.ws / "results" / "task-none.txt")
+
+    def test_two_sessions_two_answers_each_gets_only_its_own(self):
+        for first, second in ((self.W1, self.W2), (None, self.W1), (self.W2, None)):
+            with self.subTest(first=first, second=second):
+                (a, card_a), (b, card_b) = (self.ask_and_answer(w, f"Ship {first} {second} {i}?")
+                                            for i, w in enumerate((first, second)))
+                self.assertEqual(self.chosen(first), [a])
+                self.assertNotIn("claim", self.m.get(card_b).subject, "not claimed, leased or offered")
+                self.assertNotEqual(self.store.status_of(b), "Answered", "its row is still the asker's to close")
+                self.assertEqual(self.chosen(second), [b])
+                self.assertEqual((self.chosen(first), self.chosen(second)), ([], []))
+                for ask_id, card in ((a, card_a), (b, card_b)):
+                    self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
 
     def test_another_sessions_answer_is_named_but_not_handed_out_or_owed(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
