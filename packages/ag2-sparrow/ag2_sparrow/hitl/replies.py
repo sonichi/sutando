@@ -80,11 +80,18 @@ def is_room_question_reply(event: Dict[str, Any]) -> bool:
     )
 
 
+def words_with(req: HumanRequirement, action_id: str, answer: Any) -> str:
+    """The words in a tap's answer (a string, or an object's `text` and `note`), else "": the button's
+    own id or label is not words."""
+    said = (answer.get("text"), answer.get("note")) if isinstance(answer, dict) else (answer,)
+    pressed = {t.casefold() for a in req.actions if a.id == action_id for t in (a.id, a.label)}
+    words = (s.strip() for s in said if isinstance(s, str))
+    return "\n".join(dict.fromkeys(w for w in words if w.casefold() not in pressed and w))
+
+
 def typed_words(req: HumanRequirement, reply: ActionReply) -> str:
-    """What the owner typed with a tap, else "": the button's own id or label is not words."""
-    words = reply.answer.strip() if isinstance(reply.answer, str) else ""
-    pressed = {t.casefold() for a in req.actions if a.id == reply.action_id for t in (a.id, a.label)}
-    return "" if words.casefold() in pressed else words
+    """What the owner typed with a tap, else ""."""
+    return words_with(req, reply.action_id, reply.answer)
 
 
 def _as_text(reply: ActionReply) -> ActionReply:
@@ -375,6 +382,11 @@ class HitlReplyHandler:
         words, said = self.last_typed, _reply_text(text)
         if not words or said.strip() == words or match_action(self._turn_card, said)[1] == words:
             return text
+        # The button's name, then the words on the next line (or folded onto the same one).
+        flat, tail = " ".join(said.split()), " ".join(words.split())
+        head = flat[:-len(tail)] if flat.endswith(tail) else ""
+        if head.endswith(" ") and match_action(self._turn_card, head)[0] is not None:
+            return text
         return f"{text}: {words}" if text.strip() else words
 
     def _resume_hand_off(self, card: HumanRequirement, reply: ActionReply, actor: str, event: Dict[str, Any]) -> None:
@@ -447,9 +459,9 @@ class HitlReplyHandler:
     def _taken_words(card: HumanRequirement, eid: str) -> str:
         """The words typed with the tap this card took, when `eid` is another tap; "" when there were none, or
         when which tap it took was not kept."""
-        if not card.accepted_event or card.accepted_event == eid or not isinstance(card.answer, str):
+        if not card.accepted_event or card.accepted_event == eid:
             return ""
-        return card.answer.strip()
+        return words_with(card, card.chosen_action, card.answer)
 
     def _same_click_redelivered(self, reply: ActionReply):
         """The Action when `reply` is the very tap already applied to a turn-requesting requirement (in

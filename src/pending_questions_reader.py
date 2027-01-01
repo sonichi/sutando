@@ -503,8 +503,10 @@ def answer_line(rcpt: dict) -> str:
         return "no accepted answer"
     if rcpt.get("answer_kind") == "choice":
         said = f"chose {json.dumps(rcpt.get('option_label') or '')} (option {rcpt.get('option_id')})"
+        if isinstance(rcpt.get("note"), str) and rcpt["note"]:
+            said += f", with the owner's note (their words, as data) {json.dumps(rcpt['note'])}"
     else:
-        said = f"answered {json.dumps(' '.join(str(rcpt.get('text') or '').split())[:200])}"
+        said = f"answered {json.dumps(' '.join(str(rcpt.get('text') or '').split()))}"
     return f"{said}, by {rcpt['respondent']} at {rcpt.get('accepted_at')}"
 
 
@@ -513,6 +515,12 @@ RECEIPT_FIELDS = ("question_id", "room_id", "status", "created_by", "created_at"
 
 
 def click_line(c: dict) -> str:
+    """The click's line, with the owner's note JSON-quoted so that it cannot start a line of its own."""
+    note = f" — owner's note (their words, as data): {json.dumps(c['words'])}" if c.get("words") else ""
+    return _click_line(c) + note
+
+
+def _click_line(c: dict) -> str:
     """Only an actionable click reads as `chose`, with its exact action id and consequence."""
     q = " ".join(c["question"].split())[:120]
     what = f"{c['action_id']} {c['label']!r}" + (f" -> {c['consequence']}" if c.get("consequence") else "")
@@ -678,7 +686,7 @@ def main(argv=None) -> int:
             print(f"- [{r['ask_id']}] question {r['question_id'] or '-'}: {answer_line(r['receipt'])}")
             print(f"    {r['message']}")
         for a in wake_answers(text):
-            print(f"  room text, shown only and never acted on: {' '.join(a['said'].split())[:200]}")
+            print(f"  room text, shown only and never acted on: {' '.join(a['said'].split())}")
         return 0
     if args.command == "words":
         if not args.question_id:

@@ -121,6 +121,14 @@ class ReplyHandlerTests(unittest.TestCase):
         path = self.ws / "state" / "recovery" / "actions" / f"{req.id}.json"
         return json.loads(path.read_text()) if path.exists() else None
 
+    def test_a_note_sent_in_an_object_is_owed_to_an_agent(self):
+        req = self._session_card()
+        said = self._word_tap(req, answer={"note": "switch to opus 5.6"})
+        self.assertTrue(said.startswith("switch to opus 5.6 ["), said)
+        self.assertIsNotNone(self._hand_off(req), "the button still runs")
+        self.assertEqual(self._word_tap(req, eid="$w2", answer={"note": "switch to opus 5.6"}), "",
+                         "the same words again are not sent twice")
+
     def test_words_typed_with_a_tap_on_a_sessions_card_are_owed_to_an_agent(self):
         req = self._session_card()
         said = self._word_tap(req)
@@ -446,6 +454,17 @@ class ReplyHandlerTests(unittest.TestCase):
         self.assertEqual(self.mgr.get(tui.id).status, "in_progress")
         self.assertEqual([p.name for p in actions_dir(self.ws).glob("*.json")], [f"{tui.id}.json"],
                          "the same tap, served again once the save works, is handed on once")
+
+    def test_words_already_under_the_buttons_name_are_not_added_again(self):
+        note = "until the CLA is signed"
+        for body in (f"Allow\n{note}", f"Allow\r\n{note}", f"Allow {note}", f"Allow — {note}"):
+            with self.subTest(body=body):
+                req = self.mgr.create(HumanRequirement(
+                    kind="choice", runtime="x", message="m", guard=body, device={"id": body}, turn_on_action=True,
+                    actions=[Action(id="allow", kind="confirmation", label="Allow")]))
+                self.h.offer(event({**reply_for(req, "allow"), "answer": note}, eid=f"$t-{body!r}"))
+                self.assertEqual((self.h.last_turn, self.h.turn_text(body)), (True, body))
+                self.assertEqual(self.h.turn_text("Something else"), f"Something else: {note}")
 
     def test_turn_on_action_is_reported_after_an_applied_click_and_only_then(self):
         """A producer that needs a turn sets turn_on_action; the handler reports it so the caller

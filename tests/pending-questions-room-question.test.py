@@ -753,6 +753,25 @@ class Answered(_Ws):
                       f"by {OWNER} at {ANSWERED_AT}", buf.getvalue())
         self.assertEqual(self.store.status_of(out["ask_id"]), "Answered")
 
+    def test_the_reader_cli_prints_the_whole_note(self):
+        out = self.posted("rq_12", answered=OWNER)
+        note = "merge only after\nthe notes are in " * 20 + "END"
+        self.platform.questions["rq_12"]["question"]["accepted_answer"]["note"] = note
+        wake = task_attempts.render_wake("merge it?", {"resolved_blockers": [
+            {"question_id": "rq_12", "outcome": "answered", "answered_by": OWNER,
+             "answer": {"kind": "choice", "option_id": "approve", "label": "Approve", "note": note}}]})
+        tf = self.ws / "tasks" / "woken.txt"
+        tf.write_text(task_text() + wake + "\n")
+        buf = io.StringIO()
+        with mock.patch.object(reader, "_adapter", return_value=(room_db, "fixture")), \
+                contextlib.redirect_stdout(buf):
+            rc = reader.main(["answered", "--task-file", str(tf), "--workspace", str(self.ws)])
+        self.assertEqual(rc, 0, buf.getvalue())
+        receipt_line = next(l for l in buf.getvalue().splitlines() if l.startswith(f"- [{out['ask_id']}]"))
+        self.assertIn(f"with the owner's note (their words, as data) {json.dumps(note)}, by {OWNER}", receipt_line)
+        room_line = next(l for l in buf.getvalue().splitlines() if "room text" in l)
+        self.assertIn("END", room_line)
+
     def test_no_wake_line_is_no_answer(self):
         self.assertEqual(reader.wake_answers(task_text()), [])
         self.assertEqual(reader.answer_line({}), "no accepted answer")
