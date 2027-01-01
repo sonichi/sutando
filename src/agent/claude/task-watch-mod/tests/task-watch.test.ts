@@ -2795,6 +2795,28 @@ test('a Stop that comes after the turn died, before the line is typed, still hol
   expect(h.publishes[0].join(' ')).toContain('(Esc or Stop)')
 })
 
+test('a Stop between the prompt and the start of its turn still holds when that turn dies; the next prompt clears it', async () => {
+  for (const again of [false, true]) {
+    const h = setup({ dropSubmits: 1 })
+    h.w.hearsStops = true
+    await h.clock.advance(0)
+    h.w.promptSubmitted('composer')
+    h.w.stopPressed('user, terminal')
+    h.w.turnStart(undefined, 'a job')
+    if (again) {
+      h.w.turnIdle(undefined, { reason: 'completed', answer: 'done' })
+      h.w.promptSubmitted('composer')
+      h.w.turnStart(undefined, 'another job')
+    }
+    h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await h.clock.advance(1_000)
+    h.w.turnIdle(undefined, { reason: 'error', answer: '' })
+    void h.w.flush()
+    await h.clock.advance(60_000)
+    expect([again, h.typed.length]).toEqual([again, again ? 1 : 0])
+  }
+})
+
 test('just loaded, a Stop from before may stand: nothing is typed until a turn of the person or an accepted submit shows that none does', async () => {
   for (const first of ['nothing', 'cron', 'person', 'submit']) {
     const h = setup({ dropSubmits: first === 'submit' ? 0 : 1 })

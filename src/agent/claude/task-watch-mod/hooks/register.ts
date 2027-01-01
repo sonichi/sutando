@@ -462,6 +462,8 @@ export class TaskWatch {
   // `undefined`: not known, one from before this module loaded may still stand.
   hearsStops = false
   private stopHeard: boolean | undefined = undefined
+  // That Stop came after the person's last prompt: the turn this prompt starts does not clear it.
+  private stopAfterPrompt = false
   // How the last main turn ended, in the engine's word.
   private lastEnd: unknown = undefined
   // Typed after a turn that ended by itself: each task once, and nothing more until a turn has answered again.
@@ -503,13 +505,14 @@ export class TaskWatch {
     this.origin = origin
     if (!this.turnRunning) this.queuedAtStop = false
     if (origin === undefined || !PERSON_ORIGINS.has(origin)) return
+    this.stopAfterPrompt = false
     if (this.turnRunning) this.askedMidTurn ||= this.paused || this.stopSeen
     else if (this.paused) this.personSpoke = true
   }
 
   /** The engine's `session.stop`: somebody, or an app, pressed Stop. */
   stopPressed(from = ''): void {
-    this.stopHeard = true
+    this.stopHeard = this.stopAfterPrompt = true
     this.note(`a Stop was pressed${from && ` (${from})`}`)
   }
 
@@ -527,7 +530,7 @@ export class TaskWatch {
     if (this.origin !== undefined && PERSON_ORIGINS.has(this.origin)) {
       this.askedMidTurn = this.queuedAtStop
       this.stopSeen = this.queuedAtStop
-      if (!this.queuedAtStop) this.stopHeard = false
+      if (!this.queuedAtStop && !this.stopAfterPrompt) this.stopHeard = false
     }
     this.queuedAtStop = false
     this.ownStop = false
