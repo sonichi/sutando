@@ -6,7 +6,7 @@
  * orders the session-end boundary marker against the items by time, so a goodbye said before the
  * marker never lands after it.
  */
-import { afterEndRole } from './conversation-store-after-end.js';
+import { afterEndRole, inMeetingRole } from './conversation-store-after-end.js';
 import type { ConversationHistoryStore, ConversationItem, SessionRecord, SessionReport, SessionSummary } from 'bodhi-realtime-agent';
 
 export interface ConversationLogStoreDeps {
@@ -16,6 +16,8 @@ export interface ConversationLogStoreDeps {
 	boundary(reason: string): Promise<void>;
 	/** True for an item said while a goodbye closed the session (decided at its turn's end): it is logged as after-end, after the mark. */
 	suppress(item: ConversationItem): boolean;
+	/** True for an item added while a meeting was being transcribed: it is logged as such, and not replayed. */
+	duringMeeting?(item: ConversationItem): boolean;
 	/** Resolves once the history writer has handed over every turn flushed so far (its own queue, ahead of this store's). */
 	settled?(): Promise<void>;
 }
@@ -41,7 +43,8 @@ export class ConversationLogStore implements ConversationHistoryStore {
 				while (this.pending[0] && (closing || item.timestamp > this.pending[0].at)) await this.writeBoundary();
 				if (item.role !== 'user' && item.role !== 'assistant') continue;
 				if (!item.content) continue;
-				await this.deps.log(closing ? afterEndRole(item.role) : item.role, item.content, sessionId, new Date(item.timestamp));
+				const role = closing ? afterEndRole(item.role) : this.deps.duringMeeting?.(item) ? inMeetingRole(item.role) : item.role;
+				await this.deps.log(role, item.content, sessionId, new Date(item.timestamp));
 			}
 		});
 	}

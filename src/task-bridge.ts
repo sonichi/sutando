@@ -25,12 +25,12 @@ import { HEADER_KEYS } from './header_keys.js';
 import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
 import { resolvePython } from './python-binary.js';
-import { isAfterEndLine } from './conversation-store-after-end.js';
+import { IN_MEETING_SUFFIX, isUnreplayedLine } from './conversation-store-after-end.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
 import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
-import { AFTER_GOODBYE_HANDED_OVER, AFTER_GOODBYE_HANDED_OVER_BACK, AFTER_GOODBYE_NOTE } from './closing-tools.js';
+import { AFTER_GOODBYE_HANDED_OVER, AFTER_GOODBYE_HANDED_OVER_BACK, AFTER_GOODBYE_NOTE, SWITCH_UNCONFIRMED_NOTE } from './closing-tools.js';
 import { LOG_WRITE_MAX_CHARS, RESULT_LOG_MAX_CHARS, promptLineText } from './conversation-line-limit.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
@@ -259,6 +259,8 @@ export type VoiceTurnsSnapshot = {
 	lastUserSpeechAt?: number | null;
 	/** The compressed summary of the conversation before `items`, when one was made. */
 	summary?: string | null;
+	/** `items` lacks lines of the live conversation: the log must not stand in for them. */
+	incomplete?: boolean;
 };
 type VoiceTurnsProvider = () => ReadonlyArray<VoiceTurn> | VoiceTurnsSnapshot | null | undefined;
 let _voiceTurns: VoiceTurnsProvider | null = null;
@@ -290,7 +292,7 @@ function _readSnapshot(provider: VoiceTurnsProvider | null = _voiceTurns): Voice
 /** Turns of the live conversation a work task carries, after the summary of what came before them. */
 export const CONTEXT_RECENT_ITEMS = 10;
 
-/** The live session's conversation at the ask: its summary, then the last turns. Null without a session. */
+/** The live session's conversation at the ask: its summary, then the last turns. Null when the log may stand in for it. */
 export function _voiceContextAtAsk(): string | null {
 	const snap = _readSnapshot();
 	if (!snap) return null;
@@ -298,7 +300,7 @@ export function _voiceContextAtAsk(): string | null {
 	const recent = renderItems(items, CONTEXT_RECENT_ITEMS);
 	const summary = typeof snap.summary === 'string' ? snap.summary.trim() : '';
 	const parts = [summary ? `summary of the conversation before these turns:\n${summary}` : '', recent].filter(Boolean);
-	return parts.length ? parts.join('\n\n') : null;
+	return parts.length || snap.incomplete ? parts.join('\n\n') : null;
 }
 
 /** Longest single utterance the block carries; a longer one (a paste typed into the session) is cut. */
@@ -1153,22 +1155,26 @@ export function queuedAheadInstruction(queuedAhead: number): string {
 export const WORK_SUBMITTED_MESSAGE = 'The task is with the core; this work call returns its result when it is done. Do NOT tell the user the task is done.';
 
 /** What a `work` call carries from the moment it was made: where it was asked, and the words around it. */
-export type WorkOrigin = { origin: VoiceSessionOrigin | null; turns: VoiceTurnsBinding; recentAtAsk: string; afterGoodbye?: boolean };
+export type WorkOrigin = { origin: VoiceSessionOrigin | null; turns: VoiceTurnsBinding; recentAtAsk: string; afterGoodbye?: boolean; unconfirmed?: boolean };
 const WORK_ORIGIN = Symbol('workOrigin');
 let _conversationIsClosing: () => boolean = () => false;
 /** Whether a goodbye is closing the voice conversation; the voice agent owns that window. */
 export function setConversationClosingProbe(fn: (() => boolean) | null): void { _conversationIsClosing = fn ?? (() => false); }
+
+let _switchUnconfirmed: () => boolean = () => false;
+/** Whether the switch back to active mode still waits for the person's confirmation; the voice agent owns that. */
+export function setSwitchUnconfirmedProbe(fn: (() => boolean) | null): void { _switchUnconfirmed = fn ?? (() => false); }
 
 /** The task belongs to the origin, and the words, it was asked from, even if the session moves or the adapter mutates its record later. */
 export function captureWorkOrigin(): WorkOrigin {
 	const origin = snapshotVoiceSessionOrigin();
 	let recentAtAsk = '';
 	try { recentAtAsk = _voiceContextAtAsk() ?? getRecentConversation(4); } catch { /* best effort */ }
-	return { origin, turns: captureVoiceTurns(), recentAtAsk, afterGoodbye: _conversationIsClosing() };
+	return { origin, turns: captureVoiceTurns(), recentAtAsk, afterGoodbye: _conversationIsClosing(), unconfirmed: _switchUnconfirmed() };
 }
 
-/** Two calls sent as one request: it began with the earlier one, and any part said after a goodbye marks the whole. */
-export const joinWorkOrigins = (earlier: WorkOrigin, later: WorkOrigin): WorkOrigin => ({ ...earlier, afterGoodbye: earlier.afterGoodbye || later.afterGoodbye });
+/** Two calls sent as one request: it began with the earlier one, and any part said after a goodbye, or before a switch back was confirmed, marks the whole. */
+export const joinWorkOrigins = (earlier: WorkOrigin, later: WorkOrigin): WorkOrigin => ({ ...earlier, afterGoodbye: earlier.afterGoodbye || later.afterGoodbye, unconfirmed: earlier.unconfirmed || later.unconfirmed });
 
 export const workTool: ToolDefinition = {
 	name: 'work',
@@ -1233,7 +1239,7 @@ export const workTool: ToolDefinition = {
 		}
 
 		// Read before the first await, unless the relay agent captured it when the call began.
-		const { origin, turns, recentAtAsk, afterGoodbye } = (args as { [WORK_ORIGIN]?: WorkOrigin })[WORK_ORIGIN] ?? captureWorkOrigin();
+		const { origin, turns, recentAtAsk, afterGoodbye, unconfirmed } = (args as { [WORK_ORIGIN]?: WorkOrigin })[WORK_ORIGIN] ?? captureWorkOrigin();
 
 		// Fast path: handle known patterns inline for ~3s vs ~15s via file bridge.
 		// Same pattern as conversation-server's tryFastPath.
@@ -1345,7 +1351,8 @@ export const workTool: ToolDefinition = {
 			// An origin-bound session addresses the task to its origin and adds the adapter's
 			// guidance line; without one the task keeps `channel_id: local-voice`.
 			const originGuidance = origin?.contextLine ? `\n${origin.contextLine.replace(/[\r\n]+/g, ' ')}` : '';
-			const closingNote = afterGoodbye ? `\n\n--- ${AFTER_GOODBYE_NOTE} ---` : '';
+			const askFirst = afterGoodbye ? AFTER_GOODBYE_NOTE : unconfirmed ? SWITCH_UNCONFIRMED_NOTE : '';
+			const closingNote = askFirst ? `\n\n--- ${askFirst} ---` : '';
 			_rememberTaskOrigin(taskId, origin);
 			const content =
 				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin, lane, possibleRepeatOf) +
@@ -1453,7 +1460,7 @@ export function getSecondsSinceLastTurn(): number | null {
 		if (!content) return null;
 		const lines = content.split('\n');
 		for (let i = lines.length - 1; i >= 0; i--) {
-			const role = lines[i].split('|')[1];
+			const role = lines[i].split('|')[1]?.replace(IN_MEETING_SUFFIX, '');
 			if (role === 'SESSION_END') return null;
 			if (role !== 'user' && role !== 'assistant') continue;
 			const ts = Date.parse(lines[i].split('|')[0]);
@@ -1474,7 +1481,7 @@ export function getRecentConversation(count = 10): string {
 	// could replay a stale window. Current-session window is small.
 	if (!existsSync(CONVERSATION_LOG)) return '';
 	try {
-		const allLines = readFileSync(CONVERSATION_LOG, 'utf-8').trim().split('\n').filter((l) => !isAfterEndLine(l));
+		const allLines = readFileSync(CONVERSATION_LOG, 'utf-8').trim().split('\n').filter((l) => !isUnreplayedLine(l));
 		// Find the last SESSION_END marker and keep only lines after it
 		let lastBoundary = -1;
 		for (let i = allLines.length - 1; i >= 0; i--) {

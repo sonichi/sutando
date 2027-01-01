@@ -7,6 +7,7 @@
  */
 import type { ConversationItem, VoiceSessionConfig } from 'bodhi-realtime-agent';
 import type { VoiceSessionOrigin } from './task-bridge.js';
+import { keepCleaned } from './vault-set-clean.js';
 import { renderItems } from './voice-conversation-summary.js';
 import { AFTER_GOODBYE_LINES_NOTE, AFTER_GOODBYE_LINES_TAG } from './closing-tools.js';
 
@@ -125,10 +126,14 @@ export function createCallEndReporter(opts: {
 	sessionId: string;
 	items: () => readonly ConversationItem[];
 	onEnded: (s: EndedSession) => Promise<void> | void;
+	/** A new call begins; a client that comes back within the grace period goes on with the old one. */
+	onStarted?: () => void;
 	/** The docked origin now; read while the client is attached, since a disconnect releases it. */
 	origin?: () => VoiceSessionOrigin | null;
 	/** Whether an item was said after a goodbye, while the conversation was closing; read when the call is reported. */
 	afterGoodbye?: (item: ConversationItem) => boolean;
+	/** Whether an item was added while a meeting was being transcribed; such lines stay out of the report. */
+	duringMeeting?: (item: ConversationItem) => boolean;
 	graceMs?: number;
 	now?: () => number;
 	log?: (m: string) => void;
@@ -150,7 +155,7 @@ export function createCallEndReporter(opts: {
 		if (callStart === null) return;
 		collect(all);
 		const start = callStart;
-		const items = kept.sort((a, b) => a.timestamp - b.timestamp);
+		const { items } = keepCleaned(kept.sort((a, b) => a.timestamp - b.timestamp), (i) => !opts.duringMeeting?.(i));
 		const where = origin;
 		callStart = null;
 		origin = null;
@@ -177,7 +182,10 @@ export function createCallEndReporter(opts: {
 		},
 		clientConnected(): void {
 			if (timer) { clearTimeout(timer); timer = null; }
-			callStart ??= now();
+			if (callStart === null) {
+				callStart = now();
+				opts.onStarted?.();
+			}
 			noteOrigin();
 		},
 		/** Call before the host releases the client's origin. */

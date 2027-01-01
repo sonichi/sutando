@@ -607,7 +607,8 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		assert.equal(recentConversationLines(items, 2), 'user: 帮我查一下那个餐馆的 menu。\nassistant: 请问您是指哪一个餐馆呢？');
 		assert.equal(recentConversationLines(items, 8).split('\n').length, 3, 'system lines and tool items left out');
 		const agentSrc = readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'voice-agent.ts'), 'utf-8');
-		assert.match(agentSrc, /recentConversation: \(\) => recentConversationLines\(sessionRef\?\.conversationContext\.items/);
+		assert.match(agentSrc, /const taskItems = \(pendingInput\?: string\) => \{\s*const all = sessionRef\?\.conversationContext\.items/);
+		assert.match(agentSrc, /recentConversation: \(\) => \{\s*const \{ items, incomplete \} = taskItems\(\);\s*return recentConversationLines\(items, 8\)/);
 	});
 
 	it('the voice agent hands every real user turn to the relay agent', () => {

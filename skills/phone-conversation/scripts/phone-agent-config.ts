@@ -23,7 +23,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { execSync } from 'node:child_process';
-import { isAfterEndLine } from '../../../src/conversation-store-after-end.js';
+import { isUnreplayedLine } from '../../../src/conversation-store-after-end.js';
 import { resolveWorkspace } from '../../../src/workspace_default.js';
 import { personalPath } from '../../../src/util_paths.js';
 import { agentDisplayName } from '../../../src/agent-display-name.js';
@@ -75,7 +75,7 @@ export function getSafeContext(lines = 5): string {
 	try {
 		const logPath = join(WORKSPACE_DIR, 'logs', 'conversation.log');
 		if (!existsSync(logPath)) return '';
-		const entries = readFileSync(logPath, 'utf-8').trim().split('\n').filter((l) => !isAfterEndLine(l)).slice(-lines);
+		const entries = readFileSync(logPath, 'utf-8').trim().split('\n').filter((l) => !isUnreplayedLine(l)).slice(-lines);
 		return entries.map(line => {
 			const [, role, text] = line.split('|', 3);
 			if (!role || !text) return '';

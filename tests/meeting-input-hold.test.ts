@@ -44,6 +44,25 @@ function fakeSession(mode: { value: 'agent' | 'transcription' }) {
 	};
 }
 
+describe('what a fresh connection gets of the conversation', () => {
+	it('has no lines from a meeting on either way to it, and the conversation keeps them', async () => {
+		const { VoiceSession } = await import('bodhi-realtime-agent');
+		const { replayWithoutMeetings } = await import('../src/meeting-input-hold.js');
+		const agent = { name: 'main', instructions: 'x', tools: [] };
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const s = new VoiceSession({ sessionId: 's', userId: 'u', apiKey: 'x', agents: [agent], initialAgent: 'main', port: 0, model: 'x', log: () => {} } as never) as any;
+		const sent: string[] = [];
+		s.transport.sendContent = (turns: Array<{ text: string }>) => { sent.push(turns[0].text); };
+		for (const line of ['Line before.', 'Line during.', 'Line after.']) s.conversationContext.addUserMessage(line);
+		replayWithoutMeetings(s, { during: (i) => (i as unknown as { content: string }).content === 'Line during.' });
+		s.injectRecentContext('client-reconnect-context');
+		for (const text of [JSON.stringify(s.conversationContext.toReplayContent()), sent.join()]) {
+			assert.ok(text.includes('Line before.') && text.includes('Line after.') && !text.includes('during'), text);
+		}
+		assert.equal(s.conversationContext.items.length, 3);
+	});
+});
+
 describe('meeting mode holds direct model input', () => {
 	it('injectText and injectSilentContext send nothing in transcription mode', () => {
 		const mode = { value: 'transcription' as 'agent' | 'transcription' };
@@ -139,5 +158,93 @@ describe('results the session cannot take', () => {
 		await tick(3_500);                    // a fresh gather and pause after it, never straight in
 		assert.equal(s.sent.length, 1);
 		assert.match(s.sent[0], /PR 4200 status/);
+	});
+});
+
+describe('which lines belong to a meeting', () => {
+	it('goes by when a line was added, also for lines added in the millisecond the meeting begins or ends', async () => {
+		const { watchMeetings } = await import('../src/meeting-input-hold.js');
+		let change: (e: { mode: string }) => void = () => {};
+		let clock = 100;
+		const items: Array<{ timestamp: number }> = [];
+		const add = () => { const i = { timestamp: clock }; items.push(i); return i; };
+		let waiting: (() => void) | undefined;
+		const session = {
+			setTranscriptionMode: async () => {},
+			eventBus: { subscribe: (_: string, fn: typeof change) => { change = fn; } },
+			conversationContext: { items },
+			transcriptManager: { flush: () => { waiting?.(); waiting = undefined; } },
+		};
+		const watch = watchMeetings(session, () => clock);
+		const before = add();
+		let waitingAtStart: { timestamp: number } | undefined;
+		waiting = () => { waitingAtStart = add(); };
+		change({ mode: 'transcription' });
+		assert.ok(watch.transcribing());
+		const first = add();
+		clock = 200;
+		let waitingAtEnd: { timestamp: number } | undefined;
+		waiting = () => { waitingAtEnd = add(); };
+		change({ mode: 'agent' });
+		assert.ok(!watch.transcribing());
+		const next = add();
+		clock = 300;
+		const later = add();
+		assert.deepEqual([before, waitingAtStart!, first, waitingAtEnd!, next, later].map((i) => watch.during(i)), [false, false, true, true, false, false]);
+	});
+
+	it('a meeting begins with the request, and one that could not start is none', async () => {
+		const { watchMeetings } = await import('../src/meeting-input-hold.js');
+		let clock = 100;
+		let settle: { resolve: () => void; reject: (e: Error) => void };
+		const session = {
+			setTranscriptionMode: (_: string) => new Promise<void>((resolve, reject) => { settle = { resolve, reject }; }),
+			eventBus: { subscribe: () => {} },
+			conversationContext: { items: [] },
+		};
+		const watch = watchMeetings(session as never, () => clock);
+		const line = () => ({ timestamp: ++clock });
+		const failing = session.setTranscriptionMode('transcription');
+		const early = line();
+		assert.ok(watch.transcribing() && watch.during(early));
+		settle!.reject(new Error('no connection'));
+		await assert.rejects(failing, /no connection/);
+		assert.deepEqual([watch.transcribing(), watch.during(early), watch.during(line())], [false, false, false]);
+		const starting = session.setTranscriptionMode('transcription');
+		const first = line();
+		settle!.resolve();
+		await starting;
+		assert.ok(watch.transcribing() && watch.during(first) && watch.during(line()));
+	});
+});
+
+describe('the switch back made by the model', () => {
+	const switched = async () => {
+		const { createSwitchBackHold } = await import('../src/meeting-input-hold.js');
+		const hold = createSwitchBackHold(() => false);
+		const state = () => [hold.holding(), hold.unconfirmed()];
+		assert.deepEqual(state(), [false, false]);
+		hold.modelSwitched();
+		hold.heard();
+		assert.deepEqual(state(), [true, true], 'speech from before the turn ended counted');
+		hold.turnEnded();
+		return { hold, state };
+	};
+
+	it('speech after the turn frees the calls, but does not confirm the switch', async () => {
+		const { hold, state } = await switched();
+		hold.heard();
+		hold.turnEnded();
+		hold.heard();
+		assert.deepEqual(state(), [false, true]);
+	});
+
+	it('the person confirms it, before or after they speak', async () => {
+		for (const speak of [false, true]) {
+			const { hold, state } = await switched();
+			if (speak) hold.heard();
+			hold.release();
+			assert.deepEqual(state(), [false, false]);
+		}
 	});
 });

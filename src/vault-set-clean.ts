@@ -46,6 +46,18 @@ export const NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
 /** Turns withheld once stay so, also when the turn with the command has left the live conversation. */
 const withheldTurns = new WeakMap<object, string>();
 
+/** The items `keep` holds true for, and the words still waiting to become one. A kept turn may hold the value of
+ *  a command in one that is left out, so all are cleaned first and what was removed stays removed. */
+export function keepCleaned<T extends { role: string; content?: string | null }>(
+	items: readonly T[], keep: (item: T) => boolean, pending?: string, clean?: TurnsCleaner,
+): { items: T[]; pending?: string } {
+	const kept = items.filter(keep);
+	if (kept.length === items.length) return { items: kept, pending };
+	const { texts } = cleanVaultTurns(pending ? [...items, { role: 'user', content: pending }] : items, clean);
+	items.forEach((i, n) => { if (texts[n] !== (i.content ?? '')) withheldTurns.set(i, texts[n]); });
+	return { items: kept, pending: pending && texts[items.length] };
+}
+
 /** A call's turns, each cleaned on its own, in one run and only when one names the command. The user's turns
  *  after a command without a value are withheld, so give every turn there is and cut or select afterwards. */
 export function cleanVaultTurns(

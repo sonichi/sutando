@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
-import { meetingHoldsModel } from './meeting-input-hold.js';
+import { createSwitchBackHold, meetingHoldsModel, replayWithoutMeetings, watchMeetings, type MeetingWatch } from './meeting-input-hold.js';
 import type { MainAgent, ToolDefinition } from 'bodhi-realtime-agent';
 function assertMacOS() {
 	if (process.platform === 'win32') {
@@ -59,7 +59,7 @@ function assertMacOS() {
 		process.exit(1);
 	}
 }
-import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, joinWorkOrigins, setConversationClosingProbe, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
+import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, joinWorkOrigins, setConversationClosingProbe, setSwitchUnconfirmedProbe, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
 import { callEndInstruction, createCallEndReporter, sessionEndTask } from './voice-session-end.js';
 import { announceOffline, OfflineNoticeStore } from './voice-offline-notice.js';
 import { framedSystem } from './inject-framing.js';
@@ -69,9 +69,9 @@ import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
 import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
-import { refuseOutwardWhileClosing } from './closing-tools.js';
+import { MEETING_REFUSAL, SWITCH_BACK_REFUSAL, SWITCH_UNCONFIRMED_CALL_NOTE, refuseDuringMeeting, refuseOutwardWhileClosing } from './closing-tools.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
-import { cleanVaultTurns } from './vault-set-clean.js';
+import { cleanVaultTurns, keepCleaned } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { sessionLog } from './voice-session-log.js';
@@ -81,7 +81,7 @@ import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLoc
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
 import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
-import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
+import { RelayAgent, fromClient, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { WORK_CHECK_MODEL } from './work-request-check.js';
 import { relayChecksFor } from './work-request-rules.js';
@@ -441,6 +441,7 @@ function applyModeRequest() {
 		unlinkSync(reqPath);
 		const wantPresenter = req === 'presenter';
 		const want = req === 'meeting';
+		switchBack.release(); // choosing the mode it is already in confirms a switch back
 		if (meetingActive === want && presenterActive === wantPresenter) return; // no-op if already in that mode
 		noteMeetingState(want);
 		presenterActive = wantPresenter;
@@ -476,6 +477,8 @@ const switchModeTool: ToolDefinition = {
 	async execute(args) {
 		const { mode } = args as { mode: 'active' | 'meeting' | 'presenter' };
 		if (mode === 'meeting' && !meetingDictation) return { status: 'error', error: 'meeting mode is not available yet' };
+		// Neither the menu nor the exit phrase ended this meeting: both turn the mode off before this can run.
+		if (mode === 'active' && meetingActive && inMeeting()) switchBack.modelSwitched();
 		noteMeetingState(mode === 'meeting');
 		presenterActive = mode === 'presenter';
 		syncPresenterSentinel();
@@ -626,6 +629,7 @@ const userSpokeHandlers: Array<() => void> = [];
 const conversationSummary = createConversationSummarizer({
 	context: () => voiceSessionRef?.conversationContext ?? null,
 	summarize: geminiSummarize,
+	leaveOut: (i) => meetingWatch?.during(i) ?? false,
 	onEvicted: (n) => { itemsClear.cursor.index = Math.max(0, itemsClear.cursor.index - n); },
 	log: (m) => console.log(`${ts()} ${m}`),
 });
@@ -645,6 +649,7 @@ const conversationLogStore = new ConversationLogStore({
 	log: (role, text, sessionId, at) => logConversationAsync(role, text, sessionId, at),
 	boundary: (reason) => logSessionBoundaryAsync(reason),
 	suppress: (item) => closingItems.has(item),
+	duringMeeting: (item) => meetingWatch?.during(item) ?? false,
 	settled: async () => { await (voiceSessionRef as any)?.historyWriter?.drain?.(); },
 });
 // P7 D7.3 stale-repeat goodbye guard (Tranche A engine-side). The guard
@@ -672,7 +677,24 @@ function resolveCurrentMode(): ModeState {
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
 setConversationClosingProbe(() => goodbyeWindow.ending());
-const sessionTools = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()));
+// Voice tools are off while a meeting is being transcribed; set once the session exists.
+let meetingWatch: MeetingWatch | null = null;
+const inMeeting = () => meetingWatch?.transcribing() ?? false;
+/** The live conversation without lines from a meeting: what a later task may carry. */
+const taskItems = (pendingInput?: string) => {
+	const all = sessionRef?.conversationContext.items ?? [];
+	const { items, pending } = keepCleaned(all, (i) => !meetingWatch?.during(i), pendingInput);
+	return { items, pendingInput: pending, incomplete: items.length < all.length };
+};
+const switchBack = createSwitchBackHold(inMeeting);
+const toolsOff = () => switchBack.holding() || inMeeting();
+const offAnswer = () => switchBack.holding() ? SWITCH_BACK_REFUSAL : MEETING_REFUSAL;
+/** The answer to a new tool call that may not run now, given once the calls of the same message, a switch back among them, have begun. */
+const toolRefusal = () => toolsOff() ? new Promise<object>((r) => { setImmediate(() => r(offAnswer())); }) : undefined;
+const noteToolOff = (name: string, answer: object) => console.log(`${ts()} [Meeting] ${name} not run: ${answer === SWITCH_BACK_REFUSAL ? 'it came with the switch back to active mode' : 'a meeting is being transcribed'}`);
+const closingGuarded = refuseOutwardWhileClosing(mainAgentTools, () => goodbyeWindow.ending(), () => goodbyeWindow.refused(Date.now()), () => switchBack.unconfirmed());
+setSwitchUnconfirmedProbe(() => switchBack.unconfirmed());
+const sessionTools = refuseDuringMeeting(closingGuarded, toolRefusal, noteToolOff);
 /** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
  *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
  *  a request the voice model routed to get_task_status still reaches the turn check. */
@@ -770,6 +792,8 @@ const mainAgent: MainAgent = {
 			if (lastText.length === 0 || lastText.length >= 80) return;
 			const FAREWELL_START = /^(goodbye|bye\b|farewell|good\s*bye|see you)/i;
 			if (!FAREWELL_START.test(lastText)) return;
+			// A call does not end by itself while a meeting is being transcribed, nor later for a line from it.
+			if (inMeeting() || meetingWatch?.during(lastAssistant as { timestamp: number })) return;
 			// P7 D7.3 stale-repeat guard: a reconnect replay can make the model
 			// repeat the SAME short farewell with no new real user turn — that
 			// repeat must not re-fire session_end.
@@ -1058,6 +1082,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
 		joinOrigin: joinWorkOrigins,
+		refuse: () => toolRefusal()?.then((answer) => {
+			noteToolOff('work', answer);
+			return { text: JSON.stringify(answer), silent: answer === MEETING_REFUSAL };
+		}),
 		onCall: () => { if (goodbyeWindow.ending()) goodbyeWindow.handingOver(Date.now()); },
 		store: voiceTaskStore,
 		speech: speechGate,
@@ -1066,7 +1094,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		// From the live conversation, not conversation.log: the log is written asynchronously, so a check that
 		// starts right after a turn would miss the voice model's own reply (2026-10-12 00:06: it missed "哪一个餐馆？"
 		// and sent "那个餐馆的 menu" with the blank in it).
-		recentConversation: () => recentConversationLines(sessionRef?.conversationContext.items ?? [], 8) || getRecentConversation(8),
+		recentConversation: () => {
+			const { items, incomplete } = taskItems();
+			return recentConversationLines(items, 8) || (incomplete ? '' : getRecentConversation(8));
+		},
 		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
 		classify: relayChecks.classify,
@@ -1091,8 +1122,11 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		items: () => sessionRef?.conversationContext.items ?? [],
 		origin: snapshotVoiceSessionOrigin,
 		afterGoodbye: (i) => closingItems.has(i),
+		duringMeeting: (i) => meetingWatch?.during(i) ?? false,
+		onStarted: () => switchBack.release(),
 		onEnded: async (ended) => {
-			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
+			const note = switchBack.unconfirmed() ? ` ${SWITCH_UNCONFIRMED_CALL_NOTE}` : '';
+			const { summary, transcript } = sessionEndTask(ended, callEndInstruction() + note);
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
@@ -1242,7 +1276,9 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				// recordToolCall(). Pushing here would duplicate in
 				// session_events.
 				console.log(`${ts()} [Tool] ${e.toolName} (${e.execution})`);
-				if (answeringTools.has(e.toolName)) relayAgent.noteAnsweringTool(e.toolName);
+				if (!toolsOff()) {
+					if (answeringTools.has(e.toolName)) relayAgent.noteAnsweringTool(e.toolName);
+				}
 				// Flag the web-client that a tool is in flight so the avatar
 				// can show the blue `.working` pulse and the menu bar can
 				// switch to the slow-deep-swing signature. `source=tool` pins
@@ -1272,10 +1308,20 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 
 	sessionRef = session;
 	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
+	meetingWatch = watchMeetings(session as never);
+	replayWithoutMeetings(session as never, meetingWatch);
+	session.eventBus.subscribe('turn.end', () => switchBack.turnEnded());
+	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { if (fromClient(e)) switchBack.heard(); });
+	userSpokeHandlers.push(() => switchBack.heard());
+	// Typed words reach the session as client JSON.
+	const clientJson = session as unknown as { handleJsonFromClient(message: Record<string, unknown>): void };
+	const handleJson = clientJson.handleJsonFromClient.bind(session);
+	clientJson.handleJsonFromClient = (message) => { if (message.type === 'text_input') switchBack.release(); handleJson(message); };
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
 		onExitByVoice: () => {
+			switchBack.release();
 			noteMeetingState(false);
 			writeVoiceModeSentinel();
 		},
@@ -1571,8 +1617,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	const speechHost = session as any;
 	setVoiceTurnsProvider(() => ({
-		items: session.conversationContext.items,
-		pendingInput: speechHost.transcriptManager?.inputBuffer as string | undefined,
+		...taskItems(inMeeting() ? undefined : speechHost.transcriptManager?.inputBuffer as string | undefined),
 		lastUserSpeechAt,
 		summary: session.conversationContext.summary,
 	}));
@@ -1602,7 +1647,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				if (item.role === 'user' && item.content && !item.content.startsWith('[System:')) {
 					userTurnCount++;
 					// The relay agent looks at every request, not only the ones the voice model sent with work.
-					relayAgent.onUserTurn(said);
+					if (!meetingWatch?.during(item)) relayAgent.onUserTurn(said);
 				}
 			}
 		}

@@ -18,10 +18,10 @@ process.env.SUTANDO_TELEMETRY = '0';
 delete process.env.SUTANDO_CONVERSATION_DB;
 for (const d of ['tasks', 'results', 'logs', 'data', 'state']) mkdirSync(join(TMP, d), { recursive: true });
 
-const { cleanVaultSet, cleanVaultTurns } = await import('../src/vault-set-clean.js');
+const { cleanVaultSet, cleanVaultTurns, keepCleaned } = await import('../src/vault-set-clean.js');
 const bridge = await import('../src/task-bridge.js');
 const { renderItems, createConversationSummarizer } = await import('../src/voice-conversation-summary.js');
-const { sessionEndTask, SESSION_END_MAX_CHARS } = await import('../src/voice-session-end.js');
+const { createCallEndReporter, sessionEndTask, SESSION_END_MAX_CHARS } = await import('../src/voice-session-end.js');
 
 after(() => {
 	bridge.setVoiceTurnsProvider(null);
@@ -230,6 +230,40 @@ describe('turns that are joined or cut', () => {
 			const { transcript } = sessionEndTask(call([{ role: 'user', content: command }, { role: 'assistant', content: 'x'.repeat(after - 12) }]));
 			assert.ok(!transcript.includes('zq'), transcript.slice(0, 120));
 		}
+	});
+});
+
+describe('turns after a command in a turn that is left out', () => {
+	const command = () => ({ role: 'user', content: 'vault set KEY', timestamp: 2 });
+	const leftOut = (i: { content?: string | null }) => i.content !== 'vault set KEY';
+
+	it('hold no value: the turns kept and the words still being transcribed', () => {
+		const items = [command(), { role: 'user', content: 'zqlater', timestamp: 3 }];
+		const kept = keepCleaned(items, leftOut);
+		assert.equal(kept.items[0], items[1], 'the item itself is kept');
+		assert.doesNotMatch(renderItems(kept.items), KEPT_VALUE);
+		assert.doesNotMatch(keepCleaned([command()], leftOut, 'zqpending').pending!, KEPT_VALUE);
+		assert.equal(keepCleaned([command()], () => true, 'plain').pending, 'plain');
+	});
+
+	it('hold no value when the cleaning fails either', () => {
+		const fails = () => { throw new Error('no python'); };
+		const kept = keepCleaned([command(), { role: 'user', content: 'zqfailed' }], leftOut, 'zqpending', fails);
+		assert.doesNotMatch(renderItems(kept.items) + kept.pending, KEPT_VALUE);
+	});
+
+	it('hold no value in the end-of-call task', async () => {
+		const items: unknown[] = [];
+		let task = '';
+		const end = createCallEndReporter({
+			sessionId: 's', items: () => items as never, onEnded: (e) => { task = sessionEndTask(e).transcript; }, duringMeeting: (i) => !leftOut(i), graceMs: 5, now: () => 1,
+		});
+		end.clientConnected();
+		items.push({ role: 'user', content: 'Good morning.', timestamp: 1 }, command(), { role: 'user', content: 'zqended', timestamp: 3 });
+		end.clientDisconnected();
+		await new Promise((r) => setTimeout(r, 100));
+		assert.match(task, /Good morning\./);
+		assert.doesNotMatch(task, KEPT_VALUE);
 	});
 });
 
