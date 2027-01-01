@@ -70,7 +70,7 @@ did).
    untagged standby watcher. The inbox is now announced through the pane.
 3. **Stand down.** The moment the verdict is `yes` (a session watcher has proved readiness), stop the
    notifier and its watcher. The session watcher does not kill anything itself; it waits up to
-   `SUTANDO_STANDBY_STOP_TIMEOUT` (15 s) for the standby to be gone, then runs its startup sweep.
+   `SUTANDO_STANDBY_STOP_TIMEOUT` (15 s; 45 s on Windows) for the standby to be gone, then runs its startup sweep.
 4. **Re-arm.** If the verdict returns to `no` for `GRACE_PERIOD` again (the session watcher died, the
    `Monitor` expired), arm again. The supervisor is the recovery owner; its pid does not change
    across handoffs.
