@@ -359,11 +359,11 @@ class AnswerGoesToItsAsker(_Room):
             (self.ws / "tasks" / f"{tid}.txt").write_text(head.format(tid, click_line))
             with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_TEST_MODE": "1"}), \
                     mock.patch.object(result_publish, "read_stdin", return_value="[no-send]\ncommitment: none\n"), \
-                    mock.patch.object(reader, "ack_event", return_value=(True, "done")) as ack:
+                    mock.patch.object(reader, "ack_press", return_value=(True, "done")) as ack:
                 self.assertEqual(result_publish.main(["x", str(self.ws / "results" / f"{tid}.txt")]), 0)
             self.assertEqual([c.args[1] for c in ack.call_args_list], acked)
             with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_TEST_MODE": "1"}), \
-                    mock.patch.object(reader, "ack_event", return_value=(True, "done")) as ack:
+                    mock.patch.object(reader, "ack_press", return_value=(True, "done")) as ack:
                 bundled._ack_pressed_card(self.ws / "results" / f"{tid}.txt")
             self.assertEqual([c.args[1] for c in ack.call_args_list], acked, "the bundled copy does the same")
 
