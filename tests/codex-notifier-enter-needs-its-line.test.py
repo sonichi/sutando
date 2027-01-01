@@ -27,49 +27,63 @@ FOOT = "\n\n  gpt-5.5 high · ~/work\n"
 PROGRAM = r'''
 import os, sys, textwrap, tty
 mode, log = sys.argv[1], sys.argv[2]
+import shutil, signal, time
 tty.setraw(0)
 text, enters = "", 0
 def draw():
     rows = textwrap.wrap(text, 60, break_on_hyphens=False) or ["\x1b[2mAsk Codex to do anything\x1b[22m"]
     if mode == "question" and text:
         rows = ["1. Yes, proceed", "2. No"]
+    if mode == "short":
+        rows = (textwrap.wrap(text, shutil.get_terminal_size().columns - 4) or rows)[-max(1, shutil.get_terminal_size().lines // 2 - 2):]
     out = ["\x1b[2J\x1b[H", "\x1b[1m›\x1b[0m " + rows[0], *("  " + r for r in rows[1:]), "", "  gpt-5.5 high · ~/work"]
     os.write(1, "\r\n".join(out).encode())
 draw()
+signal.signal(signal.SIGWINCH, lambda *_: draw())
 while True:
     got = os.read(0, 4096).decode(errors="replace")
     for ch in got:
         if ch == "\r":
             enters += 1
             open(log, "a").write("enter\n")
-            if mode == "send" or (mode == "late" and enters == 2):
+            if mode in ("send", "short", "slow") or (mode == "late" and enters == 2):
                 text = ""
             elif mode == "added":
                 text += " and mine"
         elif ch >= " " and mode != "deaf":
             text += ch
+    if mode == "slow" and text:
+        time.sleep(3)
     if mode == "changed" and "task-1.txt." in text and not text.endswith("mine"):
         text += " and mine"
     draw()
+    if mode == "behind" and text:
+        os.write(1, b"\x1b[" + str(len(textwrap.wrap(text, 60, break_on_hyphens=False)) + 2).encode() + b";1H  and mine\x1b[K\r\n\r\n  gpt-5.5 high \xc2\xb7 ~/work")
 '''
 
 
 class WhatTheBoxHolds(unittest.TestCase):
-    def holds(self, capture, staged=LINE):
-        return gate.box_holds(capture, staged)
+    def holds(self, capture, staged=LINE, below=FOOT):
+        return gate.box_holds(capture, staged, below)
 
     def test_each_answer(self):
         words = LINE.split(" ")
         wrapped = "› " + " ".join(words[:6]) + "\n  " + " ".join(words[6:12]) + "\n  " + " ".join(words[12:])
-        tail = "› " + " ".join(words[6:12]) + "   ↑\n  " + " ".join(words[12:])
+        tail = "› " + " ".join(words[6:12]) + "\n  " + " ".join(words[12:])
         for capture, want in (
                 ("› " + LINE + FOOT, "exact"), ("old › text\n\n" + wrapped + FOOT, "exact"), (wrapped, "exact"),
-                (tail + FOOT, "exact"), (tail.replace("   ↑", "") + FOOT, "other"),
-                (tail + " and mine" + FOOT, "other"), (wrapped + " and mine" + FOOT, "more"),
+                (tail + FOOT, "other"), (tail.replace("\n", "   ↑\n") + FOOT, "other"),
+                (wrapped + "\n\n  and mine" + FOOT, "more"), (wrapped + "\n\n\n  and mine", "more"),
+                ("› " + LINE + FOOT.replace("high", "low"), "more"), (wrapped + " and mine" + FOOT, "more"),
                 ("› " + " ".join(words[:6]) + FOOT, "part"), ("› my own draft" + FOOT, "other"),
                 ("› \x1b[2mAsk Codex to do anything\x1b[22m" + FOOT, "empty"), ("no box here\n", "unread"), ("", "unread"),
                 ("› 1. Yes, proceed\n  2. No" + FOOT, "other")):
             self.assertEqual(self.holds(capture), want, capture)
+
+    def test_the_rows_below_may_go_and_count(self):
+        below = "\n\n  gpt-5.5 high · ~/work · 97% left\n  ← for agents · ? for shortcuts   ⚠ 1 warning · f2 to view\n"
+        for now in (below, "\n\n  gpt-5.5 high · ~/work · 96% left\n", "\n\n  gpt-5.5 high · ~/work · 97% left\n  ⚠ 1 warning · f2 to view\n"):
+            self.assertEqual(self.holds("› " + LINE + now, below=below), "exact", now)
 
     def test_a_paste_shown_as_its_length(self):
         long = "x" * 1100
@@ -81,13 +95,13 @@ class WhatTheBoxHolds(unittest.TestCase):
         for capture, want in (("› " + LINE + FOOT, "exact"), ("no box here\n", "unread")):
             with mock.patch.object(gate, "_read_stdin", return_value=capture), \
                     contextlib.redirect_stdout(io.StringIO()) as said:
-                self.assertEqual(gate.main(["box-holds", "--staged", LINE]), 0)
+                self.assertEqual(gate.main(["box-holds", "--staged", LINE, "--below", FOOT]), 0)
             self.assertEqual(said.getvalue(), want + "\n")
 
 
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
 class WhenEnterIsPressed(unittest.TestCase):
-    def send(self, mode):
+    def send(self, mode, size=(100, 30)):
         """(the notifier's exit code, how often Enter reached the program, its log) for one task."""
         with tempfile.TemporaryDirectory(dir="/tmp") as d:
             root = Path(d)
@@ -97,7 +111,7 @@ class WhenEnterIsPressed(unittest.TestCase):
             (root / "tasks/task-1.txt").write_text("task: t\n")
             sock, log = str(root / "s"), root / "enters"
             tmux = ["tmux", "-S", sock, "-f", "/dev/null"]
-            subprocess.run([*tmux, "new-session", "-d", "-s", "t", "-n", "core", "-x", "100", "-y", "30",
+            subprocess.run([*tmux, "new-session", "-d", "-s", "t", "-n", "core", "-x", str(size[0]), "-y", str(size[1]),
                             sys.executable, str(root / "draw.py"), mode, str(log)], check=True, timeout=10)
             try:
                 deadline = time.monotonic() + 10
@@ -108,9 +122,11 @@ class WhenEnterIsPressed(unittest.TestCase):
                 env.update(SUTANDO_TMUX_SOCKET=sock, SUTANDO_TMUX_SESSION="t", SUTANDO_WORKSPACE_DIR=d,
                            SUTANDO_TASKS_DIR=f"{d}/tasks", SUTANDO_RESULTS_DIR=f"{d}/results",
                            SUTANDO_NOTIFIER_POLL_INTERVAL="0.3", SUTANDO_NOTIFIER_COMPOSER_READY_TIMEOUT="5",
-                           SUTANDO_NOTIFIER_SUBMIT_CONFIRM_TIMEOUT="1", SUTANDO_NOTIFIER_SUBMIT_RETRIES="3")
+                           SUTANDO_NOTIFIER_SUBMIT_CONFIRM_TIMEOUT="1", SUTANDO_NOTIFIER_SUBMIT_RETRIES="3", SUTANDO_NOTIFIER_STAGE_CHECKS="14")
                 r = subprocess.run(["/bin/bash", str(REPO / "src/agent/codex/cli/task-notifier.sh"), "--event", "task-1.txt"],
                                    env=env, capture_output=True, text=True, timeout=60)
+                self.rows = subprocess.run([*tmux, "display-message", "-p", "-t", "t", "#{window_height}"],
+                                           capture_output=True, text=True, timeout=5).stdout.strip()
             finally:
                 subprocess.run([*tmux, "kill-server"], capture_output=True, timeout=10)
             return r.returncode, len(log.read_text().split()) if log.exists() else 0, r.stderr
@@ -124,12 +140,20 @@ class WhenEnterIsPressed(unittest.TestCase):
         self.assertEqual((code, enters), (0, 2), said)
 
     def test_no_enter_when_its_line_is_not_in_the_box(self):
-        for mode in ("deaf", "question", "changed"):
+        for mode in ("deaf", "question", "changed", "behind"):
             with self.subTest(mode):
                 code, enters, said = self.send(mode)
                 self.assertEqual((code, enters), (1, 0), said)
                 self.assertIn("not pressing C-m", said)
                 self.assertEqual(said.count("typing prompt"), 2 if mode == "deaf" else 1, said)
+
+    def test_a_window_too_small_for_the_line_grows_while_it_is_sent(self):
+        code, enters, said = self.send("short", size=(40, 10))
+        self.assertEqual((code, enters, self.rows), (0, 1, "10"), said)
+
+    def test_a_line_drawn_late_is_typed_once(self):
+        code, enters, said = self.send("slow")
+        self.assertEqual((code, enters, said.count("typing prompt")), (0, 1, 1), said)
 
     def test_no_further_enter_once_text_was_added(self):
         code, enters, said = self.send("added")
