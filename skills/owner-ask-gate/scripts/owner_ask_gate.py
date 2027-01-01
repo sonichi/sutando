@@ -107,10 +107,23 @@ def _note_open_cards(headers: dict, workspace: Path) -> None:
 
 
 def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
-    """(refusal or "", the body to publish)."""
+    """(refusal or "", the body to publish). The note on open cards needs no switch: it refuses nothing."""
+    refusal, body = _declared(path, text, workspace)
+    if not refusal:
+        try:
+            ws = _workspace(workspace)
+            _, headers = _task_headers(Path(path), ws)
+            if headers is not None and _owner_dm(headers) and not _skipped(text):
+                _note_open_cards(headers, ws)
+        except Exception:  # noqa: BLE001 — a reminder never holds a result
+            pass
+    return refusal, body
+
+
+def _declared(path, text: str, workspace: Optional[Path]) -> Tuple[str, str]:
+    """`check` for the `owner-ask:` line alone, when its switch is on."""
     path = Path(path)
     stripped = VALID.sub("", text)
-    reply_to = None
     try:
         if not _enabled() or _skipped(text):
             return "", stripped
@@ -122,7 +135,6 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
             task_id, headers = _task_headers(path, _workspace(workspace))
             if headers is None or not _owner_dm(headers):
                 return "", stripped
-            reply_to = headers
         accepted = set(_config("OWNER_ASK_ACCEPTED").split())
     except Exception as exc:  # noqa: BLE001 — an unreadable task must not hold a result
         _note(f"task unreadable ({type(exc).__name__}: {exc}); not checked")
@@ -139,6 +151,4 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
         return f"{task_id}: `owner-ask: {kind}` is not accepted here (accepted: {' '.join(sorted(accepted))})", text
     if kind == "none-possible":
         _note(f"{task_id}: no card or link possible: {values[0].split(None, 1)[1]}")
-    if reply_to is not None:
-        _note_open_cards(reply_to, _workspace(workspace))
     return "", stripped

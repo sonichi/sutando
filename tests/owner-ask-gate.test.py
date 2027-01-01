@@ -82,9 +82,10 @@ class Gate(_Ws):
         at = 1796205600.0
         mine = [{"ask_id": "ask-old", "question": "Ship it?", "asked_at": at - 60},
                 {"ask_id": "ask-new", "question": "And this?", "asked_at": at + 60}]
-        for cards, body, names in ((mine, "Done.\nowner-ask: none\n", True), ([], "Done.\nowner-ask: none\n", False),
-                                   (mine, "Done.\n", False), (mine, "[no-send]\n", False)):
-            with mock.patch.object(reader, "open_cards", return_value=cards), mock.patch("sys.stderr") as err:
+        for on, cards, body, names in (("on", mine, "Done.\nowner-ask: none\n", True), ("on", [], "Done.\nowner-ask: none\n", False),
+                                       ("on", mine, "Done.\n", False), ("on", mine, "[no-send]\n", False),
+                                       ("off", mine, "Done.\n", True)):
+            with mock.patch.dict(os.environ, {"OWNER_ASK_GATE": on}), mock.patch.object(reader, "open_cards", return_value=cards), mock.patch("sys.stderr") as err:
                 self.check(p, body)
             said = "".join(c.args[0] for c in err.write.call_args_list)
             self.assertEqual("resolve ask-old --answered --how chat" in said, names, body)
