@@ -564,7 +564,7 @@ def _norm_title(text: str) -> str:
 
 
 def open_cards(workspace, adapter=None) -> list:
-    """This session's own open cards, [{ask_id, question, asked_at, pressed}]; [] when no store can tell."""
+    """This session's own open cards, [{ask_id, question, asked_at, pressed_at, event_id}]; [] when no store can tell."""
     mod, _ = _adapter(adapter)
     try:
         return list(mod.open_cards(Path(workspace))) if hasattr(mod, "open_cards") else []

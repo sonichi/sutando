@@ -95,16 +95,21 @@ def _proactive_to_owner(name: str, text: str) -> bool:
 
 
 def _note_open_cards(headers: dict, workspace: Path) -> None:
-    """Name the sender's cards that were open when the owner wrote, each with the command that closes it."""
+    """Name the sender's cards the owner may just have answered, each with the command that closes it: after the task
+    of a press, its own card; after a message, those asked, or pressed, before it."""
     import pending_questions_reader as reader  # noqa: PLC0415
     try:
         wrote = datetime.fromisoformat(headers["timestamp"].replace("Z", "+00:00")).timestamp()
     except (KeyError, ValueError):
         return
-    by_press = headers.get("hitl_click") == "true"      # a press answers no other card in words
-    cards = [c for c in reader.open_cards(workspace) if c["asked_at"] < wrote and (c["pressed"] or not by_press)]
+    cards = reader.open_cards(workspace)
+    if headers.get("hitl_click") == "true":
+        cards = [c for c in cards if c["pressed_at"] and c["event_id"] == headers.get("reply_to_event")]
+    else:
+        cards = [c for c in cards if max(c["asked_at"], c["pressed_at"] or 0) < wrote]
     for c in cards[-NOTED_CARDS:]:
-        asks, ends = (("The owner pressed it. Have you acted on it?", "ack {} --acted") if c["pressed"] else
+        asks, ends = (("The owner pressed it. Have you acted on it (leave it if its task is still to come)?",
+                        "ack {} --acted") if c["pressed_at"] else
                       ("Did the owner just answer it in words?", "resolve {} --answered --how chat"))
         _note(f"your card is still open: {c['question'][:80]!r}. {asks} Then: "
               f"python3 src/pending_questions_reader.py {ends.format(c['ask_id'])}")

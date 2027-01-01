@@ -328,7 +328,7 @@ class AnswerGoesToItsAsker(_Room):
             self.ask_card(w, f"Open for {w}?")
         answered, _ = self.ask_and_answer(self.W1, "Answered?")
         with self.session(self.W1):
-            self.assertEqual([c["ask_id"] for c in reader.open_cards(self.ws, ADAPTER) if c["pressed"]], [answered],
+            self.assertEqual([c["ask_id"] for c in reader.open_cards(self.ws, ADAPTER) if c["pressed_at"]], [answered],
                              "pressed, and no pass has handed it out")
         self.assertEqual(self.chosen(self.W1), [answered])
         for w in (self.W1, None):
