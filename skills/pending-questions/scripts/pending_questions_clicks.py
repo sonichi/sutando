@@ -49,7 +49,7 @@ import inspect
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Optional
 
@@ -589,7 +589,20 @@ def clicks(workspace: Path, closer, manager=None, now: Optional[float] = None,
             except TimeoutError as e:  # a local lock is held: every click left keeps its state
                 out.append(_entry(c, deferred=True, close_message=f"deferred: {e}"))
                 break
+        _mark_alone(manager, out)
     return out
+
+
+def _mark_alone(manager, out: list) -> None:
+    """Where this pass handed over one choice and no other, note it on the claim: only then does the press task's
+    result show which choice was acted on. Unmarked, the card waits for its `ack` as ever."""
+    given = [e for e in out if e["actionable"]]
+    if len(given) != 1:
+        return
+    with suppress(TimeoutError), manager.store.locked():
+        for c in answered_cards(manager):
+            if c["ask_id"] == given[0]["ask_id"] and c["claim"].get("token") == given[0]["token"]:
+                stamp_claim(manager, c["hitl_id"], {**c["claim"], "alone": True})
 
 
 def due_clicks(workspace: Path, manager=None, now: Optional[float] = None,
@@ -665,18 +678,24 @@ def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
             manager.resolve(c["hitl_id"])
             _archive_if_laneless(manager, Path(workspace), c, time.time())
             return True, f"acknowledged {ask_id} ({c['hitl_id']})"
+        for r in cards_of(manager, ask_id)[0]:
+            claim = (r.subject or {}).get("claim") or {}
+            if claim.get("by_result") and claim.get("token") == token:
+                return True, f"{ask_id} was closed already, by its task's result"
     return False, f"no handed-out click for {ask_id} to acknowledge"
 
 
 def ack_event(workspace: Path, event_id: str, manager=None, caller: Optional[str] = None) -> tuple:
     """(done, message): the task started by the press on card message `event_id` is finished, so that card is.
-    Only a choice a pass handed to `caller`: one nobody picked up stays, and is offered again."""
+    Only a choice handed to `caller` by a pass that gave it no other: after a pass with several, or none, it is not
+    known to be acted on, so it stays for its `ack` and is offered again."""
     manager = manager or manager_for(workspace)
     caller = caller or session_asker()
     with _store_wait(manager, LOCK_WAIT_SEC), manager.store.locked():
         for c in answered_cards(manager):
             if (manager.projection_target(c["hitl_id"]) == event_id and c["claim"].get("state") == HANDED
-                    and is_callers(workspace, c["asker"], caller)):
+                    and c["claim"].get("alone") and is_callers(workspace, c["asker"], caller)):
+                stamp_claim(manager, c["hitl_id"], {**c["claim"], "by_result": True})
                 manager.resolve(c["hitl_id"])
                 _archive_if_laneless(manager, Path(workspace), c, time.time())
                 return True, (f"closed the card {c['label']!r} was pressed on ({c['ask_id']}) with this result; "

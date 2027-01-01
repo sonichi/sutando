@@ -319,21 +319,33 @@ class AnswerGoesToItsAsker(_Room):
                 for ask_id, card in ((a, card_a), (b, card_b)):
                     self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
 
+    def press(self, name):
+        ask_id, card = self.ask_and_answer(self.W1, f"Ship {name}?")
+        self.m.record_projection(card, self.m.get(card).revision, f"$card-{name}")
+        return ask_id, card
+
+    def closed_by_its_task(self, name, worker=None):
+        with self.session(worker or self.W1):
+            return reader.ack_event(self.ws, f"$card-{name}", ADAPTER)[0]
+
     def test_a_finished_press_task_closes_its_own_picked_up_card_and_no_other(self):
-        pressed = {}
-        for name in ("a", "b"):
-            ask_id, card = self.ask_and_answer(self.W1, f"Ship {name}?")
-            self.m.record_projection(card, self.m.get(card).revision, f"$card-{name}")
-            pressed[name] = card
-        with self.session(self.W1):
-            self.assertFalse(reader.ack_event(self.ws, "$card-a", ADAPTER)[0], "nobody has picked it up: offered again")
-        self.assertEqual(len(self.chosen(self.W1)), 2)
-        with self.session(self.W2):
-            self.assertFalse(reader.ack_event(self.ws, "$card-a", ADAPTER)[0], "another session's card")
-        with self.session(self.W1):
-            self.assertTrue(reader.ack_event(self.ws, "$card-a", ADAPTER)[0])
-            self.assertFalse(reader.ack_event(self.ws, "$card-a", ADAPTER)[0], "an ack before it makes it a no-op")
-        self.assertEqual([self.m.get(pressed[n]).status for n in "ab"], [STATUS_RESOLVED, STATUS_IN_PROGRESS])
+        (ask_a, a), before = self.press("a"), self.closed_by_its_task("a")
+        self.assertFalse(before, "nobody has picked it up: offered again")
+        self.assertEqual(self.chosen(self.W1), [ask_a])
+        ask_b, b = self.press("b")
+        self.assertEqual(self.chosen(self.W1), [ask_b])
+        self.assertFalse(self.closed_by_its_task("a", self.W2), "another session's card")
+        self.assertTrue(self.closed_by_its_task("a"))
+        self.assertFalse(self.closed_by_its_task("a"), "closed once")
+        self.assertEqual([self.m.get(x).status for x in (a, b)], [STATUS_RESOLVED, STATUS_IN_PROGRESS])
+        done = reader.ack(self.ws, ask_a, token_of(self.m, a), ADAPTER)
+        self.assertEqual((done[0], "already" in done[1]), (True, True), "the agent's own ack after it is no failure")
+
+    def test_presses_handed_out_together_wait_for_their_acks(self):
+        (ask_a, a), (ask_b, b) = self.press("a"), self.press("b")
+        self.assertEqual(sorted(self.chosen(self.W1)), sorted([ask_a, ask_b]))
+        self.assertEqual([self.closed_by_its_task(n) for n in "ab"], [False, False], "which of them was acted on?")
+        self.assertEqual([self.m.get(x).status for x in (a, b)], [STATUS_IN_PROGRESS] * 2)
 
     def test_publishing_the_result_of_a_press_task_acks_by_its_cards_message(self):
         import result_publish  # noqa: PLC0415
@@ -345,15 +357,31 @@ class AnswerGoesToItsAsker(_Room):
         head = "id: {0}\nsource: ag2space\n{1}task_layout: mid\ntask: Approve\nreply_to_event: $card-a\naccess_tier: owner\n"
         for tid, click_line, acked in (("task-p1", "hitl_click: true\n", ["$card-a"]), ("task-p2", "", [])):
             (self.ws / "tasks" / f"{tid}.txt").write_text(head.format(tid, click_line))
-            with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws)}), \
+            with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_TEST_MODE": "1"}), \
                     mock.patch.object(result_publish, "read_stdin", return_value="[no-send]\ncommitment: none\n"), \
                     mock.patch.object(reader, "ack_event", return_value=(True, "done")) as ack:
                 self.assertEqual(result_publish.main(["x", str(self.ws / "results" / f"{tid}.txt")]), 0)
             self.assertEqual([c.args[1] for c in ack.call_args_list], acked)
-            with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws)}), \
+            with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_TEST_MODE": "1"}), \
                     mock.patch.object(reader, "ack_event", return_value=(True, "done")) as ack:
                 bundled._ack_pressed_card(self.ws / "results" / f"{tid}.txt")
             self.assertEqual([c.args[1] for c in ack.call_args_list], acked, "the bundled copy does the same")
+
+    def test_publishing_closes_the_real_card(self):
+        import result_publish  # noqa: PLC0415
+        for d in ("tasks", "results"):
+            (self.ws / d).mkdir(exist_ok=True)
+        _, card = self.ask_and_answer(None, "Ship it?")
+        self.m.record_projection(card, self.m.get(card).revision, "$card-x")
+        self.assertEqual(len(self.chosen(None)), 1)
+        (self.ws / "tasks" / "task-x1.txt").write_text(
+            "id: task-x1\nsource: ag2space\nhitl_click: true\ntask_layout: mid\ntask: Approve\nreply_to_event: $card-x\n"
+            "access_tier: owner\n")
+        with self.session(None), mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_TEST_MODE": "1"}), \
+                mock.patch.object(reader, "_adapter", return_value=(room_db, "")), \
+                mock.patch.object(result_publish, "read_stdin", return_value="[no-send]\ncommitment: none\n"):
+            self.assertEqual(result_publish.main(["x", str(self.ws / "results" / "task-x1.txt")]), 0)
+        self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)
 
     def test_a_press_whose_card_cannot_be_closed_never_fails_the_publish(self):
         import result_publish  # noqa: PLC0415
