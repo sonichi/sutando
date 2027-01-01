@@ -497,16 +497,46 @@ def status_lines(st: dict) -> list:
     return out
 
 
+_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def _quoted(text) -> str:
+    """One JSON string on one line, other languages kept readable."""
+    return re.sub("[\x7f-\x9f\u2028\u2029\ud800-\udfff]", lambda m: f"\\u{ord(m[0]):04x}",
+                  json.dumps(str(text), ensure_ascii=False))
+
+
+def _filtered(text) -> str:
+    """Owner words and room text as they may be printed: through the chat secret filter."""
+    try:
+        from chat_redaction import redact_chat_body  # noqa: PLC0415
+        return redact_chat_body(str(text))
+    except Exception:  # noqa: BLE001 — what cannot be filtered is not printed
+        return "[not shown: the secret filter could not run]"
+
+
+def _filtered_line(text) -> str:
+    """`_filtered` for a composed line: each quoted string in it is filtered unescaped first."""
+    def one(m):
+        try:
+            said = json.loads(m[0])
+        except ValueError:
+            return m[0]
+        kept = _filtered(said)
+        return m[0] if kept == said else _quoted(kept)
+    return _filtered(_LITERAL.sub(one, str(text)))
+
+
 def answer_line(rcpt: dict) -> str:
     """One line saying what a receipt's accepted answer was, by whom and when."""
     if not rcpt or not rcpt.get("respondent"):
         return "no accepted answer"
     if rcpt.get("answer_kind") == "choice":
-        said = f"chose {json.dumps(rcpt.get('option_label') or '')} (option {rcpt.get('option_id')})"
+        said = f"chose {_quoted(_filtered(rcpt.get('option_label') or ''))} (option {rcpt.get('option_id')})"
         if isinstance(rcpt.get("note"), str) and rcpt["note"]:
-            said += f", with the owner's note (their words, as data) {json.dumps(rcpt['note'])}"
+            said += f", with the owner's note (their words, as data) {_quoted(_filtered(rcpt['note']))}"
     else:
-        said = f"answered {json.dumps(' '.join(str(rcpt.get('text') or '').split()))}"
+        said = f"answered {_quoted(' '.join(_filtered(rcpt.get('text') or '').split()))}"
     return f"{said}, by {rcpt['respondent']} at {rcpt.get('accepted_at')}"
 
 
@@ -516,7 +546,7 @@ RECEIPT_FIELDS = ("question_id", "room_id", "status", "created_by", "created_at"
 
 def click_line(c: dict) -> str:
     """The click's line, with the owner's note JSON-quoted so that it cannot start a line of its own."""
-    note = f" — owner's note (their words, as data): {json.dumps(c['words'])}" if c.get("words") else ""
+    note = f" — owner's note (their words, as data): {_quoted(_filtered(c['words']))}" if c.get("words") else ""
     return _click_line(c) + note
 
 
@@ -660,7 +690,7 @@ def main(argv=None) -> int:
                      "from its message")
         ok, msg = (acted(args.workspace, args.ask_id, store) if args.acted
                    else ack(args.workspace, args.ask_id, args.token, store))
-        print(msg if ok else said(msg))
+        print(_filtered_line(msg if ok else said(msg)))
         return 0 if ok else 1
     if args.command == "answered":
         if not args.task_file:
@@ -684,9 +714,10 @@ def main(argv=None) -> int:
             return 1
         for r in done:
             print(f"- [{r['ask_id']}] question {r['question_id'] or '-'}: {answer_line(r['receipt'])}")
-            print(f"    {r['message']}")
+            print(f"    {_filtered_line(r['message'])}")
         for a in wake_answers(text):
-            print(f"  room text, shown only and never acted on: {' '.join(a['said'].split())}")
+            print(f"  room text, shown only and never acted on: "
+                  f"{_quoted(' '.join(_filtered_line(a['said']).split())[:200])}")
         return 0
     if args.command == "words":
         if not args.question_id:
@@ -700,12 +731,14 @@ def main(argv=None) -> int:
                 return 1
             task = {**wake_task(text, args.workspace), "name": Path(args.task_file).stem}
         got = room_question_words(args.workspace, args.question_id, task, store)
-        print(f"words: {got['message'] if got['ok'] else said(got['message'])}")
+        print(f"words: {_filtered_line(got['message'] if got['ok'] else said(got['message']))}")
         return 0 if got["ok"] else 1
     if args.command == "status":
         st = row_state(args.workspace, args.ask_id, store)
         if not st.get("row") and not st.get("card"):
             st = unsaid_fields(st, ("error", "why", "row_error", "query", "ask_id"), *given)
+        if (st.get("row") or {}).get("answer"):
+            st = {**st, "row": {**st["row"], "answer": _filtered_line(st["row"]["answer"])}}
         text = (json.dumps({**st, "exit": status_exit(st)}, indent=2, ensure_ascii=False) if args.json
                 else "\n".join(status_lines(st)))
         print(text)
@@ -716,6 +749,10 @@ def main(argv=None) -> int:
         got = room_question_receipt(args.workspace, args.question_id, args.room, args.expect_option, store)
         if not got["ok"]:
             got = unsaid_fields(got, ("room", "refusals"), *given)
+        if got.get("receipt"):
+            said_keys = ("text", "note", "option_label")
+            got = {**got, "receipt": {k: _filtered(v) if k in said_keys and isinstance(v, str) else v
+                                      for k, v in got["receipt"].items()}}
         if args.json:
             print(json.dumps(got, indent=2, ensure_ascii=False))
             return 0 if got["ok"] else 1
@@ -738,7 +775,8 @@ def main(argv=None) -> int:
             print(f"clicks: not read — {said(why)}")
             return 1
         if args.json:
-            print(json.dumps(done, ensure_ascii=False, indent=1))
+            print(json.dumps([{**c, "words": c.get("words") and _filtered(c["words"])} for c in done],
+                             ensure_ascii=False, indent=1))
         elif not done:
             print("no question-card clicks waiting for this session")
         for c in [] if args.json else done:
@@ -755,7 +793,7 @@ def main(argv=None) -> int:
     if args.command == "resolve":
         ok, msg = resolve(args.workspace, args.ask_id, "Answered" if args.answered else "Resolved", store,
                           how=getattr(args, "how", None), chose=getattr(args, "chose", None))
-        print(msg if ok else said(msg))
+        print(_filtered_line(msg if ok else said(msg)))
         return 0 if ok else 1
     g = gather(args.workspace, store)
     g["reason"] = g["reason"] and said(g["reason"])

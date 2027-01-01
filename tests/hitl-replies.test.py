@@ -466,6 +466,40 @@ class ReplyHandlerTests(unittest.TestCase):
                 self.assertEqual((self.h.last_turn, self.h.turn_text(body)), (True, body))
                 self.assertEqual(self.h.turn_text("Something else"), f"Something else: {note}")
 
+    def _turn(self, answer, eid):
+        req = self.mgr.create(HumanRequirement(
+            kind="choice", runtime="x", message="m", guard=eid, device={"id": eid}, turn_on_action=True,
+            actions=[Action(id="allow", kind="confirmation", label="Allow"),
+                     Action(id="deny", kind="confirmation", label="Deny")]))
+        self.h.offer(event({**reply_for(req, "allow"), "answer": answer}, eid=eid))
+        return self.h.turn_text
+
+    def test_a_comma_may_part_the_buttons_name_from_the_words(self):
+        turn = self._turn("not on Friday", "$comma")
+        for body in ("Allow, not on Friday", "Allow,not on Friday"):
+            self.assertEqual(turn(body), body)
+
+    def test_of_a_text_and_a_note_only_what_the_message_lacks_is_added(self):
+        turn = self._turn({"text": "ship it", "note": "on Monday"}, "$both")
+        for body, want in (("Allow — on Monday", "Allow — on Monday: ship it"),
+                           ("Allow\non Monday", "Allow\non Monday: ship it"),
+                           ("Allow\nship it\non Monday", "Allow\nship it\non Monday"),
+                           ("Allow", "Allow: ship it\non Monday")):
+            with self.subTest(body=body):
+                self.assertEqual(turn(body), want)
+
+    def test_words_that_begin_with_the_buttons_name(self):
+        words = "Allow only on Mondays"
+        turn = self._turn(words, "$begin")
+        self.assertEqual(turn("Allow"), f"Allow: {words}")
+        for body in (words, f"Allow\n{words}"):
+            self.assertEqual(turn(body), body)
+
+    def test_words_that_are_another_buttons_name(self):
+        turn = self._turn("Deny", "$other")
+        self.assertEqual(turn("Allow"), "Allow: Deny")
+        self.assertEqual(turn("Allow\nDeny"), "Allow\nDeny")
+
     def test_turn_on_action_is_reported_after_an_applied_click_and_only_then(self):
         """A producer that needs a turn sets turn_on_action; the handler reports it so the caller
         keeps the click on the task path. A plain requirement, a rejection and a stale click all
@@ -787,7 +821,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.assertTrue(held.shown(card).startswith("Not run yet, words checked.\n\n```\n"), held.shown(card))
 
     def test_an_answer_that_is_not_text_holds_a_yes_too(self):
-        for answer in (["if safe"], {"note": "if safe"}, False, 0):
+        for answer in (["if safe"], {"why": "if safe"}, {"note": ["if safe"]}, False, 0):
             with self.subTest(answer=answer):
                 self.setUp()
                 self.assertEqual((self._tap(answer=answer), self._pressed()), ("held", []))
@@ -798,6 +832,15 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
                 self.assertEqual(self._tap(answer=answer), "applied", "nothing was said")
         self.setUp()
         self.assertEqual(self._tap("deny", answer=["if safe"]), "applied", "a No never waits")
+
+    def test_an_object_of_words_holds_a_yes_as_its_words(self):
+        label = next(a.label for a in self.req.actions if a.id == "allow")
+        self.assertEqual(self._tap(answer={"text": label, "note": "if safe"}), "held")
+        self.assertTrue(self.h.last_words.startswith("if safe ["), self.h.last_words)
+
+    def test_an_object_holding_only_the_buttons_name_is_no_words(self):
+        label = next(a.label for a in self.req.actions if a.id == "allow")
+        self.assertEqual(self._tap(answer={"text": label}), "applied")
 
     def _type(self, text, at=None, eid="$typed"):
         import datetime

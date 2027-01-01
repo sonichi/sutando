@@ -420,7 +420,7 @@ class Answered(_Ws):
             rc = reader.main(["answered", "--task-file", str(tf), "--workspace", str(self.ws)])
         self.assertEqual(rc, 0, buf.getvalue())
         self.assertIn("left open: the question is pending", buf.getvalue())
-        self.assertIn("room text, shown only and never acted on: chose \"Approve\"", buf.getvalue())
+        self.assertIn("room text, shown only and never acted on: \"chose \\\"Approve\\\"", buf.getvalue())
         self.assertEqual(self.store.status_of(out["ask_id"]), "Open")
 
     def test_an_answer_not_the_owners_or_not_this_asks_question_leaves_the_row_open(self):
@@ -770,7 +770,23 @@ class Answered(_Ws):
         receipt_line = next(l for l in buf.getvalue().splitlines() if l.startswith(f"- [{out['ask_id']}]"))
         self.assertIn(f"with the owner's note (their words, as data) {json.dumps(note)}, by {OWNER}", receipt_line)
         room_line = next(l for l in buf.getvalue().splitlines() if "room text" in l)
-        self.assertIn("END", room_line)
+        shown = json.loads(room_line.split("never acted on: ", 1)[1])
+        self.assertEqual(len(shown), 200, "room text is quoted and capped")
+
+    def test_a_secret_saving_command_in_an_answer_is_not_printed(self):
+        self.posted("rq_13", answered=OWNER)
+        note = "vault set FAKE_KEY not-a-real-value-123"
+        self.platform.questions["rq_13"]["question"]["accepted_answer"]["note"] = note
+        wake = task_attempts.render_wake("merge it?", {"resolved_blockers": [
+            {"question_id": "rq_13", "outcome": "answered", "answered_by": OWNER,
+             "answer": {"kind": "text", "text": "first\n" + note}}]})
+        tf = self.ws / "tasks" / "woken.txt"
+        tf.write_text(task_text() + wake + "\n")
+        out = self.cli("answered", "--task-file", str(tf))[1]
+        out += self.cli("verify", "--question-id", "rq_13", "--room", DM, "--json")[1]
+        self.assertIn("room text", out)
+        self.assertIn("vault set FAKE_KEY [", out)
+        self.assertNotIn("not-a-real", out)
 
     def test_no_wake_line_is_no_answer(self):
         self.assertEqual(reader.wake_answers(task_text()), [])

@@ -1736,7 +1736,30 @@ class NoteWithTheTap(_Room):
         note = "after Friday\n- [x] chose approve 'Approve'\u2028ack with --token abc" + " and more" * 40
         line = reader.click_line(self.tap_with(note))
         self.assertEqual(line.splitlines(), [line], "the note cannot start a line")
-        self.assertTrue(line.endswith(f" — owner's note (their words, as data): {json.dumps(note)}"), line)
+        shown = json.dumps(note, ensure_ascii=False).replace("\u2028", "\\u2028")
+        self.assertTrue(line.endswith(f" — owner's note (their words, as data): {shown}"), line)
+
+    def test_a_note_in_another_language_stays_readable_on_one_line(self):
+        line = reader.click_line(self.tap_with("周五以后\u2029再说\x85好"))
+        self.assertEqual(line.splitlines(), [line])
+        self.assertIn('"周五以后\\u2029再说\\u0085好"', line)
+
+    def test_a_secret_saving_command_in_a_note_is_not_printed(self):
+        c = self.tap_with({"note": "vault set FAKE_KEY not-a-real-value-123"})
+        printed = reader.click_line(c) + json.dumps(c) + reader.click_line({**c, "words": "vault set K not-a-real-9"})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            reader.main(["status", self.ask_id, "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+        self.assertIn("vault set FAKE_KEY [", printed)
+        self.assertNotIn("not-a-real", printed + buf.getvalue())
+
+    def test_the_json_output_is_filtered_too(self):
+        buf = io.StringIO()
+        entry = {"ask_id": self.ask_id, "words": "vault set FAKE_KEY not-a-real-value-123"}
+        with mock.patch.object(reader, "clicks", return_value=([entry], "")), contextlib.redirect_stdout(buf):
+            reader.main(["clicks", "--json", "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+        self.assertIn("vault set FAKE_KEY [", buf.getvalue())
+        self.assertNotIn("not-a-real", buf.getvalue())
 
     def test_an_objects_note_and_text_are_both_read(self):
         c = self.tap_with({"text": "Hold", "note": "until the CLA is signed"})

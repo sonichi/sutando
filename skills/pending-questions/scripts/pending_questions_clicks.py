@@ -232,6 +232,7 @@ def stuck_holder(manager) -> Optional[str]:
 
 def answered_cards(manager) -> list:
     """Every question card the owner clicked that is not settled, oldest first."""
+    from chat_redaction import redact_chat_body  # noqa: PLC0415
     from hitl.replies import words_with  # noqa: PLC0415
     from hitl.schema import STATUS_IN_PROGRESS  # noqa: PLC0415
     out = []
@@ -244,7 +245,7 @@ def answered_cards(manager) -> list:
                     "action_id": req.chosen_action, "label": label,
                     "consequence": (subject.get("choices") or {}).get(req.chosen_action, ""),
                     "question": req.message, "tapped_at": req.updated_at,
-                    "words": words_with(req, req.chosen_action, req.answer) or None,
+                    "words": redact_chat_body(words_with(req, req.chosen_action, req.answer)) or None,
                     "room": req.room or None,
                     "asker": subject.get("asker") or subject.get("by_worker") or CORE,
                     "claim": dict(subject.get("claim") or {})})
