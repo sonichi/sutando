@@ -125,9 +125,10 @@ _PASSED = ("SUCCESS", "SKIPPED", "NEUTRAL")
 
 
 def _ready(pr: dict) -> bool:
-    """Nothing is left to wait for before its merge: approved, no draft, every check over and none red."""
+    """Approved, no draft, no conflict, every check over and none red; no check reported yet is not ready."""
     checks = pr.get("statusCheckRollup") or []
     return (pr.get("state") == "OPEN" and not pr.get("isDraft") and pr.get("reviewDecision") == "APPROVED"
+            and pr.get("mergeable") == "MERGEABLE" and bool(checks)
             and all((c.get("conclusion") or c.get("state")) in _PASSED for c in checks))
 
 
@@ -152,7 +153,7 @@ def fired(spec: Spec, created_at: str, env: Env) -> bool:
                 return True
         return False
     owner, repo, n, state, workflow = spec.parts
-    fields = "mergedAt,mergeCommit" + (",state,isDraft,reviewDecision,statusCheckRollup" if state == "ready" else "")
+    fields = "mergedAt,mergeCommit" + (",state,isDraft,reviewDecision,mergeable,statusCheckRollup" if state == "ready" else "")
     pr = _gh_json(env, ["pr", "view", str(n), "-R", f"{owner}/{repo}", "--json", fields]) or {}
     if not pr.get("mergedAt"):
         return state == "ready" and _ready(pr)

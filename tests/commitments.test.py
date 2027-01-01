@@ -221,7 +221,8 @@ class FarDeadline(_Ws):
 
     def test_a_far_date_without_a_reason_is_refused_and_writes_nothing(self):
         for extra in (("--trigger", FIRE, "--deadline", self.at(3 * 3600)),
-                      ("--trigger", f"time:{self.at(3 * 3600)}")):
+                      ("--trigger", f"time:{self.at(3 * 3600)}"),
+                      ("--trigger", f"time:{self.at(3 * 86400)}", "--deadline", self.at(600))):
             rc, out, err = self.try_add(*extra)
             self.assertEqual((rc, out, store.read(self.ws)), (2, "", []))
             [line] = err.splitlines()
@@ -260,8 +261,8 @@ class FarDeadline(_Ws):
         self.assertIn("--time-is owner (the owner named it)", err)
         rc, out, _ = self.try_add(*far, "--time-is", "owner")
         self.assertEqual(rc, 0)
-        self.assertEqual(self.rec(out.strip())["time_is"], "owner")
-        self.assertIn("owner", self.cli("list")[1].splitlines()[0].split("\t")[-1])
+        self.assertEqual(self.rec(out.strip())["waits_on"], "the owner's own time")
+        self.assertIn("the owner's own time", self.cli("list")[1].splitlines()[0].split("\t")[-1])
 
     def test_a_row_without_a_summary_shows_none_of_its_reason_in_a_room_text(self):
         secret = "zebra-quartz-secret"
@@ -327,7 +328,7 @@ class Triggers(unittest.TestCase):
     def test_pr_ready_when_approved_and_green_or_already_merged(self):
         def view(**over):
             return json.dumps({"state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED", "mergedAt": None,
-                               "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"conclusion": "SKIPPED"},
+                               "mergeable": "MERGEABLE", "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"conclusion": "SKIPPED"},
                                                      {"state": "SUCCESS"}], **over})
 
         def ready(**over):
@@ -335,6 +336,7 @@ class Triggers(unittest.TestCase):
         self.assertTrue(ready())
         self.assertTrue(ready(state="MERGED", mergedAt="2026-12-02T00:00:00Z", reviewDecision=""))
         for over in ({"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"}, {"state": "CLOSED"},
+                     {"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"}, {"statusCheckRollup": []},
                      {"statusCheckRollup": [{"conclusion": "FAILURE"}]},
                      {"statusCheckRollup": [{"conclusion": "", "status": "IN_PROGRESS"}]},
                      {"statusCheckRollup": [{"state": "PENDING"}]}):

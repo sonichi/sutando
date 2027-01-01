@@ -137,12 +137,13 @@ def _far_refusal(due_at, far: float, time_is: Optional[str]) -> str:
 
 
 def _due_time(deadline, trigger):
-    """The row's due time: its deadline, else its `time:` trigger; None when it has neither."""
+    """The later of the row's deadline and its `time:` trigger; None when it has neither."""
     from commitments_triggers import parse  # noqa: PLC0415
     spec = parse(trigger)
-    if deadline:
-        return store._parse_iso(deadline, "--deadline")
-    return spec.parts[0] if spec.kind == "time" else None
+    times = [store._parse_iso(deadline, "--deadline")] if deadline else []
+    if spec.kind == "time":
+        times.append(spec.parts[0])
+    return max(times, default=None)
 
 
 def _lead_mxid() -> str:
@@ -820,7 +821,7 @@ def _try_sync(ws: Path, hooks: Hooks) -> None:
 
 
 def _line(r: dict) -> str:
-    return "\t".join(str(r.get(k) or "") for k in ("id", "status", "holder", "trigger", "action", "waits_on", "time_is"))
+    return "\t".join(str(r.get(k) or "") for k in ("id", "status", "holder", "trigger", "action", "waits_on"))
 
 
 def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
@@ -872,14 +873,15 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                 raise ValueError("a row someone else holds needs --summary, one line it may be shown by "
                                  "(never the ask's own words if they are private), "
                                  "e.g. --summary \"<one line, nothing private>\"")
+            waits_on = (a.waits_on or "").strip() or ("the owner's own time" if a.time_is == "owner" else None)
             far = _far_deadline_sec()
             due_at = _due_time(a.deadline, a.trigger)
             if (far > 0 and due_at is not None and due_at.timestamp() - hooks.wall() > far
-                    and not (a.time_is and (a.time_is == "owner" or (a.waits_on or "").strip()))):
+                    and not (a.time_is and waits_on)):
                 raise ValueError(_far_refusal(due_at, far, a.time_is))
             rec = store.add(ws, asked_by=a.asked_by, quote=a.quote, holder=a.holder, trigger=a.trigger,
                             action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline,
-                            summary=a.summary, waits_on=a.waits_on, time_is=a.time_is)
+                            summary=a.summary, waits_on=waits_on)
             print(rec["id"])
             _try_sync(ws, hooks)
         elif a.cmd == "summary":
