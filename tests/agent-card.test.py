@@ -388,6 +388,13 @@ class Send(unittest.TestCase):
             ac.send_card(fake.execute, DM, "b", a_card()[1], operation_id="")
         self.assertEqual(fake.calls, [])
 
+    def test_other_content_rides_beside_the_card_and_never_in_its_place(self):
+        fake = FakeActions()
+        body, card = a_card()
+        ac.send_card(fake.execute, DM, body, card, operation_id="op-3",
+                     beside={"space.ag2.hitl": {"id": "hitl_1"}, ac.CARD_KEY: {"kind": "other"}})
+        self.assertEqual(fake.calls[-1][1]["extra_content"], {"space.ag2.hitl": {"id": "hitl_1"}, ac.CARD_KEY: card})
+
     def test_an_update_posts_a_new_card_in_reply_to_the_old_one(self):
         self.assertFalse(ac.EDIT_CARRIES_CARD)
         body, card = a_card(state="done")

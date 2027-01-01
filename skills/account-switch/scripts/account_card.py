@@ -737,6 +737,133 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     return body, dict(card, **{CONTROLS: marker})
 
 
+# What a quota or signed-out card says once that is over. Its message is edited to these words, so the card and
+# its buttons are gone from it and it waits on the owner no longer.
+LIMIT_OVER = "The usage limit is over. Sutando has continued its work."
+SIGNED_IN_AGAIN = "Sutando is signed in again and has continued its work."
+
+
+def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, execute=None, room_op=None,
+                carried: Optional[dict] = None, stop: str = "") -> tuple:
+    """(what `settle` prints, its exit code): the card at `event`, in the owner's checked DM, says the limit
+    (`signed_out`: the sign-out) is over in place of its buttons, and no button of it acts again.
+    A card that carries its item is resolved, by the item's own id alone (`stop`: the stop it stands
+    for; `carried`: the item as `post` printed it): the item's next revision edits the message, as every
+    requirement's does, with or without a record of it here, and any other message that came to carry
+    the same item is edited to the same closing words.
+    Status "unknown" (exit 3): the store could not be read or written, or such a message not edited; ask again.
+    An edit without an item closes only a card that no record and no caller says carried one."""
+    named, left = dict(carried or {}, id=item_id_of(stop)) if stop else carried, ""
+    try:
+        manager, found = _item_of(ws, event, named)
+        if found is None and carried and event:
+            # The message carries the item and the store has no record of it: the record is made again
+            # from what was posted, so the edit that closes it holds the same id.
+            core = core if core is not None else _core(ws)
+            found = _item_again(ws, named, event, _owner_dm(ws, core))
+        if found is not None and not found.terminal:
+            with manager.store.locked():        # kept first: the edit that says resolved shows the panel too
+                found.subject = {**(found.subject or {}), "closing_panel": over_card(signed_out)[1]}
+                manager.store.save(found, projection=manager.store.projection(found.id))
+            manager.resolve(found.id)
+            found = manager.store.load(found.id) or found
+        if found is not None:
+            try:
+                _close_also(ws, found, core=core, execute=execute, room_op=room_op)
+            except Exception as e:  # noqa: BLE001 - asked again; the stop's other cards do not wait for it
+                left = f"{type(e).__name__}: {e}"
+    except Exception as e:  # noqa: BLE001 - unread or unwritten: the item may still be pending, so no words
+        return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
+    if stop:
+        # Its cards that carry no item (the further ones; every one when sent without it) each say it is
+        # over. What is done is kept, so a close asked again goes on where this one stopped.
+        try:
+            own = {*((found.subject or {}).get("also") or []),
+                   manager.store.projection(found.id).get("event_id") or event} if found is not None else set()
+            todo = [e for e in issued_cards.of_stop(ws, stop) if e not in own]
+            if event and event not in own and (issued_cards.retired(ws, event) or {}).get("why") != "settled":
+                todo.append(event)
+            core = core if core is not None or not todo else _core(ws)
+            if todo and execute is None:
+                _, execute, room_op = _editor(ws, core, None, room_op)      # one sign-in for them all
+            for one in dict.fromkeys(todo):
+                done, code = _over_in_words(ws, one, signed_out, core=core, execute=execute, room_op=room_op)
+                left = left or (done["why"] if code else "")
+                if done.get("lost"):
+                    break               # nothing answers now: the rest wait for the next time
+        except Exception as e:  # noqa: BLE001 - not reached, or the ledger unread: asked again
+            return {"status": "unknown", "why": f"{type(e).__name__}: {e}"}, 3
+    if left:
+        return {"status": "unknown", "why": left}, 3
+    if found is not None or stop:
+        try:
+            if event or stop:
+                issued_cards.settle(ws, event, stop=stop)
+        except OSError:
+            pass
+        # A stop with no record and no message known here posted no card that this computer can name.
+        return {"status": "posted", "event_id": event, "resolved": found.id if found is not None else None}, 0
+    return _over_in_words(ws, event, signed_out, core=core, execute=execute, room_op=room_op)
+
+
+def over_card(signed_out: bool) -> tuple:
+    """(body, card) a limit or signed-out card's message shows once that is over: the same panel, done,
+    with no button and without the marker by which an app draws the account controls."""
+    words = SIGNED_IN_AGAIN if signed_out else LIMIT_OVER
+    return ac.build(CARD_ID, "done", title="Account", avatar_=ac.avatar(initial="A"), text=words,
+                    body=f"Account: {words}")
+
+
+DONE, WORDS, REFUSED, LATER, LOST = "done", "words", "refused", "later", "lost"     # what became of a closing edit
+_NO_ANSWER = re.compile(r"\b(?:HTTP (?:0|408|429|5\d\d)|None)\b|outcome unknown", re.I)
+
+
+def _edit_over(via: tuple, event: str, body: str, card: dict) -> tuple:
+    """(DONE, WORDS, REFUSED, LATER or LOST, why) of the closing edit at `event`, with its panel: the bridge's own edit,
+    the Action where that is refused, and words where the Action takes no panel. WORDS is not closed: the
+    apps still list that card. LATER (the server failed) and LOST (no answer came): it may have been done, so
+    no other way is tried; asked again, it is the same send to the server and edits once."""
+    room, execute, room_op = via
+    op, extra = f"account-card:over:{ac.send_key(room, event, lambda: 0.0)}", {ac.CARD_KEY: card}
+    if room_op is not None:
+        try:
+            status, said = room_op({"op": "edit", "room_id": room, "event_id": event, "body": body,
+                                    "extra_content": extra, "dedupe_key": f"{op}:panel"})
+        except Exception as e:  # noqa: BLE001 - no answer came
+            return LOST, type(e).__name__
+        error = str(said.get("error") or "")
+        if status == 200 and not error and said.get("ok") is not False and said.get("event_id"):
+            return DONE, ""
+        if status >= 500 or status in (408, 429) or _NO_ANSWER.search(error) or (status == 200 and not error):
+            return LATER, f"the bridge's edit answered http {status}"
+    done, way = execute("room.message.edit", {"event_id": event, "body": body, "extra_content": extra},
+                        operation_id=f"{op}:panel", room_id=room), DONE
+    said = json.dumps(done, default=str) if isinstance(done, dict) and done.get("is_error") else ""
+    if "INVALID_INPUT" in said or "extra_content" in said:
+        done, way = execute("room.message.edit", {"event_id": event, "body": body}, operation_id=op, room_id=room), WORDS
+    if not isinstance(done, dict) or done.get("is_error") or not ac._event_id(done):
+        code = str(done.get("code") or done.get("error") or "") if isinstance(done, dict) else ""
+        return REFUSED, f"room.message.edit did not edit the card{f' ({code})' if code else ''}"
+    return way, "" if way == DONE else "only its words were edited, not its panel"
+
+
+def _over_in_words(ws: Path, event: str, signed_out: bool, *, core=None, execute=None, room_op=None) -> tuple:
+    """`settle` for one card that carries no item: its message is edited to say it is over."""
+    try:
+        way, why = _edit_over(_editor(ws, core, execute, room_op), event, *over_card(signed_out))
+    except Exception as e:  # noqa: BLE001 - not edited: the card stays as it was
+        return {"status": "failed", "why": f"{type(e).__name__}: {e}", "lost": True}, 1
+    if way == REFUSED:
+        return {"status": "failed", "why": why}, 1
+    if way != DONE:
+        return {"status": "unknown", "why": why, **({"lost": True} if way == LOST else {})}, 3
+    try:
+        issued_cards.settle(ws, event)
+    except OSError:
+        pass        # edited: only the ledger still lists it, until a newer card or its own time retires it
+    return {"status": "posted", "event_id": event, "edited": True}, 0
+
+
 def notice_card(state: str, status: str, words: str) -> tuple:
     return ac.build(NOTE_ID, state, title="Account", avatar_=ac.avatar(initial="A"), status=status,
                     text=words, body=words)
@@ -1050,12 +1177,29 @@ def _core(ws: Path) -> dict:
     return pool_provision.core_lane(ws, None)
 
 
-def _execute(ws: Path, lane: Optional[str]):
+def _actions(ws: Path, lane: Optional[str]):
     if WORKER:
         import pool_room_handoff
-        return pool_room_handoff.worker_actions(_worker_row(ws, lane or "")).execute
+        return pool_room_handoff.worker_actions(_worker_row(ws, lane or ""))
     import pool_provision
-    return pool_provision.core_actions(ws, lane)[0].execute
+    return pool_provision.core_actions(ws, lane)[0]
+
+
+def _execute(ws: Path, lane: Optional[str]):
+    return _actions(ws, lane).execute
+
+
+def _editor(ws: Path, core=None, execute=None, room_op=None) -> tuple:
+    """(owner's checked DM, execute, room_op): what a closing edit goes through. An `execute` given without
+    a `room_op` is used alone."""
+    core = core if core is not None else _core(ws)
+    room = _owner_dm(ws, core)
+    if not room:
+        raise ValueError("the owner's DM is not known")
+    if execute is None:
+        acts = _actions(ws, str(core.get("instance") or "") or None)
+        execute, room_op = acts.execute, room_op or acts.room_op
+    return room, execute, room_op
 
 
 def _owner_dm(ws: Path, core: dict) -> str:
@@ -1063,27 +1207,145 @@ def _owner_dm(ws: Path, core: dict) -> str:
     return connections.owner_dm(core, ws)
 
 
+ITEM_SOURCE = "account-card"   # subject.source of the item a limit or signed-out card carries
+
+
+STOP_RE = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+
+
+def item_id_of(stop: str) -> str:
+    """The one item of a stop: every card, retry and close of that stop names this id."""
+    return "hitl_" + hashlib.sha256(stop.encode()).hexdigest()[:12]
+
+
+def waiting_item(body: str, signed_out: bool, room: str, operation_id: str, stop: str = ""):
+    """What a limit or signed-out card asks of the owner, as the item every client lists (`space.ag2.hitl`):
+    the card's opening line, pending until the limit or sign-out is over. Its only alert is the card.
+    `stop`: the caller's id of this one limit or sign-out; the item's id comes from it and the item
+    names it (`subject.stop_id`), so nothing sent for the same stop is a second item."""
+    from hitl.schema import HumanRequirement
+    line = next((" ".join(s.split()) for s in body.splitlines() if s.strip()), "Account")
+    subject = {"source": ITEM_SOURCE, "remind": False, **({"stop_id": stop} if stop else {})}
+    return HumanRequirement(kind="auth" if signed_out else "billing", runtime=runtime(), message=line, room=room,
+                            guard=f"{ITEM_SOURCE}:{stop or operation_id}", subject=subject,
+                            **({"id": item_id_of(stop)} if stop else {}))
+
+
+def _keep_item(ws: Path, item, event: str, room: str) -> None:
+    """Record `item` as shown at `event`, so its next revision edits that message. An item already
+    recorded (its stop's card sent again) keeps its record and its message; another message that came
+    to carry it is noted (`subject.also`) and closed with it."""
+    from hitl.manager import HitlStore, default_store
+    store = HitlStore(default_store(ws))
+    with store.locked():
+        known = store.load(item.id)
+        if known is None:
+            store.save(item, projection={"revision": item.revision, "event_id": event, "room_id": room})
+            return
+        ledger = store.projection(item.id)
+        also = [e for e in (known.subject or {}).get("also") or [] if isinstance(e, str)]
+        if event == ledger.get("event_id") or event in also:
+            return
+        known.subject = {**(known.subject or {}), "also": (also + [event])[-ALSO_KEEP:]}
+        store.save(known, projection=ledger)
+
+
+ALSO_KEEP = 20
+
+
+ITEM_FIELDS = ("id", "kind", "runtime", "guard", "message")
+
+
+def item_printed(item) -> dict:
+    """What `post` prints of the item its message carries: enough to make its record again."""
+    stop = (item.subject or {}).get("stop_id")
+    return {**{k: getattr(item, k) for k in ITEM_FIELDS}, **({"stop_id": stop} if stop else {})}
+
+
+def _item_of(ws: Path, event: str, carried: Optional[dict] = None):
+    """(the store's manager, the item the card at `event` carries, open or closed; None when the store
+    holds none). By its id when the caller has it, else by the message it is shown at. Raises when a
+    record cannot be read: that is not "no item"."""
+    from hitl.manager import HitlManager, HitlStore, _req_from_dict, default_store
+    manager = HitlManager(HitlStore(default_store(ws)))
+    if carried:
+        if not manager.store.valid_id(str(carried.get("id") or "")):
+            raise ValueError("not an item's id")
+        return manager, manager.store.load(carried["id"])
+    for folder in (manager.store.root, manager.store.archive_root):
+        for path in sorted(folder.glob("hitl_*.json")) if folder.is_dir() else ():
+            try:
+                raw = json.loads(path.read_text())
+            except FileNotFoundError:
+                continue        # archived or removed meanwhile
+            req = _req_from_dict(raw["requirement"])
+            if (raw.get("projection") or {}).get("event_id") == event and (req.subject or {}).get("source") == ITEM_SOURCE:
+                return manager, req
+    return manager, None
+
+
+def _close_also(ws: Path, item, *, core=None, execute=None, room_op=None) -> None:
+    """Every other message that came to carry `item` (its card sent twice) says what the item's own
+    message says now. Raises when one could not be edited: it would still read as waiting."""
+    also = [e for e in (item.subject or {}).get("also") or [] if isinstance(e, str)]
+    if not also:
+        return
+    from hitl.projector import fallback_body
+    via = _editor(ws, core, execute, room_op)
+    for event in also:
+        way, why = _edit_over(via, event, fallback_body(item), over_card(item.kind == "auth")[1])
+        if way != DONE:
+            raise RuntimeError(f"a second message of the item was not edited: {why}")
+
+
+def _item_again(ws: Path, carried: dict, event: str, room: str):
+    """The record of an item its message carries, made again as shown at `event`."""
+    from hitl.schema import HumanRequirement
+    if not room:
+        raise ValueError("the owner's DM is not known")
+    item = HumanRequirement(kind=str(carried["kind"]), runtime=str(carried["runtime"]), message=str(carried["message"]),
+                            id=str(carried["id"]), guard=str(carried.get("guard") or ""), room=room,
+                            subject={"source": ITEM_SOURCE, "remind": False,
+                                     **({"stop_id": carried["stop_id"]} if carried.get("stop_id") else {})})
+    _keep_item(ws, item, event, room)
+    return item
+
+
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None) -> dict:
-    """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
+          execute=None, item=None, stop: str = "") -> dict:
+    """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps. With
+    `item` the same message carries it, and it is kept for the edit that closes it. `stop`: the limit or
+    sign-out the card tells of."""
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
         dm = _owner_dm(ws, core)
         execute = execute if execute is not None else _execute(ws, lane or None)
         issued = issued_cards.intend(ws, operation_id)  # unwritable ledger: no card, its buttons could not act
-        eid = ac.send_card(execute, room, body, card, operation_id=operation_id, reply_to=reply_to, owner_dm=dm)
+        beside = None
+        if item is not None:
+            from hitl.schema import WIRE_FIELD
+            beside = {WIRE_FIELD: item.to_wire()}
+        eid = ac.send_card(execute, room, body, card, operation_id=operation_id, reply_to=reply_to, owner_dm=dm,
+                           beside=beside)
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}
     except Exception as e:  # noqa: BLE001 - no core lane or no credential: named, nothing posted
         return {"status": "failed", "why": f"{type(e).__name__}: {e}"}
+    if item is not None:
+        try:
+            _keep_item(ws, item, eid, dm)
+        except Exception:  # noqa: BLE001 - posted; `settle` then closes it with words alone
+            pass
     try:
-        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
+        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued, stop=stop)
     except OSError as e:
-        return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})"}
+        return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})",
+                **({"item": item_printed(item)} if item is not None else {})}
+    carried = {"item": item_printed(item)} if item is not None else {}
     if not kept and (issued_cards.offered(card) or issued_cards.has_picker(card)):
-        return {"status": "posted", "event_id": eid, "why": "a newer card is the one that acts"}
-    return {"status": "posted", "event_id": eid}
+        return {"status": "posted", "event_id": eid, "why": "a newer card is the one that acts", **carried}
+    return {"status": "posted", "event_id": eid, **carried}
 
 
 def _read_json(path: Path) -> dict:
@@ -1209,6 +1471,10 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
             menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "", retry=args.retry, names=names)
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}, 1
+    if getattr(args, "follow", False) and not WORKER:
+        # The stop's first card carries its one item. This one answers a later message about the same
+        # stop: it tells the same and asks nothing new, so no client lists it beside the first.
+        card = {**card, "state": "info"}
     if args.print:
         return {"body": body, "card": card, "handler": HANDLER}, 0
     room = args.room
@@ -1233,7 +1499,15 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
     op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
-    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
+    stop, follow = getattr(args, "stop", "") or "", bool(getattr(args, "follow", False))
+    stuck = not WORKER and (args.signed_out or args.retry) and not follow
+    if stop and stuck and not getattr(args, "operation_id", ""):
+        # One stop, one send: the same stop's card sent again is the same operation, so the platform
+        # answers with the message already posted.
+        op = send_id(ws, f"account-card:stop:{stop}", cur.get("held") or [])
+    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
+                item=waiting_item(body, args.signed_out, room, op, stop)
+                if stuck and not getattr(args, "no_item", False) else None, stop=stop)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
@@ -2274,7 +2548,7 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
                  0 if state == "done" else 1)
 
 
-def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subprocess.run, codex_read=None,
+def main(argv=None, *, core=None, execute=None, room_op=None, popen=subprocess.Popen, run=subprocess.run, codex_read=None,
          restart=restart_core, sleep=time.sleep, ready=core_ready, live=live_account, clock=time.time) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--workspace", default=None)
@@ -2289,6 +2563,14 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     s.add_argument("--retry", action="store_true", help="add a Retry button (the quota card)")
     s.add_argument("--print", action="store_true")
     s.add_argument("--signed-out", action="store_true", help="the core's login was refused: say so first")
+    s.add_argument("--stop", default="", help="the caller's id of this one limit or sign-out")
+    s.add_argument("--follow", action="store_true", help="a further card of a stop already told: no new item")
+    s.add_argument("--no-item", action="store_true", help="the card alone, without the request beside it")
+    st = sub.add_parser("settle", help="a quota or signed-out card whose limit or sign-out is over")
+    st.add_argument("--event", default="")
+    st.add_argument("--stop", default="", help="the stop the card stands for, as given to post")
+    st.add_argument("--signed-out", action="store_true")
+    st.add_argument("--item", default="", help="the item the card carries, as `post` printed it (JSON)")
     r = sub.add_parser("reply")
     r.add_argument("--task-file", required=True)
     w = sub.add_parser("switch")
@@ -2316,8 +2598,22 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     else:
         from workspace_default import resolve_workspace
         ws = Path(resolve_workspace())
+    if args.cmd == "post" and args.stop and not STOP_RE.fullmatch(args.stop):
+        return _emit({"status": "refused", "why": "that is not a stop's id"}, 2)
     if args.cmd == "post":
         return cmd_post(ws, args, core=core, execute=execute, run=run, codex_read=codex_read)
+    if args.cmd == "settle":
+        try:
+            carried = json.loads(args.item) if args.item else None
+            if carried is not None and not (isinstance(carried, dict) and all(
+                    isinstance(carried.get(k), str) and carried[k] for k in ("id", "kind", "runtime", "message"))):
+                raise ValueError
+        except ValueError:
+            return _emit({"status": "refused", "why": "--item is not an item as post prints it"}, 2)
+        if not (args.event or args.stop) or (args.stop and not STOP_RE.fullmatch(args.stop)):
+            return _emit({"status": "refused", "why": "settle needs the card's event or its stop"}, 2)
+        return _emit(*settle_card(ws, args.event, args.signed_out, core=core, execute=execute, room_op=room_op,
+                                  carried=carried, stop=args.stop))
     if args.cmd == "reply":
         return cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run, codex_read=codex_read)
     if args.cmd == "switch":

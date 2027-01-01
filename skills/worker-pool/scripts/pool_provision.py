@@ -58,6 +58,7 @@ DONE = ("succeeded", "success", "completed", "complete", "done", "ok", "executed
 ENDED = ("denied", "rejected", "failed", "expired", "cancelled", "canceled")
 # Refusals that mean "ask again with the same operation id", not "no".
 RETRY_REASONS = ("mint_failed", "soft_delete_incomplete")
+ROOM_PATH = "/v1/room"
 HTTP_TIMEOUT_S = 15
 REPLY_MAX = 64 * 1024
 REDEEM_ATTEMPTS = 3
@@ -543,6 +544,12 @@ class Actions:
         if not isinstance(result, dict):
             raise ProvisionError(f"the MCP endpoint answered http {status} to {name} without a result")
         return {**env, "is_error": True} if result.get("isError") else env
+
+    def room_op(self, payload: dict) -> Tuple[int, dict]:
+        """(http status, answer) of one operation on the gateway's own room endpoint, the one the bridge
+        posts to. Raises TransportError when no answer came: it may have been done."""
+        status, _, body = self.request("POST", self.gateway.rstrip("/") + ROOM_PATH, bearer=self.bearer, payload=payload)
+        return status, body
 
     def execute(self, action: str, arguments: dict, *, operation_id: str = "", room_id: str = "") -> dict:
         payload = {"action": action, "arguments": arguments}

@@ -188,7 +188,7 @@ class Episode(Base):
         for off in (599, 600, 602, 3000):
             self.now[0] = 1_000_000.0 + off
             self.assertEqual(q.hit("8:30 AM", reset), "", off)
-        q.cleared(by_screen=True)
+        q.cleared()                             # a turn was answered: that limit is over
         self.assertEqual(q.hit("1:30 PM", reset + 5 * 3600), "quota-card", "the next window's limit")
         self.assertEqual(len(self.cards), 2)
 
@@ -202,7 +202,7 @@ class Episode(Base):
         on[0] = "b"
         self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
         q.cleared(by_screen=True)
-        on[0] = ""                              # an account that cannot be read: the reset alone tells
+        on[0] = ""                              # an account that cannot be read is taken for the one told
         self.assertEqual(q.hit("8:30 AM", reset), "")
         q.cleared(by_screen=True)
         self.assertEqual(on_account("Codex").hit("8:30 AM", reset), "quota-card")
@@ -214,14 +214,28 @@ class Episode(Base):
         q.cleared()                             # a turn that answered ended it for good
         self.assertEqual(q.hit("8:30 AM", reset), "quota-card")
 
-    def test_a_reset_time_that_passed_makes_the_next_limit_a_new_card(self):
+    def test_a_reset_time_that_passed_ends_nothing_and_is_not_told_on(self):
         q = self.notice()
         q.hit("4:00 PM", self.now[0] + 600)
         self.now[0] += 300
         self.assertEqual(q.hit(), "")
+        self.assertEqual(self.record()["reset"], "4:00 PM", "still ahead: a reading without it forgets nothing")
         self.now[0] += 400
-        self.assertEqual(q.hit(), "quota-card")
-        self.assertEqual(len(self.cards), 2)
+        self.assertEqual(q.hit(), "")
+        self.assertEqual(len(self.cards), 1)
+        self.assertTrue(cqn.in_force(self.record(), self.now[0]), "still stopped, now with no time known")
+        self.assertEqual(q.hit(tasks=["dm-2"]), "quota-card-again")
+        self.assertIn("does not say when", self.cards[-1])
+
+    def test_an_estimate_that_moves_is_the_one_told_from_then_on(self):
+        q, reset = self.notice(), self.now[0] + 600
+        q.hit("4:00 PM", reset)
+        q.hit("9:00 PM", reset + 5 * 3600)
+        self.assertEqual((self.record()["reset"], self.record()["reset_at"]), ("9:00 PM", reset + 5 * 3600))
+        self.assertEqual(q.hit("9:00 PM", reset + 5 * 3600, tasks=["dm-2"]), "quota-card-again")
+        self.assertIn("resets 9:00 PM", self.cards[-1])
+        self.now[0] = reset + 1                 # past the first estimate, not the one that replaced it
+        self.assertTrue(cqn.in_force(self.record(), self.now[0]))
 
 
 class Words(unittest.TestCase):
@@ -259,6 +273,15 @@ class Sender(Base):
             raise subprocess.TimeoutExpired(cmd, 1)
         self.assertFalse(cqn.card_sender(["x"], self.ws, log=lambda *a: None, run=hung)("t"))
 
+    def test_a_close_with_no_answer_is_not_known_and_a_refused_one_is_refused(self):
+        def hung(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 1)
+        for want, run in ((None, hung), (None, lambda cmd, **kw: mock.Mock(stdout="", returncode=1)),
+                          (None, lambda cmd, **kw: mock.Mock(stdout='{"status": "unknown"}', returncode=3)),
+                          (False, lambda cmd, **kw: mock.Mock(stdout='{"status": "failed"}', returncode=1)),
+                          (True, lambda cmd, **kw: mock.Mock(stdout='{"status": "posted"}', returncode=0))):
+            self.assertIs(cqn.card_sender(["x"], self.ws, log=lambda *a: None, run=run).settle("$e"), want)
+
 
 class ClaudeCoreMonitor(Base):
     def setUp(self):
@@ -288,7 +311,41 @@ class ClaudeCoreMonitor(Base):
         self.step(RUNNING, WORKED)
         self.step(("blocked-human", "turn-rejected", "You've hit your usage limit · resets 8pm"),
                   USAGE_LIMIT.replace("3pm", "8pm"))
-        self.assertEqual(len(self.cards), 2, "another reset is another limit")
+        self.assertEqual(len(self.cards), 1, "another time given is no proof that it was over")
+
+    def test_a_reset_on_screen_that_moves_or_goes_missing_keeps_the_stop_and_the_recovery_record_names_it(self):
+        self.q = self.notice("Claude Code")
+        self.step(SETTLED, USAGE_LIMIT)
+        stop = cqn.open_stop(self.ws)
+        self.assertTrue(stop)
+        for worked in (False, True):            # seen again at once, or after one reading of a turn that ran
+            for said in (" · resets 8pm", "", " · resets 3pm"):
+                if worked:
+                    self.step(RUNNING, WORKED)
+                line = "You've hit your usage limit" + said
+                self.step(("blocked-human", "turn-rejected", line), USAGE_LIMIT.replace(
+                    "You've hit your usage limit · resets 3pm", line))
+                self.assertEqual((cqn.open_stop(self.ws), len(self.cards)), (stop, 1), (worked, said))
+
+    def test_a_reading_that_shows_nothing_new_is_not_a_recovery(self):
+        """Over only on proof from the screen: an empty or unread capture, or the limit's own screen read
+        again, leaves the episode as it stands. Nothing else (no clock, no other session's report) ends it."""
+        self.q = self.notice("Claude Code")
+        self.step(SETTLED, USAGE_LIMIT)
+        told = self.record()
+        for settled, pane in ((RUNNING, ""), (RUNNING, "   \n"), (RUNNING, None), (("unknown", None, None), ""),
+                              (SETTLED, USAGE_LIMIT)):
+            self.step(settled, pane)
+            now = self.record()
+            self.assertEqual((now.get("since"), now.get("stop"), bool(now.get("told"))),
+                             (told["since"], told["stop"], True), (settled, pane))
+            self.assertTrue(cqn.in_force(now, 0))
+        self.step(RUNNING, WORKED)                      # the core is seen working again
+        self.assertFalse(cqn.in_force(self.record(), 0))
+        back = self.record()["last"]["back"]
+        for pane in ("", None, "   \n"):                # and then nothing is read: that confirms nothing
+            self.step(RUNNING, pane)
+        self.assertEqual((self.record()["last"]["back"], self.record()["last"]["stop"]), (back, told["stop"]))
 
     def test_around_its_reset_the_limit_on_screen_is_todays_and_told_once(self):
         reset, q = time.mktime(time.localtime()[:3] + (8, 30, 0, 0, 0, -1)), self.notice("Claude Code")
@@ -651,6 +708,372 @@ class MonitorSteps(Base):
             self.assertEqual(M.quota_step(boom, True, "You've hit your usage limit"), "quota-failed (RuntimeError)")
             self.assertEqual(M.signed_out_step(boom, "logged-out", None, "claude"),
                              "signed-out-card-failed (RuntimeError)")
+
+
+class CardsOver(Base):
+    """A card that told of a limit or a sign-out waits on the owner until its own message is changed: a
+    newer card under it does not take it out of the app's "needs you" bar. So each is settled in place."""
+
+    def setUp(self):
+        super().setUp()
+        self.settled, self.can_settle, self.items, self.with_item, self.stops, self.sent = [], True, [], False, [], []
+
+        def send(text, signed_out=False, stop="", follow=False):
+            self.cards.append(text)
+            self.sent.append((stop, follow))
+            event = f"$card{len(self.cards)}"
+            if self.posted and (self.with_item or (stop and not follow)):
+                return {"event": event, "item": {"id": f"hitl_{len(self.cards):012x}", "kind": "billing"}}
+            return event if self.posted else False
+
+        def settle(event, signed_out=False, item=None, stop=""):
+            self.settled.append((event, signed_out))
+            self.items.append(item)
+            self.stops.append(stop)
+            return self.can_settle
+        send.settle = settle
+        self.send = send
+
+    def test_a_limit_whose_close_cannot_be_noted_is_kept_and_closed_on_a_later_pass(self):
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.setUp()
+                q = self.notice()
+                q.hit()
+                broken = (mock.patch.object(Path, "read_text", side_effect=PermissionError) if unreadable
+                          else mock.patch("local_record.write_whole", side_effect=OSError("full")))
+                rec = q.load()
+                with broken:
+                    self.assertFalse(q.retire(rec))
+                    with mock.patch.object(q, "load", return_value=rec):
+                        self.assertEqual(q.cleared(), "")
+                self.assertEqual(self.settled, [])
+                self.assertTrue(self.record()["since"])
+                self.assertEqual(q.cleared(), "quota-cleared")
+                self.assertEqual(self.settled, [("$card1", False)])
+
+    def test_a_stop_that_ends_another_waits_until_the_close_of_that_one_is_kept(self):
+        """One failed write of what is owed, then a restart: the limit is closed, and so is the sign-out."""
+        import local_record
+        real = local_record.write_whole
+        for worked in (False, True):
+            for by_stop in (False, True):
+                with self.subTest(worked=worked, by_stop=by_stop):
+                    self.setUp()
+                    self.send.stops = by_stop
+                    q, failed = self.notice(), []
+                    self.assertEqual(q.hit(), "quota-card")
+                    first = self.record()["stop"]
+                    if worked:
+                        q.cleared(by_screen=True)       # seen working once: the limit is kept as the last one
+                    self.now[0] += 100
+
+                    def once(path, value, *a, **kw):
+                        if path == q.owed_path and not failed:
+                            failed.append(path)
+                            raise OSError("full")
+                        return real(path, value, *a, **kw)
+                    with mock.patch.object(local_record, "write_whole", side_effect=once):
+                        self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-not-posted")
+                    self.assertEqual((len(failed), len(self.cards), self.settled), (1, 1, []))
+                    kept = self.record()
+                    self.assertEqual((kept.get("last") or kept)["stop"], first)
+                    q = self.notice()                   # the monitor starts again
+                    self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
+                    self.assertEqual(self.settled, [("$card1", False)])
+                    self.assertEqual(q.cleared(), "quota-cleared")
+                    self.assertEqual(self.settled, [("$card1", False), ("$card2", True)])
+                    self.assertEqual(q._owed(), [])
+
+    def test_a_limit_that_clears_settles_its_card(self):
+        q = self.notice()
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertEqual(self.record()["events"], ["$card1"])
+        self.assertEqual(self.settled, [])
+        self.assertEqual(q.cleared(by_screen=True), "quota-cleared")
+        self.assertEqual(self.settled, [])                          # one reading is not yet proof
+        self.now[0] += cqn.CONFIRM_S
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", False)])
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", False)])        # once
+
+    def test_every_card_of_the_episode_is_settled(self):
+        q = self.notice()
+        q.hit(tasks=["task-1"])
+        self.assertEqual(q.hit(tasks=["task-1", "task-2"]), "quota-card-again")
+        q.cleared()
+        self.assertEqual(self.settled, [("$card1", False), ("$card2", False)])
+
+    def test_a_signed_out_card_is_settled_as_one(self):
+        q = self.notice()
+        self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
+        q.cleared(by_screen=True)
+        self.now[0] += cqn.CONFIRM_S
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", True)])
+
+    def test_a_limit_that_returns_is_a_new_pending_card(self):
+        q = self.notice()
+        q.hit()
+        q.cleared()
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertEqual((len(self.cards), self.record()["events"]), (2, ["$card2"]))
+        self.assertEqual(self.settled, [("$card1", False)])        # the new one waits
+
+    def test_working_again_before_the_advertised_reset_closes_the_card_once(self):
+        q, reset = self.notice(), self.now[0] + 4 * 3600
+        q.hit("3pm", reset)
+        q.cleared(by_screen=True)                   # the first live reading of the core working
+        self.assertEqual(self.settled, [])
+        self.now[0] += cqn.CONFIRM_S - 1
+        q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [])
+        self.now[0] += 1
+        q.cleared(by_screen=True)                   # still working a minute on: over, hours before the reset
+        self.assertEqual((self.settled, self.record()), ([("$card1", False)], {}))
+        for _ in range(3):
+            self.now[0] += 3600
+            q.cleared(by_screen=True)
+        self.assertEqual(self.settled, [("$card1", False)])
+
+    def test_the_clock_passing_the_reset_closes_nothing(self):
+        q, reset = self.notice(), self.now[0] + 3600
+        q.hit("3pm", reset)
+        self.now[0] = reset + 7200                  # long past it, and nothing was seen
+        self.notice().settle_owed()
+        self.assertEqual((self.settled, self.record()["stop"] != ""), ([], True))
+        self.assertEqual(self.notice().hit("3pm", reset), "")       # still the limit on screen: the same stop
+        self.assertEqual(self.settled, [])
+        q.cleared(by_screen=True)                   # one reading, even past the reset, is one reading
+        self.assertEqual(self.settled, [])
+
+    def test_the_same_limit_back_before_it_was_known_over_is_the_same_stop(self):
+        for reset in (None, self.now[0] + 3600):
+            with self.subTest(reset=reset):
+                self.setUp()
+                q = self.notice()
+                q.hit("3pm" if reset else "", reset)
+                stop = self.record()["stop"]
+                for _ in range(4):                  # a turn runs into it, again and again
+                    q.cleared(by_screen=True)
+                    self.now[0] += 20
+                    self.assertEqual(q.hit("3pm" if reset else "", reset), "")
+                    self.now[0] += 20
+                self.assertEqual((self.record()["stop"], len(self.cards), self.settled), (stop, 1, []))
+                q.cleared(by_screen=True)
+                self.now[0] += cqn.CONFIRM_S
+                q.cleared(by_screen=True)
+                self.assertEqual(len(self.settled), 1)      # and then it closes, once
+
+    def test_the_same_limit_after_it_was_closed_is_a_new_stop(self):
+        q, reset = self.notice(), self.now[0] + 3600
+        q.hit("3pm", reset)
+        first = self.record()["stop"]
+        q.cleared(by_screen=True)
+        self.now[0] += cqn.CONFIRM_S
+        q.cleared(by_screen=True)
+        self.assertEqual(q.hit("3pm", reset), "quota-card")
+        self.assertNotEqual(self.record()["stop"], first)
+
+    def test_two_stops_within_one_second_have_two_ids_and_a_restart_keeps_each(self):
+        self.now[0] = 1000.1
+        self.send.stops = True
+        self.assertEqual(self.notice().hit(), "quota-card")
+        first = self.record()["stop"]
+        self.can_settle = None                      # its close gets no answer, so it stays owed
+        self.now[0] = 1000.5
+        self.notice().cleared()
+        self.now[0] = 1000.9
+        self.assertEqual(self.notice().hit(), "quota-card")
+        second = self.record()["stop"]
+        self.assertNotEqual(second, first)
+        self.assertRegex(second, r"\Astop_[0-9a-f]{16}\Z")
+        self.can_settle = True
+        for _ in range(3):                          # restarted: the late close names the first stop alone
+            self.now[0] += cqn.RETRY_S * 4
+            self.notice().hit()
+        self.assertEqual((set(self.stops), self.record()["stop"], cqn.open_stop(self.ws)), ({first}, second, second))
+
+    def test_two_agents_stopped_in_the_same_second_for_the_same_cause_have_two_ids(self):
+        self.now[0] = 1000.1
+        self.notice().hit()
+        with tempfile.TemporaryDirectory() as other:
+            q = cqn.QuotaNotice(Path(other), "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0])
+            q.hit()
+            self.assertNotEqual(q.load()["stop"], self.record()["stop"])
+
+    def test_a_first_send_that_fails_is_tried_again_under_the_same_id(self):
+        self.send.stops = True
+        with mock.patch.object(cqn.QuotaNotice, "_send", return_value=False):
+            self.assertEqual(self.notice().hit(), "quota-not-posted")
+        stop = self.record()["stop"]
+        self.now[0] += cqn.RETRY_S
+        self.assertEqual(self.notice().hit(), "quota-card")
+        self.assertEqual((self.record()["stop"], self.sent), (stop, [(stop, False)]))
+
+    def test_an_estimate_that_moves_or_goes_missing_ends_no_stop(self):
+        """Same account, runtime and cause, and no confirmed recovery between: one stop, one card, none closed."""
+        for before, worked in ((1001, False), (-100, True), (1001, True), (-100, False)):
+            for off in (None, 3600, -3600, 0):
+                with self.subTest(before=before, worked=worked, off=off):
+                    self.setUp()
+                    self.send.stops = True      # as the command that posts the card: a close goes by its stop
+                    q, reset = self.notice(), self.now[0] + 1000
+                    self.assertEqual(q.hit("3pm", reset), "quota-card")
+                    stop = self.record()["stop"]
+                    self.now[0] = reset + before
+                    if worked:
+                        q.cleared(by_screen=True)       # one reading: not yet known to be over
+                        self.now[0] += 10
+                    for _ in range(3):
+                        self.assertEqual(q.hit(*(("", None) if off is None else ("8pm", reset + off))), "")
+                        self.now[0] += 20
+                    self.assertEqual((cqn.open_stop(self.ws), self.sent, self.settled), (stop, [(stop, False)], []))
+                    self.assertFalse((self.ws / "state" / "core-quota-card-owed.json").exists())
+                    q.hit("8pm", reset + 7200, tasks=["dm-2"])      # a further card adds no item of its own
+                    self.assertEqual(self.sent, [(stop, False), (stop, True)])
+                    q.cleared(by_screen=True)
+                    self.now[0] += cqn.CONFIRM_S
+                    q.cleared(by_screen=True)           # now it is known to be over: closed, once
+                    self.assertEqual((self.stops, cqn.open_stop(self.ws)), ([stop], None))
+                    self.assertEqual(q.hit("8pm", reset + 7200), "quota-card")
+                    self.assertNotIn(self.record()["stop"], (stop, None))
+
+    def test_past_its_reset_another_accounts_limit_is_a_new_stop(self):
+        on = ["a"]
+        q = cqn.QuotaNotice(self.ws, "Codex", self.send, log=lambda *a: None, now=lambda: self.now[0], signin=lambda: on[0])
+        q.hit("3pm", self.now[0] + 600)
+        self.now[0] += 700
+        self.assertEqual(q.hit(), "")
+        q.hit("3pm", self.now[0] + 600)
+        self.now[0] += 700
+        on[0] = "b"
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertEqual(self.settled, [("$card1", False)])
+
+    def test_another_limit_ends_the_one_kept_and_the_one_told(self):
+        q, reset = self.notice(), self.now[0] + 3600
+        q.hit("3pm", reset)
+        q.cleared()
+        self.assertEqual(q.hit("9pm", reset + 6 * 3600), "quota-card")
+        self.assertEqual(self.settled, [("$card1", False)])
+        self.now[0] += 120
+        self.assertEqual(q.hit(why=cqn.SIGNED_OUT), "quota-card")
+        self.assertEqual(self.settled, [("$card1", False), ("$card2", False)])
+
+    def test_a_card_that_cannot_be_settled_or_was_never_posted_stops_nothing(self):
+        q = self.notice()
+        q.hit()
+        self.can_settle = False
+        self.assertEqual(q.cleared(), "quota-cleared")
+        self.posted = False
+        q.hit()
+        q.yield_to_notice()                         # told by the caller's own notice: there is no card
+        q.cleared()
+        self.assertEqual(self.settled, [("$card1", False)])
+
+        def broken(event, signed_out=False, item=None, stop=""):
+            raise RuntimeError("no room")
+        self.posted, self.send.settle = True, broken
+        self.now[0] += 120
+        q.hit()
+        self.assertEqual(q.cleared(), "quota-cleared")
+
+    def test_a_sender_with_no_way_to_settle_is_as_before(self):
+        self.send = Base.send.__get__(self)
+        q = self.notice()
+        self.assertEqual(q.hit(), "quota-card")
+        self.assertNotIn("events", self.record())
+        self.assertEqual(q.cleared(), "quota-cleared")
+
+    def test_the_injected_command_settles_the_card_by_its_event(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout='{"status": "posted", "event_id": "$e", "edited": true}\n', returncode=0)
+        send = cqn.card_sender(["py", "card.py"], self.ws, log=lambda *a: None, run=run)
+        self.assertEqual(send("words"), "$e")
+        self.assertTrue(send.settle("$e"))
+        self.assertTrue(send.settle("$e", signed_out=True))
+        head = ["py", "card.py", "--workspace", str(self.ws), "settle", "--event", "$e"]
+        self.assertEqual(calls[1:], [head, head + ["--signed-out"]])
+        failed = cqn.card_sender(["x"], self.ws, log=lambda *a: None,
+                                 run=lambda cmd, **kw: mock.Mock(stdout='{"status": "failed"}', returncode=1))
+        self.assertFalse(failed.settle("$e"))
+
+    def owed(self):
+        path = self.ws / "state" / "core-quota-card-owed.json"
+        return json.loads(path.read_text())["owed"] if path.exists() else []
+
+    def test_a_card_that_carries_an_item_is_settled_with_it(self):
+        self.with_item = True
+        q = self.notice()
+        q.hit()
+        self.assertEqual(self.record()["items"], {"$card1": {"id": "hitl_000000000001", "kind": "billing"}})
+        q.cleared()
+        self.assertEqual(self.items, [{"id": "hitl_000000000001", "kind": "billing"}])
+        self.assertEqual(self.owed(), [])
+
+    def test_an_item_not_known_to_be_closed_is_asked_again_after_a_restart_until_it_is(self):
+        self.with_item = True
+        q = self.notice()
+        q.hit()
+        for answer in (None, False):                    # unread, then refused: its item may still be pending
+            self.can_settle = answer
+            self.now[0] += 3600
+            self.notice().cleared()                     # a new monitor each time: the list is on disk
+            self.assertEqual([r["event"] for r in self.owed()], ["$card1"])
+        asked = len(self.settled)
+        self.notice().cleared()
+        self.assertEqual(len(self.settled), asked)      # not before its next time
+        self.can_settle = True
+        self.now[0] += 3600
+        self.assertEqual(self.notice().hit(), "quota-card")     # a new limit's pass asks too
+        self.assertEqual((self.settled[-1], self.items[-1]["id"]), (("$card1", False), "hitl_000000000001"))
+        self.assertEqual(self.owed(), [])
+
+    def test_a_card_with_no_item_is_asked_a_few_times_when_nothing_is_known_then_dropped(self):
+        q = self.notice()
+        q.hit()
+        self.can_settle = None
+        q.cleared()
+        for _ in range(cqn.AGAIN_TRIES + 2):
+            self.now[0] += 86400
+            q.cleared()
+        self.assertEqual((len(self.settled), self.owed()), (cqn.AGAIN_TRIES, []))
+
+    def test_cards_that_cannot_be_noted_as_owed_keep_the_episode_open(self):
+        q = self.notice()
+        q.hit()
+        (self.ws / "state" / "core-quota-card-owed.json").mkdir()      # unreadable and unwritable
+        self.assertEqual(q.cleared(), "")
+        self.assertTrue(self.record().get("since"))
+        (self.ws / "state" / "core-quota-card-owed.json").rmdir()
+        self.assertEqual(q.cleared(), "quota-cleared")
+        self.assertEqual(self.settled, [("$card1", False)])
+
+    def test_the_injected_command_keeps_the_item_and_passes_it_back(self):
+        calls, item = [], {"id": "hitl_0123456789ab", "kind": "billing", "runtime": "claude", "guard": "g", "message": "m"}
+        answers = [{"status": "posted", "event_id": "$e", "item": item}, {"status": "unknown", "why": "unread"},
+                   {"status": "posted", "event_id": "$e", "resolved": item["id"]}, {"status": "posted", "resolved": None},
+                   {"status": "posted", "event_id": "$f"}]
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return mock.Mock(stdout=json.dumps(answers[len(calls) - 1]) + "\n", returncode=0)
+        send = cqn.card_sender(["py", "card.py"], self.ws, log=lambda *a: None, run=run)
+        self.assertEqual(send("words"), {"event": "$e", "item": item})
+        self.assertIsNone(send.settle("$e", item=item))
+        self.assertIs(send.settle("$e", item=item), True)
+        head = ["py", "card.py", "--workspace", str(self.ws), "settle"]
+        self.assertEqual(calls[2], head + ["--event", "$e", "--item", json.dumps(item, sort_keys=True)])
+        self.assertIs(send.settle("", signed_out=True, stop="stop_1"), True)       # by its stop alone
+        self.assertEqual(calls[3], head + ["--stop", "stop_1", "--signed-out"])
+        self.assertEqual(send("more", stop="stop_1", follow=True), "$f")
+        self.assertEqual(calls[4][-3:], ["--stop", "stop_1", "--follow"])
+        self.assertTrue(send.stops)
 
 
 if __name__ == "__main__":

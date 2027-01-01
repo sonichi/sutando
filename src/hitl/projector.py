@@ -37,6 +37,7 @@ from .schema import (
     wire_safe,
 )
 
+CARD_FIELD = "space.ag2.card"
 Sender = Callable[[Dict], Dict]
 Clock = Callable[[], float]
 
@@ -318,6 +319,13 @@ def pending_ids(manager: HitlManager, clock: Optional[Clock] = None,
     return out
 
 
+def _closing_panel(req: HumanRequirement) -> Dict:
+    """The panel a closed requirement's message shows from then on (`subject.closing_panel`), for one
+    posted beside a card: an edit replaces the whole content, so without it the card is gone."""
+    panel = (req.subject or {}).get("closing_panel")
+    return {CARD_FIELD: panel} if req.terminal and isinstance(panel, dict) else {}
+
+
 def project(manager: HitlManager, send: Sender, room_id: str,
             clock: Optional[Clock] = None) -> List[Tuple[str, Optional[str]]]:
     """`project_pass`, returning only the projections accepted this drive."""
@@ -357,7 +365,7 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
             "room_id": req.room or room_id,
             "body": fallback_body(req),
             "dedupe_key": f"hitl:{req.id}:{req.revision}",
-            "extra_content": {WIRE_FIELD: req.to_wire()},
+            "extra_content": {WIRE_FIELD: req.to_wire(), **_closing_panel(req)},
         }
         led = manager.store.projection(req.id)
         tried_before = isinstance(led.get("posted_revision"), int)

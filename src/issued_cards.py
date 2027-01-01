@@ -90,6 +90,22 @@ def _read(path: Path) -> dict:
     return cards if isinstance(cards, dict) else {}
 
 
+# A limit or signed-out card must be found again when its stop is over, which a weekly limit takes 7 days to
+# be. One that names its stop is kept until closed; one that names none, known by its offer, for this long more.
+UNCLOSED_S = 5 * 86400
+_STOP_OFFERS = ("retry now", "Sign in again")
+
+
+def _unclosed(entry: object, now: float) -> bool:
+    """Whether `entry`, past its time or not, is a limit or signed-out card nobody closed. Kept, not live: its
+    buttons still stop acting at `expires_at`."""
+    if not isinstance(entry, dict) or entry.get("why") == "settled":
+        return False
+    offers = entry.get("offers")
+    return bool(entry.get("stop")) or (isinstance(offers, dict) and any(o in offers for o in _STOP_OFFERS)
+                                       and float(entry.get("expires_at") or 0) > now - UNCLOSED_S)
+
+
 def _retired(path: Path, now: float) -> dict:
     """{event id: {"why": "replaced" | "settled", "expires_at"}} of cards no longer live, unexpired."""
     got = _load(path).get("retired")
@@ -118,25 +134,29 @@ def intend(workspace: Path, operation_id: str, *, now: Optional[float] = None) -
 
 def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: str = "", lane: str = "",
            handler: str = "", now: Optional[float] = None, ttl_s: float = TTL_S,
-           issued_at: Optional[float] = None, edited: bool = False) -> bool:
+           issued_at: Optional[float] = None, edited: bool = False, stop: str = "") -> bool:
     """Remember that this agent posted `card` as `event_id` in `room` on connection `lane`; `handler` is
     the script that runs its commands. Older records of the same card id in that room are dropped; a card
     issued before a live one of its id (`issued_at`, from intend()) is retired instead. With `edited`,
     `card` is what `event_id` shows now (an accepted edit of a card this agent posted there): that event's
-    earlier record, live or retired, gives way to it. False when the card offers no reply to remember, or
+    earlier record, live or retired, gives way to it. `stop`: the limit or sign-out the card tells of, so no
+    tap on it ever reaches the card of another one. False when the card offers no reply to remember, or
     was not kept."""
     if not (isinstance(event_id, str) and event_id.startswith("$")):
         return False
     payloads, picker, card_id = offered(card), has_picker(card), str(card.get("id") or "")
     sealed = {"sealed": sealed_offers(card)} if sealed_offers(card) else {}
+    of_stop = {"stop": stop} if stop else {}
     from file_lock import locked_file
     from local_record import write_whole
     now = time.time() if now is None else now
     path = ledger_path(workspace)
     with locked_file(path.with_name(path.name + ".lock")):
         live_cards = {k: v for k, v in _read(path).items()
-                      if isinstance(v, dict) and float(v.get("expires_at") or 0) > now}
-        retired = _retired(path, now)
+                      if isinstance(v, dict) and (float(v.get("expires_at") or 0) > now or _unclosed(v, now))}
+        gone = _load(path).get("retired")
+        retired = {**{k: v for k, v in (gone.items() if isinstance(gone, dict) else ()) if _unclosed(v, now)},
+                   **_retired(path, now)}
         # An event the platform hands back for a retried send is no newer card: a superseded or settled one
         # stays retired (a settled card's buttons never act twice), and a live one replaces nothing.
         if edited:
@@ -156,7 +176,7 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
                 # Recorded after the card that replaced it: kept as it would be had it been recorded first.
                 by = max(newer, key=lambda k: float(same[k].get("issued_at") or 0))
                 mine = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room, "lane": lane,
-                        "handler": handler, "expires_at": now + ttl_s, **sealed}
+                        "handler": handler, "expires_at": now + ttl_s, **sealed, **of_stop}
                 retired[event_id] = _retire(mine, "replaced", now, by=by)
                 _save(path, cards, retired)
                 return False
@@ -166,7 +186,7 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
         if payloads or picker:
             cards[event_id] = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room,
                                "lane": lane, "handler": handler, "expires_at": now + ttl_s, "issued_at": order,
-                               **sealed}
+                               **sealed, **of_stop}
         _save(path, cards, retired)
     return bool(payloads or picker)
 
@@ -187,7 +207,7 @@ def _retire_until(entry: object, now: float) -> float:
 
 
 # What a retired record keeps of its card, so a later tap on it is still known as one on this agent's card.
-_KEPT = ("room", "card_id", "lane", "handler", "offers", "picker", "sealed")
+_KEPT = ("room", "card_id", "lane", "handler", "offers", "picker", "sealed", "stop")
 
 
 def _retire(entry: object, why: str, now: float, by: str = "") -> dict:
@@ -197,20 +217,39 @@ def _retire(entry: object, why: str, now: float, by: str = "") -> dict:
     return {"why": why, "expires_at": _retire_until(entry, now), **kept, **({"by": by} if by else {})}
 
 
-def settle(workspace: Path, event_id: str, *, now: Optional[float] = None) -> bool:
-    """Forget the card posted as `event_id`, so no button of it acts again; False when it was not known."""
+def settle(workspace: Path, event_id: str, *, now: Optional[float] = None, stop: str = "") -> bool:
+    """Forget the card posted as `event_id`, and with `stop` every other card of that stop, so no button of
+    them acts again; False when none was known."""
     from file_lock import locked_file
     from local_record import write_whole
     path = ledger_path(workspace)
     with locked_file(path.with_name(path.name + ".lock")):
-        cards = _read(path)
-        entry = cards.pop(str(event_id or ""), None)
-        if entry is None:
+        cards, retired = _read(path), _load(path).get("retired") or {}
+        over = {k: v for k, v in [*retired.items(), *cards.items()]
+                if k == str(event_id or "") and isinstance(v, dict) and v.get("why") != "settled"}
+        if stop:
+            over.update({k: v for k, v in [*retired.items(), *cards.items()]
+                         if isinstance(v, dict) and v.get("stop") == stop and v.get("why") != "settled"})
+        if not over:
             return False
-        retired = _load(path).get("retired") or {}
-        retired[str(event_id)] = _retire(entry, "settled", time.time() if now is None else now)
+        for k, entry in over.items():
+            cards.pop(k, None)
+            retired[k] = _retire(entry, "settled", time.time() if now is None else now)
         write_whole(path, {**_load(path), "cards": cards, "retired": retired})
     return True
+
+
+def of_stop(workspace: Path, stop: str) -> list:
+    """The events of the cards that tell of `stop` and were not settled, live or replaced. Raises when the
+    ledger exists and cannot be read: that is not "no card"."""
+    path = ledger_path(workspace)
+    if not path.exists():
+        return []
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("the card ledger is not an object")
+    return [k for k, v in [*(doc.get("retired") or {}).items(), *(doc.get("cards") or {}).items()]
+            if isinstance(v, dict) and stop and v.get("stop") == stop and v.get("why") != "settled"]
 
 
 def live(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Optional[dict]:
@@ -232,18 +271,24 @@ def retired(workspace: Path, event_id: str, *, now: Optional[float] = None) -> O
 
 def successor(workspace: Path, event_id: str, *, now: Optional[float] = None) -> Optional[tuple]:
     """(event id, record) of the live card that replaced the retired card `event_id`, through any chain of
-    replacements; None when it was settled, or nothing that replaced it is live now."""
+    replacements; None when it was settled, when nothing that replaced it is live now, or when a card on the
+    way tells of another stop (limit or sign-out) than `event_id` did, which one that named none always does."""
     now = time.time() if now is None else now
     path = ledger_path(workspace)
     gone, cards, seen = _retired(path, now), _read(path), set()
     at = str(event_id or "")
+    stop = (gone.get(at) or {}).get("stop")
     while at in gone and at not in seen:
+        if gone[at].get("stop", stop) != stop:
+            return None
         seen.add(at)
         nxt = str(gone[at].get("by") or "")
         if not nxt or gone[at].get("why") != "replaced":
             return None
         at = nxt
     entry = live(workspace, at, now=now) if at != str(event_id or "") else None
+    if (entry or {}).get("stop", stop) != stop:
+        return None
     return (at, entry) if entry is not None and isinstance(cards.get(at), dict) else None
 
 

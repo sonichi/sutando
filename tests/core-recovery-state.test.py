@@ -18,11 +18,12 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
-sys.path.insert(0, str(SRC))
+sys.path[:0] = [str(SRC), str(REPO / "packages" / "ag2-sparrow")]
 os.environ["SUTANDO_TEST_MODE"] = "1"
 
 import cli_wedge
 import core_recovery_state as crs
+from ag2_sparrow import health_command
 from hitl.replies import REPLY_FIELD
 from hitl.schema import ActionReply
 
@@ -605,6 +606,113 @@ class AccountQuestion(unittest.TestCase):
                 self.assertNotIn("reason", crs.read(Path(tmp)))
 
 
+class OpenStop(unittest.TestCase):
+    """`stop_id`: the notice's own id for the stop whose card is open, driven through the real notice."""
+
+    def setUp(self):
+        import core_quota_notice as cqn
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws, self.t, self.cqn = Path(tmp.name), NOW, cqn
+        self.posts = True
+
+        def send(text, signed_out=False, stop="", follow=False):
+            return {"event": "$card", "item": {"id": stop}} if self.posts else False
+        send.stops = True
+        send.settle = lambda event, signed_out=False, item=None, stop="": True
+        self.notice = cqn.QuotaNotice(self.ws, "Claude", send, log=lambda *a: None, now=lambda: self.t)
+        self.file = self.ws / "state" / "core-quota-card.json"
+
+    def tick(self, state="idle-ready"):
+        """One monitor tick; the id the record carries."""
+        crs.update(self.ws, {"state": state}, runtime="claude", now=self.t)
+        return (crs.read(self.ws, max_age_s=None) or {}).get("stop_id")
+
+    def test_the_id_stands_from_the_card_to_the_confirmed_recovery(self):
+        self.assertIsNone(self.tick(), "no stop, no id")
+        self.posts = False
+        self.assertEqual(self.notice.hit("3pm", NOW + 7200), "quota-not-posted")
+        self.assertIsNone(self.tick(), "no card yet, so no id")
+        self.posts, self.t = True, self.t + self.cqn.RETRY_S + 1
+        self.assertEqual(self.notice.hit("3pm", NOW + 7200), "quota-card")
+        minted = self.notice.load()["stop"]
+        self.assertEqual(self.tick(), minted)
+        self.notice.cleared(by_screen=True)
+        for state in ("idle-ready", "running"):
+            self.assertEqual(self.tick(state), minted, "the core reads healthy, recovery is not confirmed")
+        self.t += self.cqn.CONFIRM_S
+        self.notice.cleared(by_screen=True)
+        self.assertEqual(self.notice.load(), {})
+        self.assertIsNone(self.tick(), "confirmed: the id goes")
+
+    def test_a_later_stop_carries_its_own_id(self):
+        self.notice.hit("3pm", NOW + 7200)
+        first = self.tick()
+        self.notice.cleared()
+        self.t += 120
+        self.notice.hit("3pm", NOW + 7200)
+        second = self.tick()
+        self.assertTrue(first and second)
+        self.assertNotEqual(first, second)
+
+    def test_a_stop_told_without_a_card_has_no_id(self):
+        self.posts = False
+        self.notice.hit("3pm", NOW + 7200)
+        self.notice.yield_to_notice()
+        self.assertIsNone(self.tick())
+
+    def test_an_unreadable_notice_keeps_the_last_id(self):
+        self.notice.hit("3pm", NOW + 7200)
+        minted = self.tick()
+        for text in ("{torn", "[]"):
+            self.file.write_text(text)
+            self.t += crs.MAX_AGE_S + 60
+            self.assertEqual(self.tick(), minted, text)
+
+    def test_an_unreadable_notice_with_no_id_to_keep_writes_no_record(self):
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text("{torn")
+        with mock.patch("sys.stderr"):
+            self.assertFalse(crs.update(self.ws, {"state": "running"}, runtime="claude", now=self.t))
+        self.assertIsNone(crs.read(self.ws, max_age_s=None))
+
+    def test_the_first_cards_event_stands_beside_the_id_and_goes_with_it(self):
+        def event():
+            self.tick()
+            return (crs.read(self.ws, max_age_s=None) or {}).get("original_event_id")
+        self.assertIsNone(event())
+        self.notice.hit("3pm", NOW + 7200)
+        self.assertEqual(event(), "$card")
+        self.notice.hit("3pm", NOW + 7200, tasks=["typed"])     # a further card is not the original
+        self.assertEqual(event(), "$card")
+        self.notice.cleared(by_screen=True)
+        self.assertEqual(event(), "$card", "recovery is not confirmed")
+        whole = self.file.read_text()
+        self.file.write_text("{torn")
+        self.assertEqual(event(), "$card", "unreadable: the last pair is kept")
+        self.file.write_text(whole)
+        self.t += self.cqn.CONFIRM_S
+        self.notice.cleared(by_screen=True)
+        self.tick()
+        self.assertEqual([k for k in crs.read(self.ws, max_age_s=None) if k in ("stop_id", "original_event_id")], [])
+
+    def test_an_event_that_is_not_known_is_left_out(self):
+        self.notice.hit("3pm", NOW + 7200)
+        rec = self.notice.load()
+        rec.pop("events")
+        self.notice.save(rec)
+        self.assertEqual(self.tick(), rec["stop"])
+        self.assertNotIn("original_event_id", crs.read(self.ws, max_age_s=None))
+        for bad in ("card", "$", "$a b", "$a\n", 7):
+            self.assertNotIn("original_event_id", crs.coerce(
+                {"v": 1, "state": "idle", "stop_id": rec["stop"], "original_event_id": bad}), repr(bad))
+        self.assertNotIn("original_event_id", crs.coerce({"v": 1, "state": "idle", "original_event_id": "$card"}))
+
+    def test_an_id_of_another_shape_is_dropped(self):
+        for bad in ("stop_", "stop_0123456789ABCDEF", "stop_0123456789abcdef\n", 7):
+            self.assertNotIn("stop_id", crs.coerce({"v": 1, "state": "idle", "stop_id": bad}), repr(bad))
+
+
 class Contract(unittest.TestCase):
     """contracts/core_recovery.v1/ is copied byte-identical into the backend and clients."""
 
@@ -628,10 +736,21 @@ class Contract(unittest.TestCase):
         got = derive(AccountQuestion.SUP, runtime="claude", model="opus", waiting_tasks=1, restarts_10m=0)
         self.assertEqual(got, want)
 
+    def test_the_writer_produces_the_open_stop_fixtures_recovery_block(self):
+        """The core reads idle again while the stop's card is still open: the id stays in the record."""
+        want = fixture("heartbeat.stop_open.json")["health"]["recovery"]
+        got = derive({"state": "idle-ready"}, runtime="claude", model="opus", waiting_tasks=0, restarts_10m=0,
+                     stop_id="stop_0123456789abcdef", original_event_id="$c2FtcGxlLWNhcmQtZXZlbnQtaWQtbWFkZS11cC0wMDE")
+        self.assertEqual(got, want)
+
     def test_the_heartbeat_fixtures_name_the_capability_and_fit_the_bounds(self):
-        for name in ("heartbeat.json", "heartbeat.codex.json", "heartbeat.session_account.json"):
+        for name in ("heartbeat.json", "heartbeat.codex.json", "heartbeat.session_account.json",
+                     "heartbeat.stop_open.json"):
             body = fixture(name)
             self.assertIn(crs.CAPABILITY, body["capabilities"])
+            row, why = health_command.validate(body["health"])
+            self.assertEqual((row and {**row, "recovery": body["health"]["recovery"]}, why), (body["health"], None),
+                             f"{name}: the broker refuses a heartbeat without the whole health row")
             self.assertEqual(crs.coerce(body["health"]["recovery"]), body["health"]["recovery"])
             self.assertLessEqual(len(json.dumps(body["health"]["recovery"])), crs.MAX_BYTES)
 
