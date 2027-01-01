@@ -61,7 +61,7 @@ from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 import pane_composer  # noqa: E402
 from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
                            SGR_STRIP, TIP_ROW, PromptLine, _SGR, _prompt_glyph, after_prompt,
-                           composer_boxed, composer_frame_visible, composer_text, frame_plain,
+                           composer_boxed, composer_frame_visible, composer_text, frame_plain, without_spent_resets,
                            pending_text, prompt_line, self_contained)
 from quota_availability import provider_allows_now  # noqa: E402
 from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
@@ -255,6 +255,9 @@ CLAUDE = RuntimeAdapter(
     gate_signatures=tuple(CLAUDE_GATE_SIGNATURES), spinner_turns=True,
 )
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
+# The key hints Codex draws below its box come and go with the first letter typed (0.167, 0.179), whatever keys they
+# name and wherever they stand in their row: they say nothing about a change there.
+_CODEX_HINT = re.compile(r"(?:^| · | {2,})[^\s·+]+(?: ?\+ ?[^\s·+]+)* (?:for agents|for shortcuts|to queue(?: message)?)(?= · | {2,}|$)", re.M)
 CODEX = RuntimeAdapter(
     name="codex", glyph="›", idle_ready=CODEX_IDLE,
     gate_signatures=(("session-limit", _LIMIT_TITLE),) + tuple(
@@ -515,10 +518,12 @@ def _is_wrapped_footer(rows: List[str], folder: Optional[str]) -> bool:
     if not dot or not _FOOTER_MODEL.fullmatch(model):
         return False
     folder, home = os.path.normpath(folder), os.path.normpath(os.path.expanduser("~"))
-    names = [folder] + (["~" + folder[len(home):]] if folder == home or folder.startswith(home + os.sep) else [])
+    inside = os.path.normcase(folder + os.sep).startswith(os.path.normcase(home + os.sep))
+    names = [folder] + (["~" + folder[len(home):]] if inside else [])
 
     def bare(text: str) -> str:
-        return "".join(text.split()).replace(os.sep, "/")
+        # Windows takes a path in any case and either slash; elsewhere normcase changes nothing.
+        return os.path.normcase("".join(text.split()))
     return any(bare("".join(rows)) == bare(f"{model}·{name}") for name in names)
 
 
@@ -534,6 +539,7 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     v = verdict or classify_pane(capture, adapter, workspace, socket, session)
     if v.state != "pending" or v.pending not in adapter.automation_leftovers:
         return None
+    capture = without_spent_resets(capture)     # the rest of the styling tells a draft from the frame
     if dialog_below(capture, adapter):
         return None
     if composer_boxed(capture, adapter):
@@ -1001,6 +1007,11 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
     return pane_composer.prompt_index((capture or "").splitlines(), adapter)
 
 
+def codex_below(below: str) -> str:
+    """What stands below Codex's box (after_prompt), without the key hints that change as a line is typed."""
+    return "\n".join(_CODEX_HINT.sub("", row).strip(" ·") for row in below.splitlines()).rstrip()
+
+
 def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
     """The last prompt row opens Claude Code's own input box: its glyph stands in the first column, right under a rule
     (which may carry the session's name) and over another one. A dialog takes the box's place, and its caret row
@@ -1370,7 +1381,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(v.state)
         return 0
     if a.cmd == "after":
-        print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
+        below = after_prompt(_read_stdin(), adapter, getattr(a, "width", 0))
+        print(codex_below(below) if adapter is CODEX else below)
         return 0
     if a.cmd in ("dialog-below", "unknown-below"):
         text = _read_stdin()
