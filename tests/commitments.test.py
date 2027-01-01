@@ -194,7 +194,7 @@ class Concurrency(_Ws):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws))
         ps = [subprocess.Popen([sys.executable, str(CLI), "add", *ADD[:-4], "--do", f"p{i}", "--from", "t",
                                 "--summary", "a shareable line", "--trigger", "time:2027-01-01T00:00:00Z",
-                                "--waits-on", "a far test date"], env=env, stdout=subprocess.DEVNULL,
+                                "--time-is", "outside", "--waits-on", "a far test date"], env=env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL) for i in range(10)]
         self.assertEqual([p.wait(timeout=120) for p in ps], [0] * 10)
         self.assertEqual(sorted(r["action"] for r in store.read(self.ws)), sorted(f"p{i}" for i in range(10)))
@@ -221,16 +221,32 @@ class FarDeadline(_Ws):
 
     def test_a_far_date_without_a_reason_is_refused_and_writes_nothing(self):
         for extra in (("--trigger", FIRE, "--deadline", self.at(3 * 3600)),
-                      ("--trigger", f"time:{self.at(3 * 3600)}")):
+                      ("--trigger", f"time:{self.at(3 * 3600)}"),
+                      ("--trigger", f"time:{self.at(3 * 86400)}", "--deadline", self.at(600))):
             rc, out, err = self.try_add(*extra)
             self.assertEqual((rc, out, store.read(self.ws)), (2, "", []))
             [line] = err.splitlines()
-            self.assertIn("--waits-on", line)
-            self.assertIn("nearer time", line)
+            for way in ("reply:<room>/<@agent or $event>", "pr:OWNER/REPO#N:ready", "--time-is owner",
+                        "--time-is person", "--time-is outside"):
+                self.assertIn(way, line)
+
+    def test_words_alone_no_longer_pass_and_a_kind_needs_its_who_or_what(self):
+        far = ("--trigger", f"time:{self.at(3 * 86400)}")
+        for extra in (("--waits-on", "the reviewer's draft"), ("--time-is", "person"),
+                      ("--time-is", "outside", "--waits-on", "  ")):
+            rc, _, err = self.try_add(*far, *extra)
+            self.assertEqual((rc, store.read(self.ws)), (2, []), extra)
+            self.assertIn("--waits-on" if "--time-is" in extra else "agents' work gets no such time", err)
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.cli("add", *ADD, *far, "--time-is", "agent", h=self.h)
+
+    def test_an_event_takes_no_time_at_all(self):
+        for event in ("reply:!room:example.org/@agent:example.org", "pr:acme/widget#42:ready"):
+            self.assertEqual(self.try_add("--trigger", event)[0], 0, event)
 
     def test_a_far_date_with_a_reason_is_stored_and_shown(self):
         rc, out, _ = self.try_add("--trigger", FIRE, "--deadline", self.at(3 * 3600),
-                                  "--waits-on", "the version cut-off")
+                                  "--time-is", "outside", "--waits-on", "the version cut-off")
         self.assertEqual(rc, 0)
         cid = out.strip()
         self.assertEqual(self.rec(cid)["waits_on"], "the version cut-off")
@@ -242,12 +258,11 @@ class FarDeadline(_Ws):
         far = ("--trigger", f"time:{self.at(3 * 86400)}")
         rc, _, err = self.try_add(*far)
         self.assertEqual(rc, 2)
-        self.assertIn('--waits-on "the owner\'s own time"', err)
-        self.assertIn("is not moved", err)
-        rc, out, _ = self.try_add(*far, "--waits-on", "the owner's own time")
+        self.assertIn("--time-is owner (the owner named it)", err)
+        rc, out, _ = self.try_add(*far, "--time-is", "owner")
         self.assertEqual(rc, 0)
         self.assertEqual(self.rec(out.strip())["waits_on"], "the owner's own time")
-        self.assertIn("the owner's own time", (SCRIPTS.parent / "SKILL.md").read_text())
+        self.assertIn("the owner's own time", self.cli("list")[1].splitlines()[0].split("\t")[-1])
 
     def test_a_row_without_a_summary_shows_none_of_its_reason_in_a_room_text(self):
         secret = "zebra-quartz-secret"
@@ -309,6 +324,24 @@ class Triggers(unittest.TestCase):
                 return 0, json.dumps(runs or [])
             return 1, ""
         return run
+
+    def test_pr_ready_when_approved_and_green_or_already_merged(self):
+        def view(**over):
+            return json.dumps({"state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED", "mergedAt": None,
+                               "mergeable": "MERGEABLE", **over})
+
+        def ready(checks=0, **over):
+            def run(argv, timeout=60):
+                if argv == ["gh", "pr", "checks", "42", "-R", "acme/widget"]:
+                    return checks, ""
+                return 0, view(**over)
+            return self.fired("pr:acme/widget#42:ready", run=run)
+        self.assertTrue(ready())
+        self.assertTrue(ready(state="MERGED", mergedAt="2026-12-02T00:00:00Z", reviewDecision=""))
+        for over in ({"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"}, {"state": "CLOSED"},
+                     {"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"},
+                     {"checks": 1}, {"checks": 8}):  # red or none reported; still running
+            self.assertFalse(ready(**over), over)
 
     def test_pr_merged_and_deployed(self):
         merged = {"mergedAt": "2026-12-02T00:00:00Z", "mergeCommit": {"oid": "abc123"}}

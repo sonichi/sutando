@@ -584,6 +584,10 @@ def held_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     return cards.held_clicks(Path(workspace), manager, now, caller)
 
 
+def open_cards(workspace: Path, manager=None, caller=None) -> list:
+    return cards.open_cards(Path(workspace), manager, caller)
+
+
 def unhanded_clicks(workspace: Path, manager=None, caller=None) -> list:
     return cards.unhanded_clicks(Path(workspace), manager, caller)
 
@@ -594,6 +598,10 @@ def stuck_clicks(workspace: Path, manager=None) -> Optional[str]:
 
 def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     return cards.ack_click(Path(workspace), ask_id, token, manager)
+
+
+def ack_event(workspace: Path, event_id: str, manager=None, caller=None) -> tuple:
+    return cards.ack_event(Path(workspace), event_id, manager, caller)
 
 
 def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:

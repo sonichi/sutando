@@ -49,7 +49,7 @@ import inspect
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Optional
 
@@ -250,6 +250,19 @@ def answered_cards(manager) -> list:
                     "asker": subject.get("asker") or subject.get("by_worker") or CORE,
                     "claim": dict(subject.get("claim") or {})})
     return out
+
+
+def open_cards(workspace: Path, manager=None, caller: Optional[str] = None) -> list:
+    """[{ask_id, question, asked_at, pressed_at, event_id}]: this session's own cards that are still open, oldest
+    first: unanswered (`pressed_at` None), or pressed and never handed out by a clicks pass. Local and read-only."""
+    from hitl.schema import STATUS_PENDING  # noqa: PLC0415
+    caller, manager = caller or session_asker(), manager or manager_for(workspace)
+    pressed = {c["hitl_id"]: c["tapped_at"] for c in answered_cards(manager) if c["claim"].get("state") != HANDED}
+    return [{"ask_id": (r.subject or {}).get("ask_id") or r.guard, "question": r.message.split("\n", 1)[0],
+             "asked_at": r.created_at, "pressed_at": pressed.get(r.id), "event_id": manager.projection_target(r.id)}
+            for r in sorted(manager.active(), key=lambda r: r.created_at)
+            if r.runtime == CARD_RUNTIME and (r.status == STATUS_PENDING or r.id in pressed)
+            and (r.subject or {}).get("asker") == caller]
 
 
 def cards_of(manager, ask_id: str) -> tuple:
@@ -590,7 +603,20 @@ def clicks(workspace: Path, closer, manager=None, now: Optional[float] = None,
             except TimeoutError as e:  # a local lock is held: every click left keeps its state
                 out.append(_entry(c, deferred=True, close_message=f"deferred: {e}"))
                 break
+        _mark_alone(manager, out)
     return out
+
+
+def _mark_alone(manager, out: list) -> None:
+    """Where this pass handed over one choice and no other, note it on the claim: only then does the press task's
+    result show which choice was acted on. Unmarked, the card waits for its `ack` as ever."""
+    given = [e for e in out if e["actionable"]]
+    if len(given) != 1:
+        return
+    with suppress(TimeoutError), manager.store.locked():
+        for c in answered_cards(manager):
+            if c["ask_id"] == given[0]["ask_id"] and c["claim"].get("token") == given[0]["token"]:
+                stamp_claim(manager, c["hitl_id"], {**c["claim"], "alone": True})
 
 
 def due_clicks(workspace: Path, manager=None, now: Optional[float] = None,
@@ -666,7 +692,29 @@ def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
             manager.resolve(c["hitl_id"])
             _archive_if_laneless(manager, Path(workspace), c, time.time())
             return True, f"acknowledged {ask_id} ({c['hitl_id']})"
+        for r in cards_of(manager, ask_id)[0]:
+            claim = (r.subject or {}).get("claim") or {}
+            if claim.get("by_result") and claim.get("token") == token:
+                return True, f"{ask_id} was closed already, by its task's result"
     return False, f"no handed-out click for {ask_id} to acknowledge"
+
+
+def ack_event(workspace: Path, event_id: str, manager=None, caller: Optional[str] = None) -> tuple:
+    """(done, message): the task started by the press on card message `event_id` is finished, so that card is.
+    Only a choice handed to `caller` by a pass that gave it no other: after a pass with several, or none, it is not
+    known to be acted on, so it stays for its `ack` and is offered again."""
+    manager = manager or manager_for(workspace)
+    caller = caller or session_asker()
+    with _store_wait(manager, LOCK_WAIT_SEC), manager.store.locked():
+        for c in answered_cards(manager):
+            if (manager.projection_target(c["hitl_id"]) == event_id and c["claim"].get("state") == HANDED
+                    and c["claim"].get("alone") and is_callers(workspace, c["asker"], caller)):
+                stamp_claim(manager, c["hitl_id"], {**c["claim"], "by_result": True})
+                manager.resolve(c["hitl_id"])
+                _archive_if_laneless(manager, Path(workspace), c, time.time())
+                return True, (f"closed the card {c['label']!r} was pressed on ({c['ask_id']}) with this result; "
+                              "if you haven't acted on it yet, do it now: it isn't offered again")
+    return False, "no handed-out click on that message"
 
 
 def settle_acted(workspace: Path, ask_id: str, record, manager=None, caller: Optional[str] = None) -> tuple:
