@@ -95,7 +95,8 @@ def fallback_body(req: HumanRequirement) -> str:
     where = f" (on {host} · {name})" if host and name else f" (on {host or name})" if (host or name) else ""
     lead = _CATEGORY_HEADS.get(category_of(req.kind),
                                _CATEGORY_HEADS[CATEGORY_BLOCKED])
-    head = f"{lead} — {req.shown_message()}{where}"
+    # A card in plain words names who is stopped itself: no alarm and no machine name around it.
+    head = req.shown_message() if (req.subject or {}).get("plain") else f"{lead} — {req.shown_message()}{where}"
     receipt = (req.subject or {}).get("receipt")
     if req.terminal and isinstance(receipt, dict):
         closer = _RECEIPT_LINES.get(receipt.get("outcome"), _RECEIPT_NOT_DONE)

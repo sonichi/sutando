@@ -187,6 +187,8 @@ class Policy(Base):
         self.assertIn("Worker one hit its Fable limit, so I switched it to Opus 5.5 automatically; "
                       "the core's model is unchanged.", said)
         self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0), "the window is per session")
+        self.assertEqual((len(runtime_models.read(self.ws, "claude", "sutando-worker-x")["entries"]), runtime_models.read(self.ws, "claude")), (5, None),
+                         "what its menu showed is kept for its own cards")
 
     ACCOUNT_WIDE = ("You've hit your session limit · resets 4pm", "5-hour limit reached ∙ resets 4pm", "You've hit your weekly limit · resets 9pm",
                     "You've reached your usage limit · resets 3am", "Usage limit reached · resets 3am", MENU,

@@ -48,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, ContextManager, Dict, List, Optional
 
@@ -104,9 +105,9 @@ def current_model(workspace: Path, launch_model=_READ) -> Optional[str]:
         return None
 
 
-def model_names(workspace: Path, runtime: Optional[str]) -> Dict[str, str]:
+def model_names(workspace: Path, runtime: Optional[str], seat: Optional[str] = None) -> Dict[str, str]:
     """key -> the runtime's own label for that model, the text a switch button carries."""
-    return {e["key"]: runtime_models.shown_as(e) for e in runtime_models.entries(workspace, runtime)}
+    return {e["key"]: runtime_models.shown_as(e) for e in runtime_models.entries(workspace, runtime, seat)}
 
 
 #: A pool worker's tmux session is this prefix and its worker id.
@@ -130,7 +131,7 @@ def switch_offer(workspace: Path, runtime: Optional[str], avoid: Optional[str] =
     if runtime == "codex" or (seat and not seat.startswith(WORKER_SESSION)):
         return []
     current = session_model(workspace, seat) if seat else current_model(workspace, launch_model)
-    return [e["key"] for e in runtime_models.offer(workspace, runtime, current, avoid)]
+    return [e["key"] for e in runtime_models.offer(workspace, runtime, current, avoid, seat)]
 
 
 def models_line(workspace: Path, runtime: Optional[str], prompt: Optional[str] = None,
@@ -144,31 +145,72 @@ def models_line(workspace: Path, runtime: Optional[str], prompt: Optional[str] =
     return line
 
 
-def refresh_limit_card(manager, workspace: Path, session: str, runtime: Optional[str]) -> List[str]:
-    """Once the runtime's model list is read, a still-untapped limit card of the core gains its
-    model buttons and the line naming them; the same card, never a new one."""
+#: On a card for one model's limit of a worker: {"name", "model", "until"}, what its words are made of.
+PLAIN = "plain"
+
+
+def seat_name(workspace: Path, session: str, seat: str) -> str:
+    """The name its owner knows a worker by: its own agent's, else the pool's; never an id."""
+    worker = session[len(WORKER_SESSION):] if session.startswith(WORKER_SESSION) else ""
+    try:
+        import connections
+        named = next((str(r.get("agent_display_name") or "") for r in connections.read_rows(Path(workspace))
+                      if worker and r.get("worker") == worker), "")
+    except Exception:  # noqa: BLE001 - an unreadable record leaves the pool's name
+        named = ""
+    label = re.sub(r"^worker\s+|\s*\([0-9a-f]{8,}\)\s*$", "", seat)
+    return " ".join(named.split()) or ("A worker" if re.fullmatch(r"[0-9a-f]{8,}|", label) else label)
+
+
+def until_words(reset: float, now: float) -> str:
+    """"Sunday, January 3, 1 AM PT" on this Mac's clock; the time alone when it is today."""
+    at, today = time.localtime(reset), time.localtime(now)
+    clock = f"{at.tm_hour % 12 or 12}{f':{at.tm_min:02d}' if at.tm_min else ''} {'PM' if at.tm_hour >= 12 else 'AM'}"
+    zone = re.sub(r"^([ECMP])[SD]T$", r"\1T", time.strftime("%Z", at))
+    day = "" if at[:3] == today[:3] else time.strftime("%A, %B ", at) + f"{at.tm_mday}, "
+    return f"{day}{clock} {zone}".strip()
+
+
+def plain_limit(plain: Dict, actions: List, names: Dict[str, str], note: str = "") -> tuple:
+    """(message, actions) of a worker's card for one model's limit: a button per model; where there is none, the rest."""
+    switches = [replace(a, label=names[a.id.partition(":")[2]]) for a in actions if a.id.startswith(recovery.SWITCH_MODEL + ":")]
+    rest = [replace(a, label="Open terminal") if a.kind == "open_terminal" else a for a in actions
+            if not a.id.startswith(recovery.SWITCH_MODEL + ":") and not (switches and (a.id == recovery.RETRY_NOW or a.kind == "open_terminal"))]
+    until = f" until {plain['until']}" if plain.get("until") else ""
+    what = "Tap a model and it goes on at once, or let it wait." if switches else f"It goes on after that. {recovery.SEAT_MODEL_SWITCH}"
+    return f"**{plain['name']} has used up its {plain['model']} limit**{until}.\n{what}" + (f"\n\n{note}" if note else ""), switches + rest
+
+
+def refresh_limit_card(manager, workspace: Path, session: str, runtime: Optional[str], seat: bool = False) -> List[str]:
+    """Once the runtime's model list is read, a still-untapped limit card of the core (or with `seat` of the worker in
+    `session`) gains its model buttons and the line naming them; the same card, never a new one."""
     from hitl import tui_gate
-    keys = switch_offer(workspace, runtime)
+    keys = switch_offer(workspace, runtime, seat=session if seat else None)
     if not keys:
         return []
     done = []
     for r in manager.active():
         subject = r.subject or {}
-        if (subject.get("session") != session or subject.get("seat") or not tui_gate.limit_card(r)
+        if (subject.get("session") != session or bool(subject.get("seat")) != seat or not tui_gate.limit_card(r)
                 or not subject.get("recovery") or r.status != STATUS_PENDING):
             continue
         have = [a.id for a in r.actions if a.id.startswith(recovery.SWITCH_MODEL + ":")]
+        plain = subject.get(PLAIN)
+        if plain:
+            keys = switch_offer(workspace, runtime, plain["model"], seat=session)
         want = [recovery.action_id(recovery.SWITCH_MODEL, k) for k in keys]
         if have == want:
             continue
-        names = model_names(workspace, runtime)
+        names = model_names(workspace, runtime, session if seat else None)
         with manager.store.locked():
             cur = manager.get(r.id)
             if cur is None or cur.status != STATUS_PENDING:
                 continue
             rest = [a for a in cur.actions if not a.id.startswith(recovery.SWITCH_MODEL + ":")]
             cur.actions = [tui_gate.recovery_action(a, names) for a in want] + rest
-            line = models_line(workspace, runtime)
+            line = None if seat else models_line(workspace, runtime)
+            if plain:
+                cur.message, cur.actions = plain_limit(plain, cur.actions, names, (cur.subject or {}).get(REREAD) or "")
             if line and line not in cur.message:
                 cur.message = f"{cur.message}\n\n{line} Tap one below to switch to it."
             cur.revision += 1
@@ -199,9 +241,9 @@ def card_controls(workspace: Path, runtime: Optional[str], *, seat: Optional[str
     menu = limit and caret is not None and bool(tui_gate.safe_limit_options(options))
     ids: List[str] = []
     if limit and (seat or not menu):
-        cap = _NAMED_CAP.search(prompt or "")
+        import limit_auto_switch
         ids += [recovery.action_id(recovery.SWITCH_MODEL, m)
-                for m in switch_offer(workspace, runtime, cap.group(1) if cap else None, seat=seat)]
+                for m in switch_offer(workspace, runtime, limit_auto_switch.capped(prompt), seat=seat)]
         if not seat:
             ids += [recovery.action_id(recovery.SWITCH_RUNTIME, r) for r in runtime_offer(runtime)]
     if kind == "turn-rejected" or (limit and not seat):
@@ -404,6 +446,9 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
     if verb == recovery.REFRESH_OPTIONS:
         # The owner asked: the pane's own menu is read again, and a core idle at its limit has its
         # model picker opened, read and closed once; the card is replaced with what the screen shows.
+        from hitl import tui_gate
+        if target.seat and req is not None and tui_gate.limit_card(req) and req.runtime != "codex":
+            return _refresh_seat(req, target, runner, now)
         if not target.seat:
             runtime_models.request_probe(ws, target.session, now)
         return "done", None, REFRESHING, {}
@@ -452,7 +497,7 @@ def _limit_menu(text: str) -> bool:
 def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follow_ups: List[tuple]):
     """Switch a worker in place, as its own model card does; its refused turn then gets `continue`."""
     runtime = req.runtime if req is not None else None
-    entry = runtime_models.entry(target.workspace, runtime, arg)
+    entry = runtime_models.entry(target.workspace, runtime, arg, target.session)
     if entry is None or not entry.get("arg") or arg not in switch_offer(target.workspace, runtime,
                                                                         seat=target.session):
         why = "That model is not one this worker can switch to now; nothing was changed."
@@ -495,6 +540,33 @@ def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follo
         follow_ups.append(CONTINUE)
     return ("done", None, f"Switched this worker to {name}; checking that it is working again.",
             {"state": "running", "model": entry["arg"]})
+
+
+REFRESHED = "These are the models its own menu offers now."
+NOT_REFRESHED = "I couldn't refresh the choices, so they may be out of date."
+NONE_READ = "I couldn't read which models it can use."
+
+
+def _refresh_seat(req, target: Target, runner: Runner, now: float):
+    """Read a worker's own model menu, only while it stands idle at its limit, for that worker's cards alone."""
+    from delivery import pane_gate
+    import limit_auto_switch
+    shown, got = _pane_text(target), None
+    plain = _SGR.sub("", shown)
+    why = target.refusal_on(shown)
+    if not why and (_limit_menu(shown) or pane_gate.turn_running(shown)
+                    or not (pane_gate.limit_standing(plain, req.runtime) or _NAMED_CAP.search(plain))):
+        why = "it does not stand idle at its limit"
+    if not why:
+        try:
+            got, why = limit_auto_switch.open_and_read(target.socket, target.session, target.workspace, runner)
+        except (OSError, subprocess.SubprocessError) as exc:
+            why = type(exc).__name__
+    if got and got["rows"] is not None:
+        runtime_models.record(target.workspace, "claude", runtime_models.entries_of(got["rows"]), now, seat=target.session)
+        return "done", None, REFRESHED, {}
+    offered = switch_offer(target.workspace, req.runtime, seat=target.session)
+    return "failed", f"model menu not read: {(got or {}).get('why') or why}"[:200], NOT_REFRESHED if offered else NONE_READ, {}
 
 
 ACCOUNT_SCREEN = ("Its terminal is asking which account the session belongs to, where Escape would close "
@@ -928,6 +1000,8 @@ def _settle(manager, target: Target, data: Dict, req, outcome: str, reason, line
     audit(target.workspace, entry)
     if req is not None and card and not other:
         _show(manager, req, aid, outcome, line, now, check, close)
+        if aid == recovery.REFRESH_OPTIONS and outcome == "done" and target.seat:
+            refresh_limit_card(manager, target.workspace, target.session, req.runtime, seat=True)
     return body
 
 

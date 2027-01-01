@@ -503,8 +503,7 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         said = _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now, again=True)
         return MOVED if said == MOVED else READ
     memo.update(rows=runtime_models.entries_of(got["rows"]), read_at=now + time.monotonic() - began)
-    if not seat:
-        runtime_models.record(workspace, "claude", memo["rows"], now)
+    runtime_models.record(workspace, "claude", memo["rows"], now, seat=session if seat else None)
     return READ
 
 
@@ -714,34 +713,40 @@ def monitor_started(session: str, run=subprocess.run) -> Optional[float]:
     return max(at, default=None)
 
 
-def read_menu_by_hand(socket: str, session: str, workspace: Path, run=subprocess.run, sleep=time.sleep) -> int:
-    """Open, read, print, close; nothing is chosen. 0 when the menu was read whole and the model was kept."""
+def open_and_read(socket: str, session: str, workspace: Path, run=subprocess.run, sleep=time.sleep) -> tuple:
+    """(model_menu.read's answer, ""), or (None, why nothing was opened). Nothing is chosen."""
     import runtime_models
 
     def look() -> str:
         return _screen(socket, session, run)
     state_dir = _state_dir(workspace)
     if not os.path.isdir(state_dir):
-        print(f"no state folder in {workspace}: nothing opened")
-        return 2
+        return None, f"no state folder in {workspace}: nothing opened"
     before = look()
     if re.search(r"esc to interrupt", before, re.I):
-        print("the session is working: nothing opened")
-        return 2
+        return None, "the session is working: nothing opened"
     _mark_opened(state_dir, session)
     try:
         sent = run(["bash", str(REPO / "scripts" / "tmux-send-line.sh"), session, "/model", "--socket", socket,
                     "--refuse-if-pending"], capture_output=True, text=True, timeout=60)
         if sent.returncode:
-            print(f"nothing opened: {(sent.stderr or '').strip()}")
-            return 2
+            return None, f"nothing opened: {(sent.stderr or '').strip()}"
         for _ in range(40):
             if runtime_models.menu_open(look()):
                 break
             sleep(0.25)
-        got = model_menu.read(look, lambda key: press_in_menu(socket, session, key), before, sleep)
+        return model_menu.read(look, lambda key: press_in_menu(socket, session, key), before, sleep), ""
     finally:
         self_opened_gate.clear(state_dir, session)
+
+
+def read_menu_by_hand(socket: str, session: str, workspace: Path, run=subprocess.run, sleep=time.sleep) -> int:
+    """Open, read, print, close; nothing is chosen. 0 when the menu was read whole and the model was kept."""
+    import runtime_models
+    got, why = open_and_read(socket, session, workspace, run, sleep)
+    if got is None:
+        print(why)
+        return 2
     for number, text in sorted((got["rows"] or {}).items()):
         kind = "free" if runtime_models._free_row(text) else "paid" if runtime_models._PAID_ROW.fullmatch(text.strip()) \
             else "known, never picked by itself"
