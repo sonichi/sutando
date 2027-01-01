@@ -24,6 +24,7 @@ for _p in (REPO / "src", HERE):
 
 LINE = re.compile(r"^[ \t]*owner-ask:[^\n]*(?:\n|$)", re.M)
 VALID = re.compile(r"^[ \t]*owner-ask:[ \t]*(none|link|card[ \t]+\S+|none-possible[ \t]+\S[^\n]*?)[ \t]*(?:\n|$)", re.M)
+NOTED_CARDS = 3  # the newest ones: a long backlog must not bury the reply
 EXEMPT_HEADERS = ("hitl_click", "card_click", "event_type", "playbook")
 FIX = "ask with a question card (room.question.ask) or give one link and detect completion yourself"
 FORMS = ("`owner-ask: card <question_id>`, `owner-ask: link`, `owner-ask: none` (nothing is asked of "
@@ -100,10 +101,9 @@ def _note_open_cards(headers: dict, workspace: Path) -> None:
         wrote = datetime.fromisoformat(headers["timestamp"].replace("Z", "+00:00")).timestamp()
     except (KeyError, ValueError):
         return
-    for c in reader.open_cards(workspace):
-        if c["asked_at"] < wrote:
-            _note(f"your card is still open: {c['question'][:80]!r}. Did the owner just answer it in words? Then: "
-                  f"python3 src/pending_questions_reader.py resolve {c['ask_id']} --answered --how chat")
+    for c in [c for c in reader.open_cards(workspace) if c["asked_at"] < wrote][-NOTED_CARDS:]:
+        _note(f"your card is still open: {c['question'][:80]!r}. Did the owner just answer it in words? Then: "
+              f"python3 src/pending_questions_reader.py resolve {c['ask_id']} --answered --how chat")
 
 
 def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
