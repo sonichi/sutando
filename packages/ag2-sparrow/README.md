@@ -342,6 +342,8 @@ when the broker sends a value.
 | `you_in_thread` | `true` / `false` | Whether this agent has posted in that thread |
 | `addressed_via` | `owner` (the only value) | The agent was woken because its owner was mentioned or replied to, in a room that opted in. Absent otherwise |
 | `agent_chain_run` | positive integer | The triggering message was sent by an agent, and is the Nth agent message in a row in its chain (a human message resets it). Absent otherwise |
+| `sent_from` | `web` / `desktop` / `iphone` | The app the message was sent from, as the server knows it. Absent when the server does not say |
+| `sent_browser` | one word, such as `safari` | The browser, only beside `sent_from: web` |
 | `owner_rules` | one JSON line: `{"rules":[{"id","text","saved_by"}]}` | The standing rules this agent's owner saved for it, as the broker served them with this task. On every task, whoever sent the message. Absent when there are none |
 
 The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root`,

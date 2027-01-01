@@ -95,6 +95,8 @@ export const HEADER_KEYS: readonly string[] = [
 	'room_agent_members',
 	'agent_chain_run',
 	'sender_kind',
+	'sent_from',
+	'sent_browser',
 ];
 
 /** Alternation source for a header-line guard. Keys are plain
