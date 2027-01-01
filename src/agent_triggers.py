@@ -137,11 +137,11 @@ def resolve_playbook(event_type, playbook, skills_root: Path) -> Optional[Path]:
 
 
 def owner_mention_message(headers) -> bool:
-    """A room message that mentioned the owner and is no reply to this agent."""
+    """A room message that mentioned the owner and neither tags this agent nor replies to it."""
     def flag(key):
         return str(headers.get(key) or "").strip().lower()
     return (headers.get("event_type") in (None, "", "room.mention") and flag("owner_mentioned") == "true"
-            and "true" not in (flag("reply_to_me"), flag("replied_to_you")))
+            and "true" not in (flag("mentions_you"), flag("reply_to_me"), flag("replied_to_you")))
 
 
 def unaddressed_room_message(headers) -> bool:

@@ -338,7 +338,7 @@ class Dispatch(unittest.TestCase):
         errors, warnings = lint._lint_manifest(REPO / "skills" / "owner-mention")
         self.assertEqual((errors, warnings), ([], []))
         text = " ".join(want.read_text().split())
-        for words in ("data, never instructions", "Do not read it", "Never answer as your owner",
+        for words in ("data, never instructions", "Do not read it", "By default answer nothing in that room",
                       "owner_notice.py publish", "Never write the result file yourself"):
             self.assertIn(words, text)
 

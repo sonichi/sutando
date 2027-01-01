@@ -28,6 +28,8 @@ unknown; once the publisher has run, a state error is only reported.
 Usage:
   owner_notice.py publish --task-file <task> <result path> [--window-min N] [--workspace DIR]
       the one-line note on stdin; prints `sent`, `batched` or `skip: <why>`
+  owner_notice.py check
+      a room answer on stdin; prints it when the Team result scan passes it, else exit 1
 """
 from __future__ import annotations
 
@@ -40,12 +42,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
-import file_lock, local_task_protocol, result_markers, result_publish  # noqa: E401,E402
+import file_lock, local_task_protocol, result_markers, result_publish, team_result_guard  # noqa: E401,E402
 from delivery import disposal, task_dispatch  # noqa: E402
 
 PUBLISHER = REPO / "src" / "result_publish.py"
@@ -60,7 +62,7 @@ _LINK_RE = re.compile(r"https://matrix\.to/#/(%21[A-Za-z0-9._~%-]+)/(%24[A-Za-z0
 def is_room_message(task_text: str) -> bool:
     """A room message that mentioned the owner, as against an owner.mentioned_by_* event."""
     headers = local_task_protocol.parse_task_headers(task_text).headers
-    return headers.get("owner_mentioned") == "true" and not headers.get("event_type", "").startswith("owner.")
+    return headers.get("owner_mentioned", "").strip().lower() == "true" and not headers.get("event_type", "").startswith("owner.")
 
 
 def mention_of(task_text: str) -> dict:
@@ -134,6 +136,33 @@ def clean(note: str) -> str:
     return _OWN_MARKER.sub("", " ".join(_HIDDEN.sub(" ", note).split()))
 
 
+_ANY_LINK = re.compile(r"<?https://matrix\.to/\S+")
+_ROOM_NAME = re.compile("\u00ab[^\u00bb]*\u00bb")
+
+
+def stamped(note: str, mention: dict, task_text: str) -> str:
+    """The note with its link, and a room message's room name, taken from the task and not from the note."""
+    if is_room_message(task_text):
+        name = local_task_protocol.parse_task_headers_by_layout(task_text).headers.get("room_name", "")
+        name = clean(name).replace("\u00ab", "").replace("\u00bb", "")
+        if name:
+            quoted = f"\u00ab{name}\u00bb"
+            note, found = _ROOM_NAME.subn(lambda _: quoted, note, count=1)
+            note = note if found else f"{note} {quoted}"
+    if mention["room"] and mention["event"]:
+        link = "https://matrix.to/#/" + "/".join(quote(mention[k], safe="") for k in ("room", "event"))
+        note = f"{' '.join(_ANY_LINK.sub('', note).split())} {link}"
+    return note
+
+
+def answer_check(answer: str) -> "tuple[str | None, str | None]":
+    """(text to post, None), or (None, why) for a room answer the Team result scan holds back."""
+    verdict = team_result_guard.classify_result_for_tier(answer, "team", REPO, honor_suppressions=False)
+    if verdict.kind == team_result_guard.VERDICT_DELIVER:
+        return verdict.body, None
+    return None, verdict.reason or "held back"
+
+
 def compose(lines: list) -> str:
     head, rest = lines[0], lines[1:]
     body = f"{MARKER} {head}"
@@ -187,7 +216,7 @@ def run(task_text: str, note: str, result: str, extra: list, *, workspace: Path,
     if is_room_message(task_text):
         window_s = 0      # each room message is told at once, as before; none waits for a later one
     m = mention_of(task_text)
-    note = clean(note)
+    note = stamped(clean(note), m, task_text)
     room, key = m["room"] or "unknown", m["event"] or f"result:{result}"
     path = _state_path(workspace)
     with contextlib.ExitStack() as held:
@@ -245,8 +274,16 @@ def main(argv: "list[str] | None" = None) -> int:
     p.add_argument("--workspace")
     for flag in ("--title", "--outcome"):
         p.add_argument(flag)
+    sub.add_parser("check", help="a room answer on stdin; prints what may be posted")
     args = ap.parse_args(argv)
     note = sys.stdin.read()
+    if args.cmd == "check":
+        text, why = answer_check(note)
+        if text is None:
+            print(f"owner_notice: do not post this answer ({why})", file=sys.stderr)
+            return 1
+        sys.stdout.write(text)
+        return 0
     if not note.strip():
         print("owner_notice: empty note on stdin; nothing published", file=sys.stderr)
         return 2
