@@ -474,16 +474,17 @@ export const ASK_WAIT_MAX_MS = 15_000;
 export function createAskDelivery(deps: { inject: (text: string) => void; maxWaitMs?: number; log?: (m: string) => void }) {
 	let speaking = false;
 	// Held in order while the model speaks: a result and a nudge for another must both go, not the newest alone.
-	const waiting: Array<{ text: string; onDelivered?: () => void }> = [];
+	const waiting: Array<{ text: string | (() => string); onDelivered?: () => void }> = [];
 	let timer: ReturnType<typeof setTimeout> | null = null;
+	const say = (text: string | (() => string)) => deps.inject(typeof text === 'function' ? text() : text);
 	const flush = () => {
 		if (timer) { clearTimeout(timer); timer = null; }
-		for (const w of waiting.splice(0)) { deps.inject(w.text); w.onDelivered?.(); }
+		for (const w of waiting.splice(0)) { say(w.text); w.onDelivered?.(); }
 	};
 	return {
-		/** True when the text went to the model now; false when it waits for the turn to end (then `onDelivered` runs). */
-		ask(text: string, onDelivered?: () => void): boolean {
-			if (!speaking) { deps.inject(text); onDelivered?.(); return true; }
+		/** True when the text went to the model now; false when it waits for the turn to end (then `onDelivered` runs). A function is worded when it goes. */
+		ask(text: string | (() => string), onDelivered?: () => void): boolean {
+			if (!speaking) { say(text); onDelivered?.(); return true; }
 			waiting.push({ text, onDelivered });
 			if (!timer) {
 				timer = setTimeout(() => { deps.log?.('[RelayAgent] the model is still speaking; asking anyway'); flush(); }, deps.maxWaitMs ?? ASK_WAIT_MAX_MS);
@@ -503,9 +504,17 @@ export interface RelayAgentDeps<O = unknown> {
 	submit(args: Record<string, unknown>, origin?: O): ReturnType<SubmitWork<O>>;
 	/** Takes where a request was asked from (room, words around it) the moment it is made, before any wait. */
 	captureOrigin?: () => O;
+	/** The origin of two calls joined into one request; without it the earlier call's is kept. */
+	joinOrigin?(earlier: O, later: O): O;
+	/** A `work` call began, or the turn check began on turns, before any wait. */
+	onCall?: () => void;
+	/** The turn check ended without sending a request. */
+	onCheckEnd?: () => void;
+	/** A goodbye is closing the conversation now (asked when a line is said, not when it was queued). */
+	closing?: () => boolean;
 	store: VoiceTaskStore;
-	/** Says a line to the model now (the queue position at submission). */
-	notice?: (text: string) => void;
+	/** Says a line to the model now (the queue position at submission); a function is worded when it is said. */
+	notice?: (text: string | (() => string)) => void;
 	/** Holds each call until the user has finished speaking. Without it, calls are submitted at once. */
 	speech?: SpeechGate;
 	/** Decides, before a request is submitted, whether the user must first be asked for a missing piece. */
@@ -626,13 +635,21 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				this.lastTurnAt = taken[taken.length - 1].at;
 				if (this.lastTakenAt > since) continue; // the voice model took it itself
 				const openTasks = this.openTasks();
-				const verdict = await this.deps.classify!({
-					utterance: taken.map((x) => x.text).join(' '),
-					recentConversation: this.deps.recentConversation?.() ?? '',
-					openTasks,
-				}).catch(() => ({ action: 'none' as const }));
-				if (this.lastTakenAt > since) continue; // the voice model's own call came in while the check ran
-				await this.actOnTurn(verdict, taken[0].origin, taken.map((x) => x.text).join(' '));
+				const holds = this.deps.closing?.() ?? true;
+				this.deps.onCall?.();
+				let sent = false;
+				try {
+					const verdict = await this.deps.classify!({
+						utterance: taken.map((x) => x.text).join(' '),
+						recentConversation: this.deps.recentConversation?.() ?? '',
+						openTasks,
+					}).catch(() => ({ action: 'none' as const }));
+					if (this.lastTakenAt > since) continue; // the voice model's own call came in while the check ran, and holds the close itself
+					const origin = taken.map((x) => x.origin).reduce((a, b) => (a !== undefined && b !== undefined && this.deps.joinOrigin ? this.deps.joinOrigin(a, b) : a));
+					sent = await this.actOnTurn(verdict, origin, taken.map((x) => x.text).join(' '));
+				} finally {
+					if (!sent && holds) this.deps.onCheckEnd?.();
+				}
 			}
 		} catch (err) {
 			this.deps.log?.(`[RelayAgent] turn check failed: ${errorForLog(err)}`);
@@ -641,26 +658,36 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		}
 	}
 
-	private async actOnTurn(verdict: Awaited<ReturnType<TurnClassifier>>, origin: O | undefined, utterance: string): Promise<void> {
-		if (verdict.action === 'none') return;
+	/** What is said once a request is with the core; after a goodbye, worded when said (the person may be back by then). */
+	private handedOverNotice(submitted: Record<string, unknown>, usual: string): string | (() => string) {
+		if (submitted.afterGoodbye !== true || typeof submitted.message !== 'string') return framedSystem(usual);
+		const closing = framedSystem(submitted.message);
+		const back = framedSystem(typeof submitted.messageIfBack === 'string' ? submitted.messageIfBack : usual);
+		return () => (this.deps.closing?.() === false ? back : closing);
+	}
+
+	/** True when a request was sent to the core. */
+	private async actOnTurn(verdict: Awaited<ReturnType<TurnClassifier>>, origin: O | undefined, utterance: string): Promise<boolean> {
+		if (verdict.action === 'none') return false;
 		if (verdict.action === 'ask') {
 			this.deps.log?.(`[RelayAgent] turn not sent, asking the user (${textSize(verdict.question)})`);
 			const line = framedSystem(`What the user just asked cannot be sent to the core yet. Ask them now, in their language, exactly: "${verdict.question.replace(/"/g, "'")}"`);
 			// Not the notification queue: it can sit behind the model's own answer and the next turn (2026-10-13 00:41:
 			// decided at :16, said at :35, after an unrelated noise turn).
 			(this.deps.ask ?? this.deps.notice)?.(line);
-			return;
+			return false;
 		}
 		const task = verdict.action === 'duplicate' ? utterance : verdict.task;
 		const submitted = await this.deps.submit(verdict.action === 'duplicate' ? { task, possible_repeat_of: verdict.of } : { task }, origin);
 		const taskId = submitted.taskId;
 		if (submitted.status !== 'pending' || typeof taskId !== 'string') {
 			this.deps.log?.(`[RelayAgent] turn check: the request was not taken (${String(submitted.status)})`);
-			return;
+			return false;
 		}
 		this.deps.log?.(`[RelayAgent] ${taskId}: sent by the turn check (the voice model had not called work): ${textSize(task)}`);
 		// Its result comes like any other with no call waiting: handed to the model when it can speak.
-		this.deps.notice?.(framedSystem(`This request was sent to the core for the user: "${task.replace(/"/g, "'")}". If you have not already, tell the user in one short sentence that it is being looked into. Do not call work for it.`));
+		this.deps.notice?.(this.handedOverNotice(submitted, `This request was sent to the core for the user: "${task.replace(/"/g, "'")}". If you have not already, tell the user in one short sentence that it is being looked into. Do not call work for it.`));
+		return true;
 	}
 
 	/**
@@ -683,6 +710,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	private async run(_task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
 		this.lastTakenAt = Date.now();
 		const boundary = this.boundaries;
+		this.deps.onCall?.();
 		// Taken before the waits below: a room switch during them must not re-address the request.
 		let origin = this.deps.captureOrigin?.();
 		if (this.deps.speech) {
@@ -692,7 +720,8 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 			const earlier = this.holding;
 			if (earlier) {
 				earlier.joined = true;
-				origin = earlier.origin; // the request began with the earlier call
+				// the request began with the earlier call
+				origin = earlier.origin !== undefined && origin !== undefined && this.deps.joinOrigin ? this.deps.joinOrigin(earlier.origin, origin) : earlier.origin;
 				args = {
 					...earlier.args,
 					...args,
@@ -748,7 +777,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 			return framedSystem(ENDED.continuing);
 		}
 		const unusual = (typeof submitted.queuedAhead === 'number' && submitted.queuedAhead > 0) || submitted.watcherOnline === false;
-		this.deps.notice?.(framedSystem(unusual && typeof submitted.message === 'string' ? submitted.message : WORK_ACKNOWLEDGE));
+		this.deps.notice?.(this.handedOverNotice(submitted, unusual && typeof submitted.message === 'string' ? submitted.message : WORK_ACKNOWLEDGE));
 		return new Promise<string>((resolve, reject) => {
 			const waiter: Waiter = { resolve, reject };
 			this.waiting.set(taskId, waiter);

@@ -12,10 +12,11 @@ process.env.SUTANDO_WORKSPACE = workspace;
 process.env.DO_NOT_TRACK = '1';
 mkdirSync(join(workspace, 'logs'), { recursive: true });
 
-const { submitWorkTask, captureWorkOrigin, setVoiceSessionOrigin, voiceTaskStore, voiceTaskOrigin } = await import('../src/task-bridge.js');
+const { submitWorkTask, captureWorkOrigin, joinWorkOrigins, setConversationClosingProbe, setVoiceSessionOrigin, voiceTaskStore, voiceTaskOrigin } = await import('../src/task-bridge.js');
 const { RelayAgent, createSpeechGate } = await import('../src/relay-agent.js');
+const { AFTER_GOODBYE_NOTE } = await import('../src/closing-tools.js');
 
-afterEach(() => setVoiceSessionOrigin(null));
+afterEach(() => { setVoiceSessionOrigin(null); setConversationClosingProbe(null); });
 after(() => rmSync(workspace, { recursive: true, force: true }));
 
 const origin = (target: string): VoiceSessionOrigin => ({
@@ -40,6 +41,7 @@ function relayAgent(extra: Partial<ConstructorParameters<typeof RelayAgent>[0]> 
 			return r;
 		},
 		captureOrigin: captureWorkOrigin,
+		joinOrigin: joinWorkOrigins,
 		store: voiceTaskStore,
 		...extra,
 	});
@@ -117,6 +119,20 @@ describe('the relay agent keeps the room a request was made in', () => {
 		void relay.invoke('', { task: 'the room A question about the release' });
 		const id = await untilSubmitted(ids);
 		assertRoom(id, 'room-A');
+		relay.endCall(id, 'continuing');
+	});
+
+	it('a call joined by one made after the goodbye keeps its room and carries the goodbye note', { timeout: 5000 }, async () => {
+		setVoiceSessionOrigin(origin('room-A'));
+		const { relay, ids } = relayAgent({ speech: holdingGate() });
+		void relay.invoke('', { task: 'add milk to my list' });
+		await sleep(50);
+		setVoiceSessionOrigin(origin('room-B'));
+		setConversationClosingProbe(() => true);
+		void relay.invoke('', { task: 'and call Mary' });
+		const id = await untilSubmitted(ids);
+		assertRoom(id, 'room-A');
+		assert.ok(readFileSync(join(workspace, 'tasks', `${id}.txt`), 'utf-8').includes(AFTER_GOODBYE_NOTE));
 		relay.endCall(id, 'continuing');
 	});
 

@@ -388,7 +388,7 @@ When a Sutando user enables a new manifest skill, the tool name appears in `[ski
 
 1. Create `skills/<name>/manifest.json` (or `$SUTANDO_MEMORY_DIR/skills/<name>/manifest.json` for personal tools; legacy `$SUTANDO_PRIVATE_DIR` honored for one release per #870).
 2. Set `"enabled": true`, `"access_tier": "owner"`, `"tools": "./tools.ts"`.
-3. Write `tools.ts` that exports `tools: ToolDefinition[]`. Each tool needs `name`, `description`, `parameters` (a Zod schema), `execution: 'inline'`, and an `execute()` function. Reuse the shape from existing skills.
+3. Write `tools.ts` that exports `tools: ToolDefinition[]`. Each tool needs `name`, `description`, `parameters` (a Zod schema), `execution: 'inline'`, and an `execute()` function. Reuse the shape from existing skills. A tool that acts towards other people, on the computer in front of the person, starts a recording or the camera, or deletes sets `outward: true` (type `OutwardTool` from `src/closing-tools.ts`; a function of the call's arguments instead, when the same tool can also stop something): it does not run while a goodbye closes the session. A tool without the flag keeps running there.
 4. Restart voice-agent: `launchctl kickstart -k gui/$(id -u)/com.sutando.voice-agent`.
 5. Confirm the skill loaded in `logs/voice-agent.log`.
 

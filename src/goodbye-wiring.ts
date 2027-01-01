@@ -14,6 +14,8 @@ export interface GoodbyeWiringDeps {
 	/** Items said while a goodbye closed the session; the log store reads it when it writes. */
 	closingItems: WeakSet<object>;
 	itemsClear: { cursor: { index: number }; clear(reason: string): number };
+	/** Runs at each turn's end after the window has seen it: a sentence sent here is answered by the next turn, not this one. */
+	afterTurnEnd?: () => void;
 }
 
 interface WirableSession {
@@ -21,6 +23,7 @@ interface WirableSession {
 	conversationContext: { items: readonly object[] };
 	transport?: { onInputTranscription?: (text: string) => void };
 	transcriptManager?: { flush(): void };
+	handleAudioOutput?: (data: string) => void;
 }
 
 export interface GoodbyeWiring {
@@ -41,13 +44,19 @@ export function wireGoodbye(session: WirableSession, d: GoodbyeWiringDeps): Good
 	// The transcript is noticed when it arrives, not when its turn ends.
 	const heard = session.transport?.onInputTranscription;
 	if (session.transport && typeof heard === 'function') session.transport.onInputTranscription = (text) => { d.win.transcriptArrived(); heard(text); };
+	// Speech on its way to the client: base64 of 24 kHz, 16-bit mono, so 48 bytes play for a millisecond.
+	const speak = session.handleAudioOutput;
+	if (typeof speak === 'function') session.handleAudioOutput = (data) => { speak.call(session, data); d.win.speechSent(Buffer.byteLength(data, 'base64') / 48); };
+	session.eventBus.subscribe('turn.interrupted', () => d.win.speechDropped());
 	// A turn's end: the window advances and the turn's items are marked; a turn of the closed session is swept.
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
-		if (claimTurnItems(d.win, items, d.itemsClear.cursor.index, d.closingItems) && Array.isArray(items) && items.length > 0) {
-			// Keep clearing so bodhi's reconnect replay has nothing of the closed session to inject.
-			d.itemsClear.clear('session-ending-turn-end');
-		}
+		try {
+			if (claimTurnItems(d.win, items, d.itemsClear.cursor.index, d.closingItems) && Array.isArray(items) && items.length > 0) {
+				// Keep clearing so bodhi's reconnect replay has nothing of the closed session to inject.
+				d.itemsClear.clear('session-ending-turn-end');
+			}
+		} finally { d.afterTurnEnd?.(); }
 	});
 	// The other two paths bodhi hands items over on, without a clear of ours: a transfer and the close.
 	session.eventBus.subscribe('agent.transfer', handOver);

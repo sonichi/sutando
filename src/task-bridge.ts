@@ -30,6 +30,7 @@ import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, strip
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
 import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
+import { AFTER_GOODBYE_HANDED_OVER, AFTER_GOODBYE_HANDED_OVER_BACK, AFTER_GOODBYE_NOTE } from './closing-tools.js';
 import { LOG_WRITE_MAX_CHARS, RESULT_LOG_MAX_CHARS, promptLineText } from './conversation-line-limit.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import { textSize } from './text-size.js';
@@ -1153,16 +1154,22 @@ export function queuedAheadInstruction(queuedAhead: number): string {
 export const WORK_SUBMITTED_MESSAGE = 'The task is with the core; this work call returns its result when it is done. Do NOT tell the user the task is done.';
 
 /** What a `work` call carries from the moment it was made: where it was asked, and the words around it. */
-export type WorkOrigin = { origin: VoiceSessionOrigin | null; turns: VoiceTurnsBinding; recentAtAsk: string };
+export type WorkOrigin = { origin: VoiceSessionOrigin | null; turns: VoiceTurnsBinding; recentAtAsk: string; afterGoodbye?: boolean };
 const WORK_ORIGIN = Symbol('workOrigin');
+let _conversationIsClosing: () => boolean = () => false;
+/** Whether a goodbye is closing the voice conversation; the voice agent owns that window. */
+export function setConversationClosingProbe(fn: (() => boolean) | null): void { _conversationIsClosing = fn ?? (() => false); }
 
 /** The task belongs to the origin, and the words, it was asked from, even if the session moves or the adapter mutates its record later. */
 export function captureWorkOrigin(): WorkOrigin {
 	const origin = snapshotVoiceSessionOrigin();
 	let recentAtAsk = '';
 	try { recentAtAsk = _voiceContextAtAsk() ?? getRecentConversation(4); } catch { /* best effort */ }
-	return { origin, turns: captureVoiceTurns(), recentAtAsk };
+	return { origin, turns: captureVoiceTurns(), recentAtAsk, afterGoodbye: _conversationIsClosing() };
 }
+
+/** Two calls sent as one request: it began with the earlier one, and any part said after a goodbye marks the whole. */
+export const joinWorkOrigins = (earlier: WorkOrigin, later: WorkOrigin): WorkOrigin => ({ ...earlier, afterGoodbye: earlier.afterGoodbye || later.afterGoodbye });
 
 export const workTool: ToolDefinition = {
 	name: 'work',
@@ -1227,7 +1234,7 @@ export const workTool: ToolDefinition = {
 		}
 
 		// Read before the first await, unless the relay agent captured it when the call began.
-		const { origin, turns, recentAtAsk } = (args as { [WORK_ORIGIN]?: WorkOrigin })[WORK_ORIGIN] ?? captureWorkOrigin();
+		const { origin, turns, recentAtAsk, afterGoodbye } = (args as { [WORK_ORIGIN]?: WorkOrigin })[WORK_ORIGIN] ?? captureWorkOrigin();
 
 		// Fast path: handle known patterns inline for ~3s vs ~15s via file bridge.
 		// Same pattern as conversation-server's tryFastPath.
@@ -1339,10 +1346,11 @@ export const workTool: ToolDefinition = {
 			// An origin-bound session addresses the task to its origin and adds the adapter's
 			// guidance line; without one the task keeps `channel_id: local-voice`.
 			const originGuidance = origin?.contextLine ? `\n${origin.contextLine.replace(/[\r\n]+/g, ' ')}` : '';
+			const closingNote = afterGoodbye ? `\n\n--- ${AFTER_GOODBYE_NOTE} ---` : '';
 			_rememberTaskOrigin(taskId, origin);
 			const content =
 				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin, lane, possibleRepeatOf) +
-				`task: ${confineUserContent(task)}${originGuidance}${spokenBlock}${contextBlock}\n`;
+				`task: ${confineUserContent(task)}${originGuidance}${closingNote}${spokenBlock}${contextBlock}\n`;
 			await _delegation.submitTask(taskId, content);
 		} catch (err) {
 			_pendingTasks.delete(taskId);   // nothing was written: a retry must not be marked as a repeat of it
@@ -1365,7 +1373,8 @@ export const workTool: ToolDefinition = {
 			taskId,
 			queuedAhead,
 			watcherOnline,
-			message: (watcherOnline ? WORK_SUBMITTED_MESSAGE
+			...(afterGoodbye ? { afterGoodbye, messageIfBack: AFTER_GOODBYE_HANDED_OVER_BACK } : {}),
+			message: afterGoodbye ? AFTER_GOODBYE_HANDED_OVER : (watcherOnline ? WORK_SUBMITTED_MESSAGE
 				: 'Task has been saved. The processing engine will pick it up on its next pass (within a few minutes). Tell the user the task is queued and will be handled shortly.')
 				+ queuedAheadInstruction(queuedAhead),
 		};
