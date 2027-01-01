@@ -163,6 +163,7 @@ Any other Action name is refused before anything is sent.
 | `room.question.answer` | `execute` |
 | `room.question.inspect` | `read` |
 | `room.message.redact` (the agent's own events) | `execute` |
+| `room.lead.read` (who answers a message to all agents), `room.lead.vote` (the `agents-vote` playbook) | `read`, `execute` |
 | `room.media.upload` (what `send` uses) | `execute` |
 | `room.skills.shared.list`, `room.skills.shared.fetch` | `read` |
 | `room.skills.collaboration.read` | `read` |

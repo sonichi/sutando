@@ -181,7 +181,7 @@ trusted pre-body headers. The core runs `skills/<playbook>/SKILL.md` only for an
 allowed playbook (a skill whose `manifest.json` sets `"playbook": true`; a
 registry id needs the same opt-in), else the registry default for the event under
 that rule (`room.joined` → `room-onboard`; `commons.summon` → `summon`;
-`commons.app_request` → `app-request`; `email.received` → `email`; `onboarding.welcome` and
+`commons.app_request` → `app-request`; `email.received` → `email`; `agents.vote` → `agents-vote`; `onboarding.welcome` and
 `onboarding.step` → `guided-setup`; `room.mention` → `reply`, today's answer),
 else, for a room message whose mention facts say it addresses neither the agent nor its owner
 (`mentions_you: false`, as a watched room delivers), the `room-watch` playbook, or, for a room message
