@@ -15,4 +15,5 @@ tests/codex-core-launcher.test.py
 tests/codex-core-launcher-part2.test.py
 tests/codex-core-launcher-part3.test.py
 tests/codex-core-launcher-part4.test.py
+tests/codex-core-launcher-part5.test.py
 tests/skills/worker-pool/worker-config-directory.test.py

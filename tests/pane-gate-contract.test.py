@@ -338,6 +338,8 @@ class CodexBoxedComposer(unittest.TestCase):
         for on in ("1", "3", "4", "4:3", "21", "44", "48;5;17", "1;31", "38;5;1;1"):
             ends = f"\x1b[{on}mwords\x1b[39m\x1b[0m\nmore"      # this reset ends something, so it stays
             self.assertEqual(pg.without_spent_resets(ends), ends)
+        for colour in ("38;5;1", "38;5;4", "38;2;1;7;40", "38:5:1", "38:2::1:7:40"):     # its numbers are no bold or background
+            self.assertEqual(pg.without_spent_resets(f"\x1b[{colour}mwords\x1b[39m\x1b[0m more"), f"\x1b[{colour}mwords\x1b[39m more")
         link = "\x1b]8;;https://example.com\x07a"   # not a style: stays as it is
         self.assertEqual(pg.without_spent_resets(link), link)
         self.assertEqual(pg.without_spent_resets("\x1b[0;38;5;151ma\x1b[0;1mb\x1b[0mc\x1b[0m"), "\x1b[38;5;151ma\x1b[0;1mb\x1b[0mc")

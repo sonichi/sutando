@@ -294,6 +294,8 @@ KNOWN_HEADER_KEYS = (
     "agent_chain_run",
     # `agent` when the platform says that a bot sent the message. Bridge-written above task:.
     "sender_kind",
+    # The app the message was sent from and, beside `web`, its browser, as the server knows them. Bridge-written above task:.
+    "sent_from", "sent_browser",
 )
 _KNOWN_KEY_SET = frozenset(KNOWN_HEADER_KEYS)
 # Only the task-mid writer may declare its layout; a task-last file carrying it

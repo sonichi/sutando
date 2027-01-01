@@ -68,6 +68,11 @@ from pathlib import Path
 from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # lint-workspace-resolution: allow-repo-root
+if sys.platform == "win32":  # a bare `bash` there can be the WSL launcher (src/host_bash.py)
+    from host_bash import bash_exe  # noqa: E402
+else:
+    def bash_exe() -> str:
+        return "bash"
 
 from delivery.readiness import read_ready_result  # noqa: E402
 
@@ -98,9 +103,14 @@ def announced_entry(tasks_dir: "Path | str", announced: str, *,
     """
     if not announced or ".." in announced:
         return None
+    absolute = announced.startswith("/")
+    if os.name == "nt":
+        # An absolute path there starts with a drive, in either slash; a rooted `/x` names no file.
+        announced = announced.replace("\\", "/")
+        absolute = re.match(r"[A-Za-z]:/", announced) is not None
     if "/" not in announced:
         return announced, Path(tasks_dir) / announced
-    if payload_dir is None or not announced.startswith("/"):
+    if payload_dir is None or not absolute:
         return None
     payload = Path(announced)
     if not payload.name or payload.resolve().parent != Path(payload_dir).resolve() or not payload.is_file():
@@ -442,7 +452,7 @@ def inflight_is_live(inflight_dir: "Path | str", filename: str, incarnation: str
     """
     path = _inflight_path(inflight_dir, filename)
     try:
-        recorded = path.read_text().split("\n", 1)[0].strip()
+        recorded = path.read_text(encoding="utf-8").split("\n", 1)[0].strip()
     except FileNotFoundError:
         return False
     if not recorded:
@@ -478,7 +488,7 @@ def mark_partial_paste(partial_dir: "Path | str", filename: str, incarnation: st
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(incarnation + "\n")
             if composer_text:
                 fh.write(composer_text)
@@ -500,7 +510,7 @@ def partial_paste_leftover(partial_dir: "Path | str", filename: str, incarnation
         return None
     path = _inflight_path(partial_dir, filename)
     try:
-        raw = path.read_text()
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     _, _, rest = raw.partition("\n")
@@ -585,7 +595,7 @@ def _inbox_priority(entry: Path, workspace: str, helper: str, budget: int,
     identity = _resolution_identity(entry)
     try:
         resolved = subprocess.run(
-            ["bash", helper, str(entry), workspace, str(budget)],
+            [bash_exe(), helper, str(entry), workspace, str(budget)],
             capture_output=True, text=True, check=False,
         )
     except OSError:
@@ -785,4 +795,8 @@ def _main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":     # the shell hands composer text over in UTF-8, not in the code page
+        if sys.stdin is not None:     # a caller may have closed it
+            sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(_main(sys.argv[1:]))
