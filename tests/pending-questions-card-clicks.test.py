@@ -337,6 +337,9 @@ class AnswerGoesToItsAsker(_Room):
 
     def test_publishing_the_result_of_a_press_task_acks_by_its_cards_message(self):
         import result_publish  # noqa: PLC0415
+        sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
+        self.addCleanup(sys.path.remove, str(REPO / "packages" / "ag2-sparrow"))
+        from ag2_sparrow import result_publish as bundled  # noqa: PLC0415
         for d in ("tasks", "results"):
             (self.ws / d).mkdir(exist_ok=True)
         head = "id: {0}\nsource: ag2space\n{1}task_layout: mid\ntask: Approve\nreply_to_event: $card-a\naccess_tier: owner\n"
@@ -347,6 +350,10 @@ class AnswerGoesToItsAsker(_Room):
                     mock.patch.object(reader, "ack_event", return_value=(True, "done")) as ack:
                 self.assertEqual(result_publish.main(["x", str(self.ws / "results" / f"{tid}.txt")]), 0)
             self.assertEqual([c.args[1] for c in ack.call_args_list], acked)
+            with mock.patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws)}), \
+                    mock.patch.object(reader, "ack_event", return_value=(True, "done")) as ack:
+                bundled._ack_pressed_card(self.ws / "results" / f"{tid}.txt")
+            self.assertEqual([c.args[1] for c in ack.call_args_list], acked, "the bundled copy does the same")
 
     def test_a_press_whose_card_cannot_be_closed_never_fails_the_publish(self):
         import result_publish  # noqa: PLC0415
