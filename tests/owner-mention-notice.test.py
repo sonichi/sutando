@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
@@ -358,6 +359,79 @@ class Run(unittest.TestCase):
                               env=isolated_child_env(), cwd=str(REPO))
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "sent"), proc.stderr)
         self.assertEqual(result.read_text(), "Mention notice: Alice is addressing you.\n")
+
+
+class ReviewFixes(unittest.TestCase):
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="owner-mention-fixes-"))
+        (self.ws / "results").mkdir()
+
+    def run_one(self, text, note, name, now, publisher):
+        return on.run(text, note, str(self.ws / "results" / name), [], workspace=self.ws,
+                      now=now, window_s=600, publisher=publisher)
+
+    def test_published_but_unconfirmed_is_not_sent_a_second_time(self):
+        sent = []
+        unconfirmed = lambda result, body, extra: sent.append(body) or 3
+        self.run_one(engage(eid="$a"), "first", "task-a.txt", 1000.0, unconfirmed)
+        self.run_one(engage(eid="$b"), "second", "task-b.txt", 2000.0, unconfirmed)
+        self.assertEqual("".join(sent).count("first"), 1)
+
+    def test_a_relocated_result_is_found_on_retry(self):
+        import result_publish
+        home = self.ws / "worker" / "results"
+        home.mkdir(parents=True)
+        sent = []
+
+        def publisher(result, body, extra):
+            sent.append(body)
+            (home / Path(result).name).write_text(body)
+            return 0
+        with patch.object(result_publish, "worker_published_path",
+                          lambda path, **kw: home / Path(path).name):
+            self.run_one(engage(eid="$a"), "first", "task-a.txt", 1000.0, publisher)
+            verdict, _ = self.run_one(engage(eid="$a"), "first", "task-a.txt", 1001.0, publisher)
+        self.assertEqual((verdict, len(sent)), ("skip: already published", 1))
+
+
+def room_message(event="$m1", extra=""):
+    """A room message that mentions the owner, as the gateway writes it (no event_type)."""
+    return ("id: t\nsource: ag2space\nchannel_id: " + ROOM + "\ntask_layout: mid\nowner_mentioned: true\n"
+            + extra + "task: look " + link("!evil:example.org", "$evil") + "\n"
+            "source_message_id: " + event + "\naccess_tier: team\n")
+
+
+class OnePlaybook(unittest.TestCase):
+    def test_both_paths_resolve_to_the_same_playbook(self):
+        from agent_triggers import resolve_task
+        from local_task_protocol import parse_task_headers
+        playbook = REPO / "skills/owner-mention/SKILL.md"
+        for text in (engage(), room_message()):
+            self.assertEqual(resolve_task(parse_task_headers(text).headers, REPO / "skills"), playbook)
+        replied = room_message(extra="reply_to_me: true\n")
+        self.assertIsNone(resolve_task(parse_task_headers(replied).headers, REPO / "skills"))
+
+    def test_the_block_a_room_message_carries_names_the_playbook(self):
+        from policy.guardrail import owner_mention_lines
+        self.assertIn("agent_triggers.py resolve", "\n".join(owner_mention_lines("results/t.txt")))
+
+    def test_a_room_message_is_named_by_its_headers_never_its_body(self):
+        self.assertEqual(on.mention_of(room_message()), {"room": ROOM, "event": "$m1"})
+
+    def test_one_message_gets_one_notice_whichever_path_brings_it(self):
+        ws = Path(tempfile.mkdtemp(prefix="owner-mention-one-"))
+        sent = []
+        for i, text in enumerate((room_message(), engage(eid="$m1"))):
+            on.run(text, "note", str(ws / f"task-{i}.txt"), [], workspace=ws, now=1000.0 + i,
+                   window_s=600, publisher=lambda result, body, extra: sent.append(body) or 0)
+        self.assertEqual([b for b in sent if "note" in b], ["Mention notice: note\n"])
+
+    def test_room_messages_are_not_held_back(self):
+        ws = Path(tempfile.mkdtemp(prefix="owner-mention-window-"))
+        verdicts = [on.run(room_message(event=e), e, str(ws / f"task-{i}.txt"), [], workspace=ws,
+                           now=1000.0 + i, window_s=600, publisher=lambda *a: 0)[0]
+                    for i, e in enumerate(("$1", "$2"))]
+        self.assertEqual(verdicts, ["sent", "sent"])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,8 @@ sender controls (their name, the room's name, the JSON-quoted excerpt) comes bef
 server's own link, and only fixed text after it.
 
 Lines leave state only with a durable result. The lines a notice drains are kept in a
-`publishing` record until the publisher returns 0. A failure (non-zero) marks it `failed`, and
+`publishing` record until the publisher returns 0, or 3 (published, sync unconfirmed). Any other
+exit marks it `failed`, and
 its lines go out with this task's retry or, folded in, with the next notice. A record a crash
 left `publishing` is settled, never blindly replayed, through the shared result lifecycle for
 its exact task id: a ready result (live or archived) means published, a disposal claim or
@@ -44,7 +45,7 @@ from urllib.parse import unquote
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
-import file_lock, local_task_protocol, result_markers  # noqa: E401,E402
+import file_lock, local_task_protocol, result_markers, result_publish  # noqa: E401,E402
 from delivery import disposal, task_dispatch  # noqa: E402
 
 PUBLISHER = REPO / "src" / "result_publish.py"
@@ -56,9 +57,21 @@ SEEN_MAX = 500
 _LINK_RE = re.compile(r"https://matrix\.to/#/(%21[A-Za-z0-9._~%-]+)/(%24[A-Za-z0-9._~%-]+)")
 
 
+def is_room_message(task_text: str) -> bool:
+    """A room message that mentioned the owner, as against an owner.mentioned_by_* event."""
+    headers = local_task_protocol.parse_task_headers(task_text).headers
+    return headers.get("owner_mentioned") == "true" and not headers.get("event_type", "").startswith("owner.")
+
+
 def mention_of(task_text: str) -> dict:
-    """{room, event} from the server's own link, the last in the body; None when absent."""
-    body = local_task_protocol.parse_task_headers(task_text).body
+    """{room, event}: a room message's headers (its body is the sender's), else the platform's
+    own link, the last in the body; None when absent."""
+    parsed = local_task_protocol.parse_task_headers(task_text)
+    if is_room_message(task_text):
+        # The gateway writes source_message_id below `task:`; its declared layout makes that safe.
+        headers = local_task_protocol.parse_task_headers_by_layout(task_text).headers
+        return {"room": headers.get("channel_id"), "event": headers.get("source_message_id")}
+    body = parsed.body
     links = _LINK_RE.findall(body)
     if not links:
         return {"room": None, "event": None}
@@ -169,6 +182,10 @@ def run(task_text: str, note: str, result: str, extra: list, *, workspace: Path,
         window_s: float, publisher=publish) -> "tuple[str, int]":
     """(verdict, publisher return code). A drained line stays in a `publishing` record until
     the publisher returns 0; a failed one goes out with this task's retry or the next notice."""
+    # The publisher may move a task's result to its task's home: look where it will really be.
+    result = str(result_publish.worker_published_path(result, workspace=workspace))
+    if is_room_message(task_text):
+        window_s = 0      # each room message is told at once, as before; none waits for a later one
     m = mention_of(task_text)
     note = clean(note)
     room, key = m["room"] or "unknown", m["event"] or f"result:{result}"
@@ -205,7 +222,7 @@ def run(task_text: str, note: str, result: str, extra: list, *, workspace: Path,
             rc = publisher(result, SKIP_BODY + "\n", extra)
             return ("skip: already noted" if verdict == "skip" else "batched"), rc
         rc = publisher(result, compose(lines), extra)
-        if rc == 0:
+        if rc in (0, result_publish.EXIT_PUBLISHED_UNCONFIRMED):
             del inflight[key]
         else:
             inflight[key]["status"] = "failed"
