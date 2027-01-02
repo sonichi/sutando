@@ -249,6 +249,26 @@ class Intercept(unittest.TestCase):
         self.assertTrue(self.run_with("/model"))
         self.assertTrue(self.calls[0][1].endswith("skills/model-switch/scripts/model_card.py"))
 
+    def test_a_card_not_posted_says_why_in_the_log_without_a_credential(self):
+        secret = "Abc123" * 8
+        for name, out, err, rc, want in (
+                ("json", json.dumps({"status": "failed", "why": f"HTTP 401 for {secret}"}), "", 1, "exit 1: HTTP 401 for …"),
+                ("stderr", "", f"Traceback\nModuleNotFoundError: No module named 'x' {secret}\n", 1,
+                 "exit 1: ModuleNotFoundError: No module named 'x' …"),
+                ("silent", "", "", 2, "exit 2: no output")):
+            said = []
+            self.assertFalse(sci.post({"kind": "model", "room": "!dm:s.space"}, self.ws, REPO, log=said.append,
+                                      run=lambda argv, **kw: subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)))
+            self.assertEqual(said, [f"model_card.py post: {want}"], name)
+
+    def test_a_card_script_that_never_started_names_the_missing_file(self):
+        said = []
+
+        def run(argv, **kw):
+            raise FileNotFoundError(2, "No such file or directory", "/gone/python3")
+        self.assertFalse(sci.post({"kind": "runtime", "room": "!dm:s.space"}, self.ws, REPO, run=run, log=said.append))
+        self.assertEqual(said, ["runtime_card.py post did not run: FileNotFoundError (/gone/python3)"])
+
     def test_a_card_not_posted_leaves_it_to_the_core(self):
         self.assertFalse(self.run_with("switch account", status="failed", rc=1))
         self.assertFalse((self.results / "task-abc.txt").exists())

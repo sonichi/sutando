@@ -281,14 +281,40 @@ def say_in_room(results_dir: Path, filename: str, line: str) -> bool:
     return True
 
 
-def post(req: dict, workspace: Path, repo: Path = _REPO, run=subprocess.run) -> bool:
+_LONG_TOKEN = re.compile(r"[A-Za-z0-9_+=-]{24,}")
+
+
+def last_error(done) -> str:
+    """What a card script that failed said last, for the log: the `why` or `say` it printed, else its last
+    stderr line. One line, cut short, with anything long enough to be a credential left out."""
+    said = ""
+    try:
+        out = json.loads((done.stdout or "").strip().splitlines()[-1])
+        said = str(out.get("why") or out.get("say") or "") if isinstance(out, dict) else ""
+    except (ValueError, IndexError):
+        pass
+    said = said or (str(done.stderr or "").strip().splitlines() or ["no output"])[-1]
+    return _LONG_TOKEN.sub("…", " ".join(said.split()))[:200]
+
+
+def start_error(exc: BaseException) -> str:
+    """Why a card script did not run, naming the file a failed start could not find."""
+    missing = getattr(exc, "filename", None)
+    return f"{type(exc).__name__}{f' ({missing})' if missing else ''}"
+
+
+def _stderr_log(msg: str) -> None:
+    print(f"switch-card: {msg}", file=sys.stderr, flush=True)
+
+
+def post(req: dict, workspace: Path, repo: Path = _REPO, run=subprocess.run, log=_stderr_log) -> bool:
     """Every card the request asks for; True once any was posted, so the core never answers it twice."""
     kinds = req.get("kinds") or [req["kind"]]
-    posted = [kind for kind in kinds if post_one(dict(req, kind=kind), workspace, repo, run)]
+    posted = [kind for kind in kinds if post_one(dict(req, kind=kind), workspace, repo, run, log)]
     return bool(posted)
 
 
-def post_one(req: dict, workspace: Path, repo: Path = _REPO, run=subprocess.run) -> bool:
+def post_one(req: dict, workspace: Path, repo: Path = _REPO, run=subprocess.run, log=_stderr_log) -> bool:
     skill, script = SCRIPTS["account" if req.get("lead") else req["kind"]]
     argv = [sys.executable, str(repo / "skills" / skill / "scripts" / script), "--workspace", str(workspace),
             "post", "--room", req["room"]]
@@ -298,15 +324,17 @@ def post_one(req: dict, workspace: Path, repo: Path = _REPO, run=subprocess.run)
         argv += ["--reply-to", req["reply_to"]]
     try:
         done = run(argv, capture_output=True, text=True, timeout=POST_TIMEOUT_S, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if done.returncode != 0:
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"{script} post did not run: {start_error(exc)}")
         return False
     try:
-        out = json.loads((done.stdout or "").strip().splitlines()[-1])
+        out = json.loads((done.stdout or "").strip().splitlines()[-1]) if done.returncode == 0 else None
     except (ValueError, IndexError):
-        return False
-    return isinstance(out, dict) and out.get("status") == "posted"
+        out = None
+    if isinstance(out, dict) and out.get("status") == "posted":
+        return True
+    log(f"{script} post: exit {done.returncode}: {last_error(done)}")
+    return False
 
 
 def answer(results_dir: Path, filename: str, kind: str) -> bool:
@@ -358,7 +386,7 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
     `held` receives the hold taken on the task, for the caller to release."""
     import agent_card
     import card_tap_outcome as outcome
-    log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
+    log = log or _stderr_log
     headers, said = agent_card.reply_words(text)
     if not agent_card.click_tagged(headers):
         return ""
@@ -419,12 +447,13 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
     script, verb = verdict.handler.split(" ")
     argv = [sys.executable, str(Path(repo) / script), "--workspace", str(workspace), verb, "--task-file",
             str(task_file)]
+    done = None
     try:
         done = run(argv, capture_output=True, text=True, timeout=TAP_TIMEOUT_S, stdin=subprocess.DEVNULL,
                    cwd=str(repo), env={**os.environ, outcome.CLAIM_ENV: nonce})
     except OSError as exc:      # the handler never started: nothing ran
         outcome.release(workspace, task, nonce)
-        log(f"{name}: the tap's handler did not start ({type(exc).__name__}); the core takes it")
+        log(f"{name}: the tap's handler did not start: {start_error(exc)}; the core takes it")
         return ""
     except subprocess.SubprocessError as exc:
         log(f"{name}: the tap's handler gave no outcome ({type(exc).__name__}); told as unconfirmed, never re-run")
@@ -432,12 +461,14 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
     else:
         line = outcome.answer_of(done.stdout)
         if not line:
-            log(f"{name}: the tap's handler gave no answer it could read; told as unconfirmed, never re-run")
+            log(f"{name}: the tap's handler gave no answer it could read (exit {done.returncode}: {last_error(done)}); "
+                "told as unconfirmed, never re-run")
             line = outcome.UNCONFIRMED
     if not outcome.finish(workspace, task, nonce, line):
         log(f"{name}: the tap's outcome was not recorded; held, its retry tells it as unconfirmed")
         return HELD
-    log(f"{name}: a tap on the {verdict.command.kind} card acted on in code")
+    failed = f" (exit {done.returncode}: {last_error(done)})" if done and done.returncode else ""
+    log(f"{name}: a tap on the {verdict.command.kind} card acted on in code{failed}")
     return reply(line)
 
 
@@ -524,7 +555,7 @@ def intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path = 
 
 
 def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, run, log, held: list) -> str:
-    log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
+    log = log or _stderr_log
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
         tapped = tap(task_file, text, workspace, results_dir, repo, run, log, held=held)
@@ -574,7 +605,7 @@ def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, 
     lead = limit_lead(workspace)
     if lead:
         req = dict(req, lead=lead, kind="quota", kinds=["quota"])   # one limit card, whatever was asked
-    if not post(req, workspace, repo, run):
+    if not post(req, workspace, repo, run, log):
         log(f"{Path(task_file).name}: the {req['kind']} card was not posted; the core takes it")
         return ""
     what = " and ".join(req.get("kinds") or [req["kind"]])
@@ -600,7 +631,7 @@ def worker_dm(workspace: Path, room: str) -> bool:
 
 def _worker_intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, run, log, held: list) -> str:
     """A worker's: a tap on its own model card, or the owner's bare model request in their DM with it."""
-    log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
+    log = log or _stderr_log
     name = Path(task_file).name
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
@@ -620,7 +651,7 @@ def _worker_intercept(task_file: Path, workspace: Path, results_dir: Path, repo:
     hold = _hold(task_file, workspace, held)
     if hold is None or hold:
         return hold or ""
-    if not post(req, workspace, repo, run):
+    if not post(req, workspace, repo, run, log):
         log(f"{name}: the worker's card was not posted; the worker takes it")
         return ""
     kind = req["kinds"][0]
