@@ -629,7 +629,12 @@ part is dropped, and beats without it for the next hour. Examples:
   when a newer serve of the same task is held here, which that serve's ack decides.
 - **`POST /v1/tasks/heartbeat`** `{worker_id, tasks:[{task_id, worker_id, execution_generation}]}`
   is sent every 15 s for every attempt with a generation, for as long as the bridge holds it, even
-  while the client heartbeat (60 s) is backing off: it is the only way a Stop reaches a running
+  while the client heartbeat (60 s) is backing off. An item also carries `taken`: `true` once a session has worked on
+  the task (a turn row newer than its file, a running Codex seat's copy, or a result), `false` only while its queued file is
+  surely untouched, and no field when the bridge can't tell (its rows can't be read, or no session here has written any for
+  seven days). A server may leave the time under `false` out of the task's working age; it ignores the field if it doesn't
+  know it. The bridge itself never runs an Action with a `task_id` other than `room.task.progress`: a server may count the
+  others as the agent's own report. It beats this often because it is the only way a Stop reaches a running
   task. While one is held, the task long poll returns when the next beat is due. An attempt whose
   task file has left the queue with no result, no claim and no turn activity for 10 min is never
   going to be answered: its beats stop and it is posted as `status: failed` with `no_send`. So is

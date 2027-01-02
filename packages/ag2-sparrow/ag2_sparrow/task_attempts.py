@@ -47,6 +47,8 @@ STALLED_UNOBSERVED_S = 7200
 ACTIVITY_TAIL_BYTES = 256 * 1024
 # How many days of older rows are looked through for one task.
 TOUCHED_DAYS = 32
+# How recent a row of any session must be to show that this install's hooks write them at all.
+HOOKS_SEEN_DAYS = 7
 ACTIVE_TASKS_PATH = "/v1/tasks/active"
 ACTIVE_TASKS_LIMIT = 200
 PROTOCOL_VERSION = 2
@@ -587,8 +589,10 @@ class TaskAttempts:
 
     # ── beats: a snapshot sent with no lock, each answer applied by its own transition ──
     def beat_snapshot(self, wire_tids, *, phase: "str | None" = None,
-                      step_summary: "str | None" = None) -> "tuple[list, dict]":
-        """The beat items for every live attempt, and the token each was sent under."""
+                      step_summary: "str | None" = None,
+                      taken: "Callable | None" = None) -> "tuple[list, dict]":
+        """The beat items for every live attempt, and the token each was sent under. `taken(wire id, record)` says whether
+        a session has touched the task: its None leaves the field out."""
         if self.task_beat_disabled:
             return [], {}
         data = self._read()
@@ -604,6 +608,9 @@ class TaskAttempts:
                 item["phase"] = phase
             if step_summary:
                 item["step_summary"] = step_summary[:STEP_SUMMARY_MAX]
+            touched = taken(tid, rec) if taken else None
+            if touched is not None:
+                item["taken"] = touched
             tasks.append(item)
         return tasks, tokens
 
@@ -1874,13 +1881,18 @@ def last_touched(state_dir: Path, task_id: str, since: float, now: "float | None
     """`last_activity` at or after `since`, the rows that left the log included: it keeps only the newest few hundred of
     all sessions, and the older ones go to one file per UTC day. None when there is no such row. A file that can't be read
     counts as a row at `since`, so that nothing is taken for untouched on the strength of it."""
-    now = time.time() if now is None else now
+    newest, unread = _touched(state_dir, task_id, since, time.time() if now is None else now)
+    return max(since, newest or since) if unread else newest
+
+
+def _touched(state_dir: Path, task_id: str, since: float, now: float) -> "tuple[float | None, bool]":
+    """(the newest such row, whether a file could not be read)."""
     # The log first: a row moves from it to a day's file, never back.
     names, day = ["agent-activity.jsonl"], max(since, now - TOUCHED_DAYS * 86400)
     while day < now + 86400:
         names.append(f"agent-activity.archive.{time.strftime('%Y-%m-%d', time.gmtime(day))}.jsonl")
         day += 86400
-    newest, named = None, task_id.encode()
+    newest, unread, named = None, False, task_id.encode()
     for name in names:
         try:
             with open(Path(state_dir) / name, "rb") as fh:
@@ -1888,7 +1900,7 @@ def last_touched(state_dir: Path, task_id: str, since: float, now: "float | None
         except FileNotFoundError:
             continue
         except OSError:
-            newest = max(since, newest or since)
+            unread = True
             continue
         for line in rows:
             try:
@@ -1897,7 +1909,38 @@ def last_touched(state_dir: Path, task_id: str, since: float, now: "float | None
                 continue
             if row and row[0] == task_id and row[1] >= since:
                 newest = max(row[1], newest or row[1])
-    return newest
+    return newest, unread
+
+
+def touched_since(state_dir: Path, task_id: str, since: float, now: "float | None" = None) -> "bool | None":
+    """Whether a session has written a row naming this task since `since`. None when that can't be told: a file can't be
+    read, `since` is further back than the files are looked through, or no session here has written any row of late."""
+    now = time.time() if now is None else now
+    newest, unread = _touched(state_dir, task_id, since, now)
+    if newest is not None:
+        return True
+    if unread or since < now - TOUCHED_DAYS * 86400 or not _hooks_write(state_dir, now):
+        return None
+    return False
+
+
+def _hooks_write(state_dir: Path, now: float) -> bool:
+    """Whether any session's hooks wrote a row here in the last HOOKS_SEEN_DAYS: without one, silence says nothing."""
+    names = ["agent-activity.jsonl"] + [f"agent-activity.archive.{time.strftime('%Y-%m-%d', time.gmtime(now - n * 86400))}.jsonl"
+                                        for n in range(HOOKS_SEEN_DAYS + 1)]
+    for name in names:
+        try:
+            with open(Path(state_dir) / name, "rb") as fh:
+                for line in fh:
+                    try:
+                        row = session_row(json.loads(line))
+                    except ValueError:
+                        continue
+                    if row and row[1] >= now - HOOKS_SEEN_DAYS * 86400:
+                        return True
+        except OSError:
+            continue
+    return False
 
 
 def session_row(rec) -> "tuple[str, float, str] | None":

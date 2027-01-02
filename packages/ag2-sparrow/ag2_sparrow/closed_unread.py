@@ -135,6 +135,8 @@ def _said(value: str) -> str:
 
 
 def _why(reason: str) -> str:
+    if reason == "max_untaken_age_exceeded":
+        return "no session read it in time"
     return "it waited too long" if reason in _TOO_LONG else f"reason {_said(reason)}" if reason else "no reason given"
 
 
