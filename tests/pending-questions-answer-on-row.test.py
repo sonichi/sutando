@@ -182,7 +182,79 @@ class Chose(Row):
         wire = req.to_wire()
         self.assertEqual((req.status, wire["status"]), ("cancelled", "cancelled"))
         self.assertEqual(wire["outcome"], {"state": "closed", "text": "Answered in chat: Approve"})
-        self.assertTrue(fallback_body(req).endswith("\n\nAnswered in chat: Approve"), fallback_body(req))
+        self.assertEqual(fallback_body(req).split("\n")[0], "Answered in chat: Approve")
+        self.assertIn("It asked: Merge ask-1?", fallback_body(req))
+
+    def test_a_close_without_a_button_says_why_on_the_cards_first_line(self):
+        for n, (how, first) in enumerate((("superseded", "Closed, no answer needed"),
+                                          ("expired", "Closed, no answer needed: it expired"),
+                                          ("chat", "Answered in chat"), (None, "Closed, no answer needed"))):
+            ask = f"ask-how-{n}"
+            card = self.m.create(HumanRequirement(
+                kind="choice", runtime=cards.CARD_RUNTIME, message="Keep it?", guard=ask,
+                actions=[Action(id="approve", kind="confirmation", label="Approve")], subject={"ask_id": ask}))
+            with mock.patch.object(adapter, "_close_row", lambda *a, **k: (True, "closed")), \
+                    mock.patch.object(adapter, "_card_decides", lambda ws, ask_id: ""):
+                ok, msg = adapter.resolve(self.ws, ask, "Resolved", how=how)
+            self.assertTrue(ok, msg)
+            body = fallback_body(self.m.get(card.id))
+            self.assertEqual(body.split("\n")[0], first, how)
+            self.assertNotIn("needs a decision", body)
+
+    def test_a_reason_given_with_why_is_on_the_card_and_kept_off_another_rooms_row(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Resolved", how="superseded", why="this change  was dropped")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.answer_cell(), "superseded, no answer given")
+        self.assertEqual(fallback_body(self.m.get(self.card.id)).split("\n")[0],
+                         "Closed, no answer needed: this change was dropped")
+
+    def test_the_row_carries_a_reason_only_for_a_question_in_the_rows_own_room(self):
+        for n, (room, cell) in enumerate(((ROOM, "superseded, no answer given. dropped"),
+                                          ("!other:s", "superseded, no answer given"))):
+            ask = f"ask-{n + 1}"
+            self.m.cancel(self.card.id) if ask == "ask-1" else None
+            self.m.create(HumanRequirement(
+                kind="choice", runtime=cards.CARD_RUNTIME, message="Keep it?", guard=ask, room=room,
+                actions=[Action(id="approve", kind="confirmation", label="Approve")], subject={"ask_id": ask}))
+            ok, msg = adapter.resolve(self.ws, ask, "Resolved", how="superseded", why="dropped")
+            self.assertTrue(ok, msg)
+            self.assertEqual(self.answer_cell(ask), cell, room)
+
+    def test_an_answered_close_without_how_says_answered_on_the_card(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered")
+        self.assertTrue(ok, msg)
+        self.assertEqual(fallback_body(self.m.get(self.card.id)).split("\n")[0], "Answered")
+
+    def test_a_row_the_owner_set_to_answered_closes_its_card_as_answered(self):
+        for n, (status, first) in enumerate((("Answered", "Answered"), ("Resolved", "Closed, no answer needed"))):
+            ask = f"ask-{n + 1}"
+            if ask != "ask-1":
+                self.m.create(HumanRequirement(
+                    kind="choice", runtime=cards.CARD_RUNTIME, message="Keep it?", guard=ask,
+                    actions=[Action(id="approve", kind="confirmation", label="Approve")], subject={"ask_id": ask}))
+            self.store.close(ask, status)
+            gone = []
+            adapter._retire_closed_cards(self.ws, self.store, self.m, gone)
+            self.assertEqual(len(gone), 1, status)
+            self.assertEqual(fallback_body(self.m.get(gone[0])).split("\n")[0], first)
+
+    def test_the_reader_command_passes_why_on_and_its_refusals_hold(self):
+        reader = sys.modules[fallback_body.__module__] and __import__("pending_questions_reader")
+        with mock.patch.object(reader, "_adapter", lambda a: (adapter, None)):
+            run = lambda *more: reader.main(["resolve", "ask-1", "--workspace", str(self.ws), *more])
+            for bad in (["--how", "chat", "--why", "dropped"], ["--why", "x" * 121]):
+                self.assertEqual(run(*bad), 1, bad)
+                self.assertEqual(self.m.get(self.card.id).status, "pending")
+            self.assertEqual(run("--how", "superseded", "--why", "dropped"), 0)
+        self.assertEqual(self.m.get(self.card.id).closed_note(), "Closed, no answer needed: dropped")
+
+    def test_why_is_refused_with_an_answer_or_when_long_and_nothing_changes(self):
+        for kw in ({"chose": "Approve"}, {"how": "chat"}, {"how": "superseded", "why": "x" * 121}, {"status": "Answered"}):
+            ok, msg = adapter.resolve(self.ws, "ask-1", **{"status": "Resolved", "why": "dropped", **kw})
+            self.assertFalse(ok, kw)
+            self.assertIn("--why", msg)
+        self.assertEqual(self.m.get(self.card.id).status, "pending")
+        self.assertIsNone(self.answer_cell())
 
     def test_the_option_id_names_it_too(self):
         ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="option-1")
@@ -294,7 +366,7 @@ class Chose(Row):
         req = self.m.get(self.card.id)
         self.assertEqual(req.status, "cancelled")
         self.assertEqual(req.to_wire()["outcome"], {"state": "closed", "text": "Answered in chat: Approve"})
-        self.assertTrue(fallback_body(req).endswith("Answered in chat: Approve"))
+        self.assertTrue(fallback_body(req).startswith("Answered in chat: Approve\n"))
 
     def test_an_unknown_option_is_refused_and_nothing_changes(self):
         ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Reject")
@@ -317,12 +389,12 @@ class Chose(Row):
         self.assertIn("answered the card", msg)
         self.assertIsNone(self.answer_cell())
 
-    def test_without_chose_the_close_reads_as_before(self):
+    def test_without_chose_the_card_says_only_that_it_was_answered_in_chat(self):
         adapter.resolve(self.ws, "ask-1", "Answered", how="chat")
         req = self.m.get(self.card.id)
         self.assertEqual(self.answer_cell(), "answered in chat, no button pressed")
-        self.assertNotIn("outcome", req.to_wire())
-        self.assertTrue(fallback_body(req).endswith("— Cancelled."))
+        self.assertEqual(req.to_wire()["outcome"], {"state": "closed", "text": "Answered in chat"})
+        self.assertEqual(fallback_body(req).split("\n")[0], "Answered in chat")
 
     def test_a_long_option_label_still_fits_the_result_line(self):
         long = "Ship " + "x" * 300

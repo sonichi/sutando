@@ -865,11 +865,11 @@ class ClosedElsewhere(_Room):
             self.store.client.set_cells(room_db.DB_SCHEMA, self.store._rid(a), {"status": "answered"})
         real, calls = self.m.cancel, []
 
-        def cancel_once(req_id):
+        def cancel_once(req_id, note=""):
             if calls:
                 raise OSError("store full")
             calls.append(req_id)
-            return real(req_id)
+            return real(req_id, note)
         with mock.patch.object(self.m, "cancel", side_effect=cancel_once):
             out = room_db.reconcile_pass(self.ws, manager=self.m)
         self.assertEqual(out["retired"], calls)

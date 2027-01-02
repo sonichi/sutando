@@ -364,7 +364,9 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   quoted, only when the question's room is the room the rows live in; otherwise it says `with a note in the
   DM` and the words stay there. A close with no button says how: `resolve --how chat` (`answered in chat, no
   button pressed`), `--how superseded`, `--how expired`, and none: `closed by the asking agent, no button
-  pressed`. An answer the owner gave by setting Status on the row himself has none. `status <ask-id>` prints it.
+  pressed`. A close that answers nothing takes `--why "<short reason>"` (at most 120 characters); the closed
+  card's first line reads `Closed, no answer needed: <reason>`, without the reason when none is given. The
+  row carries the reason only when the question's room is the room the rows live in, as with typed words. An answer the owner gave by setting Status on the row himself has none. `status <ask-id>` prints it.
 - To confirm an owner's tap on a card another agent filed: `python3 src/pending_questions_reader.py
   status <ask-id> [--json]` (also `q-<ask-id>` or `q-<ask-id>~<host hash>`, another host's row).
   Read-only: the row's owner Status, Closed mark and whether a click token is there (never the

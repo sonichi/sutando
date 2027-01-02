@@ -198,7 +198,9 @@ class RequestCancellationTests(unittest.TestCase):
                 self.assertEqual(cancelled["op"], "edit")
                 self.assertEqual(cancelled["event_id"], "$synthetic-" + before.id)
                 self.assertEqual(cancelled["extra_content"][WIRE_FIELD]["status"], "cancelled")
-                self.assertIn("Cancelled", cancelled["body"])
+                # Only a decision card says on its first line that no answer is needed.
+                self.assertIn("Closed, no answer needed\n" if kind == "elicitation" else "Cancelled",
+                              cancelled["body"])
                 self.assertEqual(self.cli("task", "status", tid), {"taskId": tid, "state": "pending"})
                 snapshots[rid] = self.snapshot(rid)
                 self.cli("request", "cancel", rid)

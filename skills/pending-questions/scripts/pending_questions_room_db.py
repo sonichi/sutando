@@ -236,7 +236,8 @@ def _retire_closed_cards(ws: Path, store, manager, gone: list) -> None:
     status = {e["ask_id"]: e["status"] for e in store.entries()}  # one room read, before any cancel
     for req in live:
         ask_id = (req.subject or {}).get("ask_id") or req.guard
-        if ask_id and status.get(ask_id) in TERMINAL and cards.cancel_if_pending(manager, req.id):
+        note = "Answered" if status.get(ask_id) == "Answered" else ""
+        if ask_id and status.get(ask_id) in TERMINAL and cards.cancel_if_pending(manager, req.id, *([note] if note else [])):
             gone.append(req.id)
 
 
@@ -324,7 +325,21 @@ def local_close_allowed(ws: Path, ask_id: str) -> tuple:
 HOW_CLOSED = {"chat": "answered in chat, no button pressed", "superseded": "superseded, no answer given",
               "expired": "expired, no answer given"}
 NOTE_IN_DM = "with a note in the DM"
+WHY_MAX = 120
 ANSWERED_IN_CHAT = cards.ANSWERED_IN_CHAT
+#: A retired card's first line, by how its question was closed; any other reason is the caller's `why`.
+CARD_CLOSED = {"chat": "Answered in chat", "expired": "Closed, no answer needed: it expired"}
+
+
+def _redacted(text) -> str:
+    from chat_redaction import redact_chat_body  # noqa: PLC0415
+    return " ".join(redact_chat_body(str(text)).split())
+
+
+def _card_room(manager, ask_id: str) -> Optional[str]:
+    """The room of the question's live card, None when no card names one."""
+    return next((r.room for r in manager.active() if r.runtime == cards.CARD_RUNTIME
+                 and ((r.subject or {}).get("ask_id") or r.guard) == ask_id and r.room), None)
 
 
 def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
@@ -341,6 +356,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
         return f"{ANSWERED_IN_CHAT}{answer['chose']}"
     if not answer.get("label"):
         said = HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        if answer.get("reason") and store_room and answer.get("room") == store_room:
+            return f"{said}. {_redacted(answer['reason'])}"   # another room's reason stays on its card
         return f"{said}. {answer['why']}" if answer.get("why") else said
     at = answer.get("at")
     when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
@@ -389,7 +406,7 @@ def _question_named(manager, given: str) -> tuple:
 
 
 def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None, how: Optional[str] = None,
-            chose: Optional[str] = None) -> tuple:
+            chose: Optional[str] = None, why: Optional[str] = None) -> tuple:
     """`_close_row`, then the question's decision card is retired once the row is closed (or recorded
     closed) or the room refuses the close, so no later click can read as a decision. The row's Answer
     cell says what closed it: `answer` ({label, at, words, room}: the option pressed), else `how` (chat,
@@ -397,7 +414,14 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
     question's card can still be tapped, or when a tap already answered it. `chose` (an option's id or exact
     label of the live card; implies `chat`) only records and shows it, as "Answered in chat: <label>" on the
     row and the closed card: an unknown one is refused with nothing changed, and nothing is carried out.
+    `why` is a short reason for a close that answers nothing, shown on the closed card, and on the row only
+    when the question's room is the room the rows live in.
     The id of the question's card or row will do for `ask_id`."""
+    reason = " ".join((why or "").split())
+    if reason and (how == "chat" or chose or answer is not None or status == "Answered"):
+        return False, "not closed: --why is for a close with no answer; nothing changed"
+    if len(reason) > WHY_MAX:
+        return False, f"not closed: --why takes at most {WHY_MAX} characters; nothing changed"
     manager = manager or cards.manager_for(workspace)
     ask_id, why = _question_named(manager, ask_id)
     if ask_id is None:
@@ -415,13 +439,19 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
         if label is None:
             return False, f"not closed: {why}"
     ok, msg = _close_row(workspace, ask_id, status,
-                         answer if answer is not None else {"how": how, **({"chose": label} if label else {})})
+                         answer if answer is not None
+                         else {"how": how, **({"chose": label} if label else {}),
+                               **({"reason": reason, "room": _card_room(manager, ask_id)} if reason else {})})
     if label and not ok:
         return False, (f"the card is closed as “{ANSWERED_IN_CHAT}{label}” but the row was not written: {msg}; "
                        "run the same command again to finish")
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
-            gone = cards.retire_cards(manager, ask_id)
+            note = f"Closed, no answer needed: {_redacted(reason)}" if reason else CARD_CLOSED.get(how, "")
+            if status == "Answered" and how != "chat":
+                label_given = answer.get("label") if isinstance(answer, dict) else None
+                note = f"Answered: {_redacted(label_given)}" if label_given else "Answered"
+            gone = cards.retire_cards(manager, ask_id, note)
         except Exception as e:  # noqa: BLE001 — the row's close stands; a live card is only reported
             msg += f"; its decision card could not be retired ({type(e).__name__}: {e})"
         else:

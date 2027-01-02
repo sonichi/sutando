@@ -2749,6 +2749,8 @@ class AboutAPullRequest(_Ws):
         self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
         line = "No longer needed: #12 is merged."
         self.assertEqual(room_db.cards.manager_for(self.ws).get(card).closed_note(), line)
+        from hitl.projector import fallback_body
+        self.assertEqual(fallback_body(room_db.cards.manager_for(self.ws).get(card)).split("\n")[0], line)
         self.assertEqual(self.row()["cells"]["answer"], f"superseded, no answer given. {line}")
 
     def test_a_second_pass_at_the_same_time_does_nothing(self):

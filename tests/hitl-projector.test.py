@@ -484,6 +484,37 @@ class FallbackWhereTests(unittest.TestCase):
             self.assertNotIn("(on ", fallback_body(make_req(device=None)))
 
 
+class ClosedDecisionFirstLineTests(unittest.TestCase):
+    """A finished decision card reads as closed from its first line; an open one is unchanged."""
+
+    def card(self, status="pending", chosen=None, note="", **subject):
+        req = make_req(kind="choice", message="Merge it?", device=None,
+                       actions=[Action(id="approve", kind="confirmation", label="Approve")])
+        req.status, req.chosen_action = status, chosen
+        req.subject = {**subject, **({"closed_note": note} if note else {})}
+        return req
+
+    def test_each_finished_state_says_so_first_and_then_what_it_asked(self):
+        for req, first in (
+                (self.card("resolved", "approve"), "Answered: Approve"),
+                (self.card("cancelled", "approve"), "Answered: Approve"),
+                (self.card("resolved"), "Closed"),
+                (self.card("cancelled"), "Closed, no answer needed"),
+                (self.card("expired"), "Closed, no answer needed: it expired"),
+                (self.card("cancelled", note="No longer needed: a newer question replaced it."),
+                 "No longer needed: a newer question replaced it."),
+                (self.card("cancelled", "approve", note="Closed: already closed"), "Closed: already closed")):
+            self.assertEqual(fallback_body(req), f"{first}\n\nIt asked: Merge it?", (req.status, first))
+
+    def test_an_open_card_is_unchanged(self):
+        for status in ("pending", "in_progress"):
+            self.assertEqual(fallback_body(self.card(status)), "Sutando needs a decision — Merge it?")
+
+    def test_a_card_with_a_receipt_keeps_its_own_lines(self):
+        req = self.card("resolved", "approve", receipt={"outcome": "done"})
+        self.assertEqual(fallback_body(req), "Sutando needs a decision — Merge it?\n\n✓ Done.")
+
+
 class ArchiveTests(unittest.TestCase):
     """A settled record leaves the live set, so the per-pulse scan does not grow."""
 

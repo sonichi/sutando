@@ -88,6 +88,18 @@ _RECEIPT_NOT_DONE = "— Not done."
 _RECEIPT_STILL_BLOCKED = "— Still blocked."
 
 
+def _closed_line(req: HumanRequirement) -> str:
+    """A finished decision card's first line: that it is closed, and why where that is recorded."""
+    if req.closed_note():
+        return req.closed_note()
+    label = next((a.label for a in req.actions if a.id == req.chosen_action), "")
+    if label:
+        return f"Answered: {label}"
+    if req.status == STATUS_EXPIRED:
+        return "Closed, no answer needed: it expired"
+    return "Closed, no answer needed" if req.status == STATUS_CANCELLED else "Closed"
+
+
 def fallback_body(req: HumanRequirement) -> str:
     """Plain-text rendering for clients that ignore the hitl content field."""
     device = req.wire_device() or {}
@@ -98,6 +110,10 @@ def fallback_body(req: HumanRequirement) -> str:
     # A card in plain words names who is stopped itself: no alarm and no machine name around it.
     head = req.shown_message() if (req.subject or {}).get("plain") else f"{lead} — {req.shown_message()}{where}"
     receipt = (req.subject or {}).get("receipt")
+    if (req.terminal and not isinstance(receipt, dict) and category_of(req.kind) == CATEGORY_DECISION
+            and not held_taps.closed(req)):
+        # A client that shows only the first line must not read a finished card as an open question.
+        return f"{_closed_line(req)}\n\nIt asked: {req.shown_message()}{where}"
     if req.terminal and isinstance(receipt, dict):
         closer = _RECEIPT_LINES.get(receipt.get("outcome"), _RECEIPT_NOT_DONE)
         if receipt.get("outcome") == "done" and (req.subject or {}).get("superseded"):

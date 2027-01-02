@@ -111,13 +111,16 @@ def cmd_resolve(args: list) -> int:
     ap.add_argument("--answered", action="store_true", help="mark it Answered, not Resolved")
     ap.add_argument("--how", choices=("chat", "superseded", "expired"), default=None,
                     help="how it was closed when no option button was pressed; the row's Answer says so")
+    ap.add_argument("--why", default=None, help="a short reason no answer is needed, shown on the closed "
+                    "card (on the row only in its room)")
     ap.add_argument("--chose", default=None, help="the option (id or exact label) the owner's words chose; "
                     "recorded and shown as 'Answered in chat: <label>', never carried out")
     ap.add_argument("--workspace", default=None, help=argparse.SUPPRESS)
     opts = ap.parse_args(args)
     import pending_questions_room_db as adapter  # noqa: PLC0415
     ok, msg = adapter.resolve(_workspace(opts.workspace), opts.ask_id, "Answered" if opts.answered else "Resolved",
-                              how=opts.how, **({"chose": opts.chose} if opts.chose else {}))
+                              how=opts.how, **({"chose": opts.chose} if opts.chose else {}),
+                              **({"why": opts.why} if opts.why else {}))
     print(msg)
     return 0 if ok else 1
 
