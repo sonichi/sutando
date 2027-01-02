@@ -427,6 +427,8 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`web-voice-transport.ts`** — web-voice-transport — the framework-agnostic browser voice-client CORE.
 - **`wedge_probes.py`** — Watcher and standby wedge signatures for the shared wedge detector: pure probes that publish nothing.
 - **`window-rows.sh`** — Sourced: a taller tmux window while one line is typed and confirmed.
+- **`windows_file_holders.py`** — Which of a process's files it holds open, on Windows: what `lsof -p` answers elsewhere.
+- **`windows_process.py`** — What Windows records about a process, read through the system's own calls.
 - **`work-request-check.ts`** — The relay agent's text-model decisions.
 - **`work-request-rules.ts`** — The relay agent's default check on a `work` request: local rules, no model call.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?

@@ -115,19 +115,21 @@ def _write(path: Path, records: List[dict]) -> None:
 
 
 @contextmanager
-def _locked(workspace: Path, shared: bool = False):
+def _locked(workspace: Path, shared: bool = False, name: Optional[str] = None, timeout: Optional[float] = None):
     from file_lock import locked_file  # noqa: PLC0415
     path = store_path(workspace)
-    if shared:
-        path = path.with_name("commitments-room-claims.json")
+    if shared or name:
+        path = path.with_name(name or "commitments-room-claims.json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with locked_file(path.with_name(path.name + ".lock")):
+    with locked_file(path.with_name(path.name + ".lock"), timeout=timeout):
         yield path
 
 
-def mutate(workspace: Path, fn: Callable[[List[dict]], object], *, shared: bool = False):
-    """Run `fn` on the records under the lock; whatever it leaves is published whole."""
-    with _locked(workspace, shared) as path:
+def mutate(workspace: Path, fn: Callable[[List[dict]], object], *, shared: bool = False,
+           name: Optional[str] = None, timeout: Optional[float] = None):
+    """Run `fn` on the records under the lock; whatever it leaves is published whole. `name` is another
+    record list beside the cache; `timeout` bounds the wait for the lock (file_lock.LockTimeout)."""
+    with _locked(workspace, shared, name, timeout) as path:
         records = read(workspace, path)
         out = fn(records)
         _write(path, records)

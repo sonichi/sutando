@@ -232,11 +232,31 @@ class PlatformBackends(unittest.TestCase):
                 platform.subprocess, "run",
                 return_value=completed(stdout=" TCP  0.0.0.0:7845  0.0.0.0:0  LISTENING  42\n")):
             self.assertTrue(platform.is_port_in_use(7845))
-        with mac, win, linux, patch.object(
+        # The connection probe is pinned: a real listener on 7845 must not decide these.
+        with mac, win, linux, patch.object(platform, "_port_accepts", return_value=False), patch.object(
                 platform.subprocess, "run", return_value=completed(stdout="")):
             self.assertFalse(platform.is_port_in_use(7845))
-        with mac, win, linux, patch.object(
+        with mac, win, linux, patch.object(platform, "_port_accepts", return_value=False), patch.object(
                 platform.subprocess, "run", side_effect=RuntimeError):
+            self.assertFalse(platform.is_port_in_use(7845))
+
+    def test_windows_finds_a_listener_netstat_does_not_list(self):
+        import socket
+        mac, win, linux = self.platform(windows=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+            with mac, win, linux, patch.object(
+                    platform.subprocess, "run", return_value=completed(stdout="")):
+                self.assertTrue(platform.is_port_in_use(port), "netstat listed nothing; the port answers")
+        with mac, win, linux, patch.object(
+                platform.subprocess, "run", return_value=completed(stdout="")):
+            self.assertFalse(platform.is_port_in_use(port), "closed again: nothing answers")
+        # macOS and Linux keep lsof as the only answer.
+        mac, win, linux = self.platform(linux=True)
+        with mac, win, linux, patch.object(platform, "_port_accepts", side_effect=AssertionError), \
+                patch.object(platform.subprocess, "run", return_value=completed(returncode=1)):
             self.assertFalse(platform.is_port_in_use(7845))
 
     def test_capture_screen_backends(self):

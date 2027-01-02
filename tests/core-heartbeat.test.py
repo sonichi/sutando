@@ -183,16 +183,19 @@ class TestHeartbeatWrite(unittest.TestCase):
             self.assertIn(k, data)
         # locality (Track 10): {kind, host}, self-reported. Default kind=local.
         self.assertEqual(data["locality"], {"kind": "local", "host": _short_host()})
+        default_socket = "/tmp/sutando-tmux.sock"
+        if os.name == "nt":  # no /tmp there: what `sutando-config.sh tmux-socket` prints
+            default_socket = tempfile.gettempdir().replace(os.sep, "/").rstrip("/") + "/sutando-tmux.sock"
         # session: what tmux says this core is IN, not what the env claims.
         self.assertEqual(data["session"], core_heartbeat._observed_session(
-            os.environ.get("SUTANDO_TMUX_SOCKET", "/tmp/sutando-tmux.sock")))
+            os.environ.get("SUTANDO_TMUX_SOCKET", default_socket)))
 
         # socket: the runtime-authored tmux socket the core runs on. Consumed by
         # `sutando-config.sh runtime` so the AgentRuntime descriptor reports the
         # real socket (incl. custom sockets) independent of a caller's env.
         self.assertEqual(
             data["socket"],
-            os.environ.get("SUTANDO_TMUX_SOCKET", "/tmp/sutando-tmux.sock"),
+            os.environ.get("SUTANDO_TMUX_SOCKET", default_socket),
         )
         self.assertIsInstance(data["started_at"], float)
         self.assertIsInstance(data["last_beat_at"], float)

@@ -190,6 +190,63 @@ intent from the words: you judge whether the message defers anything, and the ga
 that the judgement was written. The marker lines are removed before the body is delivered. Remove
 the skill and results publish as before.
 
+## The owner's open asks
+
+A second list, off by default: what the owner asked for and cannot see yet. It has no dates. An ask that
+waits for an event with a follow-up action stays a commitment row (above).
+
+Turn it on for one agent: put the first two in the checkout's `.env`, then register the Stop hook with
+`COMMITMENTS_OPEN_ASKS=on SUTANDO_HOOKS_OMIT_TRANSCRIPT_ARCHIVE=1 bash src/install-claude-hooks.sh`:
+
+- `COMMITMENTS_OPEN_ASKS=on`
+- `COMMITMENTS_OPEN_ASKS_ONLY=<instance id>` (`core` for the core; several with commas, no spaces; empty means nobody)
+- `COMMITMENTS_OPEN_ASKS_PER_HOUR=2`, the shipped limit, when you want another one
+
+Claude Code reads a changed settings file while it runs, so a session needs no restart for the hook. A session
+launched from a checkout that already had this skill's settings, but before they were in `.env`, carries the
+shipped `off`: restart that one agent's session (`printenv COMMITMENTS_OPEN_ASKS` in it prints `off`).
+
+Removing the line turns it off at once: nothing is asked, shown or recorded.
+
+**Record** an ask in the turn that handles the owner's task, unless you finish it in that turn. You judge
+whether it is an ask, and whether it is one you hold already; the script copies the owner's words.
+
+```bash
+python3 skills/commitments/scripts/open_asks.py list
+python3 skills/commitments/scripts/open_asks.py record --task <task id> [--same <id>]   # --same: raised again
+```
+
+Otherwise the result says `ask: finished` (they have it with this answer) or `ask: none` on a line of its own;
+the line is removed before delivery. With neither, `src/result_publish.py` turns the result back once. A tap on a
+card is never turned back, but can be recorded when it starts work.
+
+**When your turn ends** you get one open ask in the owner's words. Do its next step, or show whom you wait for:
+
+```bash
+python3 skills/commitments/scripts/open_asks.py step <id> --did "<what you did>"
+python3 skills/commitments/scripts/open_asks.py wait <id> --on <link of your message or pull request>
+python3 skills/commitments/scripts/open_asks.py done <id> --link <message, page or pull request> [--switch <skill>:<KEY>|none]
+python3 skills/commitments/scripts/open_asks.py drop <id> --task <the owner's task that calls it off>
+```
+
+- One `step` is enough to end the turn, also when you wait for what you cannot show (your own helper, a running check).
+- `wait` counts only when the script finds the message sent by an agent of this computer, addressed to somebody
+  outside it (or in the owner's DM), with no answer yet; or a review still requested on an open pull request.
+  It is read again at later turn ends, and the ask is open again once there is an answer or it cannot be read.
+- `done` takes a message in the owner's DM or where they asked, sent after they last raised it; a public https
+  page that answers; or a pull request that is merged, installed here (another repository: deployed) and whose
+  `--switch` reads as on. It checks that the thing is there, not that it is what the owner meant: that is yours.
+
+**Which one, and how often.** New and changed asks first (raised again, its wait ended): raised most often, then
+most recently. Then those shown before, in turn: each after an hour at the earliest, and only when the turn sent
+a message or a result or noted a step. An ask that moved in the turn is skipped. One in a chain of
+turn ends, and at most `COMMITMENTS_OPEN_ASKS_PER_HOUR` in any 60 minutes. Nothing is shown while a task waits for you
+(what `src/check-pending-tasks.sh` holds the turn for), or during a provider limit, a pause, a suspended pool or a shutdown.
+A fault ends the turn as usual and leaves a line in `<workspace>/logs/open-asks.log`.
+
+`<workspace>/state/open-asks.json` holds the words, on this computer only. It is written through
+`commitments_store.mutate` and never filed to a room. Claude sessions only: Codex has no Stop hook here.
+
 ## For agents without Sutando
 
 In the opted-in room's Commitments table, add a row in the same turn as the deferred ask.

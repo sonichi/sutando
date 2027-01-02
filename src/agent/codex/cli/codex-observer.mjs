@@ -2,6 +2,7 @@
 // Read-only observer of the Codex core: publishes its runtime observation record from the rollout
 // file the core's process holds open. Args: --engine --tmux-socket --session [--workspace] [--seat].
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -203,6 +204,9 @@ export function pickRollout(metas) {
   return top.length === 1 ? top[0].path : null;
 }
 
+const threadKind = (meta) => ({parent_thread_id: meta.parent_thread_id || null, agent_path: meta.agent_path || null,
+  subagent: Boolean(meta.source?.subagent)});
+
 export function descendants(rootPid, psText) {
   const children = new Map();
   for (const row of psText.split('\n')) {
@@ -256,14 +260,14 @@ export class Observer {
       this.select(null);
       this.ident.coreIncarnation = incarnation;
     }
-    const paths = await this.deps.openRollouts(panePid);
+    const paths = await this.deps.openRollouts(panePid, incarnation);
     // Only the open files' classification is kept; an unreadable session_meta is retried.
     const kept = new Map();
     for (const p of paths) {
       let kind = this.metas.get(p);
       if (!kind) {
         const meta = await this.deps.readMeta(p);
-        if (meta) kind = {parent_thread_id: meta.parent_thread_id || null, agent_path: meta.agent_path || null, subagent: Boolean(meta.source?.subagent)};
+        if (meta) kind = threadKind(meta);
       }
       if (kind) kept.set(p, kind);
     }
@@ -374,7 +378,9 @@ export function parseArgs(argv) {
   // The seat the record is written for: the core, or a pool worker by its 32-hex id.
   const seat = out.seat || 'core';
   if (!/^(core|[0-9a-f]{32})$/.test(seat)) throw new Error('bad --seat');
-  return {engine: out.engine, tmuxSocket: out['tmux-socket'], session: out.session, workspace: out.workspace || '', seat};
+  // The last two are given by a Windows launcher, where neither lsof nor a bare bash answers.
+  return {engine: out.engine, tmuxSocket: out['tmux-socket'], session: out.session, workspace: out.workspace || '', seat,
+    ...(out['codex-home'] ? {codexHome: out['codex-home']} : {}), ...(out.python ? {python: out.python} : {})};
 }
 
 // partialOk: exit 1 with output is a result (lsof exits 1 when one listed pid has gone).
@@ -391,6 +397,108 @@ function run(file, args, input, partialOk = false) {
 
 export async function lsofRollouts(pids) {
   return rolloutPaths((await run('lsof', ['-a', '-p', pids.join(','), '-Fn'], undefined, true)) || '');
+}
+
+// Epoch seconds of the start time in a `<pid>:<lstart, UTC>` incarnation; 0 when unreadable.
+export function incarnationStart(incarnation) {
+  const at = String(incarnation || '').indexOf(':');
+  const ms = at < 0 ? NaN : Date.parse(`${incarnation.slice(at + 1)} UTC`);
+  return Number.isFinite(ms) ? ms / 1000 : 0;
+}
+
+// Rollouts under <codexHome>/sessions/YYYY/MM/DD created at or after `since` (epoch s), oldest
+// first. Day directories are named in local time: two days of slack cover any zone.
+export function sessionRollouts(codexHome, since, io = fs) {
+  const list = (dir, pattern) => {
+    try { return io.readdirSync(dir).filter((name) => pattern.test(name)).sort(); } catch { return []; }
+  };
+  const root = path.join(codexHome, 'sessions');
+  const found = [];
+  for (const y of list(root, /^\d{4}$/)) {
+    for (const m of list(path.join(root, y), /^\d{2}$/)) {
+      for (const d of list(path.join(root, y, m), /^\d{2}$/)) {
+        if (Date.UTC(Number(y), Number(m) - 1, Number(d) + 2) / 1000 < since) continue;
+        const day = path.join(root, y, m, d);
+        for (const name of list(day, /^rollout-.*\.jsonl$/)) {
+          try {
+            const born = io.statSync(path.join(day, name)).birthtimeMs / 1000;
+            if (born >= since) found.push({path: path.join(day, name), born});
+          } catch { /* gone between the listing and the stat */ }
+        }
+      }
+    }
+  }
+  return found.sort((a, b) => a.born - b.born || (a.path < b.path ? -1 : 1)).map((f) => f.path);
+}
+
+const ASK_AT_ONCE = 20;
+const ASK_AGAIN_MS = 60000;
+const ASK_NEWER_TIMES = 3;
+
+// Windows has no lsof, so the system is asked which program has each rollout open
+// (src/windows_file_holders.py), and the seat's are those its own processes hold: a thread of another
+// Codex in the same home and folder is never taken. `ask(incarnation, paths)` answers
+// {files: [[holder, pid], ...]} or {error}; `say(why)` gets one line when there is no session to follow.
+// A start time only narrows down what to ask about. Each file takes about a tenth of a second, so once
+// the seat's one thread is found, only that file (once a minute, for a seat that goes back to an older
+// thread) and newer ones (a few times) are asked about.
+export function heldRollouts(codexHome, readMeta, ask, say, io = fs, clock = Date.now) {
+  let seen = '', known = new Map(), found = '', said = '';
+  const tell = (why) => { if (why !== said) { said = why; if (why) say(why); } };
+  const due = (files) => files.filter((file, n) => {
+    const was = known.get(file);
+    if (!was) return true;
+    if (was.kind?.exec) return false;
+    if (was.holder === 'own' && !found) return true;  // after /new two are open until Codex closes the older one
+    // Again after a while: a program that only reads the file can be named for a moment, and Codex can
+    // open it a moment after it is there.
+    if (clock() - was.asked <= ASK_AGAIN_MS) return false;
+    return !found || file === found || (n > files.indexOf(found) && was.holder !== 'own' && was.times < ASK_NEWER_TIMES);
+  });
+  const learn = async (incarnation, files) => {
+    for (let i = 0; i < files.length; i += ASK_AT_ONCE) {
+      const paths = files.slice(i, i + ASK_AT_ONCE);
+      const answer = await ask(incarnation, paths);
+      if (!Array.isArray(answer?.files) || answer.files.length !== paths.length) return answer?.error || 'no answer';
+      for (const [n, [holder, pid]] of answer.files.entries()) {
+        const was = known.get(paths[n]);
+        known.set(paths[n], {holder, pid, asked: clock(), times: (was?.times || 0) + 1, kind: was?.kind});
+      }
+    }
+    return '';
+  };
+  return async (panePid, incarnation) => {
+    const since = incarnationStart(incarnation);
+    if (!since) return [];
+    if (incarnation !== seen) [seen, known, found] = [incarnation, new Map(), ''];
+    const files = sessionRollouts(codexHome, since, io);
+    for (const file of known.keys()) if (!files.includes(file)) known.delete(file);
+    const failed = await learn(incarnation, due(files));
+    if (failed) {
+      found = '';
+      tell(`no session: Windows did not say which program has a session file open (${failed})`);
+      return [];
+    }
+    const own = [];
+    for (const file of files) {
+      const was = known.get(file);
+      if (was.holder !== 'own') continue;
+      const meta = !was.kind && await readMeta(file);
+      if (meta) was.kind = {...threadKind(meta), exec: meta.source === 'exec'};
+      if (!was.kind?.exec) own.push(file);  // a `codex exec` the core runs is not its thread
+    }
+    const kinds = own.map((file) => known.get(file).kind);
+    found = pickRollout(kinds.map((kind, n) => kind && {...kind, path: own[n]})) || '';
+    const last = files.at(-1);
+    if (found || !last) tell('');
+    else if (kinds.some((kind) => !kind)) tell('no session yet: one this seat has open has no first line');
+    else if (kinds.filter((kind) => !kind.subagent && !kind.parent_thread_id && !kind.agent_path).length > 1) {
+      tell('no session yet: this seat has more than one open; after /new, Codex closes the older one within a minute or so');
+    } else if (own.length || known.get(last).holder === 'own') tell('no session yet: this seat has only a side thread open');
+    else if (known.get(last).holder === 'none') tell(`no session: no program has ${path.basename(last)} open`);
+    else tell(`no session: ${path.basename(last)} is open in process ${known.get(last).pid}, not in this seat's`);
+    return kinds.every(Boolean) ? own : [];
+  };
 }
 
 // One fd, one size snapshot: the returned end is exactly where the bytes read stop, so a write
@@ -428,8 +536,8 @@ function firstLine(file, limit = 4 * 1024 * 1024) {
   }
 }
 
-export function fileDeps(opts, io = fs) {
-  return {
+export function fileDeps(opts, io = fs, platform = process.platform) {
+  const deps = {
     now: () => Date.now() / 1000,
     after: (ms, fn) => setTimeout(fn, ms),
     panePid: async () => Number(((await run('tmux', ['-S', opts.tmuxSocket, 'list-panes', '-t', `=${opts.session}`,
@@ -469,6 +577,31 @@ export function fileDeps(opts, io = fs) {
       if (opts.workspace) args.push('--workspace', opts.workspace);
       return run(python, args, JSON.stringify(steps));
     },
+  };
+  if (platform !== 'win32') return deps;
+  // Windows: a pane pid is native, so ps cannot read it and there is no lsof; a bare `bash` can
+  // be the WSL launcher, and a path it prints is not one node can open.
+  let python = opts.python || '';
+  const codexHome = opts.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const resolvePython = async () => {
+    python ||= ((await run(process.env.SUTANDO_BASH || 'bash', ['-c',
+      '. "$1/scripts/python-binary.sh" && p="$(resolve_python "$1")" && [ -n "$p" ] && cygpath -m "$p"',
+      'resolve', opts.engine])) || '').trim();
+    return python;
+  };
+  return {
+    ...deps,
+    resolvePython,
+    coreIncarnation: async (panePid) => {
+      const py = await resolvePython();
+      if (!py) return '';
+      return ((await run(py, [path.join(opts.engine, 'src', 'process_incarnation.py'), String(panePid)])) || '').trim();
+    },
+    openRollouts: heldRollouts(codexHome, deps.readMeta, async (incarnation, paths) => {
+      const py = await resolvePython();
+      const said = py && await run(py, [path.join(opts.engine, 'src', 'windows_file_holders.py'), incarnation], JSON.stringify(paths));
+      try { return JSON.parse(said); } catch { return null; }
+    }, (why) => console.error(`codex-observer: ${why}`), io),
   };
 }
 

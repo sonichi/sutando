@@ -196,11 +196,12 @@ def _flag(argv: List[str], name: str) -> Optional[str]:
 def _same_path(a: Optional[str], b: Optional[str]) -> bool:
     if not a or not b:
         return False
-    return a == b or os.path.realpath(a) == os.path.realpath(b)
+    # normcase: Windows takes a path in any case and either slash; elsewhere it changes nothing.
+    return a == b or os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def is_monitor(argv: Optional[List[str]]) -> bool:
-    return bool(argv) and any(os.path.basename(word) == MONITOR for word in argv[:3])
+    return bool(argv) and any(os.path.normcase(os.path.basename(word)) == MONITOR for word in argv[:3])
 
 
 def not_ours(argv: Optional[List[str]], socket: str, session: str, out: str) -> Optional[str]:
@@ -316,6 +317,7 @@ def _windows_argvs() -> dict:
     """pid -> argv from Windows' process table, for pgrep and ps, which it lacks. Raises Indeterminate
     when the table cannot be read. A process whose command line is hidden from this user is not in it."""
     from sutando_platform import process_snapshot
+    from windows_process import split_command_line
     table = process_snapshot()
     if table is None:
         raise Indeterminate("the process table could not be read")
@@ -323,7 +325,8 @@ def _windows_argvs() -> dict:
     for line in table.splitlines()[1:]:
         parts = line.split(None, 2)
         if len(parts) == 3 and parts[0].isdigit():
-            found[int(parts[0])] = [w.replace('"', "") for w in re.findall(r'(?:"[^"]*"|[^ \t"])+', parts[2])]
+            found[int(parts[0])] = split_command_line(parts[2]) or \
+                [w.replace('"', "") for w in re.findall(r'(?:"[^"]*"|[^ \t"])+', parts[2])]
     return found
 
 
@@ -451,7 +454,7 @@ def _is_this_command(argv: Optional[List[str]]) -> bool:
 
 
 def lock_path(socket: str, session: str, out: str) -> Path:
-    key = hashlib.sha256(f"{socket}\0{session}".encode("utf-8")).hexdigest()[:16]
+    key = hashlib.sha256(f"{os.path.normcase(socket)}\0{session}".encode("utf-8")).hexdigest()[:16]
     return Path(os.path.dirname(os.path.abspath(out))) / "locks" / f"core-monitor-{key}.lock"
 
 
