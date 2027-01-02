@@ -22,6 +22,21 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 import codex_home  # noqa: E402
+from host_bash import bash_exe  # noqa: E402
+
+WINDOWS = sys.platform == "win32"
+# Windows has no /bin/bash, and a bare `bash` there can start the WSL launcher.
+BASH = bash_exe() if WINDOWS else "/bin/bash"
+# The adapters print UTF-8; a Windows pipe would be decoded in the ANSI code page.
+TEXT = {"text": True, "encoding": "utf-8"} if WINDOWS else {"text": True}
+
+
+def sh_path(path):
+    """`path` as bash spells it after reading it from $HOME: /c/... under Git Bash."""
+    if not WINDOWS:
+        return str(path)
+    drive, rest = os.path.splitdrive(str(path))
+    return "/" + drive[0].lower() + rest.replace("\\", "/")
 
 COPIED = ("scripts/sutando-config.sh", "scripts/python-binary.sh", "src/sutando_config.py",
           "src/codex_home.py", "src/codex_host_instructions.py",
@@ -71,6 +86,29 @@ class Layout(unittest.TestCase):
         self.repo = repo
         return repo
 
+    def link_dir(self, link, dest):
+        """A directory link at `link`: a symlink, or on Windows, where that needs a privilege, a
+        junction (which can only be made to a directory that exists, so one is made and removed)."""
+        if not WINDOWS:
+            link.symlink_to(dest)
+            return
+        import _winapi
+        made, probe = [], Path(dest)
+        while not probe.exists():
+            made.append(probe)
+            probe = probe.parent
+        for directory in reversed(made):
+            directory.mkdir()
+        _winapi.CreateJunction(str(dest), str(link))
+        for directory in made:
+            directory.rmdir()
+
+    def is_dir_link(self, path):
+        if not WINDOWS:
+            return path.is_symlink()
+        import stat
+        return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
     def tree(self):
         found = []
         for top, dirs, files in os.walk(self.root):
@@ -82,12 +120,14 @@ class Layout(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("SUTANDO_", "CODEX_", "CLAUDE_"))}
         env.update({"HOME": str(self.home), "SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER": "1"})
+        if WINDOWS:  # Path.home() reads USERPROFILE there, never HOME
+            env["USERPROFILE"] = str(self.home)
         env.update(extra)
         return env
 
     def bash(self, script, **extra):
-        return subprocess.run(["/bin/bash", "-c", script], env=self.env(**extra), cwd=self.root,
-                              capture_output=True, text=True, timeout=120)
+        return subprocess.run([BASH, "-c", script], env=self.env(**extra), cwd=self.root,
+                              capture_output=True, timeout=120, **TEXT)
 
     def prepare(self, home=None, environ=None):
         with patch.dict(sys.modules):
@@ -104,7 +144,7 @@ class Contract(Layout):
 
     def test_a_desktop_owner_link_to_the_missing_app_home_is_refused_creating_nothing(self):
         self.checkout()
-        self.owner.symlink_to(self.app_home)
+        self.link_dir(self.owner, self.app_home)
         before = self.tree()
         with self.assertRaisesRegex(codex_home.Refused, "owner's own Codex home"):
             self.prepare()
@@ -118,7 +158,7 @@ class Contract(Layout):
         def check_then_swap(value, repo, home):
             verdict = real_check(value, repo, home)
             self.workspace.rmdir()
-            self.workspace.symlink_to(self.owner)
+            self.link_dir(self.workspace, self.owner)
             return verdict
         with patch.object(codex_home, "_check", check_then_swap):
             with self.assertRaisesRegex(codex_home.Refused, "symlink or non-directory"):
@@ -220,7 +260,8 @@ class Contract(Layout):
     def test_effective_follows_the_home_codex_reads_off_a_desktop(self):
         self.checkout(desktop=False, env_name="CODEX_CONFIG_DIR")
         self.assertEqual(self.effective(), str(self.home / ".codex"))
-        self.assertEqual(self.effective({"CODEX_HOME": "/elsewhere"}), "/elsewhere")
+        elsewhere = str(self.root / "elsewhere")
+        self.assertEqual(self.effective({"CODEX_HOME": elsewhere}), elsewhere)
 
     def test_effective_refuses_what_prepare_refuses_creating_nothing(self):
         self.checkout(env_name="CODEX_CONFIG_DIR")
@@ -228,7 +269,7 @@ class Contract(Layout):
             self.effective()
         shutil.rmtree(self.root / "app-support")
         self.checkout()
-        self.owner.symlink_to(self.app_home)
+        self.link_dir(self.owner, self.app_home)
         before = self.tree()
         with self.assertRaisesRegex(codex_home.Refused, "owner's own Codex home"):
             self.effective()
@@ -251,7 +292,7 @@ class Contract(Layout):
         rc, lines, _ = self.main("prepare", self.repo)
         self.assertEqual((rc, lines[:3]), (0, ["CODEX_HOME", str(self.app_home), str(self.app_home)]))
         shutil.rmtree(self.app_home)
-        self.owner.symlink_to(self.app_home)
+        self.link_dir(self.owner, self.app_home)
         rc, lines, err = self.main("prepare", self.repo)
         self.assertEqual((rc, lines[:3]), (3, ["CODEX_HOME", str(self.app_home), ""]))
         self.assertIn("owner's own Codex home", err)
@@ -290,7 +331,7 @@ class Child(Layout):
     def test_a_child_linked_into_the_owner_tree_is_refused_writing_nothing(self):
         path = self.prepared()
         (self.owner / "skills").mkdir(parents=True)
-        (self.app_home / "skills").symlink_to(self.owner / "skills")
+        self.link_dir(self.app_home / "skills", self.owner / "skills")
         for target in (self.owner / "skills", self.root / "elsewhere"):
             with self.subTest(target=target.name):
                 before = self.tree()
@@ -298,7 +339,7 @@ class Child(Layout):
                     codex_home.child(self.repo, path, "skills", self.home)
                 self.assertEqual(self.tree(), before)
             (self.app_home / "skills").unlink()
-            (self.app_home / "skills").symlink_to(self.root / "elsewhere")
+            self.link_dir(self.app_home / "skills", self.root / "elsewhere")
 
     def test_a_child_that_is_a_file_or_a_bad_name_is_refused(self):
         path = self.prepared()
@@ -311,7 +352,7 @@ class Child(Layout):
         path = self.prepared()
         shutil.rmtree(self.app_home)
         self.owner.mkdir()
-        self.app_home.symlink_to(self.owner)
+        self.link_dir(self.app_home, self.owner)
         with self.assertRaises(codex_home.Refused):
             codex_home.child(self.repo, path, "skills", self.home)
         self.assertFalse(os.path.lexists(self.owner / "skills"))
@@ -330,7 +371,7 @@ class Child(Layout):
                              capture_output=True, text=True, timeout=60)
         self.assertEqual((out.returncode, out.stdout.strip()), (0, str(self.app_home / "skills")))
         (self.app_home / "skills").rmdir()
-        (self.app_home / "skills").symlink_to(self.root)
+        self.link_dir(self.app_home / "skills", self.root)
         out = subprocess.run([sys.executable, str(self.repo / "src" / "codex_home.py"), "child",
                               str(self.repo), path, "skills"], env=self.env(),
                              capture_output=True, text=True, timeout=60)
@@ -352,7 +393,7 @@ class Child(Layout):
             self.assertEqual(codex_home.main(argv), 0)
         self.assertEqual(out.getvalue().strip(), str(self.app_home / "skills"))
         (self.app_home / "skills").rmdir()
-        (self.app_home / "skills").symlink_to(self.root)
+        self.link_dir(self.app_home / "skills", self.root)
         out, err = io.StringIO(), io.StringIO()
         with patch.object(Path, "home", return_value=self.home), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -365,6 +406,8 @@ class ShellAdapter(Layout):
     SNIPPET = ('. "$R/src/agent/codex/codex-home.sh"; sutando_codex_home_prepare "$R" $PYARG; '
                'echo "rc=$? home=[$SUTANDO_CODEX_HOME] refused=[$SUTANDO_CODEX_HOME_REFUSED] '
                'CODEX_HOME=[${CODEX_HOME:-}]"')
+    if WINDOWS:  # the temp directory can hold a space there: pass the interpreter as one word
+        SNIPPET = SNIPPET.replace("$PYARG;", '${PYARG:+"$PYARG"};')
 
     def run_adapter(self, pyarg="", **extra):
         return self.bash(self.SNIPPET, R=str(self.repo), PYARG=pyarg, **extra)
@@ -378,7 +421,7 @@ class ShellAdapter(Layout):
 
     def test_a_refused_desktop_home_warns_and_creates_nothing(self):
         self.checkout()
-        self.owner.symlink_to(self.app_home)
+        self.link_dir(self.owner, self.app_home)
         before = self.tree()
         out = self.run_adapter()
         self.assertIn("rc=0 home=[] refused=[1]", out.stdout)
@@ -424,7 +467,7 @@ class ShellAdapter(Layout):
     def test_a_non_desktop_checkout_without_python_is_unchanged(self):
         self.checkout(desktop=False)
         out = self.run_adapter(SUTANDO_PY=str(self.root / "none"), PATH="/nonexistent")
-        self.assertIn(f"rc=0 home=[{self.home / '.codex'}] refused=[]", out.stdout, out.stderr)
+        self.assertIn(f"rc=0 home=[{sh_path(self.home / '.codex')}] refused=[]", out.stdout, out.stderr)
         self.assertNotIn("not creating it", out.stderr)
 
     def test_a_non_desktop_unreadable_config_returns_1_as_before(self):
@@ -433,7 +476,7 @@ class ShellAdapter(Layout):
         broken.write_text("#!/bin/sh\nexit 1\n")
         broken.chmod(0o755)
         out = self.run_adapter(pyarg=str(broken))
-        self.assertIn(f"rc=1 home=[{self.home / '.codex'}] refused=[]", out.stdout, out.stderr)
+        self.assertIn(f"rc=1 home=[{sh_path(self.home / '.codex')}] refused=[]", out.stdout, out.stderr)
         self.assertIn("could not resolve the configured Codex home", out.stderr)
 
 
@@ -442,7 +485,7 @@ class StartupSteps(Layout):
 
     def test_the_auth_preflight_with_an_owner_link_leaves_the_tree_unchanged(self):
         self.checkout()
-        self.owner.symlink_to(self.app_home)
+        self.link_dir(self.owner, self.app_home)
         before = self.tree()
         out = self.bash('. "$R/src/startup-runtime.sh"; preflight_selected_core_auth codex; '
                         'echo "rc=$?"', R=str(self.repo), SUTANDO_SKIP_AUTH_PREFLIGHT="1")
@@ -468,7 +511,7 @@ class StartupSteps(Layout):
 
     def test_skills_install_with_an_owner_link_links_nothing_into_codex(self):
         self.checkout()
-        self.owner.symlink_to(self.app_home)
+        self.link_dir(self.owner, self.app_home)
         out = self.bash('bash "$R/skills/install.sh"', R=str(self.repo),
                         CLAUDE_CONFIG_DIR=str(self.workspace / ".claude-sutando"),
                         SUTANDO_CORE_RUNTIME="codex")
@@ -480,15 +523,15 @@ class StartupSteps(Layout):
         self.checkout()
         self.app_home.mkdir()
         (self.owner / "skills").mkdir(parents=True)
-        (self.app_home / "skills").symlink_to(self.owner / "skills")
+        self.link_dir(self.app_home / "skills", self.owner / "skills")
         out = self.bash('bash "$R/skills/install.sh"', R=str(self.repo),
                         CLAUDE_CONFIG_DIR=str(self.workspace / ".claude-sutando"),
                         SUTANDO_CORE_RUNTIME="codex")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("was refused; no skills linked there", out.stdout)
         self.assertEqual(os.listdir(self.owner / "skills"), [])
-        self.assertTrue((self.app_home / "skills").is_symlink(), "left in place, not replaced")
-        self.assertTrue((self.workspace / ".claude-sutando" / "skills" / "tutorial").is_symlink())
+        self.assertTrue(self.is_dir_link(self.app_home / "skills"), "left in place, not replaced")
+        self.assertTrue(self.is_dir_link(self.workspace / ".claude-sutando" / "skills" / "tutorial"))
 
     def test_skills_install_refuses_a_skills_child_the_owners_codex_aliases(self):
         for existing in (False, True):
@@ -499,7 +542,7 @@ class StartupSteps(Layout):
                 self.checkout()
                 if existing:
                     (self.app_home / "skills").mkdir(parents=True)
-                self.owner.symlink_to(self.app_home / "skills")
+                self.link_dir(self.owner, self.app_home / "skills")
                 out = self.bash('bash "$R/skills/install.sh"', R=str(self.repo),
                                 CLAUDE_CONFIG_DIR=str(self.workspace / ".claude-sutando"),
                                 SUTANDO_CORE_RUNTIME="codex")
@@ -518,7 +561,7 @@ class StartupSteps(Layout):
                 self.checkout()
                 if home_exists:
                     (self.app_home / "skills").mkdir(parents=True)
-                self.owner.symlink_to(self.app_home / "skills" / "tutorial")
+                self.link_dir(self.owner, self.app_home / "skills" / "tutorial")
                 out = self.bash('bash "$R/skills/install.sh"', R=str(self.repo),
                                 CLAUDE_CONFIG_DIR=str(self.workspace / ".claude-sutando"),
                                 SUTANDO_CORE_RUNTIME="codex")
@@ -547,7 +590,7 @@ class StartupSteps(Layout):
                 config["core_config_dirs"][1]["value"] = str(self.app_home)
                 (self.repo / "sutando.config.json").write_text(json.dumps(config))
                 alias = self.root / aliased / ".codex-sutando" / "skills" / "tutorial"
-                self.owner.symlink_to(alias)
+                self.link_dir(self.owner, alias)
                 out = self.bash('bash "$R/skills/install.sh"', R=str(self.repo),
                                 CLAUDE_CONFIG_DIR=str(self.workspace / ".claude-sutando"),
                                 SUTANDO_CORE_RUNTIME="codex")
@@ -562,7 +605,7 @@ class StartupSteps(Layout):
                         CLAUDE_CONFIG_DIR=str(self.workspace / ".claude-sutando"),
                         SUTANDO_CORE_RUNTIME="codex")
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertTrue((self.app_home / "skills" / "tutorial").is_symlink(), out.stdout)
+        self.assertTrue(self.is_dir_link(self.app_home / "skills" / "tutorial"), out.stdout)
 
 
 class ProjectTrust(Layout):
@@ -598,7 +641,7 @@ class ProjectTrust(Layout):
     def test_a_dangling_owner_link_is_not_followed_into_creation(self):
         work = self.git_checkout()
         target = self.root / "elsewhere"
-        self.owner.symlink_to(target)
+        self.link_dir(self.owner, target)
         before = self.tree()
         out = self.run_trust(self.owner, work)
         self.assertEqual(out.returncode, 1, out.stdout)
@@ -620,7 +663,7 @@ class ProjectTrust(Layout):
         self.owner.mkdir()
         (self.owner / "config.toml").write_text('model = "owner"\n')
         self.app_home.rmdir()
-        self.app_home.symlink_to(self.owner)
+        self.link_dir(self.app_home, self.owner)
         before = self.tree()
         out = self.run_trust(self.app_home, repo)
         self.assertEqual(out.returncode, 1, out.stdout)

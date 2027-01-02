@@ -39,6 +39,8 @@ _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLL
 def _parts(codex_home):
     """The components of an absolute, `..`-free CODEX_HOME; ValueError otherwise."""
     raw = os.path.expanduser(os.fspath(codex_home))
+    if sys.platform == "win32":
+        raw = _win_spelling(raw)
     if not os.path.isabs(raw):
         raise ValueError(f"{raw}: not an absolute path")
     parts = [p for p in raw.split(os.sep) if p not in ("", ".")]
@@ -59,6 +61,8 @@ def _owner_spellings(home):
     """Every path `~/.codex` names, created or not: `$HOME/.codex`, `realpath($HOME)/.codex`,
     and each target its symlink chain names, read textually; ValueError past 32 links, as
     Darwin's MAXSYMLINKS."""
+    if sys.platform == "win32":
+        return _win_owner_spellings(home)
     found = []
     for base in (os.fspath(home), os.path.realpath(home)):
         path = os.path.normpath(os.path.join(base, ".codex"))
@@ -130,6 +134,8 @@ def _walk(parts, home, anchor, missing, create):
     status is "open", "owner-home", "invalid-home" (a symlink or non-directory component)
     or, without `create`, "absent" at the first missing component.
     """
+    if sys.platform == "win32":
+        return _win_walk(parts, home, anchor, missing, create)
     fd = os.open(os.sep, _DIR_FLAGS)
     try:
         for i in range(len(parts) + 1):
@@ -161,6 +167,239 @@ def _walk(parts, home, anchor, missing, create):
             os.close(fd)
 
 
+# Windows has no dir_fd, O_NOFOLLOW or O_DIRECTORY. The `win` functions below give the same walk
+# there: each directory is opened by handle, never through a link, and is pinned while open.
+WIN_NOFOLLOW = 1 << 28
+WIN_DIRECTORY = 1 << 29
+_WIN_DIR_FLAGS = WIN_NOFOLLOW | WIN_DIRECTORY
+_WIN_PRIVILEGE_NOT_HELD = 1314
+_WIN_KERNEL32 = None
+
+
+def _win_kernel32():
+    """kernel32 with the calls used here declared; loaded on first use, on Windows only."""
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is None:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                                     wintypes.DWORD]
+        k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD,
+                                                  wintypes.DWORD]
+        k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        _WIN_KERNEL32 = k32
+    return _WIN_KERNEL32
+
+
+def win_path(fd):
+    """Windows: the path of the directory open at `fd`, read from its handle.
+
+    It names no link and Win32 does not rewrite it, so a name joined to it is looked up in that
+    very directory: the stand-in for a name relative to `dir_fd`.
+    """
+    import ctypes
+    import msvcrt
+    buf = ctypes.create_unicode_buffer(32768)
+    size = _win_kernel32().GetFinalPathNameByHandleW(msvcrt.get_osfhandle(fd), buf, len(buf), 0)
+    if not size or size >= len(buf):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return buf.value
+
+
+def win_open(name, flags, mode=0o666, *, dir_fd=None):
+    """Windows stand-in for `os.open(name, flags, mode, dir_fd=dir_fd)`; returns a descriptor.
+
+    WIN_NOFOLLOW opens the name itself and refuses any reparse point (a symlink, a junction or
+    another kind) with ELOOP, where O_NOFOLLOW refuses a symlink. WIN_DIRECTORY refuses a
+    non-directory with ENOTDIR. A directory is opened without delete sharing: while its
+    descriptor is open, NTFS refuses to rename or remove it or any directory above it, so
+    win_path keeps naming it. That pin stands in for a descriptor-relative open, which Windows
+    lacks; a filesystem that does not pin would not give the same guarantee.
+    """
+    path = os.fspath(name) if dir_fd is None else os.path.join(win_path(dir_fd), name)
+    nofollow, directory = flags & WIN_NOFOLLOW, flags & WIN_DIRECTORY
+    flags &= ~_WIN_DIR_FLAGS
+    if not (nofollow or directory):
+        return os.open(path, flags | os.O_BINARY | os.O_NOINHERIT, mode)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = _win_kernel32()
+    if directory:
+        access = 0x0001 | 0x0080 | 0x00100000  # FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, SYNCHRONIZE
+    elif flags & os.O_RDWR:
+        access = 0x80000000 | 0x40000000  # GENERIC_READ, GENERIC_WRITE
+    else:
+        access = 0x40000000 if flags & os.O_WRONLY else 0x80000000
+    if flags & os.O_CREAT:
+        disposition = 1 if flags & os.O_EXCL else 4  # CREATE_NEW, OPEN_ALWAYS
+    else:
+        disposition = 3  # OPEN_EXISTING
+    # FILE_FLAG_OPEN_REPARSE_POINT; FILE_FLAG_BACKUP_SEMANTICS, which opening a directory needs.
+    attributes = (0x00200000 if nofollow else 0) | (0x02000000 if directory else 0)
+    # Share read and write, never delete: that is what pins an open directory.
+    handle = k32.CreateFileW(path, access, 0x1 | 0x2, None, disposition, attributes, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = (wintypes.DWORD * 2)()  # FILE_ATTRIBUTE_TAG_INFO: attributes, reparse tag
+        if not k32.GetFileInformationByHandleEx(handle, 9, info, ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if nofollow and info[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(errno.ELOOP, "is a symlink, junction or other reparse point", path)
+        if directory and not info[0] & stat.FILE_ATTRIBUTE_DIRECTORY:
+            raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+        readonly = 0 if flags & (os.O_WRONLY | os.O_RDWR) else os.O_RDONLY
+        return msvcrt.open_osfhandle(handle, readonly | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        k32.CloseHandle(handle)
+        raise
+
+
+def _win_plain_component(part):
+    """Windows: True when Win32 opens `part` as spelled. It drops a trailing dot or space and
+    reads `:` as a stream, so `.codex.` would reach `.codex` past the lexical guard."""
+    return not (part.endswith((".", " ")) or os.sep in part
+                or any(c in '<>:"|?*' or ord(c) < 32 for c in part))
+
+
+def _win_spelling(raw):
+    """Windows: `raw` with one separator; ValueError unless it is a drive-letter path Win32
+    opens as spelled. UNC and device paths are refused: they spell a directory in other ways."""
+    raw = raw.replace("/", os.sep)
+    drive, rest = os.path.splitdrive(raw)
+    if len(drive) != 2 or drive[1] != ":" or not rest.startswith(os.sep):
+        raise ValueError(f"{raw}: not an absolute drive-letter path")
+    for part in rest.split(os.sep):
+        if part not in ("", ".", "..") and not _win_plain_component(part):
+            raise ValueError(f"{raw}: {part!r} is not a name Windows opens as spelled")
+    return raw
+
+
+def _win_is_link(path):
+    """Windows: True for a symlink or a junction; os.path.islink misses the junction."""
+    try:
+        tag = os.lstat(path).st_reparse_tag
+    except OSError:
+        return False
+    return tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def _win_link_text(path):
+    """Windows: os.readlink without the device prefix it puts on an absolute target."""
+    target = os.readlink(path)
+    device, unc = "\\\\?\\", "\\\\?\\UNC\\"
+    if target.startswith(unc):
+        return "\\\\" + target[len(unc):]
+    return target[len(device):] if target.startswith(device) else target
+
+
+def _win_owner_spellings(home):
+    """_owner_spellings for Windows, where `~/.codex` may also be a junction."""
+    found = []
+    for base in (os.fspath(home), os.path.realpath(home)):
+        path = os.path.normpath(os.path.join(base, ".codex"))
+        for _ in range(_OWNER_LINK_HOPS + 1):
+            found += [path, os.path.realpath(path)]
+            if not _win_is_link(path):
+                break
+            path = os.path.normpath(os.path.join(os.path.dirname(path), _win_link_text(path)))
+        else:
+            raise ValueError("~/.codex: too many symlinks to follow")
+    return found
+
+
+def _win_walk(parts, home, anchor, missing, create):
+    """_walk for Windows: the same descent, from the drive root `parts[0]`, through win_open."""
+    fd = win_open(parts[0] + os.sep, _WIN_DIR_FLAGS)
+    try:
+        for i in range(1, len(parts) + 1):
+            if _at_owner(fd, anchor, missing, parts[i:]):
+                return "owner-home", None
+            if i == len(parts):
+                opened, fd = fd, None
+                return "open", opened
+            try:
+                child = win_open(parts[i], _WIN_DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    return "absent", None
+                if _owner_moved(home, anchor, missing):
+                    return "owner-home", None
+                try:
+                    os.mkdir(os.path.join(win_path(fd), parts[i]))
+                except FileExistsError:
+                    pass
+                child = win_open(parts[i], _WIN_DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            return "invalid-home", None
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _win_linked(target, source):
+    """Windows: what is at `target`: "absent", "already-set", "dangling" or "foreign".
+
+    "already-set" is a symlink naming `source`, or `source` itself under this second name (the
+    hard link _win_link makes). A separate file with the same bytes is "foreign".
+    """
+    if not os.path.lexists(target):
+        return "absent"
+    if os.path.islink(target):
+        try:
+            text = _win_link_text(target)
+        except OSError:
+            return "foreign"
+        if os.path.normcase(text) == os.path.normcase(os.fspath(source)):
+            return "already-set"
+        return "foreign" if os.path.exists(target) else "dangling"
+    try:
+        return "already-set" if os.path.samefile(target, source) else "foreign"
+    except OSError:
+        return "foreign"
+
+
+def _win_link(fd, source, home, anchor, missing):
+    """The end of ensure_linked for Windows; closes `fd`.
+
+    A symlink needs a privilege most Windows accounts lack. Without it the host file is hard
+    linked: Codex reads the same file and a rerun still answers "already-set". Unlike a
+    symlink, a hard link keeps the old file once the host's AGENTS.md is replaced by rename
+    (the next run then answers "foreign"), and it needs both paths on one volume.
+    """
+    try:
+        if _active_override(fd):
+            return "overridden"
+        target = os.path.join(win_path(fd), "AGENTS.md")
+        found = _win_linked(target, source)
+        if found != "absent":
+            return found
+        if _owner_moved(home, anchor, missing):
+            return "owner-home"
+        try:
+            try:
+                os.symlink(source, target)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != _WIN_PRIVILEGE_NOT_HELD:
+                    raise
+                os.link(source, target)
+        except FileExistsError:
+            return "already-set" if _win_linked(target, source) == "already-set" else "foreign"
+        return "linked"
+    finally:
+        os.close(fd)
+
+
 def is_owner_codex_home(codex_home, home):
     """True when `codex_home` is, or would be created as, `~/.codex` or a path in it, or
     cannot be told apart from one (not absolute, `..`, a symlink, an unreadable identity)."""
@@ -187,7 +426,11 @@ def _active_override(fd):
     """Codex honours AGENTS.override.md only as a regular file it reads whole whose text is not
     blank; bytes that are not UTF-8 count as content. A read error anywhere means no override."""
     try:
-        probe = os.open("AGENTS.override.md", os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)
+        if sys.platform == "win32":
+            # Windows has no O_NONBLOCK and no FIFO; the open follows links, as Codex's read does.
+            probe = win_open("AGENTS.override.md", os.O_RDONLY, dir_fd=fd)
+        else:
+            probe = os.open("AGENTS.override.md", os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)
     except OSError:
         return False
     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -286,6 +529,8 @@ def ensure_child_dir(codex_home, name, home):
     """
     if not name or name in (".", "..") or "/" in name or "\0" in name:
         raise ValueError(f"{name!r}: not a single path component")
+    if sys.platform == "win32" and not _win_plain_component(name):
+        raise ValueError(f"{name!r}: not a single path component Windows opens as spelled")
     owned = ValueError(f"{codex_home}/{name}: is, or leads into, the owner's Codex home")
     if _lexically_owner(_parts(codex_home) + [name], home):
         raise owned
@@ -298,11 +543,17 @@ def ensure_child_dir(codex_home, name, home):
         if _at_owner(fd, anchor, missing, [name]):
             raise owned
         try:
-            os.mkdir(name, 0o755, dir_fd=fd)
+            if sys.platform == "win32":
+                os.mkdir(os.path.join(win_path(fd), name))
+            else:
+                os.mkdir(name, 0o755, dir_fd=fd)
         except FileExistsError:
             pass
         try:
-            child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            if sys.platform == "win32":
+                child = win_open(name, _WIN_DIR_FLAGS, dir_fd=fd)
+            else:
+                child = os.open(name, _DIR_FLAGS, dir_fd=fd)
         except OSError:
             return "invalid-child"
         try:
@@ -337,6 +588,8 @@ def ensure_linked(codex_home, repo, home):
     status, fd = _walk(parts, home, anchor, missing, create=True)
     if fd is None:
         return status
+    if sys.platform == "win32":
+        return _win_link(fd, source, home, anchor, missing)
     try:
         if _active_override(fd):
             return "overridden"
@@ -377,6 +630,9 @@ def main(argv=None):
     parser.add_argument("repo", type=Path)
     args = parser.parse_args(argv)
     action = check if args.check else ensure_linked
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        # Windows text mode writes CRLF; the launcher's shell compares this word as printed.
+        sys.stdout.reconfigure(newline="\n")
     try:
         print(action(args.codex_home, args.repo, Path.home()))
     except OSError as exc:

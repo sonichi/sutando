@@ -2,6 +2,7 @@
 """The Codex launcher records its own checkout as trusted, and nothing else."""
 import importlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -23,6 +24,20 @@ SCRIPT = REPO / "src/codex_project_trust.py"
 WITHOUT_TOMLLIB = ("import runpy, sys; sys.modules['tomllib'] = sys.modules['tomli'] = None; "
                    "sys.path.insert(0, sys.argv[1]); sys.argv = sys.argv[2:]; "
                    "runpy.run_path(sys.argv[0], run_name='__main__')")
+
+
+WINDOWS = sys.platform == "win32"
+
+
+def names(directory):
+    """The entries of `directory`, less the lock file Windows keeps beside the config."""
+    found = sorted(p.name for p in directory.iterdir())
+    return [n for n in found if not (WINDOWS and n == cpt.WIN_LOCK_NAME)]
+
+
+def assert_mode(case, path, mode):
+    if not WINDOWS:  # Windows has no mode bits; the file takes the home's access list
+        case.assertEqual(path.stat().st_mode & 0o777, mode)
 
 
 def load_without_tomllib():
@@ -66,8 +81,8 @@ class EnsureTrusted(unittest.TestCase):
         self.assertEqual(body["model"], "gpt-x")
         self.assertEqual(body["features"], {"foo": True})
         self.assertEqual(self.projects(), {str(self.repo): {"trust_level": "trusted"}})
-        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["config.toml"])
+        assert_mode(self, self.config, 0o600)
+        self.assertEqual(names(self.home), ["config.toml"])
         self.assertEqual(self.cpt.ensure_trusted(self.home, self.repo, self.repo), "already-set")
 
     def test_subdirectory_trusts_the_repository_root(self):
@@ -76,7 +91,7 @@ class EnsureTrusted(unittest.TestCase):
         sub.mkdir()
         self.assertEqual(self.cpt.ensure_trusted(self.home, sub, self.repo), "trusted")
         self.assertIn(str(self.repo), self.projects())
-        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        assert_mode(self, self.config, 0o600)
 
     def test_a_folder_inside_a_repository_is_trusted_alone_never_the_repository(self):
         sub = self.repo / "projects" / "worker"
@@ -109,6 +124,8 @@ class EnsureTrusted(unittest.TestCase):
     def test_an_explicit_untrusted_choice_is_left_alone(self):
         self.home.mkdir()
         original = f'[projects."{self.repo}"]\ntrust_level = "untrusted"\n'
+        if WINDOWS:  # a backslash path has to be escaped inside a TOML basic string
+            original = f'[projects.{json.dumps(str(self.repo))}]\ntrust_level = "untrusted"\n'
         self.config.write_text(original)
         self.assertEqual(self.cpt.ensure_trusted(self.home, self.repo, self.repo), "already-set")
         self.assertEqual(self.config.read_text(), original)
@@ -135,7 +152,7 @@ class EnsureTrusted(unittest.TestCase):
         with patch.object(self.cpt.os, "replace", side_effect=OSError("disk")):
             self.assertEqual(self.cpt.main([str(self.home), str(self.repo), str(self.repo)]), 1)
         self.assertEqual(self.config.read_text(), 'model = "gpt-x"\n')
-        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["config.toml"])
+        self.assertEqual(names(self.home), ["config.toml"])
 
     def test_cli_prints_the_outcome(self):
         self.home.mkdir()
@@ -220,11 +237,11 @@ class EnsureTrustedHosted(unittest.TestCase):
         self.assertEqual(self.trust(), "already-set")
         self.assertEqual(cpt.tomllib.loads(self.config.read_text())["projects"],
                          {str(self.repo): {"trust_level": "trusted"}})
-        self.assertEqual(self.config.stat().st_mode & 0o777, 0o640)
+        assert_mode(self, self.config, 0o640)
 
     def test_a_missing_config_is_created_private(self):
         self.assertEqual(self.trust(), "trusted")
-        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        assert_mode(self, self.config, 0o600)
 
     def test_a_missing_home_raises_and_a_failed_write_leaves_no_temp_file(self):
         with self.assertRaises(FileNotFoundError):
@@ -232,7 +249,7 @@ class EnsureTrustedHosted(unittest.TestCase):
         with patch.object(cpt.os, "replace", side_effect=OSError("disk")):
             with self.assertRaises(OSError):
                 self.trust()
-        self.assertEqual(sorted(p.name for p in self.codex_home.iterdir()), [])
+        self.assertEqual(names(self.codex_home), [])
 
 
     def test_a_worker_folder_is_trusted_alone_through_the_descriptor(self):
