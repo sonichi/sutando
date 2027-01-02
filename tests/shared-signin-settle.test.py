@@ -180,7 +180,8 @@ class Sessions(unittest.TestCase):
 
     def limit(self, env, at):
         with mock.patch.dict(os.environ, env):
-            return qr.record_rate_limit(self.ws, now=at, config_dir=self.folder, core_dir=self.folder)
+            return qr.record_rate_limit(self.ws, now=at, config_dir=self.folder, core_dir=self.folder,
+                                        transcript=str(self.transcript(env)))
 
     def rec(self):
         return json.loads((self.ws / "state" / "quota-state.json").read_text())
@@ -505,8 +506,7 @@ class ReactingToALimit(Sessions):
         decision = self.held(T0 + SETTLE + 61)
         self.assertEqual((decision.launch, decision.hold["status"], decision.hold["kind"]), (False, "held", "usage-limit"))
         self.assertTrue(decision.hold["notice"] and "limit" in decision.line, "and the owner is told")
-        self.assertEqual(clh.limit_account(self.ws), self.new, "it reads as the folder's")
-        self.assertFalse(clh.limit_attributable(self.ws), "but the switch may not act on it")
+        self.assertEqual(clh.limit_account(self.ws), self.new, "what the automatic switch moves away from")
         self.untouched()
 
     def test_a_core_that_can_never_be_confirmed_is_held_too(self):
@@ -543,19 +543,16 @@ class ReactingToALimit(Sessions):
         self.launch(CORE, at=T0 + SETTLE + 100, on=self.new)
         self.assertTrue(clh.limit_attributable(self.ws), "a run launched after the change")
 
-    def test_until_it_is_launched_again_no_limit_is_the_folders_accounts(self):
-        """Even one that ends a turn begun long after the change settled: a failure names no request."""
+    def test_a_turn_begun_after_the_change_settled_that_hits_a_limit_is_the_folders_accounts(self):
+        """Every request of that turn started under the folder's present sign-in: filed, and the switch may act."""
         self.moved()
-        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
-        for at in (T0 + SETTLE + 60, T0 + 3600 + 1, T0 + 30 * 86400):
-            self.assertFalse(self.hits_its_limit(CORE, at, turn=at - 30), at)
-            self.assertFalse(clh.limit_attributable(self.ws), at)
-        self.untouched()
-        self.launch(CORE, at=T0 + 31 * 86400, on=self.new)
-        self.assertTrue(clh.limit_attributable(self.ws), "launched again: every request it makes is this account's")
-        self.assertTrue(self.hits_its_limit(CORE, T0 + 31 * 86400 + 60))
-        self.assertEqual(self.rec()["accounts"][self.new]["limit_state"], "rejected")
-        self.assertEqual(self.rec()["accounts"][self.old]["limit_state"], "allowed")
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5), "though never confirmed")
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.assertEqual(clh.limit_account(self.ws), self.new, "what the automatic switch moves away from")
+        rec = self.rec()
+        self.assertEqual(rec["accounts"][self.new]["limit_state"], "rejected")
+        self.assertEqual(rec["accounts"][self.old]["limit_state"], "allowed")
+        self.assertFalse(self.held(T0 + SETTLE + 61).launch, "and the core is held")
 
     def test_the_same_old_failure_is_never_attributed_however_late_it_is_looked_at(self):
         """A failure from a turn begun before the change stays on the screen and at the transcript's end."""
@@ -568,22 +565,135 @@ class ReactingToALimit(Sessions):
             self.assertEqual(clh.limit_account(self.ws), self.old, later)
         self.untouched()
 
-    def test_a_change_whose_time_cannot_be_read_attributes_no_limit(self):
+    def test_a_failure_that_lands_late_in_a_turn_begun_before_the_change_is_withheld(self):
         self.moved()
-        for broken in ("{not json", json.dumps({clh._folder_key(self.folder): {"account": self.new, "gen": 1}})):
-            (self.ws / "state" / clh.SWITCH_FILE).write_text(broken)
-            self.assertFalse(clh.limit_attributable(self.ws))
-            self.assertFalse(self.hits_its_limit(CORE, T0 + 30 * 86400))
-        (self.ws / "state" / clh.SWITCH_FILE).unlink()               # a change with no record of when
+        self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 600, turn=T0 - 30), "a long turn across the move")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 700, turn=T0 + SETTLE - 1), "begun inside the period")
         self.assertFalse(clh.limit_attributable(self.ws))
         self.untouched()
 
-    def test_a_session_with_no_seat_files_no_limit_once_its_folder_has_changed(self):
+    def test_a_sub_agents_late_failure_told_in_a_later_turn_is_no_failure_of_that_turn(self):
+        """As Claude Code 2.1.353 writes it: the failure in the agent's own file, the main one only gets a notice."""
+        self.moved()
+        self.prompts(CORE, T0 + SETTLE + 5)
+        notice = {"message": "API Error: Request rejected (429)", "details": "error type rate_limit, HTTP 429"}
+        self.chained(CORE, {"type": "attachment", "timestamp": _iso(T0 + SETTLE + 6), "attachment": {
+            "type": "queued_command", "prompt": "<task-notification> error type rate_limit, HTTP 429"}})
+        self.assertIsNone(clh.limit_failure_turn(str(self.transcript(CORE))))
+        self.chained(CORE, {"type": "user", "timestamp": _iso(T0 + SETTLE + 7), "origin": {"kind": "task-notification", "failure": notice},
+                            "message": {"content": "<task-notification> error type rate_limit, HTTP 429"}})
+        self.assertIsNone(clh.limit_failure_turn(str(self.transcript(CORE))))
+        self.chained(CORE, {"type": "assistant", "timestamp": _iso(T0 + SETTLE + 8), "isApiErrorMessage": True, "isSidechain": True,
+                            "error": "rate_limit", "message": {"model": "<synthetic>"}})
+        self.assertIsNone(clh.limit_failure_turn(str(self.transcript(CORE))))
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 9))
+        self.untouched()
+
+    def test_a_failure_whose_chain_reaches_no_prompt_is_withheld(self):
+        self.moved()
+        at = T0 + SETTLE + 60
+        self.write(CORE, {"type": "assistant", "uuid": "orphan", "parentUuid": "not-in-the-file", "timestamp": _iso(at),
+                          "isApiErrorMessage": True, "error": "rate_limit", "message": {"model": "<synthetic>"}})
+        self.assertFalse(self.limit(CORE, at), "its parent is not in the transcript")
+        self.write(CORE, {"type": "assistant", "uuid": "rootless", "parentUuid": None, "timestamp": _iso(at),
+                          "isApiErrorMessage": True, "error": "rate_limit", "message": {"model": "<synthetic>"}})
+        self.assertFalse(self.limit(CORE, at), "it has no parent at all")
+        self.write(CORE, {"type": "assistant", "timestamp": _iso(at), "isApiErrorMessage": True,
+                          "error": "rate_limit", "message": {"model": "<synthetic>"}})
+        self.assertFalse(self.limit(CORE, at), "it has no id to follow")
+        self.tip[str(self.transcript(CORE))] = self.chained(CORE, {
+            "type": "user", "timestamp": _iso(at + 5), "isCompactSummary": True, "message": {"content": "summary"}})
+        self.fails(CORE, at + 6)
+        self.assertFalse(self.limit(CORE, at + 6), "it hangs off a compaction's summary, not a prompt")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertIsNone(clh.limit_failure_turn(None))
+        self.assertIsNone(clh.limit_failure_turn(str(self.root / "missing.jsonl")))
+        self.untouched()
+
+    def test_a_turn_that_reaches_further_back_than_may_be_read_is_unknown_not_partly_known(self):
+        self.moved()
+        self.prompts(CORE, T0 + SETTLE + 5)
+        filler = {"type": "assistant", "timestamp": _iso(T0 + SETTLE + 6), "isApiErrorMessage": True,
+                  "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "x" * 4000}]}}
+        for _ in range(40):
+            self.chained(CORE, filler)                               # a long turn: 160 kB of entries
+        self.fails(CORE, T0 + SETTLE + 60)
+        path, size = self.transcript(CORE), self.transcript(CORE).stat().st_size
+        self.assertEqual(clh.limit_failure_turn(str(path)), (T0 + SETTLE + 60, T0 + SETTLE + 5), "within the bound")
+        read = []
+        real = clh._transcript_tail
+        with mock.patch.object(clh, "TURN_SCAN_STEPS", (8_000, 32_000)), \
+                mock.patch.object(clh, "_transcript_tail", side_effect=lambda p, s, n: read.append(n) or real(p, s, n)):
+            self.assertIsNone(clh.limit_failure_turn(str(path)), "the prompt lies beyond the last step")
+            self.assertFalse(clh.limit_attributable(self.ws))
+            self.assertFalse(self.limit(CORE, T0 + SETTLE + 61))
+        self.assertEqual(set(read), {8_000, 32_000}, "each step read once per call, none larger than the last")
+        self.assertLess(max(read), size)
+
+    def test_what_is_appended_while_a_transcript_is_read_is_not_read(self):
+        """The size is taken once; a session writing on does not stretch the read or change its answer."""
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        path = self.transcript(CORE)
+        stood, real = path.stat().st_size, clh._transcript_tail
+        sizes = []
+
+        def appended_meanwhile(p, size, span):
+            sizes.append(size)
+            with open(p, "a") as fh:                                 # the session writes a served reply meanwhile
+                fh.write(json.dumps({"type": "assistant", "uuid": f"late-{len(sizes)}", "timestamp": _iso(T0 + SETTLE + 70),
+                                     "message": {"model": "claude-opus-5-5", "content": []}}) + "\n")
+            return real(p, size, span)
+        with mock.patch.object(clh, "_transcript_tail", side_effect=appended_meanwhile):
+            self.assertEqual(clh.limit_failure_turn(str(path)), (T0 + SETTLE + 60, T0 + SETTLE + 5),
+                             "the file as it stood: the failure stands")
+        self.assertEqual(sizes, [stood], "one size, taken at entry")
+        self.assertGreater(path.stat().st_size, stood)
+        self.assertEqual(real(path, stood, 10 ** 9), real(path, stood, stood), "never past the size it was given")
+        self.assertIsNone(clh.limit_failure_turn(str(path)), "read again, the reply that followed is seen")
+        self.asks(CORE, T0 + SETTLE + 80)                            # the same for a reading's own tie
+        before = path.stat().st_size
+        self.asks(CORE, T0 + SETTLE + 81, answered=T0 + SETTLE + 82)
+        with mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=before)):
+            self.assertFalse(clh.reading_bound(str(path), T0 + SETTLE), "as it stood: the newest start unanswered")
+        self.assertTrue(clh.reading_bound(str(path), T0 + SETTLE))
+
+    def test_a_limit_that_a_served_reply_followed_no_longer_stands(self):
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        self.asks(CORE, T0 + SETTLE + 70, answered=T0 + SETTLE + 71)
+        self.assertFalse(clh.limit_attributable(self.ws), "served since: no failure stands to act on")
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 72))
+
+    def test_after_the_folder_moves_again_the_failure_on_screen_starts_nothing_new(self):
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.label(OLD)                                              # the switch it started, or any other
+        clh.observe_session_switch(self.ws, None, T0 + SETTLE + 90)
+        for later in (T0 + SETTLE + 91, T0 + 3 * SETTLE, T0 + 30 * 86400):
+            self.assertFalse(clh.limit_attributable(self.ws), "the same failure, looked at again")
+            self.assertFalse(self.limit(CORE, later))
+
+    def test_a_change_whose_time_cannot_be_read_ties_no_limit(self):
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        for broken in ("{not json", json.dumps({clh._folder_key(self.folder): {"account": self.new, "gen": 1}})):
+            (self.ws / "state" / clh.SWITCH_FILE).write_text(broken)
+            self.assertFalse(clh.limit_attributable(self.ws))
+            self.assertFalse(self.limit(CORE, T0 + 30 * 86400))
+        (self.ws / "state" / clh.SWITCH_FILE).unlink()               # a change with no record of when
+        self.assertFalse(clh.limit_attributable(self.ws))
+
+    def test_a_session_with_no_seat_is_held_to_its_own_failures_turn_too(self):
         other = ASessionThatIsNeitherTheCoreNorAWorker.OTHER
         self.moved()
-        for at in (T0 + 5, T0 + SETTLE + 90, T0 + 30 * 86400):
-            self.assertFalse(self.hits_its_limit(other, at), at)
-        self.untouched()
+        self.assertFalse(self.hits_its_limit(other, T0 + SETTLE + 60, turn=T0 - 30))
+        self.assertTrue(self.hits_its_limit(other, T0 + SETTLE + 90, turn=T0 + SETTLE + 80))
+        self.assertEqual(self.rec()["accounts"][self.new]["limit_state"], "rejected")
+        self.assertEqual(self.rec()["account"], self.old, "the core is between accounts: the top level stays")
 
     def test_a_limit_shown_before_two_requests_finished_is_still_held_and_counted_against_the_account_left(self):
         self.moved()
@@ -1800,7 +1910,7 @@ class Kept(Sessions):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
         kept = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
-        self.assertEqual(set(kept), {"launched_at", "filed"}, "only the windows of what it filed")
+        self.assertEqual(set(kept), {"launched_at", "filed", "transcript"}, "what it filed, and where it writes")
         self.assertIsNone(self.change())
         self.assertEqual(clh.account_in_use(self.ws), self.old)
 

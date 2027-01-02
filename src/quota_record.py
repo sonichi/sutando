@@ -609,23 +609,24 @@ def _core_between(workspace) -> bool:
         return True
 
 
-def _decision(workspace, status: Any = None, now: Optional[float] = None) -> tuple:
+def _decision(workspace, status: Any = None, now: Optional[float] = None, transcript: Any = None) -> tuple:
     """core_limit_hold.filing_decision for this session; its HOLD when that cannot be read."""
     try:
         from core_limit_hold import filing_decision
-        return filing_decision(Path(workspace), status, now=now)
+        return filing_decision(Path(workspace), status, now=now, transcript=transcript)
     except Exception:  # noqa: BLE001
         return ("hold",)
 
 
-def _filed_as_decided(workspace, decision: tuple, key: str, status: Any, now: Optional[float], build):
+def _filed_as_decided(workspace, decision: tuple, key: str, status: Any, now: Optional[float], build,
+                      transcript: Any = None):
     """`build` for the write under the record's lock, only if the decision made before it still stands:
     made again there it is the same, and the key the write goes under is the account it was bound to.
     Anything else files nothing."""
     def checked(prev):
         if decision[0] != "file" or (decision[1] is not None and key != decision[1]):
             return None
-        return build(prev) if _decision(workspace, status, now) == decision else None
+        return build(prev) if _decision(workspace, status, now, transcript) == decision else None
     return checked
 
 
@@ -719,16 +720,17 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None,
+                      transcript: Any = None) -> bool:
     """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
-    once the session's folder has changed its sign-in under it (core_limit_hold.filing_decision), until
-    the session is launched again: a failure names no request, so it may be the old account's."""
+    once the session's folder has changed its sign-in under it, unless the failure's own turn, by its
+    entry's parent chain in `transcript`, began after the settle period (core_limit_hold.filing_decision)."""
     at = time.time() if now is None else now
     change = _account_change(workspace)
-    decision = _decision(workspace, None, at)
+    decision = _decision(workspace, None, at, transcript)
     if change is UNREAD or decision[0] != "file":
         return False
     held = change if change and not _between_accounts(change) else None
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, held)
     return _update(workspace, _filed_as_decided(workspace, decision, key, None, at, lambda prev: route(
-        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity)), 2.0)
+        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), transcript), 2.0)

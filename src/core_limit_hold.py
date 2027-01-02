@@ -92,6 +92,11 @@ SAME_RESET_S = 60 * 60
 LONG_RESET_S = 24 * 3600
 LONG_RESET_RECHECK_S = 6 * 3600
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
+# How far back a limit failure's chain to its turn's prompt is followed, in at most these steps;
+# a turn that reaches further back stays untied. No call reads more than the last step.
+TURN_SCAN_STEPS = (TRANSCRIPT_TAIL_BYTES, 2 * 1024 * 1024, 16 * 1024 * 1024)
+
+
 def _transcript_tail(path: Path, size: int, span: int) -> list:
     """The lines of the last `span` bytes of the first `size` bytes of `path`: the file as it stood when
     its size was taken. What is appended after that is never read, however long the read takes."""
@@ -1915,7 +1920,7 @@ SIGNIN_USE_FILE = "session-signin-use.json"
 MOVE_SETTLE_S = 15 * 60.0
 # Two readings of one window may give its reset this far apart; another account's is hours away.
 RESET_SLACK_S = 60.0
-_USE_KEYS = ("launched_at", "gen", "to", "epoch", "requests_ms", "grown", "confirmed", "filed", "before", "adopted")
+_USE_KEYS = ("launched_at", "gen", "to", "epoch", "requests_ms", "grown", "confirmed", "filed", "before", "adopted", "transcript")
 _LAUNCH_IDS = ("history_epoch", "switch_lineage", "switch_epoch")
 _RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
 
@@ -2152,6 +2157,62 @@ def reading_bound(transcript, bound: float) -> Optional[bool]:
     return answered == newest and starts[newest] >= bound
 
 
+def _turn_prompt(entry: dict) -> bool:
+    """Whether a transcript entry is a prompt that begins a turn: a user entry that is not a tool's
+    result, the CLI's own note, or a compaction's summary."""
+    msg = entry.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary") or entry.get("isSidechain"):
+        return False
+    return isinstance(content, str) or (isinstance(content, list) and not any(
+        isinstance(part, dict) and part.get("type") == "tool_result" for part in content))
+
+
+def limit_failure_turn(transcript) -> Optional[tuple]:
+    """(when it was written, when its turn began) for the usage-limit failure that stands at the end
+    of a session's transcript, by the failure entry's own parent chain back to the prompt that began
+    its turn. None when no limit failure stands there (none, or a served reply came after it), the
+    transcript cannot be read, or the chain does not reach a prompt within TURN_SCAN_STEPS: then nothing
+    ties it to a turn. The file is read as it stood at entry; what is appended meanwhile is not."""
+    try:
+        path = Path(str(transcript))
+        size = path.stat().st_size
+    except (OSError, ValueError, TypeError):
+        return None
+    for span in TURN_SCAN_STEPS:
+        try:
+            lines = _transcript_tail(path, size, span)
+        except OSError:
+            return None
+        nodes, failure = {}, None
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            if _served_turn(entry):
+                failure = None  # served since: no limit stands
+            if not isinstance(entry.get("uuid"), str):
+                continue
+            nodes[entry["uuid"]] = (entry.get("parentUuid"), _turn_prompt(entry), qa.parse_when(entry.get("timestamp")))
+            if entry.get("isApiErrorMessage") and entry.get("error") == "rate_limit":
+                failure = entry["uuid"]
+        if failure is None:
+            return None
+        at, cur, walked = nodes[failure][2], nodes[failure][0], {failure}
+        while isinstance(cur, str) and cur in nodes and cur not in walked:
+            walked.add(cur)
+            parent, prompt, began = nodes[cur]
+            if prompt:
+                return (at, began) if at is not None and began is not None else None
+            cur = parent
+        if span >= size or not isinstance(cur, str) or cur in walked:
+            return None  # the whole file as it stood was read, or the chain ends or loops before any prompt
+    return None  # the chain runs further back than may be read: unknown, never a partial answer
+
+
 def _left_out(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> Optional[set]:
     """Which windows of a reading are not known to be the folder's account's, each decided by its own
     evidence and never by another window's. A window that account has on record must end at the same
@@ -2238,6 +2299,9 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 new.update(confirmed=now, filed=resets)
         if "adopted" in seen:
             new["adopted"] = seen["adopted"]
+        path = _transcript(status) or seen.get("transcript")
+        if isinstance(path, str) and path:
+            new["transcript"] = path  # where a limit this session shows is looked up (limit_failure_turn)
         if new != seen or adopting:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
@@ -2306,14 +2370,25 @@ def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
     return now_on, since, seen
 
 
-def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
-    """Whether a usage limit the core (or worker `seat`) shows can be counted against one account:
-    only when its folder's sign-in has not changed under it since it was launched. After a change it
-    cannot, until the session is launched again: a failure names no request, so it may be the account
-    left's. The session is held and its owner told; no account is marked limited or moved away from.
-    What cannot be read is not attributable."""
+def _limit_tied(since: Optional[float], transcript) -> bool:
+    """Whether the limit standing in `transcript` can only be the folder's account's: nothing changed
+    under the session (`since` None), or the failure's own turn began after the settle period, so every
+    request of that turn started under the folder's present sign-in. The failure is judged by its own
+    entry, never by when it is looked at: one from an earlier turn stays untied however late it is seen."""
+    if since is None:
+        return True
+    turn = limit_failure_turn(transcript) if math.isfinite(since) else None
+    return turn is not None and turn[1] >= since + MOVE_SETTLE_S
+
+
+def limit_attributable(workspace: Path, seat: Optional[str] = None, transcript=None) -> bool:
+    """Whether a usage limit the core (or worker `seat`) shows can be counted against one account
+    (_limit_tied; `transcript` defaults to the one its status line last named). If not, the session is
+    held and its owner told, and no account is marked limited or moved away from. What cannot be read
+    is not attributable."""
     try:
-        return _judged(workspace, True, seat, None)[1] is None
+        _now_on, since, seen = _judged(workspace, True, seat, None)
+        return _limit_tied(since, transcript or seen.get("transcript"))
     except (OSError, ValueError, TypeError):
         return False
 
@@ -2321,12 +2396,12 @@ def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
 HOLD = ("hold",)
 
 
-def filing_decision(workspace: Path, status=None, env=None, now: Optional[float] = None) -> tuple:
+def filing_decision(workspace: Path, status=None, env=None, now: Optional[float] = None, transcript=None) -> tuple:
     """The one decision on what a session reports, made once and compared again at the write:
     HOLD (file nothing), or ("file", the account it is bound to (its launch account under a stored
     sign-in, else its folder's; None only when no account is known), what it was made against, the
     windows to leave out). With `status` it decides a
-    reading (reading_bound, _left_out); without, a usage limit (hold once anything changed). "Reject"
+    reading (reading_bound, _left_out); without, a usage limit (_limit_tied, in `transcript`). "Reject"
     and "leave nothing out" are never the same answer, and what cannot be read is HOLD. What it was
     made against is the launch, the folder's account, its entry in the switch record (generation, id,
     lineage), the record's history and the session's own confirmation: any of them changing between
@@ -2345,8 +2420,10 @@ def filing_decision(workspace: Path, status=None, env=None, now: Optional[float]
         if since is None:  # a stored sign-in keeps the session on its launch account
             held = bool(folder) and bool(_record_account(record)) and stored_signin(folder)
             return ("file", _record_account(record) if held else now_on, against, ())
-        if status is None or not now_on:
+        if not now_on:
             return HOLD
+        if status is None:
+            return ("file", now_on, against, ()) if _limit_tied(since, transcript or seen.get("transcript")) else HOLD
         if reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
             return HOLD
         resets = resets_from_statusline(status)
@@ -2372,13 +2449,15 @@ def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]
 
 def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account a usage limit the core (or worker `seat`) shows now counts against: its folder's
-    once the session is confirmed or LIKELY there, or was launched on it; else the one it was on. None
-    when its launch record or its folder's sign-in cannot be read. Digests only."""
+    once the session is confirmed or LIKELY there, was launched on it, or the limit is tied to a turn
+    begun after the change settled (limit_attributable); else the one it was on. None when its launch
+    record or its folder's sign-in cannot be read. Digests only."""
     try:
         on, now_on, how = _signin_use(workspace, seat)
     except Unread:
         return None
-    return now_on if now_on and (how in (None, LIKELY) or now_on == on or now_on == running_account(workspace, seat)) else on
+    theirs = how in (None, LIKELY) or now_on == on or now_on == running_account(workspace, seat)
+    return now_on if now_on and (theirs or (how != HELD and limit_attributable(workspace, seat))) else on
 
 
 def between_accounts(workspace: Path, seat: Optional[str] = None) -> Optional[bool]:
