@@ -12,12 +12,15 @@ _sutando_core_window_host_windows() {
 # `sh -c` wrapper (session-launch.sh CLAUDE_ROUTE_PREFIX) is the command after that script; any other
 # command line is printed as it is. Without this the core read as `sh`, and a restart left it running.
 sutando_unwrap_routed_cmd() {
-  local cmd="$1"
+  local cmd="$1" quote=""
+  # psmux puts one pair of quotes around the whole command and leaves the inner ones as they are.
+  case "$cmd" in "\"sh -c "*) if _sutando_core_window_host_windows; then quote='"'; cmd="${cmd#\"}"; fi ;; esac
   case "$cmd" in
     "sh -c "*claude_unset_local_proxy*"/claude_routing.sh"*)
       cmd="${cmd#*/claude_routing.sh}"; cmd="${cmd#\"}"; cmd="${cmd# }" ;;
   esac
-  printf '%s\n' "$cmd"
+  case "$cmd" in \"*) quote="" ;; esac
+  printf '%s\n' "$quote$cmd"
 }
 
 # sutando_core_window_ids <socket> <session> <live|all> <cli>...: ids of windows whose pane

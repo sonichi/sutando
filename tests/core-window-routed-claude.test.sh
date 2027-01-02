@@ -45,5 +45,11 @@ R="$(TMUX_ROWS="@1 0 \"sh -c /usr/bin/claude\"
 [ -z "$R" ] && ok "6 no other command line is read as a routed Claude core" || fail "6" "[$R]"
 R="$(sutando_unwrap_routed_cmd '/usr/local/bin/codex --yolo')"
 [ "$R" = "/usr/local/bin/codex --yolo" ] && ok "7 any other command is printed unchanged" || fail "7" "[$R]"
+# psmux: one pair of quotes around the whole command, the inner ones as they are.
+PSMUX='"sh -c . "$1"; shift; claude_unset_local_proxy; exec "$@" sh C:/a b/src/claude_routing.sh C:/a b/claude.exe --name sutando-core"'
+R="$(OSTYPE=msys; TMUX_ROWS="@0 0 $PSMUX" ids live claude)$(OSTYPE=msys; TMUX_ROWS="@0|0|claude|$PSMUX" others claude)"
+[ "$R" = "@0 " ] && ok "8 on Windows, a routed Claude core as psmux records it" || fail "8" "[$R]"
+R="$(OSTYPE=linux-gnu; TMUX_ROWS="@0 0 $PSMUX" ids live claude)"
+[ -z "$R" ] && ok "9 that form is read only there" || fail "9" "[$R]"
 
-echo; [ $fails -eq 0 ] && echo "core-window-routed-claude: all 7 checks pass" || { echo "core-window-routed-claude: $fails FAILED"; exit 1; }
+echo; [ $fails -eq 0 ] && echo "core-window-routed-claude: all 9 checks pass" || { echo "core-window-routed-claude: $fails FAILED"; exit 1; }

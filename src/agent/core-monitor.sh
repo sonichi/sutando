@@ -13,6 +13,9 @@ sutando_ensure_core_monitor() {
   local py="$1" repo="$2" socket="$3" session="$4" out="$5" log="$6" files f code version=""
   local list=()
   shift 6
+  case "${OSTYPE:-}" in msys*|cygwin*)
+    declare -F sutando_host_windows > /dev/null || . "${BASH_SOURCE[0]%/*}/host-proc.sh" ;;
+  esac
   # A native Python opens these paths and starts the monitor from them.
   if declare -F sutando_host_windows > /dev/null && sutando_host_windows; then
     py="$(sutando_native_path "$py")" repo="$(sutando_native_path "$repo")" socket="$(sutando_native_path "$socket")"

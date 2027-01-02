@@ -189,10 +189,20 @@ def windows_args(command: str) -> str:
     return program + rest.replace('"', "").replace("'", "")
 
 
+def _unwrap_routed_command(command: str) -> str:
+    """Like `sutando_unwrap_routed_cmd` in src/agent/core-window.sh: what src/claude_routing.sh's
+    `sh -c` wrapper starts, also when psmux put one pair of quotes around the whole command."""
+    quote = '"' if command.startswith('"sh -c ') else ""
+    if not re.match(r"sh -c .*claude_unset_local_proxy.*/claude_routing\.sh", command[len(quote):], re.S):
+        return command
+    rest = command.partition("/claude_routing.sh")[2].removeprefix('"').removeprefix(" ")
+    return rest if rest.startswith('"') else quote + rest
+
+
 def windows_pane_program(command: str) -> str:
     """The program a Windows multiplexer's pane was started as, like `sutando_windows_pane_program`
-    in src/agent/host-proc.sh: no folder, no `.exe`, and past an `env`."""
-    rest = command.strip()
+    in src/agent/host-proc.sh: no folder, no `.exe`, and past an `env` or the routing wrapper."""
+    rest = _unwrap_routed_command(command.strip())
     while True:
         quote = rest[:1]
         if quote in ("'", '"') and quote:

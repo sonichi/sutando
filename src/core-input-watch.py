@@ -1098,9 +1098,8 @@ def _pgrep(pattern):
         if seen is None or time.monotonic() - seen[0] > 15:
             from sutando_platform import process_snapshot
             table = process_snapshot()
-            if table is None:  # unknown, and asked again on the next tick
-                return None
-            seen = _WINDOWS_PGREP[pattern] = (time.monotonic(), pattern.lower() in table.lower())
+            found = None if table is None else pattern.lower() in table.lower()  # None: unknown
+            seen = _WINDOWS_PGREP[pattern] = (time.monotonic(), found)
         return seen[1]
     try:
         return subprocess.run(["pgrep", "-f", pattern],

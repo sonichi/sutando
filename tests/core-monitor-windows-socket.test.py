@@ -73,7 +73,15 @@ class OneMonitorPerSocket(unittest.TestCase):
             self.assertIsNone(self.found("C:/Users/Ann B/Ws/t.sock", command), command)
 
     def test_the_launcher_hands_native_paths_and_a_version_to_the_reload(self):
-        done = subprocess.run([BASH, "-c", LAUNCH, "x", REPO.as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        # The Claude launcher loads core-monitor.sh without host-proc.sh.
+        alone = LAUNCH.replace('. "$1/src/agent/host-proc.sh"; ', "OSTYPE=msys; ").replace("sutando_host_windows() { return 0; }\n", "")
+        self.assertNotIn("host", alone)
+        for launch in (LAUNCH, alone):
+            with self.subTest(launch=launch):
+                self.launched(launch)
+
+    def launched(self, launch: str):
+        done = subprocess.run([BASH, "-c", launch, "x", REPO.as_posix()], capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         words = done.stdout.split("\n")
         self.assertEqual(words[:10], ["C:/repo/src/core_monitor_reload.py", "ensure", "--socket", "C:/ws/t.sock", "--session",

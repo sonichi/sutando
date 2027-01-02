@@ -32,6 +32,14 @@ SCRIPT = r"C:\Users\O'Neil\repo\src\core_heartbeat.py"
 PYTHON = r"C:\Program Files\Python\python.exe"
 
 
+# src/claude_routing.sh's wrapper around the CLI: with quotes around its words, and as psmux records it.
+ROUTED = (
+    """sh -c '. "$1"; shift; claude_unset_local_proxy; exec "$@"' sh C:/r/src/claude_routing.sh C:/n/claude.exe --name sutando-core""",
+    'sh -c ". \\"$1\\"; shift; claude_unset_local_proxy; exec \\"$@\\"" sh "C:/a b/src/claude_routing.sh" "C:/a b/claude.exe" --name sutando-core',
+    '"sh -c . "$1"; shift; claude_unset_local_proxy; exec "$@" sh C:/r/src/claude_routing.sh C:/n/claude.exe --name sutando-core"',
+    '"sh -c . "$1"; shift; claude_unset_local_proxy; exec "$@" sh C:/a b/src/claude_routing.sh C:/a b/claude.exe --name sutando-core"')
+
+
 class NtOs:
     """`os` as a module sees it on Windows, without changing it for pathlib and the tests."""
     name = "nt"
@@ -135,6 +143,10 @@ class CorePane(unittest.TestCase):
                 "8 0 'C:/x y/claude.exe' --name sutando-core\n")
         self.assertEqual(self.pid(done(rows)), 8)
         self.assertIsNone(self.pid(done("\n".join(rows.splitlines()[:3]))))
+        for routed in ROUTED:
+            self.assertEqual(self.pid(done(f"9 0 {routed}\n")), 9, routed)
+            self.assertIsNone(self.pid(done(f"9 1 {routed}\n")), routed)
+            self.assertIsNone(self.pid(done(f"9 0 {routed.replace('sutando-core', 'sutando-core-2')}\n")), routed)
         self.assertIsNone(self.pid(done("", 1)))
         self.assertIsNone(self.pid(None))
         with patch.object(hb, "_tmux", side_effect=OSError("gone")):
@@ -172,6 +184,18 @@ class CorePane(unittest.TestCase):
             self.assertEqual(record.pane_runtimes("s", "sutando-core"), {"codex"})
         with patch.object(record.subprocess, "run", return_value=done("", 1)):
             self.assertEqual(record._windows_pane_runtimes("s", "sutando-core", "tmux"), set())
+        for routed in ROUTED:
+            with patch.object(record.subprocess, "run", return_value=done(f"0 {routed}\n")):
+                self.assertEqual(record._windows_pane_runtimes("s", "sutando-core", "tmux"), {"claude"}, routed)
+
+    def test_elsewhere_a_process_list_that_fails_is_still_an_error(self):
+        posix = NtOs()
+        posix.name = "posix"
+        with patch.object(record, "os", posix), patch.object(record, "_process_table", side_effect=FileNotFoundError("ps")), \
+                patch.object(record.subprocess, "run", return_value=done("4\n")) as run:
+            with self.assertRaises(FileNotFoundError):
+                record.pane_runtimes("s", "sutando-core")
+        self.assertEqual(run.call_count, 1)
 
 
 class PaneProgram(unittest.TestCase):
@@ -186,12 +210,15 @@ class PaneProgram(unittest.TestCase):
         there = tempfile.TemporaryDirectory(prefix="pane program")
         self.addCleanup(there.cleanup)
         Path(there.name, "claude").touch()
-        for command, program in (*self.CASES, (f'"{Path(there.name).as_posix()}/claude" --name a', "claude")):
+        others = ('"sh -c /usr/bin/claude"', 'sh -c "tail -f claude_routing.sh" sh /usr/bin/claude')
+        for command, program in (*self.CASES, (f'"{Path(there.name).as_posix()}/claude" --name a', "claude"),
+                                 *((routed, "claude") for routed in ROUTED), *((other, "sh") for other in others)):
             with self.subTest(command=command):
                 self.assertEqual(platform.windows_pane_program(command), program)
                 if os.name != "nt":
-                    shell = subprocess.run(["/bin/bash", "-c", '. "$0"; sutando_windows_pane_program "$1"',
-                                            str(ROOT / "src/agent/host-proc.sh"), command], capture_output=True, text=True)
+                    shell = subprocess.run(["/bin/bash", "-c", 'OSTYPE=msys; . "$0"; _sutando_core_window_host_windows; '
+                                            'sutando_windows_pane_program "$(sutando_unwrap_routed_cmd "$1")"',
+                                            str(ROOT / "src/agent/core-window.sh"), command], capture_output=True, text=True)
                     self.assertEqual(shell.stdout, program, shell.stderr)
 
 
@@ -210,6 +237,14 @@ class Lookups(unittest.TestCase):
         script = self.script(r"remote-(gateway|relay)-bridge\.py$")
         self.assertIn("($cl.EndsWith('remote-gateway-bridge.py') -or $cl.EndsWith('remote-relay-bridge.py'))", script)
 
+    def test_a_search_leaves_its_own_query_out(self):
+        for search in (platform.is_process_running, platform.kill_process):
+            with self.subTest(search=search.__name__), patch.object(platform, "is_macos", return_value=False), \
+                    patch.object(platform, "is_linux", return_value=False), patch.object(platform, "is_windows", return_value=True), \
+                    patch.object(platform.subprocess, "run", return_value=done()) as run:
+                search("web-server.py")
+                self.assertIn("Where-Object { $_.ProcessId -ne $PID -and ", run.call_args.args[0][-1])
+
     def test_the_monitor_asks_once_in_fifteen_seconds(self):
         watch._WINDOWS_PGREP.clear()
         with patch.object(watch, "os", NtOs()), \
@@ -220,10 +255,14 @@ class Lookups(unittest.TestCase):
 
     def test_a_list_nobody_could_read_never_says_the_gateway_is_down(self):
         watch._WINDOWS_PGREP.clear()
-        with patch.object(watch, "os", NtOs()), patch.object(platform, "process_snapshot", return_value=None) as table:
+        now = [100.0]
+        with patch.object(watch, "os", NtOs()), patch.object(platform, "process_snapshot", return_value=None) as table, \
+                patch.object(watch.time, "monotonic", side_effect=lambda: now[0]):
             self.assertIsNone(watch.gateway_alive(None))
+            asked = table.call_count
             self.assertNotEqual(watch.compose_state("", "idle", watch.gateway_alive(None))[0], "gateway-down")
-            table.return_value = "PID PPID ARGS\n"            # the failure was not kept
+            self.assertEqual(table.call_count, asked)          # a failure too is asked about once in 15 s
+            table.return_value, now[0] = "PID PPID ARGS\n", 116.0
             self.assertIs(watch.gateway_alive(None), False)
             self.assertEqual(watch.compose_state("", "idle", watch.gateway_alive(None))[0], "gateway-down")
 
