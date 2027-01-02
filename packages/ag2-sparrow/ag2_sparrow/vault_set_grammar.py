@@ -87,6 +87,8 @@ _NAME_AND_VALUE = re.compile(rf"\W*(?:[A-Z][A-Z0-9]*_[A-Z0-9_]* +(?:[^ ]+|[{_DOU
 _ATTACHED = re.compile(r"\[(?:[\w-]+: https?://|(?:File|Photo) attached(?: \([^)\n]*\))?: )[^\]\n]*\]")
 # Who a message is for or from, a tag or a list number: with marks, what may stand before a command that opens a line.
 _ADDRESS = re.compile(r"\[[^\]\n]*\]|<[@#!][^>\n]*>|@\S+|\b\w{1,20}:(?= )|\b\d{1,3}[.)](?= )")
+# As long as mail programs and terminals leave a line before they break it.
+_LONG_LINE = 60
 _WORD = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*[.,!?;:)…\"”]*")
 # Shown as nothing, though not of the category that says so.
 _BLANK = frozenset("͏ᅟᅠ⠀ㅤﾠ᠋᠌᠍" + "".join(map(chr, range(0xFE00, 0xFE10))))
@@ -125,7 +127,23 @@ def _plain(c: str) -> str:
 
 
 def _opens(before: str) -> bool:
+    # An opening bracket that nothing closes is no tag; left as one, each would be read to the end of the line for nothing.
+    for opening, closing in ("[]", "<>"):
+        at = before.rfind(closing) + 1
+        before = before[:at] + before[at:].replace(opening, "(")
     return not re.search(r"\w", _ADDRESS.sub("", before).replace("_", ""))
+
+
+def _value_goes_on(line: str, following: str) -> bool:
+    """Whether a value that ends `line` may go on in `following`, the next line. A lone word there is part of it when it
+    is no plain word, or when the line was long enough to be broken; the first word of a text when it is part of a key."""
+    first, _, more = following.partition(" ")
+    if not re.search(r"\w", first):
+        return False
+    if not more:
+        return not _WORD.fullmatch(first) or len(line) >= _LONG_LINE
+    return len(first) > 4 and "://" not in first and bool(
+        re.search(r"\w[_=+%~]\w", first) or re.search(r"[^\W\d_]", first) and re.search(r"\d", first))
 
 
 def _is_mention(before: str, said: str, name: str, rest: str, after: str) -> bool:
@@ -167,10 +185,9 @@ def _value(view: str, at: int, line_end: int) -> "tuple[int, int, bool, int] | N
         alone = re.fullmatch(r"[.,!?;]? *", tail) and sum(c in alike for c in later) % 2 == 0
         return (at + 1, m.start(), True, end) if alone else None
     line = _ATTACHED.sub("", view[at:line_end]).rstrip()
-    # A next line of one word that is no plain word, no command and no closing mark may be the value going on.
+    whole = view[view.rfind("\n", 0, at) + 1:line_end]
     following = view[line_end + 1:].split("\n", 1)[0].strip()
-    goes_on = " " not in following and re.search(r"\w", following) and not _WORD.fullmatch(following)
-    if quote in "{[" or " " in line or goes_on or _EAST_ASIAN.search(line):
+    if quote in "{[" or " " in line or _value_goes_on(whole, following) or _EAST_ASIAN.search(line):
         return None
     return at, at + len(line) - (len(line) > 1 and line[-1] in ".,!?;"), False, line_end
 
