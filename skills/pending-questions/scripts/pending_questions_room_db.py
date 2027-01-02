@@ -325,6 +325,9 @@ HOW_CLOSED = {"chat": "answered in chat, no button pressed", "superseded": "supe
               "expired": "expired, no answer given"}
 NOTE_IN_DM = "with a note in the DM"
 ANSWERED_IN_CHAT = cards.ANSWERED_IN_CHAT
+#: A retired card's first line, by how its question was closed.
+CARD_CLOSED = {"chat": "Answered in chat", "expired": "Closed, no answer needed: it expired",
+               "superseded": "Closed, no answer needed: replaced by a newer question"}
 
 
 def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
@@ -421,7 +424,7 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
                        "run the same command again to finish")
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
-            gone = cards.retire_cards(manager, ask_id)
+            gone = cards.retire_cards(manager, ask_id, CARD_CLOSED.get(how, ""))
         except Exception as e:  # noqa: BLE001 — the row's close stands; a live card is only reported
             msg += f"; its decision card could not be retired ({type(e).__name__}: {e})"
         else:

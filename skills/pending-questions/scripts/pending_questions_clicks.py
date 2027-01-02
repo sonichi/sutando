@@ -328,17 +328,19 @@ def cancel_if_pending(manager, hitl_id: str, note: str = "") -> bool:
         return True
 
 
-def retire_cards(manager, ask_id: str) -> list:
-    """Cancel every live card of this question (clicked or not); returns their ids."""
+def retire_cards(manager, ask_id: str, note: str = "") -> list:
+    """Cancel every live card of this question (clicked or not); returns their ids. `note`, the
+    closed card's first line, goes on those nobody tapped."""
     gone = []
     for req in manager.active():
         if req.runtime == CARD_RUNTIME and ((req.subject or {}).get("ask_id") or req.guard) == ask_id:
-            manager.cancel(req.id)
+            manager.cancel(req.id, "" if req.chosen_action else note)
             gone.append(req.id)
     return gone
 
 
 ANSWERED_IN_CHAT = "Answered in chat: "
+CLOSED_BEFORE_TAP = "Closed: the question was already closed when this tap was read"
 
 
 def close_with_choice(manager, ask_id: str, chose: str) -> tuple:
@@ -486,7 +488,7 @@ def _retire_stale(manager, ws: Path, c: dict, token: Optional[str], now: float) 
         claim = _save_unhanded(manager, c["hitl_id"], lambda claim: claim)
         if claim is None or claim.get("token") != token:
             return False
-        manager.cancel(c["hitl_id"])
+        manager.cancel(c["hitl_id"], CLOSED_BEFORE_TAP)
         _archive_if_laneless(manager, ws, c, now)
     return True
 
