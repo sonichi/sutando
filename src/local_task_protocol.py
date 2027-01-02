@@ -296,6 +296,8 @@ KNOWN_HEADER_KEYS = (
     "sender_kind",
     # The app the message was sent from and, beside `web`, its browser, as the server knows them. Bridge-written above task:.
     "sent_from", "sent_browser",
+    # What the sending app says of itself: a hint anyone can write, never a basis for access.
+    "sent_app", "sent_version", "sent_build",
 )
 _KNOWN_KEY_SET = frozenset(KNOWN_HEADER_KEYS)
 # Only the task-mid writer may declare its layout; a task-last file carrying it

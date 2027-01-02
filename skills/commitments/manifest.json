@@ -4,9 +4,20 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "The owner's deferred asks (when X happens, do Y), kept as rows of a shared Commitments database until each is done or dropped: structured triggers checked every loop pass; the holder messaged once when a row turns due or reaches COMMITMENTS_REMINDER_LEAD_MIN (60 minutes) before its deadline, whichever comes first; a row still open COMMITMENTS_OVERDUE_GRACE_MIN (60 minutes) after its deadline, or after a later reminder, listed on every pass and reported to the holder's lead agent (COMMITMENTS_LEAD, empty by default; again after COMMITMENTS_LEAD_WINDOW_MIN, 60 minutes, then ever later) until somebody has looked at its real state; the owner asked, once and as a card, only with a recorded proposal, the proposed choice first with what was found (Drop it, Keep waiting, Escalate: ask the lead to find a solution, or ping the holder when there is no separate lead); a row still open COMMITMENTS_ESCALATION_WAIT_MIN (30 minutes) after an escalation asked about once more, again only with a new proposal; and a result gate that makes every answer to an owner message record whether it made a commitment.",
+  "description": "The owner's deferred asks (when X happens, do Y), kept as rows of a shared Commitments database until each is done or dropped: structured triggers checked every loop pass; the holder messaged once when a row turns due or reaches COMMITMENTS_REMINDER_LEAD_MIN (60 minutes) before its deadline, whichever comes first; a row still open COMMITMENTS_OVERDUE_GRACE_MIN (60 minutes) after its deadline, or after a later reminder, listed on every pass and reported to the holder's lead agent (COMMITMENTS_LEAD, empty by default; again after COMMITMENTS_LEAD_WINDOW_MIN, 60 minutes, then ever later) until somebody has looked at its real state; the owner asked, once and as a card, only with a recorded proposal, the proposed choice first with what was found (Drop it, Keep waiting, Escalate: ask the lead to find a solution, or ping the holder when there is no separate lead); a row still open COMMITMENTS_ESCALATION_WAIT_MIN (30 minutes) after an escalation asked about once more, again only with a new proposal; and a result gate that makes every answer to an owner message record whether it made a commitment. Off by default (COMMITMENTS_OPEN_ASKS, for the instance ids in COMMITMENTS_OPEN_ASKS_ONLY): a local list of what the owner asked for and cannot see yet, one of which is brought up when a turn ends.",
   "result_gate": "scripts/commitments_gate.py",
+  "hooks": [
+    {
+      "event": "Stop",
+      "command": "./hooks/open-asks-hook.py",
+      "only_when": "COMMITMENTS_OPEN_ASKS",
+      "description": "Brings up one of the owner's open asks when a turn ends (open_asks.py)."
+    }
+  ],
   "config": {
+    "COMMITMENTS_OPEN_ASKS": "off",
+    "COMMITMENTS_OPEN_ASKS_ONLY": "",
+    "COMMITMENTS_OPEN_ASKS_PER_HOUR": "2",
     "COMMITMENTS_OVERDUE_GRACE_MIN": "60",
     "COMMITMENTS_REMINDER_LEAD_MIN": "60",
     "COMMITMENTS_ESCALATION_WAIT_MIN": "30",

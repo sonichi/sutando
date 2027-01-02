@@ -293,9 +293,11 @@ class InstallHook(Tmp):
         with mock.patch.object(cfg, "workspace", return_value=self.ws), \
                 mock.patch.object(pr, "retire", return_value="kept: test") as retire, \
                 mock.patch.object(pr, "ensure_running", return_value="already loaded") as restore, \
+                mock.patch.object(pr, "clean_old_logs") as clean, \
                 mock.patch.object(sys, "stderr", io.StringIO()) as err:
             with mock.patch.dict(os.environ, {"QUOTA_STATUSLINE_ENABLED": "true"}):
                 self.assertEqual(mod.main(["--config-dir", str(self.core)]), 0)
+            clean.assert_called_once_with(self.ws)
             self.assertIn("installed", err.getvalue())
             retire.assert_called_once()
             with mock.patch.dict(os.environ, {"QUOTA_STATUSLINE_ENABLED": "false"}):

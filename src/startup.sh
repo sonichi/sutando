@@ -828,6 +828,8 @@ start_credential_proxy() {
   # The child inherits the CLAUDE_CONFIG_DIR exported above (the core's own, from
   # resolve_claude_config_dir), so it hashes to the same keychain item as the core.
   run_node_service credential-proxy "$_PROXY_SCRIPT" > /tmp/credential-proxy.log 2>&1 &
+  # Clean up old proxy logs, once per file; in the background, as the proxy does not wait for it.
+  [ -z "$PY" ] || "$PY" "$REPO/src/proxy_log_cleanup.py" --workspace "$WORKSPACE" < /dev/null >> "$WORKSPACE/logs/credential-proxy.log" 2>&1 &
   sleep 1
   if lsof -i :7846 > /dev/null 2>&1; then
     echo "  ✓ credential proxy"

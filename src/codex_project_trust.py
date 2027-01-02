@@ -140,7 +140,8 @@ def _win_trust(config, nofollow, root):
     except FileNotFoundError:
         text = ""
     projects = tomllib.loads(text).get("projects", {})
-    if isinstance(projects, dict) and str(root) in projects:
+    # Codex writes this key in lower case on Windows and reads it in any case.
+    if isinstance(projects, dict) and str(root).lower() in (key.lower() for key in projects):
         return "already-set"
     if text and not text.endswith("\n"):
         text += "\n"

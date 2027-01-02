@@ -64,12 +64,12 @@ ps() {
 
 # _sutando_pids <-P ppid | -f ERE>: matching MSYS pids, one per line.
 _sutando_pids() {
-  local mode="$1" want="$2" d pid
+  local mode="$1" want="$2" d pid parent
   for d in /proc/[0-9]*; do
     pid="${d#/proc/}"
     [ "$pid" != "$$" ] && [ "$pid" != "$BASHPID" ] || continue
     case "$mode" in
-      -P) [ "$(cat "$d/ppid" 2>/dev/null)" = "$want" ] && printf '%s\n' "$pid" ;;
+      -P) { read -r parent < "$d/ppid"; } 2>/dev/null && [ "$parent" = "$want" ] && printf '%s\n' "$pid" ;;
       -f) tr '\0' ' ' < "$d/cmdline" 2>/dev/null | grep -Eq -- "$want" && printf '%s\n' "$pid" ;;
     esac
   done

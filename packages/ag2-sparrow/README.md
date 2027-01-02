@@ -344,6 +344,7 @@ when the broker sends a value.
 | `agent_chain_run` | positive integer | The triggering message was sent by an agent, and is the Nth agent message in a row in its chain (a human message resets it). Absent otherwise |
 | `sent_from` | `web` / `desktop` / `iphone` | The app the message was sent from, as the server knows it. A hint for how to answer, never proof of who or what sent it. Absent when the server does not say |
 | `sent_browser` | one word, such as `safari` | The browser, only beside `sent_from: web` |
+| `sent_app`, `sent_version`, `sent_build` | a short name, a dotted number, digits | What the sending app says of itself: a hint, never a basis for access. Up to five other `sent_*` fields with a short plain value are written too, never one that is already a header |
 | `owner_rules` | one JSON line: `{"rules":[{"id","text","saved_by"}]}` | The standing rules this agent's owner saved for it, as the broker served them with this task. On every task, whoever sent the message. Absent when there are none |
 
 The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root`,

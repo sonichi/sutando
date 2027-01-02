@@ -1030,6 +1030,58 @@ class WindowsLinks(Base):
         self.assertEqual(os.listdir(self.owner), ["sub"])
         self.assertEqual(os.listdir(self.root / "real" / "mid"), [])
 
+    def drive_for(self, folder):
+        """A free drive letter that stands for `folder`, as `subst` makes it, until the test ends."""
+        for letter in "ZYXWVUTSRQPONMLKJIHG":
+            if not os.path.exists(f"{letter}:\\") and \
+                    subprocess.run(["subst", f"{letter}:", str(folder)], capture_output=True).returncode == 0:
+                self.addCleanup(subprocess.run, ["subst", f"{letter}:", "/D"], capture_output=True)
+                return f"{letter}:\\"
+        self.skipTest("no free drive letter")
+
+    def test_a_drive_that_stands_for_a_folder_of_the_owners_is_refused(self):
+        below = self.owner / "below"
+        below.mkdir(parents=True)
+        drive = self.drive_for(below)
+        self.assert_refused_unchanged(drive + "app", "owner-home")
+        self.assertEqual(chi.create_home(drive + "app", self.home), "owner-home")
+        self.assertEqual(os.listdir(below), [])
+
+    @unittest.skipUnless(sys.platform == "win32", "short names are a Windows thing")
+    def test_a_short_name_for_a_folder_above_the_owners_is_refused(self):
+        import ctypes
+        owner = Path(self.tmp.name) / "a long profile name"
+        (owner / ".codex").mkdir(parents=True)
+        short = ctypes.create_unicode_buffer(1024)
+        ctypes.windll.kernel32.GetShortPathNameW(str(owner), short, 1024)
+        if "~" not in Path(short.value).name:
+            self.skipTest("this volume keeps no short names")
+        for below in ("", "\\.codex", "\\.codex\\app"):
+            with self.subTest(below):
+                self.assertEqual(chi.ensure_linked(short.value + below, self.repo, owner), "owner-home")
+        self.assertEqual([p.name for p in owner.iterdir()], [".codex"])
+        self.assertEqual(list((owner / ".codex").iterdir()), [])
+        (owner / ".codex").rmdir()
+        for below in ("", "\\.codex", "\\.codex\\app"):
+            with self.subTest(below, codex="absent"):
+                self.assertEqual(chi.ensure_linked(short.value + below, self.repo, owner), "owner-home")
+        self.assertEqual(list(owner.iterdir()), [])
+        gone = self.root / "a long folder name"
+        gone.mkdir()
+        ctypes.windll.kernel32.GetShortPathNameW(str(gone), short, 1024)
+        (gone / "vault").mkdir()
+        self.junction(owner / ".codex", gone / "vault")
+        (gone / "vault").rmdir()
+        self.assertEqual(chi.check(short.value + "\\vault", self.repo, owner), "owner-home")
+        self.assertEqual(chi.ensure_linked(short.value + "\\vault", self.repo, owner), "owner-home")
+        self.assertEqual(list(gone.iterdir()), [])
+
+    def test_a_drive_that_stands_for_another_folder_is_used(self):
+        plain = self.root / "plain"
+        plain.mkdir()
+        self.assertEqual(self.link(codex_home=self.drive_for(plain) + "app"), "linked")
+        self.assertEqual((plain / "app" / "AGENTS.md").read_text(), "host\n")
+
     def test_an_owners_codex_home_that_is_a_junction_is_refused_at_its_target(self):
         real = self.root / "real-codex"
         real.mkdir()
@@ -1126,6 +1178,18 @@ class WindowsLinks(Base):
         self.assertEqual(self.target.read_text(encoding="utf-8"), "new")
         self.assertTrue(os.path.samefile(self.target, self.host))
         self.assertEqual(sorted(os.listdir(self.codex_home)), ["AGENTS.md", "AGENTS.md.host-link"])
+
+    def test_a_read_only_host_file_leaves_nothing_behind(self):
+        self.linked_then_updated()
+        os.chmod(self.host, 0o444)
+        try:
+            for _ in range(2):
+                with self.assertRaises(PermissionError):
+                    self.link()
+        finally:
+            os.chmod(self.host, 0o644)
+        self.assertEqual(sorted(os.listdir(self.codex_home)), ["AGENTS.md", "AGENTS.md.host-link"])
+        self.assertEqual(self.target.read_text(encoding="utf-8"), "host\n")
 
     def test_a_line_added_in_place_before_an_update_is_kept(self):
         self.linked_then_updated("mine")
