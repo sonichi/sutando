@@ -48,6 +48,13 @@ class OneLine(unittest.TestCase):
         except signins.TooLarge:
             return ""
 
+    def test_just_over_the_limit_the_sizes_are_told_in_bytes(self):
+        most = max(n for n in range(3500, 4300) if self.line(record(n)))
+        with self.assertRaises(signins.TooLarge) as e:
+            signins._line(SERVICE, ACCOUNT, record(most + 1))
+        self.assertRegex(str(e.exception), rf"^slightly too large to write safely \(it is {most + 1:,} bytes, 3\.\d KB of it "
+                                           rf"sign-ins of connected apps; about {most:,} fit\)$")
+
     def test_the_words_of_a_refusal_name_sizes_and_what_to_do_and_nothing_of_the_record(self):
         with self.assertRaises(signins.TooLarge) as e:
             signins._line(SERVICE, ACCOUNT, record(5400))
@@ -114,7 +121,9 @@ class RealKeychain(unittest.TestCase):
         if stdin is None:
             return self.security([*args, self.keychain])
         self.lines.append(stdin)
-        return self.security(args, f'{stdin[:-1]} "{self.keychain}"\n')
+        line = f'{stdin[:-1]} "{self.keychain}"\n'
+        self.sent = len(line.encode("utf-8"))
+        return self.security(args, line)
 
     def access(self) -> str:
         """The item's access list and partition list; no secret is printed."""
@@ -130,11 +139,17 @@ class RealKeychain(unittest.TestCase):
             signins._write(SERVICE, ACCOUNT, record(size))
             self.assertEqual(signins._read(SERVICE, ACCOUNT), record(size))
             self.assertEqual(self.access(), access, size)
+        # The longest line there is, the throwaway keychain's name counted in it.
+        room = signins.LINE_MAX - len(f' "{self.keychain}"')
+        full = next(r for r in map(record, range(3500, 4300)) if len(signins._line(SERVICE, ACCOUNT, r)) == room)
+        signins._write(SERVICE, ACCOUNT, full)
+        self.assertEqual(self.sent, signins.LINE_MAX)
+        self.assertEqual((signins._read(SERVICE, ACCOUNT), self.access()), (full, access))
         asked = len(self.lines)
         for size in (5400, 12000, 60000):
             with self.subTest(size=size), self.assertRaises(signins.TooLarge):
                 signins._write(SERVICE, ACCOUNT, record(size))
-            self.assertEqual(signins._read(SERVICE, ACCOUNT), record(3500))
+            self.assertEqual(signins._read(SERVICE, ACCOUNT), full)
         self.assertEqual((len(self.lines), self.access()), (asked, access))
 
 

@@ -141,6 +141,9 @@ _ID_LIKE = re.compile(r"(?:\d.*){5}|(?=[a-f]*\d)[0-9a-f]{8}", re.I)
 APPS_NAMED = 3
 IF_AGAIN = " Try again. If it fails again, " + SIGN_IN_THERE
 ADD_AGAIN = " Tap \"Add account\" to sign {label} in again."
+AS_WAS = "The sign-in in use is as it was."
+RENEWAL_LOST = (" But {label}'s saved sign-in was renewed just now and I couldn't save the new one, so the saved copy may no "
+                "longer work." + ADD_AGAIN)
 KEY_IN_USE = " This folder is set to use an API key, so its sessions keep using that until the key is taken out."
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), " + KEPT + ". "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
@@ -167,7 +170,10 @@ class TooLarge(Unwritable):
 
     def __init__(self, size: int, fits: int, apps: int = 0):
         of = f", {_kb(apps)} of it sign-ins of connected apps" if apps else ""
-        super().__init__(f"too large to write safely (it is {_kb(size)}{of}; about {_kb(fits)} fits)")
+        if _kb(size) == _kb(fits):      # in bytes, or the two would read the same
+            super().__init__(f"slightly too large to write safely (it is {size:,} bytes{of}; about {fits:,} fit)")
+        else:
+            super().__init__(f"too large to write safely (it is {_kb(size)}{of}; about {_kb(fits)} fits)")
         self.apps = apps
 
     def way(self, label: str) -> str:
@@ -787,18 +793,20 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if fresh is None:
         _mark_dead(ws, key)
         return False, _kept(EXPIRED.format(label=label), in_use)
+    renewed = False
     if fresh is not want:
         try:
             _keep(ws, _index(ws), key, entry["account"], fresh, renewed=True)
         except (KeychainError, OSError):
             pass  # the switch still carries it; the next card offers to save it
         want = fresh
+        renewed = True
     left = "" if was["kept"] or not _signed_in(before) else " " + LEFT_UNSAVED.format(label=_left_label(ws, was, key))
     after = _with(base, want)
     try:
         _fit(service, account, before, after)
     except Unwritable as e:
-        return False, _not_written(label, e)
+        return False, _renewal_told(_not_written(label, e), key, label, want if renewed else None)
     try:
         still = _live_blob(cdir) == before
     except Unanswered as e:
@@ -818,7 +826,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     except KeychainError as e:
         words = _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).", after)
         again = IF_AGAIN.format(label=label) if words.endswith("Nothing changed.") else ""
-        return False, words + (_locked_hint(e) or again)
+        return False, _renewal_told(words + (_locked_hint(e) or again), key, label, want if renewed else None)
     was_acct = _identity(oauth_account(str(cdir)))
     try:
         _put_identity(cdir, entry["account"])
@@ -841,6 +849,14 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
 def _not_written(label: str, e: Unwritable) -> str:
     """The refusal of a switch to `label` whose record can't be written, and what the person can do."""
     return f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed.{e.way(label)}"
+
+
+def _renewal_told(words: str, key: str, label: str, renewed: Optional[dict]) -> str:
+    """A refusal's `words`, saying so when the sign-in `renewed` on the way is not in `key`'s saved copy: the token it
+    replaced may be spent, so "Nothing changed" would be true of the folder only."""
+    if renewed is None or _holds_saved(key, _fp(renewed)):
+        return words
+    return words.replace("Nothing changed.", AS_WAS) + RENEWAL_LOST.format(label=label)
 
 
 def no_room(ws: Path, cdir: Optional[Path], key: str) -> str:
@@ -968,7 +984,7 @@ def _has_settings(cdir: Path) -> bool:
 def left_unchanged(ok, words: str) -> bool:
     """Whether a `switch` answer says the folder is as it was: already there, or refused in words that
     say nothing changed. A failed switch that could not confirm its own undo is not."""
-    return ok is None or (ok is False and ("Nothing changed." in words or "so I kept the account in use" in words))
+    return ok is None or (ok is False and ("Nothing changed." in words or AS_WAS in words or "so I kept the account in use" in words))
 
 
 def said_reworded(words: str) -> bool:

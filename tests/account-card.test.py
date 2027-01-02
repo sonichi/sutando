@@ -2248,6 +2248,16 @@ class SelfRunClaude(SelfRunBase):
         kept = json.dumps(out) + "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
         self.assertFalse([n for n in ("My_Drive", "Linear", "Notion") if n in kept], "only the card names them")
 
+    def test_an_unreadable_keychain_names_no_app_and_leaves_the_refusal_to_the_switch(self):
+        self.both_saved()
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"Slack|0123456789abcdef": {"accessToken": "x" * 4500}}})
+        sg, key = acc.signins, acc.signins.account_digest(ACCT_A)
+        full = sg.no_room(self.ws, self.cdir, key)
+        self.assertIn("(the largest: Slack)", sg.on_card(full, self.cdir))
+        with mock.patch.object(sg, "_live_blob", side_effect=sg.KeychainError("security exited 51")):
+            self.assertEqual(sg.on_card(full, self.cdir), full, "the same words, without names")
+            self.assertEqual(sg.no_room(self.ws, self.cdir, key), "", "not known here: the switch itself tells")
+
     def test_a_record_that_could_not_be_put_back_is_not_replaced(self):
         self.both_saved()
         # The sign-in in use is longer than the one picked: the new record fits one line, the old one does not.
@@ -3767,6 +3777,41 @@ class SelfRunClaudeHealth(SelfRunBase):
                                 "Tap \"Add account\" to sign alice@example.com · Acme in again.")
         self.assertEqual([p["refresh_token"] for p in self.token_posts], [SECRET_A + "-r"])
         self.unchanged()
+
+    def test_a_sign_in_that_comes_back_too_large_from_its_refresh_is_refused_and_changes_nothing(self):
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * 3000}})
+        self.before = (self.item(self.service), self.identity())
+        grown = {"access_token": "g" * 1500, "refresh_token": SECRET_A + "-2r", "expires_in": 28800}
+        with self.answer(200, grown):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertEqual(len(self.token_posts), 1, "the saved sign-in fitted before its refresh")
+        self.assertIs(ok, False)
+        self.assertRegex(words, r"too large to write safely .*Nothing changed\. Trying again won't help\.")
+        self.assertNotIn("ggg", words)
+        self.unchanged()
+        saved = json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))
+        self.assertEqual({k: saved[k] for k in ("accessToken", "refreshToken")},
+                         {"accessToken": grown["access_token"], "refreshToken": grown["refresh_token"]},
+                         "the renewed sign-in is in the saved copy")
+
+    def test_a_renewed_sign_in_that_could_not_be_saved_is_told_when_the_switch_is_refused(self):
+        real, lost = self.sg._write, " " + self.sg.RENEWAL_LOST.format(label="alice@example.com · Acme").strip()
+        for refused, mcp, grown in (("too large", 3000, 1500), ("could not be written", 10, 50)):
+            def write(service, account, secret, **kw):
+                if service == self.sg.SAVED_SERVICE or refused == "could not be written":
+                    raise self.sg.KeychainError("it did not read back")
+                return real(service, account, secret, **kw)
+            self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * mcp}})
+            self.before = (self.item(self.service), self.identity())
+            answer = {"access_token": "g" * grown, "refresh_token": SECRET_A + "-2r", "expires_in": 28800}
+            with self.subTest(refused=refused), self.answer(200, answer), mock.patch.object(self.sg, "_write", write):
+                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+                self.assertIs(ok, False)
+                self.assertIn(refused, words)
+                self.assertTrue(words.endswith(lost), words)
+                self.assertNotIn("Nothing changed", words)
+                self.assertTrue(self.sg.left_unchanged(ok, words), "the folder is as it was")
+                self.unchanged()
 
     def test_a_refusal_that_is_not_the_endpoints_verdict_on_the_token_is_not_called_expired(self):
         for name, kw in (("waf 403", {"status": 403}), ("bare 400", {"status": 400}),
