@@ -1,0 +1,107 @@
+name: Ready to queue label
+
+# Keeps the label `ready-to-queue` on a main pull request only while GitHub says it can be
+# merged. The rule, the comment it posts and their tests: scripts/ready_to_queue_label.py.
+
+on:
+  # Runs the default branch's copy of this file; no pull request code is fetched or run.
+  pull_request_target:
+    types: [opened, synchronize, reopened, closed, ready_for_review, converted_to_draft,
+            labeled, unlabeled, edited]
+  workflow_run:
+    # Every workflow that can run on a main pull request: tests/ready-to-queue-label.test.py
+    # keeps the list whole. "Review wake" is the one that runs on a review.
+    workflows:
+      - bundle-smoke
+      - CI
+      - cla-recheck-on-push
+      - lint
+      - publish-sparrow
+      - python39-compat
+      - Review wake
+      - Windows runtime
+    types: [completed]
+  # A required check that is a commit status, not a workflow, changes the verdict too.
+  status:
+  # The base moved: only the pull requests that carry the label are read again.
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to look at again
+        required: true
+        type: number
+
+permissions: {}
+
+jobs:
+  targets:
+    name: find the pull requests
+    # Skipped: any label event but `hold`, an edit that leaves the base alone, another
+    # base (unless it just changed), and a finished run that belongs to no main pull request.
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'status' ||
+      (github.event_name == 'pull_request_target' &&
+       ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'hold') &&
+       (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+       (github.event.action == 'edited' || github.event.pull_request.base.ref == 'main')) ||
+      (github.event_name == 'workflow_run' &&
+       (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_target' ||
+        github.event.workflow_run.event == 'pull_request_review') &&
+       (toJSON(github.event.workflow_run.pull_requests) == '[]' || contains(github.event.workflow_run.pull_requests.*.base.ref, 'main')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Reads only: every write is made by the job below, in its pull request's own group.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.find.outputs.prs }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          # Explicit trusted ref: never the pull request's head or merge commit.
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: scripts/ready_to_queue_label.py
+          sparse-checkout-cone-mode: false
+      - name: Name the pull requests this event may have changed
+        id: find
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/ready_to_queue_label.py targets | tee -a "$GITHUB_STEP_SUMMARY"
+
+  label:
+    name: 'ready-to-queue label (#${{ matrix.pr }})'
+    needs: targets
+    if: needs.targets.outputs.prs != '' && needs.targets.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.targets.outputs.prs) }}
+    # One writer per pull request, whatever the event: one run at a time, and the newest
+    # waiting run replaces an older waiting one.
+    concurrency:
+      group: ready-to-queue-label-${{ matrix.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          # Explicit trusted ref: never the pull request's head or merge commit.
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: scripts/ready_to_queue_label.py
+          sparse-checkout-cone-mode: false
+      - name: Set the label from GitHub's own verdict
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.pr }}
+        run: python3 scripts/ready_to_queue_label.py reconcile | tee -a "$GITHUB_STEP_SUMMARY"
