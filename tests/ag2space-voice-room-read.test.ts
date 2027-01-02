@@ -27,7 +27,7 @@ const {
 	searchRoom, createSearchRoomTool, toHitLines, ROOM_SEARCH_DEFAULT_LIMIT, ROOM_TURN_CHECK_RULE,
 	searchCommons, readPage, toCommonsHits, createSearchCommonsTool, createReadPageTool, ROOM_COMMONS_DEFAULT_LIMIT, ROOM_COMMONS_TIMEOUT_MS, ROOM_PAGE_MAX_BYTES, ROOM_PAGE_MAX_CHARS,
 	writePage, createWritePageTool, ROOM_WRITE_TEXT_MAX, addComment, createAddCommentTool, sendMessage, createSendMessageTool,
-	navigateOwner, createNavigateSpaceTool, NAV_MARKER,
+	navigateOwner, createNavigateSpaceTool, NAV_MARKER, targetRoom,
 	ROOM_READ_BODY_MAX, ROOM_READ_DEFAULT_LIMIT, ROOM_READ_PROMPT_RULE, mcpFailure,
 } = await import(pathToFileURL(join(PLUGIN_DIR, 'room-read.ts')).href);
 
@@ -203,6 +203,14 @@ describe('the room index: the rooms the agent can read, with their real names', 
 		// The first fetch mints the token and lists cold (6.7 s measured): it waits longer; later ones do not.
 		assert.deepEqual(f.calls.map(c => c.timeoutMs), [ROOM_INDEX_COLD_TIMEOUT_MS, ROOM_READ_CALL_TIMEOUT_MS, ROOM_READ_CALL_TIMEOUT_MS]);
 		assert.deepEqual(roomIndexContextLines({ rooms: () => [], refresh: async () => [], fetchedAt: () => 0 }), []);
+	});
+
+	it('a room id that names no server is used as the id, not looked up as a name', async () => {
+		const room = '!Synth3tic_v12-RoomId0123456789abcdefABCDEFg'; // synthetic
+		const index = { rooms: () => [], refresh: async () => [], fetchedAt: () => 1 };
+		const deps = { currentRoom: () => null, index };
+		assert.deepEqual(await targetRoom(room, deps), { ok: true, room: { room_id: room, name: room } });
+		assert.equal((await targetRoom(room.slice(0, -1), deps)).ok, false);
 	});
 
 	it('the context line names every room exactly and says a heard name is matched to one of them', () => {

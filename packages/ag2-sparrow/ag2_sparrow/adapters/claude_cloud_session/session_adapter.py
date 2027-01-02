@@ -20,6 +20,7 @@ import time
 
 from ... import task_lifecycle
 from ...collaborator_turn import ENV_KEEP, child_env, run_collaborator_turn  # noqa: F401
+from ...proactive_routing import is_bare_room
 from ...relay_loop import (COLLAB_LIMITER_FILE, NO_ROOM, NON_OWNER_FAILED, TEXT_MAX, Outcome, RateLimiter, RelayLoop,
                            build_payload, count_arg, log, nonnegative_float, positive_arg, positive_float, result_body)
 from ...task_io import (LockRefused, acquire_lock, clear_attributed_pidfile, exit_code, exit_on_sigterm,
@@ -320,7 +321,7 @@ def main(argv=None, environ=None):
     args = ap.parse_args(argv)
     if not SESSION_RE.fullmatch(args.session_id):
         ap.error("--session-id must look like session_...")
-    if args.owner_dm is not None and not ROOM_RE.fullmatch(args.owner_dm):
+    if args.owner_dm is not None and not (ROOM_RE.fullmatch(args.owner_dm) or is_bare_room(args.owner_dm)):
         ap.error("--owner-dm must be a room id like !room:server")
     if args.max_per_hour < 1 or args.min_gap_seconds < 0:
         ap.error("--max-per-hour must be at least 1 and --min-gap-seconds not negative")

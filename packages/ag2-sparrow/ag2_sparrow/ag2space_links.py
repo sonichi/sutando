@@ -20,6 +20,10 @@ except ImportError:
     except ImportError:  # imported by file path: the sibling resolver sits in this directory
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import dotspace
+try:
+    from .proactive_routing import is_bare_room
+except ImportError:
+    from proactive_routing import is_bare_room
 
 MATRIX_TO = "https://matrix.to/#/"
 # The app's route section for a room; a URL path segment, not a filesystem path.
@@ -31,8 +35,10 @@ _DB_PAGE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def app_origin_for(room_id: str) -> str:
-    """The room server's registered app origin, or empty for an unknown server; no network I/O."""
-    server = dotspace.server_of_matrix_id(room_id)
+    """The room server's registered app origin, or empty for an unknown server; no network I/O.
+    A room id that names no server (room version 12) takes the install's own, as `default_via` does."""
+    server = (dotspace.current_server(primary_server=_primary_server()) if is_bare_room(room_id)
+              else dotspace.server_of_matrix_id(room_id))
     instance = dotspace.dotspace_for(server, fetch=dotspace.NO_FETCH)
     return instance.app_origin if instance.is_dotspace else ""
 
@@ -79,7 +85,7 @@ def surface_link(room_id: str, surface: str, page: Optional[str] = None, *, orig
     m = _ORIGIN.match((origin or "").strip())
     if not m:
         raise ValueError(f"not an app origin: {origin!r}")
-    if not _ROOM.match(room_id or ""):
+    if not (_ROOM.match(room_id or "") or is_bare_room(room_id)):
         raise ValueError(f"not a room id or alias: {room_id!r}")
     query = {"surface": surface, **({"page": page} if page else {})}
     room_path = urllib.parse.quote(room_id, safe="-_.!~*'()")

@@ -59,6 +59,15 @@ class TestShapes(unittest.TestCase):
         self.assertEqual(links.surface_link("#a/b:ag2.space", "database"),
                          "https://chat.ag2.space/home/%23a%2Fb%3Aag2.space?surface=database")
 
+    def test_a_room_whose_id_names_no_server_opens_in_the_installs_own_app(self):
+        room = "!Synth3tic_v12-RoomId0123456789abcdefABCDEFg"  # synthetic
+        for server, origin in (("dev.s.space", "https://dev-chat.s.space"), ("s.space", "https://chat.s.space")):
+            with self.subTest(server=server), mock.patch.object(links, "_primary_server", lambda s=server: s), \
+                    mock.patch.dict("os.environ", {"AGENT_MXID": "", "AG2SPACE_USER_ID": ""}):
+                self.assertEqual(links.surface_link(room, "database"), f"{origin}/home/{room}?surface=database")
+        with self.assertRaises(ValueError):
+            links.surface_link(room[:-1], "database", origin="https://x.test")
+
     def test_a_surface_link_is_never_the_hash_room_route(self):
         self.assertNotIn("#/room/", links.surface_link("!abc:ag2.space", "database"))
 

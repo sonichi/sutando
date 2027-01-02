@@ -941,6 +941,13 @@ class MainTest(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("not an executable", out)
 
+    def test_the_owner_dm_may_be_a_room_whose_id_names_no_server(self):
+        room = "!Synth3tic_v12-RoomId0123456789abcdefABCDEFg"  # synthetic
+        with tempfile.TemporaryDirectory() as d:
+            base = ["--work", d, "--session-id", SID, "--claude", "no-such-claude-xyz", "--owner-dm"]
+            self.assertIn("not an executable", self.run_main(base + [room], ENV)[1], "past the room check")
+            self.assertIn("must be a room id", self.run_main(base + [room[:-1]], ENV)[1])
+
     def test_runs_from_path_and_releases_the_work_lock(self):
         with tempfile.TemporaryDirectory() as d:
             fake = Fake(d, [ok(4)])

@@ -73,6 +73,7 @@ TEMPLATE_DIR = SKILL_DIR / "templates"
 _SRC = Path(__file__).resolve().parents[3] / "src"  # lint-workspace-resolution: allow-repo-root
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+from proactive_routing import is_bare_room  # noqa: E402
 if fcntl is None:
     from file_lock import FLOCK as fcntl  # noqa: E402
 
@@ -159,7 +160,7 @@ def validate(data: Dict[str, Any]) -> Dict[str, Any]:
     if len(description) > DESCRIPTION_MAX:
         raise RequestError(f"`description` is over {DESCRIPTION_MAX} characters")
     room_id = text("room_id")
-    if not _ROOM_RE.match(room_id):
+    if not (_ROOM_RE.match(room_id) or is_bare_room(room_id)):
         raise RequestError("`room_id` is not a room id")
     # The panel always creates the page; an absent one is malformed, never ours to create.
     page = text("page")

@@ -13,6 +13,7 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolvePython } from '../../../src/python-binary.js';
 import { createMcpStdioClient, findAg2SpaceMcpEntry, mcpPayload, type McpClient, type McpToolResult } from '../room-read.js';
+import { MATRIX_ROOM_ID_RE } from '../session-context.js';
 
 /** room.media.add's limit, the media read cap. */
 export const MAX_BYTES = 25 * 1024 * 1024;
@@ -83,7 +84,7 @@ async function execute(client: McpClient, room: string, action: string, args: Re
 }
 
 export async function uploadMedia(opts: { room: string; file: string; name?: string; folder?: string; post?: boolean }, client: McpClient, check: PathCheck = sendablePath): Promise<UploadResult> {
-	if (!/^![^:\s]+:\S+$/.test(opts.room)) return { ok: false, error: 'bad_room', detail: 'pass the room id, e.g. !abc:example.org' };
+	if (!MATRIX_ROOM_ID_RE.test(opts.room)) return { ok: false, error: 'bad_room', detail: 'pass the room id, e.g. !abc:example.org' };
 	if (opts.folder && !/^[a-z0-9]{8}$/.test(opts.folder)) return { ok: false, error: 'bad_folder', detail: 'a folder id is 8 lowercase letters or digits' };
 	const allowed = check(opts.file);
 	if (!allowed.ok) return allowed;

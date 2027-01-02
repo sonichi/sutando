@@ -397,6 +397,17 @@ class OwnerDmNamingNoServer(OwnerDmNamingItsServer):
                 self.assertEqual((self.card(mod, ws), gw.posts, mod.proactive_room()), (0, [], ""))
                 self.assertEqual(mod._routing_record(AGENT, mod.URL, room)["owner_dm"], "", "nor is it saved")
 
+    def test_the_replacement_of_an_upgraded_dm_is_named_unless_it_is_cut_or_a_credential(self):
+        _ws, _gw, mod = self.start(DM)
+
+        def body(room):
+            return json.dumps({"reason": "room_upgraded", "replacement_room": room})
+        self.assertEqual(mod._room_upgraded_to(body(V12_NEW)), V12_NEW)
+        self.assertEqual(mod._room_upgraded_to(body(V12_NEW[:-1])), "")
+        with mock.patch.object(mod.diagnostics, "REGISTRY", type(mod.diagnostics.REGISTRY)()):
+            mod.diagnostics.register_secret(V12_NEW[1:])
+            self.assertEqual(mod._room_upgraded_to(body(V12_NEW)), "")
+
 
 if __name__ == "__main__":
     unittest.main()

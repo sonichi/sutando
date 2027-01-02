@@ -27,6 +27,10 @@ try:
     from .agent_triggers import read_only_message
 except ImportError:
     from agent_triggers import read_only_message  # noqa: E402
+try:
+    from .proactive_routing import is_bare_room
+except ImportError:
+    from proactive_routing import is_bare_room  # noqa: E402
 
 #: Seconds from intake to the first ack, per task priority. A skill's manifest config overrides these.
 DEFAULT_FIRST_ACK_DEADLINE_S: Mapping[str, float] = {"urgent": 30.0, "normal": 120.0, "low": 600.0}
@@ -141,7 +145,7 @@ def destination(headers: Mapping[str, str]) -> Tuple[Optional[Destination], str]
     if len(rooms) != 1:
         return None, "no room" if not rooms else "room headers disagree"
     room = rooms.pop()
-    if not _ROOM_ID.match(room):
+    if not (_ROOM_ID.match(room) or is_bare_room(room)):
         return None, "room id is not verifiable"
     source_msg = (headers.get("source_message_id") or "").strip()
     if not _EVENT_ID.match(source_msg):
