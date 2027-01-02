@@ -1,15 +1,18 @@
 /**
  * When the proxy saves a refreshed Claude sign-in, the rest of Claude Code's record (the sign-ins of
- * connected tools) stays as it is. A record that can't be read or parsed is not written over.
+ * connected tools) stays as it is. A record that can't be read or parsed is not written over, and a
+ * sign-in that could not be saved (the record is too large for one `security -i` line) is not renewed.
  *
  * `security` is a stand-in, the only program on PATH while a test runs: no real keychain is reached.
  */
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { recordWithCred, writeCred } from '../skills/quota-tracker/scripts/credential-proxy.ts';
+import { createProxyServer, recordWithCred, securityLine, SECURITY_LINE_MAX, whyNotSavable, writeCred, type ProxyDeps } from '../skills/quota-tracker/scripts/credential-proxy.ts';
 
 const SERVICE = 'Claude Code-credentials-01234567';
 const OLD = { accessToken: 'made-up-old-access-token', refreshToken: 'made-up-old-refresh', expiresAt: 1, scopes: ['a'] };
@@ -22,7 +25,15 @@ const REST = {
 
 const FAKE = `#!${process.execPath}
 const fs = require('node:fs'), { join } = require('node:path');
-const a = process.argv.slice(2), at = (f) => join(__dirname, f), arg = (f) => a[a.indexOf(f) + 1];
+const at = (f) => join(__dirname, f), arg = (f) => a[a.indexOf(f) + 1];
+let a = process.argv.slice(2);
+fs.appendFileSync(at('argv'), a.join(' ') + '\\n');
+if (a[0] === '-i') {
+	const text = fs.readFileSync(0, 'utf-8');
+	if (Buffer.byteLength(text) > 4095 || text.indexOf('\\n') !== text.length - 1) process.exit(1);
+	a = [...text.matchAll(/"((?:\\\\.|[^"\\\\])*)"|'((?:\\\\.|[^'\\\\])*)'|(\\S+)/g)]
+		.map((m) => m[3] ?? (m[1] ?? m[2]).replace(/\\\\(.)/g, '$1'));
+}
 if (a[0] === 'add-generic-password') {
 	if (fs.existsSync(at('fail-add'))) process.exit(51);
 	fs.writeFileSync(at('item'), arg('-w'));
@@ -59,6 +70,8 @@ test('a refreshed sign-in replaces only the Claude sign-in; every other part of 
 	assert.strictEqual(writeCred(SERVICE, FRESH), true);
 	assert.deepStrictEqual(JSON.parse(item()), { ...REST, claudeAiOauth: FRESH });
 	assert.strictEqual(readFileSync(join(box, 'writes'), 'utf-8'), `${SERVICE}/someone\n`);
+	assert.match(item(), /^[\x20-\x7e]+$/, 'printable ASCII, so that it is read back as text');
+	assert.doesNotMatch(readFileSync(join(box, 'argv'), 'utf-8'), /made-up/);
 });
 
 test('a record with nothing but the Claude sign-in is written as before', () => {
@@ -98,5 +111,97 @@ test('a missing item is not created', () => {
 
 test('recordWithCred keeps the order and the values of the rest', () => {
 	assert.strictEqual(recordWithCred('{"a":1,"claudeAiOauth":{"x":1},"b":"é"}\n', FRESH),
-		`{"a":1,"claudeAiOauth":${JSON.stringify(FRESH)},"b":"é"}`);
+		`{"a":1,"claudeAiOauth":${JSON.stringify(FRESH)},"b":"\\u00e9"}`);
+});
+
+test('the line is the one the account switch makes', () => {
+	type Case = { case: string; service: string; account: string; secret?: string; repeat?: [string, number]; bytes?: number | null; line: string | null };
+	const { cases } = JSON.parse(readFileSync(new URL('./fixtures/security-line.parity.json', import.meta.url), 'utf-8')) as { cases: Case[] };
+	assert.ok(cases.length > 15);
+	for (const c of cases) {
+		const made = securityLine(c.service, c.account, c.secret ?? c.repeat![0].repeat(c.repeat![1]));
+		const got = 'line' in made ? made.line : made.why === 'too large' ? made.why : 'bad name';
+		if (c.bytes) assert.strictEqual(Buffer.byteLength(got), c.bytes, c.case);
+		else assert.strictEqual(got, c.line, c.case);
+	}
+});
+
+const sized = (n: number): string => {
+	const record = { mcpOAuth: { 'Tool|0123456789abcdef': { accessToken: '' } }, claudeAiOauth: OLD };
+	const line = (): number => {
+		const made = securityLine(SERVICE, 'someone', JSON.stringify(record));
+		return 'line' in made ? Buffer.byteLength(made.line) : Infinity;
+	};
+	record.mcpOAuth['Tool|0123456789abcdef'].accessToken = 't'.repeat(n - line());
+	return JSON.stringify(record);
+};
+
+test('whether a renewed sign-in could be saved is known before one is made, with room for a longer token', () => {
+	put(sized(SECURITY_LINE_MAX - 100));
+	assert.strictEqual(whyNotSavable(SERVICE, OLD), '');
+	put(sized(SECURITY_LINE_MAX - 99));
+	assert.strictEqual(whyNotSavable(SERVICE, OLD), 'too large');
+	put('not a record');
+	assert.match(whyNotSavable(SERVICE, OLD), /can't be read/);
+	writeFileSync(join(box, 'fail-read'), '');
+	assert.match(whyNotSavable(SERVICE, OLD), /can't be read/);
+	rmSync(join(box, 'item'));
+	assert.match(whyNotSavable(SERVICE, OLD), /account not found/);
+});
+
+test('a token that comes back too long to save leaves the record as it is', () => {
+	const text = sized(SECURITY_LINE_MAX - 100);
+	put(text);
+	assert.strictEqual(writeCred(SERVICE, { ...OLD, accessToken: 'y'.repeat(400) }), false);
+	assert.strictEqual(item(), text);
+	assert.match(logged.join('\n'), /too large/);
+});
+
+const listen = async (server: Server): Promise<number> => {
+	await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+	return (server.address() as AddressInfo).port;
+};
+const ask = (port: number): Promise<void> => new Promise((done, fail) => {
+	const req = httpRequest({ hostname: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { authorization: 'Bearer client' } },
+		(res) => { res.resume(); res.on('end', done); });
+	req.on('error', fail);
+	req.end('{}');
+});
+
+test('a record too large is not renewed: the old sign-in is used while it lasts, and it is said once', async () => {
+	const sent: string[] = [];
+	let now = 0, renewals = 0, exits = 0;
+	const upstream = createServer((req, res) => { sent.push(String(req.headers.authorization)); res.end('{}'); });
+	const proxy = createProxyServer({
+		scopedItem: null, configDir: '', request: httpRequest as unknown as ProxyDeps['request'],
+		upstreamUrl: new URL(`http://127.0.0.1:${await listen(upstream)}`),
+		readCredCandidates: () => [{ service: SERVICE, oauth: JSON.parse(item()).claudeAiOauth }],
+		refreshAccessToken: async () => { renewals += 1; return { ...FRESH, expiresAt: 9e12 }; },
+		updateQuotaState: () => {}, recordCredentialState: () => {}, readAccount: () => null,
+		now: () => now, giveUpAfter: 1, exitProcess: () => { exits += 1; },
+	});
+	const say = console.log;
+	console.log = () => {};
+	try {
+		const port = await listen(proxy), old = { ...OLD, expiresAt: 200_000 };
+		const big = JSON.stringify({ ...JSON.parse(sized(4000)), pad: 'p'.repeat(200), claudeAiOauth: old });
+		put(big);
+		await ask(port);                            // 200 s left: inside the window in which it is renewed
+		now = 60_000;                               // past the wait, still too large
+		await ask(port);
+		assert.deepStrictEqual([sent, renewals, exits, item()], [[`Bearer ${OLD.accessToken}`, `Bearer ${OLD.accessToken}`], 0, 0, big]);
+		assert.deepStrictEqual(logged.filter((l) => l.includes('[Proxy]')).map((l) => l.replace(/^\S+ /, '')), ['[Proxy] OAuth token not refreshed: too large']);
+		now = 250_000;                              // expired: the session's own credential goes up as it is
+		await ask(port);
+		assert.deepStrictEqual([sent[2], renewals, exits], ['Bearer client', 0, 0]);
+		put(JSON.stringify({ ...REST, claudeAiOauth: old }));   // it fits again
+		now = 300_000;
+		await ask(port);
+		assert.deepStrictEqual([sent[3], renewals], [`Bearer ${FRESH.accessToken}`, 1]);
+		assert.deepStrictEqual(JSON.parse(item()).mcpOAuth, REST.mcpOAuth);
+	} finally {
+		console.log = say;
+		proxy.close();
+		upstream.close();
+	}
 });

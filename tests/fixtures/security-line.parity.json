@@ -1,0 +1,154 @@
+{
+ "about": "The `security -i` line for an item and a secret, or \"too large\" / \"bad name\". Made by both skills/account-switch/scripts/claude_signins.py (_line) and skills/quota-tracker/scripts/credential-proxy.ts (securityLine). `repeat` is a secret of one character n times, with the line's length in `bytes`.",
+ "cases": [
+  {
+   "case": "a record",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "{\"claudeAiOauth\":{\"accessToken\":\"a\"},\"mcpOAuth\":{\"T|0\":{\"n\":\"x\"}}}",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w '{\"claudeAiOauth\":{\"accessToken\":\"a\"},\"mcpOAuth\":{\"T|0\":{\"n\":\"x\"}}}'\n"
+  },
+  {
+   "case": "an apostrophe in a record",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "{\"n\":\"it's\"}",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w '{\"n\":\"it\\'s\"}'\n"
+  },
+  {
+   "case": "escaped quotes and backslashes",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "{\"n\":\"a \\\"b\\\" c:\\\\d\\\\\"}",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w '{\"n\":\"a \\\\\"b\\\\\" c:\\\\\\\\d\\\\\\\\\"}'\n"
+  },
+  {
+   "case": "more apostrophes than quotes",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "''\"",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w \"''\\\"\"\n"
+  },
+  {
+   "case": "as many of each",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "'\"",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w \"'\\\"\"\n"
+  },
+  {
+   "case": "a backslash at the end",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "x\\",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w \"x\\\\\"\n"
+  },
+  {
+   "case": "words a shell would read",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "$HOME `x` ;|&# $(y)",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w \"$HOME `x` ;|&# $(y)\"\n"
+  },
+  {
+   "case": "empty",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -w \"\"\n"
+  },
+  {
+   "case": "a line break",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "a\nb",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -X 610a62\n"
+  },
+  {
+   "case": "not ASCII",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "secret": "é😀",
+   "line": "add-generic-password -U -a \"someone\" -s \"Claude Code-credentials-01234567\" -X c3a9f09f9880\n"
+  },
+  {
+   "case": "a name that is not ASCII",
+   "service": "Café",
+   "account": "someone",
+   "secret": "x",
+   "line": "add-generic-password -U -a \"someone\" -s \"Café\" -w \"x\"\n"
+  },
+  {
+   "case": "a quote in a name",
+   "service": "a\"b",
+   "account": "someone",
+   "secret": "x",
+   "line": "bad name"
+  },
+  {
+   "case": "a backslash in a name",
+   "service": "Claude Code-credentials-01234567",
+   "account": "a\\b",
+   "secret": "x",
+   "line": "bad name"
+  },
+  {
+   "case": "a line break in a name",
+   "service": "a\nb",
+   "account": "someone",
+   "secret": "x",
+   "line": "bad name"
+  },
+  {
+   "case": "no name",
+   "service": "",
+   "account": "someone",
+   "secret": "x",
+   "line": "bad name"
+  },
+  {
+   "case": "the longest that fits",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "repeat": [
+    "x",
+    4014
+   ],
+   "bytes": 4095,
+   "line": null
+  },
+  {
+   "case": "one byte more",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "repeat": [
+    "x",
+    4015
+   ],
+   "bytes": null,
+   "line": "too large"
+  },
+  {
+   "case": "the longest as hex",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "repeat": [
+    "\n",
+    2008
+   ],
+   "bytes": 4095,
+   "line": null
+  },
+  {
+   "case": "one more as hex",
+   "service": "Claude Code-credentials-01234567",
+   "account": "someone",
+   "repeat": [
+    "\n",
+    2009
+   ],
+   "bytes": null,
+   "line": "too large"
+  }
+ ]
+}
