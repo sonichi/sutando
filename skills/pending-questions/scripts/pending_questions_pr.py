@@ -15,16 +15,22 @@ REOPEN_SEC = 3600.0  # closed less long ago, it may be opened again, for example
 
 
 def about(question: str, kind: Optional[str] = None, pr: Optional[str] = None, choices=()) -> dict:
-    """{"pr": "owner/name#N", "asks": "merge" or the question's words, "choices": what the owner may pick} or {}.
-    Two questions with the same three ask the same thing."""
+    """{"pr": "owner/name#N", "asks": the question's words, "choices": what the owner may pick, "merge": whether it
+    asks to merge it} or {}. Two questions with the same four ask the same thing, in one room."""
     if not pr:
         return {}
-    return {"pr": pr.casefold(), "asks": "merge" if kind == "merge" else _plain(question),
-            "choices": [_plain(c) for c in choices]}
+    return {"pr": pr.casefold(), "asks": _words(question), "choices": [_plain(c) for c in choices],
+            "merge": kind == "merge"}
 
 
 def _plain(text: str) -> str:
     return " ".join(text.split()).casefold()
+
+
+def _words(question: str) -> str:
+    """The same for two that differ only in case, spacing, backticks, or a question mark or full stop at the end."""
+    plain = _plain(question.replace("`", ""))
+    return plain[:-1] if plain.endswith(("?", ".")) else plain
 
 
 def ended(pr: str, now: float, runner=subprocess.run) -> Optional[tuple]:

@@ -190,12 +190,14 @@ is a room question, for the core and every pool worker alike:
   Questions asked before this was recorded are left as they are, and so are those of another agent (a pool
   worker's), whose tasks this session cannot read.
 - **It is asked again, or its pull request is merged.** Name the pull request a question is about with `--pr`;
-  none is ever read from its words or its links. When the same session asks the same about it again with the same
-  choices, for the same task or both for none, the older question is closed once the new one has been posted.
-  Two merge questions about one pull request count as the same whatever their words; for any other kind the
-  words must match. The context is never compared. Two tasks that ask the same keep a question each, since each
-  waits for its own answer. One sent with `--kind merge` is closed
-  too once GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a
+  none is ever read from its words or its links. When the same session asks the same about it again in the same
+  room, with the same words and choices, for the same task, the older question is closed once the new one has been
+  posted. Case, spacing, backticks and a question mark or full stop at the end don't count as other words. Put a
+  commit, a time or a count that changes into `--context`, not into the question, or both stay open. Two cards
+  with neither a task nor a room both stay open too. In other words it is another question, a merge question too:
+  both stay open until each is answered or, for a merge, the pull request is over. The context is never compared.
+  Two tasks that ask the same keep a question each, since each waits for its own answer. One sent with
+  `--kind merge` is closed too once GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a
   merge over an hour ago. A question sent with `--work-together` is about more than that one pull request, so
   neither rule applies to it.
 - **What a withdrawn question shows.** The card's last line and the row's Answer say why ("No longer needed:
