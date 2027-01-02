@@ -2,6 +2,12 @@
 # Core-window policy shared by the runtime launchers: a restart or heal replaces only the
 # core's own window, so sibling windows in the session (gateway lanes, monitor) keep running.
 
+# 0 under Git Bash, with the pane-command reader loaded for the Windows branches below.
+_sutando_core_window_host_windows() {
+  case "${OSTYPE:-}" in msys*|cygwin*) ;; *) return 1 ;; esac
+  declare -F sutando_windows_pane_program > /dev/null || . "${BASH_SOURCE[0]%/*}/host-proc.sh"
+}
+
 # sutando_unwrap_routed_cmd <pane start command>: a Claude core started under src/claude_routing.sh's
 # `sh -c` wrapper (session-launch.sh CLAUDE_ROUTE_PREFIX) is the command after that script; any other
 # command line is printed as it is. Without this the core read as `sh`, and a restart left it running.
@@ -21,6 +27,17 @@ sutando_core_window_ids() {
   shift 3
   rows="$(tmux -S "$socket" list-panes -s -t "=$session" -F '#{window_id} #{pane_dead} #{pane_start_command}' 2>/dev/null)" \
     || return 1
+  if _sutando_core_window_host_windows; then
+    printf '%s\n' "$rows" \
+      | while read -r wid dead cmd; do
+          [ "$mode" = all ] || [ "$dead" = 0 ] || continue
+          cmd="$(sutando_windows_pane_program "$(sutando_unwrap_routed_cmd "$cmd")")"
+          for rt in "$@"; do
+            if [ "$cmd" = "$rt" ]; then echo "$wid"; break; fi
+          done
+        done | sort -u
+    return 0
+  fi
   printf '%s\n' "$rows" \
     | while IFS= read -r row; do
         wid="${row%% *}"; row="${row#* }"; dead="${row%% *}"; cmd="${row#* }"
@@ -58,12 +75,16 @@ sutando_unidentified_live_windows() {
   printf '%s\n' "$rows" \
     | while IFS='|' read -r wid dead name cmd; do
         [ "$dead" = 0 ] || continue
-        cmd="$(sutando_unwrap_routed_cmd "$cmd")"
-        # As sutando_core_window_ids reads it: a quoted word that is a file here is the executable.
-        case "$cmd" in
-          \"*) cmd="${cmd#\"}"; cmd="${cmd%%\"*}"; [ -f "$cmd" ] || cmd="${cmd%% *}" ;;
-          *) cmd="${cmd%% *}" ;;
-        esac
+        if _sutando_core_window_host_windows; then
+          cmd="$(sutando_windows_pane_program "$(sutando_unwrap_routed_cmd "$cmd")")"
+        else
+          cmd="$(sutando_unwrap_routed_cmd "$cmd")"
+          # As sutando_core_window_ids reads it: a quoted word that is a file here is the executable.
+          case "$cmd" in
+            \"*) cmd="${cmd#\"}"; cmd="${cmd%%\"*}"; [ -f "$cmd" ] || cmd="${cmd%% *}" ;;
+            *) cmd="${cmd%% *}" ;;
+          esac
+        fi
         # A sibling's name is creator-assigned, so a core CLI under that name still counts.
         case "$name:${cmd##*/}" in gateway:claude|gateway:codex|gateway-*:claude|gateway-*:codex|monitor:claude|monitor:codex) ;;
           gateway:*|gateway-*:*|monitor:*) continue ;; esac

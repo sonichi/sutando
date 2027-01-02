@@ -51,3 +51,48 @@ sutando_proc_rows() {
   printf '%s\n' "$rows" | awk '{print substr($0, 2)}'
   return "$rc"
 }
+
+# Quoted, either one path that may hold spaces (an .exe, or a file here) or a whole command.
+_sutando_quoted_program() {
+  case "$1" in
+    [A-Za-z]:[/\\]*|[/\\]*) case "$1" in *.[eE][xX][eE]\ *) printf '%s.exe' "${1%%.[eE][xX][eE] *}" ;;
+      *.[eE][xX][eE]) printf '%s' "$1" ;; *) if [ -f "$1" ]; then printf '%s' "$1"; else printf '%s' "${1%% *}"; fi ;; esac ;;
+    *) printf '%s' "${1%% *}" ;;
+  esac
+}
+
+# sutando_windows_pane_program <pane_start_command>: the program a Windows pane was started as,
+# as a POSIX-style name: its path may be quoted either way, hold backslashes and end in .exe.
+sutando_windows_pane_program() {
+  local rest="$1" word
+  while :; do
+    case "$rest" in
+      \"*) rest="${rest#\"}"; word="$(_sutando_quoted_program "${rest%%\"*}")"; rest="${rest#*\"}" ;;
+      \'*) rest="${rest#\'}"; word="$(_sutando_quoted_program "${rest%%\'*}")"; rest="${rest#*\'}" ;;
+      *)   word="${rest%% *}"; rest="${rest#"$word"}" ;;
+    esac
+    rest="${rest#"${rest%%[! ]*}"}"
+    word="${word##*[/\\]}"
+    case "$word" in *.[eE][xX][eE]) word="${word%.*}" ;; esac
+    # env only runs a script's interpreter line; the script after it is the program.
+    [ "$word" = env ] && [ -n "$rest" ] || break
+  done
+  printf '%s' "$word"
+}
+
+# sutando_port_listening <port>: 0 while a TCP listener holds the port on this host.
+sutando_port_listening() {
+  if sutando_host_windows; then
+    netstat -ano 2>/dev/null | tr -d '\r' \
+      | awk -v p=":$1" '$1 == "TCP" && $4 == "LISTENING" && substr($2, length($2) - length(p) + 1) == p {f = 1} END {exit !f}' \
+      && return 0
+    # netstat leaves listeners out on some Windows builds; a listener on this host also takes a connection.
+    local _host
+    for _host in 127.0.0.1 ::1; do
+      timeout 1 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$_host" "$1" 2>/dev/null && return 0
+    done
+    return 1
+  else
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN > /dev/null 2>&1
+  fi
+}

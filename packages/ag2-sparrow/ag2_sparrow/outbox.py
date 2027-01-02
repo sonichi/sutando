@@ -156,6 +156,14 @@ def _windows_api():
     return api
 
 
+def _listed(pid: int):
+    try:
+        from .windows_process import creation_usec
+    except ImportError:
+        from windows_process import creation_usec
+    return creation_usec(pid)
+
+
 def _windows_process_identity(pid: int) -> ProcessIdentity:
     unknown = ProcessIdentity(pid, OwnerState.UNKNOWN)
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid > 0xFFFFFFFF:
@@ -168,7 +176,11 @@ def _windows_process_identity(pid: int) -> ProcessIdentity:
     if not handle:
         if ctypes.get_last_error() == 87:
             return ProcessIdentity(pid, OwnerState.DEAD)
-        return unknown
+        # A process this user may not open (a service) is still in the system list, with its start.
+        listed, usec = _listed(pid)
+        if listed is None:
+            return unknown
+        return ProcessIdentity(pid, OwnerState.ALIVE if listed else OwnerState.DEAD, usec)
     try:
         wait = api.WaitForSingleObject(handle, 0)
         if wait == 0:

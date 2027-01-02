@@ -657,7 +657,7 @@ class TestUnobservedProbeIsNotHung(unittest.TestCase):
         # Every unrelated probe held healthy so only the process signal varies.
         with mock.patch.object(rh, "_resolve_workspace", lambda repo: tmp), \
              mock.patch.object(rh, "_gateway_running", lambda: True), \
-             mock.patch.object(rh, "_ag2space_app_running", lambda: True), \
+             mock.patch.object(rh, "_ag2space_app_running", lambda *a: True), \
              mock.patch.object(rh, "_station_cached", lambda ws: True), \
              mock.patch.object(rh, "_heartbeat_fresh", lambda ws: True):
             def refused(*a, **k):
@@ -2617,7 +2617,7 @@ class TestWorkerSeatOwesWorkThroughItsPool(unittest.TestCase):
             _mod.owes_work("s", None, ["x"], memo, now=100.0 + _mod.OWES_CMD_TTL_S)
             self.assertEqual(len(calls), 2)
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 directory")
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root reads a mode-000 directory")
     def test_an_unreadable_queue_keeps_the_limit_block_and_an_empty_one_strips_it(self):
         """A count that could not be read is unknown, not zero: the banner holds on the core
         seat exactly as with work owed, and only a readable empty queue lets it go."""
