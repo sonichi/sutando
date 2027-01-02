@@ -174,7 +174,7 @@ class ResolveCommitsHistoryFirst(_FakeRoom):
         self.assertFalse(pqo.store_history(self.ws), "a close of a held question is a measured closure")
         pqs.Outbox(self.ws).close("ask-row-elsewhere", "Answered")
         self.assertTrue(pqo.store_history(self.ws))
-        self.assertEqual(adapter.local_close_allowed(self.ws, "ask-another-row")[1],
+        self.assertEqual(adapter.local_close_allowed(self.ws, "ask-1798873467000-123-abcdef")[1],
                          "outage mode: a room row was confirmed here before")
 
 

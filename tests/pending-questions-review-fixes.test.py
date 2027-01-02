@@ -159,6 +159,10 @@ class TestACloseNamesItsQuestion(_Room):
                 self.assertFalse(ok, msg)
                 self.assertIn("`list` prints the question's own id", msg)
                 self.assertEqual(self.recorded(), [])
+        for given in ("q-nope", f"q-{ask}~0123456789ab"):      # the room is there: the same answer
+            ok, msg = adapter.resolve(self.ws, given, "Answered")
+            self.assertFalse(ok, msg)
+            self.assertIn("names no question of this computer", msg)
         self.assertEqual(adapter.count(self.ws)["open"], 2)
 
     def test_a_whole_id_is_still_recorded_an_old_entrys_too(self):
