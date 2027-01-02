@@ -348,7 +348,7 @@ from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
                                 proactive_item_id,
-                                read_attachment, resolve_attachment_path)
+                                read_attachment, resolve_attachment_path, stamp_worker)
 from .proactive_routing import OWNER_NOTICE_PREFIX
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from .ag2space_links import room_link
@@ -615,7 +615,7 @@ def _room_watcher() -> "room_watcher.Watcher | None":
         return None
     state = _STATE / f"room-watch{_INST_SUFFIX}" if _INST_SUFFIX else _STATE
     return room_watcher.Watcher(
-        owner_notice.Home(state, RESULTS_DIR, _checked_connection), owner,
+        owner_notice.Home(state, RESULTS_DIR, _checked_connection, _own_proactive_name), owner,
         room_watcher.owner_names(os.environ.get("SPARROW_OWNER_NAMES")),
         lambda text: filter_chat_secrets(text).text, room_link)
 
@@ -8790,8 +8790,10 @@ def _own_copies_gate(task: dict) -> "str | None":
 
 def _tell_owner_of_copies() -> None:
     """One line in the owner's DM a day (UTC): its name is the day, and its own traces say whether it was queued."""
-    notice = RESULTS_DIR / proactive_filename(f"{COPY_NOTICE}-{time.strftime('%Y%m%d', time.gmtime())}")
-    if any(RESULTS_DIR.glob(f"{notice.stem}*")) or _delivery_destination.lane_items(RESULTS_DIR, notice.stem):
+    plain = Path(proactive_filename(f"{COPY_NOTICE}-{time.strftime('%Y%m%d', time.gmtime())}"))
+    notice = RESULTS_DIR / _own_proactive_name(plain.name)
+    if any(RESULTS_DIR.glob(f"{plain.stem}*")) or any(
+            _delivery_destination.lane_items(RESULTS_DIR, stem) for stem in dict.fromkeys((notice.stem, plain.stem))):
         return
     relay = _dotspace_for(urllib.parse.urlsplit(URL).hostname or "", fetch=_NO_FETCH)
     to = f"{relay.server[:1].upper()}{relay.server[1:]} support" if relay.is_dotspace else "whoever runs the server"
@@ -14075,12 +14077,10 @@ def _tell_lost_replies() -> None:
     if not mine:
         return
     text = _lost_notice_text(list(mine.values()), now, lambda _room: False)     # named only as it is sent
-    # A worker's own lane posts only files that carry its worker's tag.
-    worker = TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else None
     # Named for what it is about, so writing it again is never a second notice.
     about = hashlib.sha256(json.dumps(
         [bool(again), sorted((tid, e["gave_up_at"]) for tid, e in mine.items())]).encode()).hexdigest()
-    name = owner_notice_filename(f"lost-replies-{about[:16]}", agent, owner, room, worker or None)
+    name = _own_proactive_name(owner_notice_filename(f"lost-replies-{about[:16]}", agent, owner, room))
     queued = {tid: {**e, "state": _NOTICE_QUEUED, "notice": name[:-len(".txt")], "dm": room} for tid, e in mine.items()}
     # Recorded before it is written: a crash in between finds no file and no receipt, and queues it anew.
     if _change_lost_replies(queued) and _durable_write(
@@ -14335,8 +14335,39 @@ def _connection_for(tid: str) -> tuple:
     return now if team_result_guard.watched_result_reaches_owner(text, now[1]) else ("", "", "")
 
 
+def _own_proactive_name(name: str) -> str:
+    """`name` as this lane must write a proactive file to send it itself: a worker's own lane claims only names
+    with its worker's tag. Every proactive file the bridge writes is named through here."""
+    return stamp_worker(name, (TASK_ADDRESSEE() or "") if TASK_ADDRESSEE is not None else "")
+
+
+def _untagged_waiting(names) -> bool:
+    """Whether these files, waiting in results/, all lack the tag this lane sends by: an older version wrote them,
+    and this lane never sends them. Never so on a lane that adds no tag."""
+    names = list(names)
+    return bool(names) and all(_own_proactive_name(name) != name for name in names)
+
+
+HELD_UNTAGGED = ("a notice an older version wrote without this lane's tag is waiting, and this lane does not send it. "
+                 "Its owner was not told, and no other notice is queued")
+
+
+# No receipt is read where this is logged, so it never says sent.
+MENTION_QUEUED = "result queued for the owner's DM, not the room; delivery not confirmed"
+
+
+def _owner_mention_untagged_name(tid: str) -> str:
+    return proactive_filename(f"owner-mention-{tid}", "ag2space")
+
+
 def _owner_mention_dm_name(tid: str) -> str:
-    return proactive_filename(f"owner-mention-{tid}", "ag2space")[:-len(".txt")]
+    return _own_proactive_name(_owner_mention_untagged_name(tid))[:-len(".txt")]
+
+
+def _owner_mention_held(tid: str) -> bool:
+    """Whether all there is of this mention's notice is an untagged file this lane never sends."""
+    old = RESULTS_DIR / _owner_mention_untagged_name(tid)
+    return old.exists() and _untagged_waiting([old.name]) and not _dm_copy_exists(_owner_mention_dm_name(tid))
 
 
 def _queue_watched_dm(tid: str, text: str) -> bool:
@@ -14344,7 +14375,11 @@ def _queue_watched_dm(tid: str, text: str) -> bool:
     agent, the owner the server wrote on the message, and that owner's DM, and the send checks all three. When it
     is not for the owner of now it goes nowhere. False = the write failed; retried next pass."""
     stem = f"{OWNER_NOTICE_PREFIX}{watched_tasks.token(tid)}-b"
-    if not text.strip() or _proactive_handed_over(stem):
+    if not text.strip():
+        return True
+    if _proactive_handed_over(stem):
+        if _untagged_waiting(p.name for p in RESULTS_DIR.glob(f"{glob.escape(stem)}*.txt")):
+            _log(f"read-only {tid}: {HELD_UNTAGGED}")
         return True
     agent, owner, room = _connection_for(tid)
     if not (agent and owner and room) and _task_folder_unreadable():
@@ -14354,7 +14389,7 @@ def _queue_watched_dm(tid: str, text: str) -> bool:
         return True
     if not _mark_watched(tid, owner):
         return False
-    name = owner_notice_filename(watched_tasks.token(tid), agent, owner, room)
+    name = _own_proactive_name(owner_notice_filename(watched_tasks.token(tid), agent, owner, room))
     if not _durable_write(RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text).strip()}\n"):
         return False
     _log(f"read-only {tid}: its result is queued for the owner it was read for, not the room")
@@ -14377,8 +14412,13 @@ def _proactive_handed_over(name: str) -> bool:
 
 
 def _owner_mention_dm_queued(tid: str) -> bool:
-    """A copy already handed to the proactive leg (pending, claimed, sent or parked)."""
-    name = _owner_mention_dm_name(tid)
+    """A copy already handed to the proactive leg (pending, claimed, sent or parked), under this lane's own name
+    or the untagged one."""
+    untagged = _owner_mention_untagged_name(tid)[:-len(".txt")]
+    return any(_dm_copy_exists(name) for name in dict.fromkeys((_owner_mention_dm_name(tid), untagged)))
+
+
+def _dm_copy_exists(name: str) -> bool:
     stem = glob.escape(name)
     return ((RESULTS_DIR / f"{name}.txt").exists() or (RESULTS_DIR / f"{name}.sending").exists()
             or any(_delivery_destination.claim_base(p.name) == name
@@ -14413,9 +14453,14 @@ def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
         return refused
     if _is_only_read(tid):
         return True if _queue_watched_dm(tid, parse_markers(raw).body) else None
-    if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
+    if _owner_mention_held(tid):
+        _log(f"owner mention {tid}: {HELD_UNTAGGED}")
+        return True
+    body = parse_markers(raw).body
+    if not _queue_owner_mention_dm(tid, body):
         return None
-    _log(f"owner mention {tid}: result sent to the owner's DM, not the room")
+    if body.strip():
+        _log(f"owner mention {tid}: {MENTION_QUEUED}")
     return True
 
 

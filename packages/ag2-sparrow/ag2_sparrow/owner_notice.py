@@ -67,6 +67,7 @@ class Home(NamedTuple):
     state: Path
     results: Path
     connection: "Callable[[], tuple]"
+    named: "Callable[[str], str]" = str     # a notice's file name as the lane that is to send it claims it
 
 
 def home_of(where) -> Home:
@@ -168,7 +169,7 @@ def _queue(home: Home, eid: str, key: str, message: str, ledger: dict,
     if not room:
         return HELD, "this connection has no verified owner and owner DM yet; nothing was queued"
     token = f"{hashlib.sha256(eid.encode('utf-8')).hexdigest()[:16]}-{time.time_ns()}"
-    entry = {"name": owner_notice_filename(token, agent, owner, room)[:-len(".txt")], "room": room,
+    entry = {"name": home.named(owner_notice_filename(token, agent, owner, room))[:-len(".txt")], "room": room,
              "text": neutralize_markers(message).strip(), "published": False, "state": QUEUED,
              "key": key, "since": int(time.time())}
     ledger[eid] = entry
