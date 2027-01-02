@@ -253,11 +253,20 @@ class Intercept(unittest.TestCase):
         secret = "Abc123" * 8
         for name, out, err, rc, want in (
                 ("json", json.dumps({"status": "failed", "why": f"HTTP 401 for {secret}"}), "", 1, "exit 1: HTTP 401 for …"),
-                ("stderr", "", f"Traceback\nModuleNotFoundError: No module named 'x' {secret}\n", 1,
-                 "exit 1: ModuleNotFoundError: No module named 'x' …"),
+                ("raised", "", "Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\n    go()\n"
+                 "pkg.mod.HostError: refused for Jo\nsecond line of the same text\n", 1, "exit 1: pkg.mod.HostError"),
+                ("raised, no traceback", "", f"ModuleNotFoundError: No module named 'x' {secret}\n", 1,
+                 "exit 1: ModuleNotFoundError"),
+                ("raised, in why", json.dumps({"status": "failed", "why": "HostError: the server said Jo's plan ended"}), "", 1,
+                 "exit 1: HostError"),
+                ("raised, in brackets", json.dumps({"status": "failed", "why": "not started (OSError: [Errno 2] Jo)"}), "", 1,
+                 "exit 1: not started (OSError)"),
+                ("own words", json.dumps({"status": "failed", "why": "room.message.send did not post the card (busy)"}), "", 1,
+                 "exit 1: room.message.send did not post the card (busy)"),
+                ("stderr", "", f"usage: no such option {secret}\n", 2, "exit 2: usage: no such option …"),
                 ("address", json.dumps({"status": "failed", "why": "no sign-in for <jo.doe+x@example.com>, sorry"}), "", 1,
                  "exit 1: no sign-in for <…>, sorry"),
-                ("stderr address", "", "KeyError: 'jo.doe@example.com'\n", 1, "exit 1: KeyError: '…'"),
+                ("stderr address", "", "no entry for 'jo.doe@example.com'\n", 1, "exit 1: no entry for '…'"),
                 ("say only", json.dumps({"status": "failed", "say": "jo.doe@example.com is signed out"}), "", 1,
                  "exit 1: no reason given"),
                 ("silent", "", "", 2, "exit 2: no reason given")):

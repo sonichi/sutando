@@ -288,6 +288,21 @@ esac
   && echo "  ok  ...and the bundled interpreter actually executes" \
   || fail "python-bin returned a bundled path that does not run: $got"
 
+# The gate's own fallback, when python-bin gives nothing, on an engine reached through a link: it names the
+# real file, not a path through the link that only the shell can follow.
+LINKED="$TMP/linked"
+mkdir -p "$LINKED/app/sutando/scripts" "$LINKED/app/runtime/python/bin" "$LINKED/links"
+printf '#!/bin/sh\nexit 1\n' > "$LINKED/app/sutando/scripts/sutando-config.sh"
+cp "$REPO/scripts/python-binary.sh" "$LINKED/app/sutando/scripts/python-binary.sh"
+ln -s "$REAL_PY" "$LINKED/app/runtime/python/bin/python3"
+ln -s "$LINKED/app/sutando" "$LINKED/links/engine"
+want_linked="$(cd "$LINKED/app" && pwd -P)/runtime/python/bin/python3"
+got_linked="$(env -i PATH="$STUBBIN:/usr/bin:/bin" REPO="$LINKED/links/engine" \
+              bash -c 'source "$1/src/startup-runtime.sh"; _voice_gate_python' _ "$REPO" 2>/dev/null)" || true
+[ "$got_linked" = "$want_linked" ] \
+  && echo "  ok  the voice gate names the real bundled runtime through a linked engine folder" \
+  || fail "the voice gate through a linked engine folder: expected $want_linked, got ${got_linked:-<empty>}"
+
 # CONTROL: remove the bundled runtime; python-bin must not keep claiming it.
 # A loud failure is expected when no verified later tier exists.
 rm -f "$BUNDLE/runtime/python/bin/python3"

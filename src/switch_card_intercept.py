@@ -285,17 +285,31 @@ def say_in_room(results_dir: Path, filename: str, line: str) -> bool:
 _PRIVATE = re.compile(r"[^\s@\"'<>()]+@[^\s@\"'<>()]+|[A-Za-z0-9_+=-]{24,}")
 
 
+# "module.SomeError: text", bare or in brackets: the text is whatever raised it chose to say.
+_RAISED = re.compile(r"(\()?\b((?:\w+\.)*[A-Z]\w+): .*")
+
+
+def _unexpected(stderr: str) -> str:
+    """The type of the exception a traceback in `stderr` ends with; '' when there is none."""
+    _, found, last = stderr.rpartition("Traceback (most recent call last):")
+    raised = [line for line in last.splitlines() if line[:1].strip()] if found else []
+    return raised[0].split(":", 1)[0] if raised else ""
+
+
 def last_error(done) -> str:
     """What a card script that failed said last, for the log: the `why` it printed, else its last stderr
-    line; never its `say`, which can name an account. One line, cut short, with _PRIVATE left out."""
+    line; never its `say`, which can name an account. Of an exception, its type alone. One line, cut short, with
+    _PRIVATE left out."""
     said = ""
     try:
         out = json.loads((done.stdout or "").strip().splitlines()[-1])
         said = str(out.get("why") or "") if isinstance(out, dict) else ""
     except (ValueError, IndexError):
         pass
-    said = said or (str(done.stderr or "").strip().splitlines() or ["no reason given"])[-1]
-    return _PRIVATE.sub("…", " ".join(said.split()))[:200]
+    err = str(done.stderr or "").strip()
+    said = said or _unexpected(err) or (err.splitlines() or ["no reason given"])[-1]
+    said = _RAISED.sub(lambda m: f"({m[2]})" if m[1] else m[2], " ".join(said.split()))
+    return _PRIVATE.sub("…", said)[:200]
 
 
 def start_error(exc: BaseException) -> str:
