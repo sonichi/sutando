@@ -34,7 +34,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`archive-stale-results.py`** — Archive stale `results/*.txt` files to `results/archive-YYYY-MM-DD/`.
 - **`archive-transcript.sh`** — Archive the conversation transcript on PreCompact.
 - **`artifact-cache-tools.ts`** — Active artifact cache — load a file once, answer repeated queries from in-process memory.
-- **`asked_menu.py`** — A menu card the agent posts as its own ask of the owner: remembered, and closed under its own id once the owner presses on it.
+- **`asked_menu.py`** — A menu card the agent posts as its own ask of the owner: it has an id of its own, acts as long as it waits, and is closed under that id once the owner presses on a menu of its kind.
 - **`at_fd.py`** — Byte-exact positional reads from open files.
 - **`atomic_replace.py`** — Atomic publication with bounded retries for Windows sharing violations.
 - **`auth-preflight-gate.sh`** — auth-preflight-gate.sh — boot gate for the logged-out-CLI class (#2396).

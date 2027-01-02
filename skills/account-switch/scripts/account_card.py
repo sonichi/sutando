@@ -801,7 +801,7 @@ def worker_of_room(ws: Path, room: str) -> Optional[str]:
 def workers_tap(headers: dict, command) -> bool:
     """Whether a tap is on a worker's card: by the card its click names, or by a verb only a worker's card and
     the core's own confirmation carry."""
-    card = (ac.card_click(headers) or {}).get("card_id")
+    card = asked_menu.menu_id((ac.card_click(headers) or {}).get("card_id"))
     return card in (WORKER_CARD_ID, WORKER_CONFIRM_ID) or (
         card != CORE_CONFIRM_ID and command is not None and command.kind == KIND and bool(WORKER_VERB_RE.fullmatch(command.verb)))
 
@@ -1077,7 +1077,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None, record: bool = True) -> dict:
+          execute=None, record: bool = True, ttl_s: float = issued_cards.TTL_S) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
     try:
         core = core if core is not None else _core(ws)
@@ -1093,7 +1093,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
     if not record:
         return {"status": "posted", "event_id": eid}
     try:
-        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
+        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued,
+                                   ttl_s=ttl_s)
     except OSError as e:
         return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})"}
     if not kept and (issued_cards.offered(card) or issued_cards.has_picker(card)):
@@ -1251,7 +1252,8 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
     op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
-    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
+    card, ttl_s = asked_menu.own(card, op, asks)
+    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute, ttl_s=ttl_s)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
@@ -1461,7 +1463,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, headers,
                            lambda body, card, op: _post(ws, room, body, card, op, reply_to=event, core=core or None,
                                                         execute=execute, record=False),
-                           also=(WORKER_CONFIRM_ID if WORKER else CORE_CONFIRM_ID,))
+                           now(), also=(WORKER_CONFIRM_ID if WORKER else CORE_CONFIRM_ID,))
     code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: asked_menu.if_answered(lambda: _act(
         ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read),
         close))

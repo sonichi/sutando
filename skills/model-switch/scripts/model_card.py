@@ -498,7 +498,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None, record: bool = True) -> dict:
+          execute=None, record: bool = True, ttl_s: float = issued_cards.TTL_S) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps; a newer
     menu retires the older one there, and a card with no buttons retires none."""
     try:
@@ -515,7 +515,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
     if not record:
         return {"status": "posted", "event_id": eid}
     try:
-        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
+        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued,
+                                   ttl_s=ttl_s)
     except OSError as e:
         return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})"}
     if not kept and (issued_cards.offered(card) or issued_cards.has_picker(card)):
@@ -721,8 +722,9 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
         body, card = menu_card(current_model(ws)["model"], picks, lead, until)
     shown = offered(picks)
     reply_to = args.reply_to or ""
-    out = _post(ws, room, body, card, f"model-card:menu:{ac.send_key(room, reply_to, now)}:{issuance(shown)}",
-                reply_to=reply_to, core=core, execute=execute)
+    op = f"model-card:menu:{ac.send_key(room, reply_to, now)}:{issuance(shown)}"
+    card, ttl_s = asked_menu.own(card, op, asks)
+    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute, ttl_s=ttl_s)
     if out.get("event_id"):
         try:
             remember_choices(ws, out["event_id"], shown, now())
@@ -772,7 +774,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     def close():
         event = str(headers.get("reply_to_event") or "")
         asked_menu.pressed(ws, card_id(), "Model", room, headers, lambda body, card, op: _post(
-            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False))
+            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False), now())
     if other is None:
         try:
             save_outcome(ws, attempt, room, alias, None, now())

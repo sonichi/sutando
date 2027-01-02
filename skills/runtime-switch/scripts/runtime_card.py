@@ -266,7 +266,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None, record: bool = True) -> dict:
+          execute=None, record: bool = True, ttl_s: float = issued_cards.TTL_S) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
     try:
         core = core if core is not None else _core(ws)
@@ -282,7 +282,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
     if not record:
         return {"status": "posted", "event_id": eid}
     try:
-        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
+        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued,
+                                   ttl_s=ttl_s)
     except OSError as e:
         return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})"}
     if not kept and (issued_cards.offered(card) or issued_cards.has_picker(card)):
@@ -353,8 +354,9 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
         return _emit({"body": body, "card": card, "handler": HANDLER})
     reply_to = args.reply_to or ""
     # The runtime shown is part of the id: a retry after the runtime changed is a new card, not the old one.
-    out = _post(ws, args.room, body, card, f"runtime-card:menu:{ac.send_key(args.room, reply_to, now)}:{shown}",
-                reply_to=reply_to, core=core, execute=execute)
+    op = f"runtime-card:menu:{ac.send_key(args.room, reply_to, now)}:{shown}"
+    card, ttl_s = asked_menu.own(card, op, asks)
+    out = _post(ws, args.room, body, card, op, reply_to=reply_to, core=core, execute=execute, ttl_s=ttl_s)
     asked_menu.posted(ws, card, args.room, out, asks)
     return _emit(out, 0 if out["status"] == "posted" else 1)
 
@@ -814,7 +816,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         return _emit({"status": "refused", "say": GONE}, 2)
     def close():
         asked_menu.pressed(ws, CARD_ID, "Runtime", room, headers, lambda body, card, op: _post(
-            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False))
+            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False), now())
     current = runtime()
     if rt == current:
         close()

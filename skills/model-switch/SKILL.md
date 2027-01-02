@@ -188,7 +188,7 @@ its levels ("High", "Low") the row's taps, the family in use tagged "In use", so
 the `why`). It goes only to the owner's checked DM. `status` prints the same reading as JSON.
 
 Posting the menu as your own ask of the owner (they did not ask for it)? Add `--asks`: it waits on
-them (`pending`, with an end a day out) and is closed under its own id once they press.
+them (`pending`) for a day, its buttons act as long, and it is closed under its own id once they press.
 
 A tap is matched by the core's one command (CLAUDE.md, "Card clicks"); when it prints `run:
 skills/model-switch/scripts/model_card.py reply`, run that with `--task-file <task file>`:
