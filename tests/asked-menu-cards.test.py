@@ -12,6 +12,7 @@ isolate_os_environ()
 
 import importlib.util
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -104,6 +105,33 @@ class WorkersOwnAccountCard(unittest.TestCase):
             _, opened = account.acc.worker_card(Path("."), {}, [])
         self.assertEqual((asked["state"], asked["expires_at"], opened["state"]), ("pending", 5000, "info"))
         self.assertNotIn("expires_at", opened)
+
+
+class FailedWrites(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        self.card = {"id": "a-menu"}
+
+    def posted(self, event="$menu"):
+        out = {"status": "posted", "event_id": event}
+        asked_menu.posted(self.ws, self.card, "!r", out, True)
+        return out
+
+    def test_a_record_that_cannot_be_written_is_said(self):
+        with mock.patch.object(asked_menu, "write_whole", side_effect=PermissionError):
+            self.assertIn("will not be closed (PermissionError)", self.posted()["why"])
+
+    def test_a_record_that_cannot_be_removed_repeats_the_same_send(self):
+        self.posted()
+        sent = []
+        post = lambda body, card, op: sent.append(op) or {"status": "posted"}
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+            for _ in range(2):
+                asked_menu.pressed(self.ws, "a-menu", "Model", "!r", "$menu", post)
+        self.assertEqual(len(set(sent)), 1)
+        self.assertEqual(len(sent), 2)
 
 
 if __name__ == "__main__":
