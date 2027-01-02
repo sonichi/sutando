@@ -186,16 +186,40 @@ class NamedPullRequests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def ask(self, *more):
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            rc = ask_owner.main(["Merge both?", "--workspace", str(self.ws), *more])
-        ledger = self.ws / "state" / "owner-asks.jsonl"
-        rows = [json.loads(x) for x in ledger.read_text().splitlines()] if ledger.exists() else []
-        return rc, [(r["repo"], r["pr"]) for r in rows]
+    def ask(self, *more, head="h1", kind=("--kind", "merge")):
+        self.out = io.StringIO()
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.out), \
+                mock.patch.object(ask_owner.owner_asks, "head_sha", lambda repo, number: head):
+            rc = ask_owner.main(["Merge both?", "--workspace", str(self.ws), *kind, *more])
+        self.rows = ask_owner.owner_asks.read_rows(self.ws / "state" / "owner-asks.jsonl")
+        return rc, [(r["repo"], r["pr"]) for r in self.rows]
 
     def test_one_card_may_cover_several(self):
         self.assertEqual(self.ask("--pr", "https://github.com/Acme/Shop/pull/12", "--pr", "acme/shop#13"),
                          (0, [("acme/shop", 12), ("acme/shop", 13)]))
+        self.assertEqual([(r["kind"], r["sha"]) for r in self.rows], [("merge", "h1")] * 2)
+
+    def test_the_kind_is_kept_and_a_missing_one_is_said(self):
+        self.ask("--pr", "acme/shop#1", kind=())
+        self.ask("--pr", "acme/shop#1", kind=("--kind", "other"))
+        self.assertEqual([r["kind"] for r in self.rows], ["", "other"])
+        self.ask("--pr", "acme/shop#1", kind=())
+        self.assertIn("only with --kind merge", self.out.getvalue())
+
+    def test_an_open_card_keeps_its_time_and_its_commits(self):
+        open_card = {"ask_id": "q1", "title": "Merge both?", "asked_at": 1_790_000_000.0}
+        store = mock.Mock(ask_owner=None)
+        with mock.patch.object(ask_owner.reader, "_adapter", return_value=(store, "")), \
+                mock.patch.object(ask_owner.reader, "open_duplicate", return_value=open_card):
+            self.ask("--pr", "acme/shop#1", "--unless-open", head="h2")
+            row, = self.rows
+            self.assertEqual((row["ts"], row["sha"], row["ask_id"]), ("2026-09-21T14:13:20Z", "", "q1"))
+            self.assertIn("the owner was not asked about the commits acme/shop#1 has now", self.out.getvalue())
+            self.ask("--pr", "acme/shop#1", "--unless-open", head="h2")
+            self.assertEqual(len(self.rows), 1, "the card that is open has its row")
+            ask_owner.owner_asks.record(self.ws / "state" / "owner-asks.jsonl", "q1", [("acme/shop", 2, "h2")], kind="merge")
+            self.ask("--pr", "acme/shop#2", "--unless-open", head="h2")
+            self.assertNotIn("was not asked", self.out.getvalue(), "the same commits")
 
     def test_nothing_is_written_without_it_or_when_the_ask_is_refused_or_not_sent(self):
         self.assertEqual(self.ask(), (0, []))

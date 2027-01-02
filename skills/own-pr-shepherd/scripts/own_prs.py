@@ -12,13 +12,13 @@ commit is authored by the owner's email: a login several agents share does not m
 `record` notes that CLASS was handled at SHA: the last non-merge commit, so a base merge does not
 re-ask, or the head for the merge-base classes. `list` reports `acted=yes` until that commit
 moves. A reviewer ask logged by notify_reviewers.py since the last non-merge commit counts too.
-A PR that is ready also prints `also=ask-owner` until the owner was asked (recorded here, or by
-ask-owner.py --pr), so that ask goes out beside the review and not after it.
+With OWN_PR_SHEPHERD_ASK_EARLY on, a PR that is ready is put to the owner beside the review and not after
+it: one `OWNER_CARD` line names at most CARD_MAX PRs for one card, and their rows say `card=now`.
 
 Settings (CLI > env > manifest `config`): OWN_PR_SHEPHERD_REPOS (comma or space separated;
 required, empty means SKIP), OWN_PR_SHEPHERD_AUTHOR (empty means the signed-in gh login),
 OWN_PR_SHEPHERD_EMAIL (empty means `git config user.email`; none means SKIP),
-OWN_PR_SHEPHERD_MIN_QUOTA (stop when fewer GraphQL points remain), OWN_PR_SHEPHERD_HOLD_LABELS
+OWN_PR_SHEPHERD_MIN_QUOTA (stop when fewer GraphQL points remain), OWN_PR_SHEPHERD_ASK_EARLY (off), OWN_PR_SHEPHERD_HOLD_LABELS
 (labels that mean the work is not finished; any case).
 State: <workspace>/state/own-pr-shepherd.json.
 """
@@ -42,12 +42,13 @@ REPO_ROOT = SKILL_DIR.parents[1]  # lint-workspace-resolution: allow-repo-root
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import owner_asks  # noqa: E402
-from skill_config import config_value  # noqa: E402
+from skill_config import config_value, enabled  # noqa: E402
 
 MANIFEST = SKILL_DIR / "manifest.json"
 PAGE_SIZES = (20, 10, 5)  # a large page of check rollups times out (HTTP 504); retry smaller
 FAILED_RUNS = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 RECORD_CAP = 500
+CARD_MAX = 5  # PRs on one card to the owner; the rest waits for a later pass
 RECENT_COMMITS = 30
 DEFAULT_MIN_QUOTA = 500
 ASK_CLASSES = {"needs_reviewer", "changes_addressed"}
@@ -210,10 +211,10 @@ def ready(pr: dict, holds=()) -> bool:
     return not pr.get("isDraft") and not names & set(holds)
 
 
-def classify(pr: dict, holds=()) -> list:
-    """Every class that applies, primary first (order of NEXT); `owner_ask` last, on a ready PR."""
+def classify(pr: dict, holds=(), early: bool = False) -> list:
+    """Every class that applies, primary first (order of NEXT); with `early`, `owner_ask` last on a ready PR."""
     classes = _classify(pr)
-    if ready(pr, holds) and not UNFINISHED & set(classes):
+    if early and ready(pr, holds) and not UNFINISHED & set(classes):
         classes.append("owner_ask")
     return classes
 
@@ -315,7 +316,7 @@ def owner_ledger_path() -> Path:
 
 
 def load_asks(path: Optional[Path]) -> dict:
-    """{"o/r#N": latest ask ts} from an ask ledger (reviewers' or the owner's), keyed lowercase
+    """{"o/r#N": latest ask ts} from the shared review-asks ledger, keyed lowercase
     because GitHub resolves owner/repo case-insensitively and older rows keep any spelling."""
     out: dict = {}
     for row in owner_asks.read_rows(path) if path else []:
@@ -330,16 +331,38 @@ def asked_since_content(asks: dict, key: str, cls: str, pr: dict) -> bool:
     return cls in ASK_CLASSES and bool(committed) and asks.get(key.lower(), "") >= committed
 
 
+def load_owner_asks(path: Path) -> dict:
+    """{"o/r#N": [the commit of each card that asked to merge it]}."""
+    out: dict = {}
+    for row in owner_asks.merge_rows(path):
+        out.setdefault(f"{row['repo']}#{row['pr']}", []).append(row.get("sha") or "")
+    return out
+
+
+def covers(pr: dict, sha: str) -> bool:
+    """True when an ask about commit sha is still about the PR's own changes: only base merges came after."""
+    commits = _recent(pr)
+    oids = [c.get("oid") for c in commits]
+    if sha and sha in oids:
+        return all(_is_merge(c) for c in commits[oids.index(sha) + 1:])
+    return bool(sha) and sha == pr.get("headRefOid")
+
+
 def owner_asked(rec: dict, asks: dict, key: str, cls: str, pr: dict) -> bool:
     """Before the approval the owner is asked once, whatever is pushed later. At the approval the
     question must be about these commits, so a changed PR is put to him once more."""
     marks = (rec.get(key) or {}).get("acted")
-    marks = [marks[c] for c in ("owner_ask", "approved") if c in marks] if isinstance(marks, dict) else []
-    asked_at = asks.get(key.lower(), "")
-    if cls != "approved":
-        return bool(marks or asked_at)
-    committed = content_commit(pr).get("committedDate") or ""
-    return acted_sha(pr, cls) in marks or bool(committed) and asked_at >= committed
+    shas = [marks[c] for c in ("owner_ask", "approved") if c in marks] if isinstance(marks, dict) else []
+    shas += asks.get(key.lower(), [])
+    return any(covers(pr, sha) for sha in shas) if cls == "approved" else bool(shas)
+
+
+def one_card(rows: list) -> list:
+    """Mark the rows whose owner ask is due `now` or `later`; returns the keys for this pass's one card."""
+    due = [r for r in rows if r["classes"][0] == "approved" and not r["acted"]] + [r for r in rows if r["card"]]
+    for i, r in enumerate(due):
+        r["card"] = "now" if i < CARD_MAX else "later"
+    return [r["key"] for r in due[:CARD_MAX]]
 
 
 # --- CLI ------------------------------------------------------------------------------------
@@ -387,7 +410,8 @@ def cmd_list(args, gql=gh_graphql) -> int:
         print(f"SKIP gh is not signed in or unreachable: {e}")
         return 0
     rec, asks, min_quota = load_record(state_path()), load_asks(_ledger_path()), configured_min_quota()
-    owner, holds = load_asks(owner_ledger_path()), hold_labels()
+    owner, holds = load_owner_asks(owner_ledger_path()), hold_labels()
+    early = enabled("OWN_PR_SHEPHERD_ASK_EARLY", MANIFEST)
     complete, rows, others, low = True, [], 0, False
     for repo in repos:
         try:
@@ -403,31 +427,33 @@ def cmd_list(args, gql=gh_graphql) -> int:
             if not is_mine(pr, email):
                 others += 1
                 continue
-            classes = classify(pr, holds)
+            classes = classify(pr, holds, early)
             key, head, sha = f"{repo}#{pr['number']}", pr.get("headRefOid") or "", acted_sha(pr, classes[0])
             rows.append({"key": key, "url": pr.get("url"), "head": head, "base": pr.get("baseRefName"),
                          "sha": sha, "classes": classes, "next": next_step(classes[0]),
                          "failing": failing_checks(pr),
-                         "also": "ask-owner" if "owner_ask" in classes
+                         "card": "due" if "owner_ask" in classes
                          and not owner_asked(rec, owner, key, "owner_ask", pr) else "",
                          "acted": acted(rec, key, classes[0], sha)
                          or asked_since_content(asks, key, classes[0], pr)
                          or classes[0] == "approved" and owner_asked(rec, owner, key, "approved", pr)})
         if low:
             break
-    todo = 0
+    todo, card = 0, one_card(rows) if early else []
     for r in rows:
-        due = r["next"] != "none" and not r["acted"]
-        todo += due or bool(r["also"])
+        due = r["next"] != "none" and not r["acted"] and not (r["next"] == "ask-owner" and r["card"] == "later")
+        todo += due or r["card"] == "now"
         if args.json:
             print(json.dumps(r, sort_keys=True))
             continue
         failing = f" failing={','.join(r['failing'])}" if r["failing"] else ""
-        also = f" also={r['also']}" if r["also"] else ""
-        print(f"PR {r['key']} class={','.join(r['classes'])} next={r['next']}{also} "
+        on_card = f" card={r['card']}" if r["card"] else ""
+        print(f"PR {r['key']} class={','.join(r['classes'])} next={r['next']}{on_card} "
               f"acted={'yes' if r['acted'] else 'no'} head={r['head'][:8]} sha={r['sha']} "
               f"base={r['base']}"
               f"{failing} url={r['url']}")
+    if card and not args.json:
+        print(f"OWNER_CARD prs={','.join(card)} later={sum(r['card'] == 'later' for r in rows)}")
     print(f"SUMMARY author={author} email={email} repos={len(repos)} prs={len(rows)} "
           f"not_mine={others} due={todo} complete={'yes' if complete else 'no'}")
     return 0 if complete else 1
@@ -438,6 +464,8 @@ def cmd_record(args) -> int:
         print("usage: record o/r#N CLASS --sha SHA", file=sys.stderr)
         return 2
     record(state_path(), args.pr, args.cls, args.sha)
+    if args.cls in ("owner_ask", "approved"):
+        owner_asks.record(owner_ledger_path(), "", [(*owner_asks.pr_ref(args.pr), args.sha)], kind="merge")
     print(f"RECORDED {args.pr} {args.cls} sha={args.sha[:8]}")
     return 0
 

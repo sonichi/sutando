@@ -79,7 +79,7 @@ class Classify(unittest.TestCase):
     def test_a_new_commit_after_the_request_is_a_re_solicit(self):
         p = pr(decision="CHANGES_REQUESTED", reviews=[review("CHANGES_REQUESTED", oid="old")],
                recent=[commit("old"), commit(HEAD)])
-        self.assertEqual(op.classify(p), ["changes_addressed", "owner_ask"])
+        self.assertEqual(op.classify(p, early=True), ["changes_addressed", "owner_ask"])
         self.assertEqual(op.next_step("changes_addressed"), "re-solicit")
 
     def test_a_base_merge_alone_addresses_nothing(self):
@@ -100,7 +100,7 @@ class Classify(unittest.TestCase):
         before = review("CHANGES_REQUESTED", at="2026-11-14T09:00:00Z")
         after = review("CHANGES_REQUESTED", at="2026-11-14T11:00:00Z")
         self.assertEqual(op.classify(pr(decision="CHANGES_REQUESTED", reviews=[before], recent=recent)),
-                         ["changes_addressed", "owner_ask"])
+                         ["changes_addressed"])
         self.assertEqual(op.classify(pr(decision="CHANGES_REQUESTED", reviews=[after], recent=recent)),
                          ["changes_requested"])
 
@@ -119,18 +119,18 @@ class Classify(unittest.TestCase):
         p = pr(requests=1, rollup="PENDING", contexts=[
             {"__typename": "CheckRun", "name": "a", "conclusion": "SKIPPED"},
             {"__typename": "CheckRun", "name": "b", "conclusion": None}])
-        self.assertEqual(op.classify(p), ["waiting_review", "owner_ask"])
+        self.assertEqual(op.classify(p, early=True), ["waiting_review", "owner_ask"])
 
     def test_behind_base(self):
-        self.assertEqual(op.classify(pr(requests=1, mss="BEHIND")), ["behind", "owner_ask"])
+        self.assertEqual(op.classify(pr(requests=1, mss="BEHIND"), early=True), ["behind", "owner_ask"])
 
     def test_no_reviewer_and_no_review_needs_one(self):
-        self.assertEqual(op.classify(pr()), ["needs_reviewer", "owner_ask"])
-        self.assertEqual(op.classify(pr(requests=1)), ["waiting_review", "owner_ask"])
-        self.assertEqual(op.classify(pr(reviews=[review("COMMENTED")])), ["waiting_review", "owner_ask"])
+        self.assertEqual(op.classify(pr(), early=True), ["needs_reviewer", "owner_ask"])
+        self.assertEqual(op.classify(pr(requests=1), early=True), ["waiting_review", "owner_ask"])
+        self.assertEqual(op.classify(pr(reviews=[review("COMMENTED")]), early=True), ["waiting_review", "owner_ask"])
 
     def test_the_authors_own_comment_is_not_a_review(self):
-        self.assertEqual(op.classify(pr(reviews=[review("COMMENTED", who="owner")])), ["needs_reviewer", "owner_ask"])
+        self.assertEqual(op.classify(pr(reviews=[review("COMMENTED", who="owner")]), early=True), ["needs_reviewer", "owner_ask"])
 
     def test_approved_always_goes_to_the_owner(self):
         p = pr(decision="APPROVED", mss="CLEAN")
@@ -140,10 +140,10 @@ class Classify(unittest.TestCase):
         self.assertNotIn("enqueuePullRequest", Path(op.__file__).read_text())
 
     def test_approved_with_ci_running_waits(self):
-        self.assertEqual(op.classify(pr(decision="APPROVED", rollup="PENDING")), ["approved_ci_pending", "owner_ask"])
+        self.assertEqual(op.classify(pr(decision="APPROVED", rollup="PENDING"), early=True), ["approved_ci_pending", "owner_ask"])
 
     def test_the_owner_is_asked_beside_the_review_not_after_it(self):
-        self.assertEqual(op.classify(pr(requests=1)), ["waiting_review", "owner_ask"])
+        self.assertEqual(op.classify(pr(requests=1), early=True), ["waiting_review", "owner_ask"])
         self.assertEqual(op.next_step("owner_ask"), "ask-owner")
 
     def test_unfinished_work_is_not_put_to_the_owner(self):
@@ -152,14 +152,15 @@ class Classify(unittest.TestCase):
         for name, p in {"draft": pr(requests=1, draft=True), "red": pr(requests=1, contexts=[red]), "hold": held,
                         "conflict": pr(requests=1, mergeable="CONFLICTING"),
                         "changes": pr(reviews=[review("CHANGES_REQUESTED", oid=HEAD)])}.items():
-            self.assertNotIn("owner_ask", op.classify(p, op.hold_labels()), name)
-        self.assertIn("owner_ask", op.classify(held, {"other"}))
+            self.assertNotIn("owner_ask", op.classify(p, op.hold_labels(), early=True), name)
+        self.assertIn("owner_ask", op.classify(held, {"other"}, early=True))
+        self.assertNotIn("owner_ask", op.classify(pr(requests=1)), "off unless asked for")
 
     def test_already_queued_is_left_alone(self):
         self.assertEqual(op.classify(pr(decision="APPROVED", queued=True)), ["queued"])
 
     def test_unknown_mergeability_is_rechecked(self):
-        self.assertEqual(op.classify(pr(requests=1, mergeable="UNKNOWN", mss="UNKNOWN")), ["unknown", "owner_ask"])
+        self.assertEqual(op.classify(pr(requests=1, mergeable="UNKNOWN", mss="UNKNOWN"), early=True), ["unknown", "owner_ask"])
 
 
 class Ownership(unittest.TestCase):
@@ -336,7 +337,8 @@ class Record(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "s.json"
             out = io.StringIO()
-            with mock.patch.object(op, "state_path", lambda: path), contextlib.redirect_stdout(out):
+            with mock.patch.object(op, "state_path", lambda: path), \
+                    mock.patch.object(op, "owner_ledger_path", lambda: Path(d) / "o.jsonl"), contextlib.redirect_stdout(out):
                 self.assertEqual(op.main(["record", "o/r#1", "approved", "--sha", "c1" * 20]), 0)
             self.assertEqual(out.getvalue().strip(), "RECORDED o/r#1 approved sha=c1c1c1c1")
             self.assertTrue(op.acted(op.load_record(path), "o/r#1", "approved", "c1" * 20))
@@ -402,7 +404,7 @@ class ListCli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = Path(self.tmp.name) / "state.json"
-        self.env = mock.patch.dict(os.environ, {"OWN_PR_SHEPHERD_REPOS": "o/r", "OWN_PR_SHEPHERD_EMAIL": OWNER,
+        self.env = mock.patch.dict(os.environ, {"OWN_PR_SHEPHERD_REPOS": "o/r", "OWN_PR_SHEPHERD_ASK_EARLY": "on", "OWN_PR_SHEPHERD_EMAIL": OWNER,
                                                 "OWN_PR_SHEPHERD_AUTHOR": "owner",
                                                 "OWN_PR_SHEPHERD_MIN_QUOTA": "10"})
         self.env.start()
@@ -457,7 +459,7 @@ class ListCli(unittest.TestCase):
         rc, out = self.run_list(self.search(nodes))
         self.assertEqual(rc, 0)
         lines = out.splitlines()
-        self.assertTrue(any(l.startswith("PR o/r#1 class=needs_reviewer,owner_ask next=request-review also=ask-owner acted=no") for l in lines))
+        self.assertTrue(any(l.startswith("PR o/r#1 class=needs_reviewer,owner_ask next=request-review card=now acted=no") for l in lines))
         self.assertFalse(any("o/r#2" in l for l in lines))
         self.assertTrue(any(l.startswith("PR o/r#3 class=approved next=ask-owner") for l in lines))
         self.assertIn("prs=2 not_mine=1 due=2 complete=yes", lines[-1])
@@ -502,33 +504,61 @@ class ListCli(unittest.TestCase):
         self.assertIn("acted=no", lines["o/r#2"])
         self.assertIn("due=2", out.splitlines()[-1])
 
+    def asked_owner(self, number, sha, kind="merge"):
+        owner_asks.record(op.owner_ledger_path(), "q1", [("o/r", number, sha)], kind=kind)
+
+    def line(self, *nodes):
+        return self.run_list(self.search(list(nodes)))[1]
+
     def test_the_owner_is_asked_once_then_again_only_for_an_approved_change_he_has_not_seen(self):
-        later = {"committed": "2026-11-14T14:00:00Z"}
-        for how in ("record", "card"):
-            with self.subTest(how=how):
-                _rc, out = self.run_list(self.search([pr(1, requests=1)]))
-                self.assertIn("next=none also=ask-owner", out)
-                if how == "record":
-                    op.record(self.state, "o/r#1", "owner_ask", HEAD)
-                else:
-                    owner_asks.record(Path(self.tmp.name), "q1", [("o/r", 1)], dt.datetime(2026, 11, 14, 11))
-                with mock.patch.object(op, "owner_ledger_path", lambda: owner_asks.path(Path(self.tmp.name))):
-                    _rc, out = self.run_list(self.search([pr(1, requests=1)]))
-                    self.assertNotIn("also=", out)
-                    self.assertIn("due=0", out)
-                    _rc, out = self.run_list(self.search([pr(1, requests=1, recent=[commit("new", later["committed"])])]))
-                    self.assertNotIn("also=", out, "a push during the review does not ask him again")
-                    approved = {"decision": "APPROVED", "mss": "CLEAN"}
-                    _rc, out = self.run_list(self.search([pr(1, **approved)]))
-                    self.assertIn("class=approved next=ask-owner acted=yes", out)
-                    _rc, out = self.run_list(self.search([pr(1, recent=[commit("new", later["committed"])], **approved)]))
-                    self.assertIn("class=approved next=ask-owner acted=no", out)
-                self.state.unlink(missing_ok=True)
+        pushed = [commit(HEAD), commit("new", "2026-11-14T09:00:00Z")]  # committed before the card, pushed after it
+        based = [commit(HEAD), commit("m", merge=True)]
+        approved = {"decision": "APPROVED", "mss": "CLEAN"}
+        self.assertIn("next=none card=now", self.line(pr(1, requests=1)))
+        self.asked_owner(1, HEAD)
+        self.assertNotIn("card=", self.line(pr(1, requests=1)))
+        self.assertNotIn("card=", self.line(pr(1, requests=1, recent=pushed)), "a push in the review asks nothing")
+        self.assertIn("class=approved next=ask-owner acted=yes", self.line(pr(1, **approved)))
+        self.assertIn("acted=yes", self.line(pr(1, recent=based, **approved)), "a base merge brings no new work")
+        self.assertIn("acted=no", self.line(pr(1, recent=pushed, **approved)))
+        self.assertIn("acted=no", self.line(pr(2, **approved)))
+
+    def test_only_the_merge_question_counts(self):
+        for kind in ("other", ""):
+            self.asked_owner(1, HEAD, kind)
+        self.assertIn("card=now", self.line(pr(1, requests=1)))
+        self.assertIn("acted=no", self.line(pr(1, decision="APPROVED", mss="CLEAN")))
+        self.asked_owner(1, "")
+        self.assertIn("acted=no", self.line(pr(1, decision="APPROVED", mss="CLEAN")), "commits nobody noted")
+
+    def test_record_writes_to_the_shared_ledger(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            op.main(["record", "o/r#1", "owner_ask", "--sha", HEAD])
+            op.main(["record", "o/r#1", "needs_reviewer", "--sha", HEAD])
+        row, = owner_asks.read_rows(op.owner_ledger_path())
+        self.assertEqual((row["pr"], row["sha"], row["kind"]), (1, HEAD, "merge"))
+
+    def test_off_it_lists_as_before(self):
+        with mock.patch.dict(os.environ, {"OWN_PR_SHEPHERD_ASK_EARLY": ""}):
+            out = self.line(pr(1, requests=1), pr(2, decision="APPROVED", mss="CLEAN"))
+        self.assertIn("PR o/r#1 class=waiting_review next=none acted=no", out)
+        self.assertIn("PR o/r#2 class=approved next=ask-owner acted=no", out)
+        self.assertNotIn("OWNER_CARD", out)
+        self.assertNotIn("card=", out)
+        self.assertIn("due=1", out)
+
+    def test_thirty_ready_prs_make_one_card_a_pass(self):
+        prs = [pr(n, requests=1) for n in range(1, 31)] + [pr(31, decision="APPROVED", mss="CLEAN")]
+        out = self.line(*prs)
+        cards = [x for x in out.splitlines() if x.startswith("OWNER_CARD")]
+        self.assertEqual(cards, ["OWNER_CARD prs=o/r#31,o/r#1,o/r#2,o/r#3,o/r#4 later=26"])
+        self.assertEqual((out.count("card=now"), out.count("card=later")), (5, 26))
+        self.assertIn("due=5", out)
 
     def test_a_merge_base_class_is_keyed_on_the_head(self):
         op.record(self.state, "o/r#1", "behind", "c1")
         _rc, out = self.run_list(self.search([merged_base(1, requests=1, mss="BEHIND")]))
-        self.assertIn("class=behind,owner_ask next=merge-base also=ask-owner acted=no", out, "behind again after the base moved")
+        self.assertIn("class=behind,owner_ask next=merge-base card=now acted=no", out, "behind again after the base moved")
         op.record(self.state, "o/r#1", "behind", HEAD)
         _rc, out = self.run_list(self.search([merged_base(1, requests=1, mss="BEHIND")]))
         self.assertIn("acted=yes", out)

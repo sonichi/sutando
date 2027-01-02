@@ -28,16 +28,20 @@ shown there. The date of a pause doesn't count until an exception was refused.
 
 - **Whose change it is:** the agent whose `gh pr create` opened it. A shared GitHub login can't say that.
 - **The review:** GitHub's review requests and reviews, and what `notify_reviewers.py` logged.
-- **The owner:** every card sent with `scripts/ask-owner.py --pr <link>`. Repeat `--pr` when one card
-  covers several changes of one outcome. `status` shows when the card is closed; record what he said.
+  A bot's comment is no answer. An approval that GitHub counts as enough settles the ask.
+- **The owner:** every card sent with `scripts/ask-owner.py --kind merge --pr <link>`. Repeat `--pr` when
+  one card covers several changes of one outcome. Another question about the change doesn't count.
+  `status` shows when the card is closed; record what he said.
 
-The other asks and answers you record with the commands above.
+The other asks and answers you record with the commands above. `ask PR owner` writes to the same
+`state/owner-asks.jsonl` as `ask-owner.py` and `own_prs.py record`.
 
 ## When a change is ready
 
 It isn't a draft and has no hold label. Or **you asked somebody about it**, or ran `ready`: you don't
 ask for a review of unfinished work, so an ask says "finished" even while the change is held as a draft
-until a release. A draft nobody was asked about is still being built.
+until a release. A draft nobody was asked about is still being built. If a hold label or the return to
+draft is newer than your last ask, it wins until you run `ready` again or ask somebody.
 
 ## What you hear
 
@@ -45,7 +49,8 @@ At the end of a turn, once for each ask and round, never the owner and never a r
 
 - **missing:** nobody was asked;
 - **no answer** for `READY_ASKS_AGAIN_MINUTES`: ask again or ask somebody else (never the owner);
-- **`pause`:** not an answer to wait for. Ask for an exception. A refused exception is `no`, and its date counts;
+- **`pause`:** not an answer to wait for. Ask for an exception. A refused exception is `no`, and its date counts.
+  The owner's own pause settles his ask;
 - **merged, but not live:** the change went into a branch that isn't live, an open `commitments` row of
   the owner names it (`pr:<repo>#<n>:…`), and no pull request takes it to the live branch.
 
@@ -70,6 +75,12 @@ computer, never in a repository. After a change, run `status`: it names an entry
 
 - Claude Code only for the hooks. Without them the commands work; nothing is told at the end of a turn.
 - It tells an agent at the end of a turn, so an agent that has no turn hears nothing.
+- GitHub is read beside the turn: at its end, and during a long one every five minutes while tools run. What is
+  older than 15 minutes isn't judged, so a turn end can be silent and the next one speaks.
+- A review request that GitHub makes by itself from CODEOWNERS counts as asked.
+- A review from the login that opened the change is not seen, because GitHub gives both the same name. Where
+  agents share a login, record it with `answer PR review`.
+- `gh pr create … || gh pr view …` records the change it prints, even if another agent opened it. Use `drop`.
 - It knows that somebody was asked, not whether the ask was clear or reached them.
 - After a change request it doesn't check that the reviewer was asked again; `own-pr-shepherd` does.
-- A fault of its own stays silent. GitHub is read beside the turn, so a state may be ten minutes old.
+- A fault of its own stays silent.

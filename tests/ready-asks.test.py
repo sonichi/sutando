@@ -44,8 +44,13 @@ STOP = {"hook_event_name": "Stop"}
 FAKE_GH = """import json, os, sys
 state = json.load(open(os.environ["FAKE_GH"]))
 args = sys.argv[1:]
-if args[:2] == ["pr", "view"]:
-    print(json.dumps(state["view"][args[2]]))
+if args[:2] == ["api", "graphql"]:
+    number = next(a[2:] for a in args if a.startswith("n="))
+    print(json.dumps({"data": {"repository": {"pullRequest": state["view"][number]}}}))
+elif args[0] == "api" and "/pulls/" in args[1]:
+    print(state["view"][args[1].rsplit("/", 1)[1]]["headRefOid"])
+elif "search/issues" in args:
+    print(json.dumps({"items": state.get("search", [])}))
 elif args[:2] == ["pr", "list"]:
     print(json.dumps(state.get("list", [])))
 else:
@@ -54,8 +59,24 @@ else:
 
 
 def view(**kw):
-    return {"state": "OPEN", "isDraft": False, "labels": [], "reviewRequests": [], "latestReviews": [],
-            "baseRefName": "main", "author": {"login": "shared"}, "mergeCommit": None, "mergedAt": None, **kw}
+    """A pull request as GitHub's GraphQL gives it; lists are written without their `nodes`."""
+    pr = {"state": "OPEN", "isDraft": False, "labels": [], "reviewRequests": [], "latestReviews": [],
+          "timelineItems": [], "baseRefName": "main", "headRefOid": "h1", "reviewDecision": None,
+          "author": {"login": "shared"}, "mergeCommit": None, "mergedAt": None, **kw}
+    pr["reviewRequests"] = [{"requestedReviewer": x} for x in pr["reviewRequests"]]
+    return {k: {"nodes": v} if isinstance(v, list) else v for k, v in pr.items()}
+
+
+def stamp(ago=0):
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def event(kind, ago, **kw):
+    return {"__typename": kind, "createdAt": stamp(ago), **kw}
+
+
+def review(state, who="b", kind="User", ago=5):
+    return {"author": {"login": who, "__typename": kind}, "state": state, "submittedAt": stamp(ago)}
 
 
 class Base(unittest.TestCase):
@@ -71,7 +92,7 @@ class Base(unittest.TestCase):
         gh.chmod(0o755)
         self.env = {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_INSTANCE_ID": "agent-a",
                     "READY_ASKS": "on", "READY_ASKS_REPOS": RULES, "FAKE_GH": str(self.dir / "gh.json"),
-                    "SUTANDO_PY": sys.executable, "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}"}
+                    "SUTANDO_PY": sys.executable, "TMPDIR": str(self.dir), "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}"}
         patch = mock.patch.dict(os.environ, self.env)
         patch.start()
         self.addCleanup(patch.stop)
@@ -94,9 +115,12 @@ class Base(unittest.TestCase):
         self.read()
 
     def asked_review(self, ago=0):
-        ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
         with open(self.ws / "state" / "review-asks.jsonl", "a") as f:
-            f.write(json.dumps({"repo": "acme/shop", "pr": 12, "reviewer": "agent-b", "ts": ts}) + "\n")
+            f.write(json.dumps({"repo": "acme/shop", "pr": 12, "reviewer": "agent-b", "ts": stamp(ago)}) + "\n")
+
+    def asked_owner(self, kind="merge", ago=0, ask_id="q1"):
+        owner_asks.record(owner_asks.path(self.ws), ask_id, [("acme/shop", 12, "h1"), ("acme/shop", 13, "h1")],
+                          kind=kind, ts=stamp(ago))
 
     def names(self, text):
         return [line[2:].split(":")[0] for line in text.splitlines() if line.startswith("- ")]
@@ -133,7 +157,7 @@ class RealCase(Base):
         self.assertEqual(self.turn(), "", "told once")
 
         self.run_cli("ask", LINK, "release", "--who", "the-captain", "--link", "$event1")
-        owner_asks.record(self.ws, "q1", [("acme/shop", 12), ("acme/shop", 13)])
+        self.asked_owner()
         self.assertEqual(self.turn(), "")
         self.assertEqual(self.turn(), "")
         shown = self.run_cli("status")
@@ -163,6 +187,12 @@ class RealCase(Base):
                     list=[other, takes_it])
         self.read()
         self.assertIn("pull/10", ra.status(self.ws))
+        with ra.changing(self.ws) as record:
+            record[KEY]["facts"]["promoted"] = None
+        old = {"html_url": "https://github.com/acme/shop/pull/3", "state": "open", "pull_request": {"merged_at": None}}
+        self.github(merged, compare={"main...m1": "ahead"}, search=[old])
+        self.read()
+        self.assertIn("pull/3", ra.status(self.ws), "an open one is found however old it is")
         store.write_text(json.dumps({"commitments": [{**row, "status": "done"}]}))
         self.assertEqual(ra.status(self.ws), "no open change")
 
@@ -182,7 +212,7 @@ class Asks(Base):
                 self.assertEqual(bool(self.missing()), ready)
         self.add(isDraft=True)
         with ra.changing(self.ws) as record:
-            record[KEY]["ready"] = True
+            record[KEY]["ready"] = time.time()
         self.assertEqual(self.missing(), ["review", "release", "owner"])
 
     def test_the_branch_says_which_asks_apply(self):
@@ -214,19 +244,21 @@ class Asks(Base):
         self.assertEqual(self.missing(), [])
         self.asked_review(ago=0)
         self.assertEqual(self.missing(), [], "a new round has started")
-        self.assertEqual(self.names(ra.turn_end(self.ws, now=time.time() + 1860)), ["review"])
+        later = time.time() + 1860
+        self.read(now=later)
+        self.assertEqual(self.names(ra.turn_end(self.ws, now=later)), ["review"])
 
     def test_the_owner_is_never_asked_again_for_being_slow(self):
         self.add()
         with ra.changing(self.ws) as record:
             record[KEY]["skip"] = {"review": "-", "release": "-"}
-        owner_asks.record(self.ws, "q1", [("acme/shop", 12)], dt.datetime(2026, 1, 1))
+        self.asked_owner(ago=9000)
         self.assertEqual(self.missing(), [])
 
     def test_a_pause_is_answered_with_an_ask_for_an_exception(self):
         self.add()
         self.asked_review()
-        owner_asks.record(self.ws, "q1", [("acme/shop", 12)])
+        self.asked_owner()
         ra.main(["ask", KEY, "release", "--who", "the-captain"])
         self.assertEqual(self.missing(), [])
         ra.main(["answer", KEY, "release", "pause", "--who", "the-captain", "--link", "$e2", "--date", "Monday"])
@@ -236,6 +268,53 @@ class Asks(Base):
         ra.main(["answer", KEY, "release", "no", "--who", "the-captain", "--link", "$e4", "--date", "January 5"])
         self.assertEqual(self.missing(), [], "a no settles it")
         self.assertIn("-> no, date January 5 from the-captain ($e4)", ra.status(self.ws))
+
+    def test_another_question_about_the_change_is_not_the_merge_question(self):
+        self.add(isDraft=True)
+        self.asked_owner(kind="other")
+        self.asked_owner(kind="")
+        self.assertEqual(self.missing(), [], "still a draft nobody was asked to review or merge")
+        self.add()
+        self.assertEqual(self.missing(), ["review", "release", "owner"])
+
+    def test_a_hold_or_draft_newer_than_the_last_ask_wins_until_ready(self):
+        held = {"labels": [{"name": "HOLD"}]}
+        label = {"label": {"name": "hold"}}
+        for name, facts, kind, more in (("hold", held, "LabeledEvent", label),
+                                        ("draft", {"isDraft": True}, "ConvertToDraftEvent", {})):
+            with self.subTest(name):
+                (self.ws / "state" / "review-asks.jsonl").unlink(missing_ok=True)
+                self.asked_review(ago=10)
+                self.add(**facts, timelineItems=[event(kind, 20, **more)])
+                self.assertEqual(self.missing(), ["release", "owner"], "it was held already when they were asked")
+                self.add(**facts, timelineItems=[event(kind, 20, **more), event(kind, 5, **more)])
+                self.assertEqual(self.missing(), [])
+                self.assertIn("still being built", ra.status(self.ws))
+                ra.main(["ready", KEY])
+                self.assertEqual(self.missing(), ["release", "owner"])
+        self.add(isDraft=True, reviewRequests=[{"login": "b"}], timelineItems=[
+            event("ReviewRequestedEvent", 20, requestedReviewer={"login": "b"}), event("ConvertToDraftEvent", 5)])
+        (self.ws / "state" / "review-asks.jsonl").unlink()
+        self.assertEqual(self.missing(), [], "GitHub's request is older than the return to draft")
+
+    def test_the_owners_own_pause_settles_his_ask(self):
+        self.add()
+        self.asked_review()
+        ra.main(["skip", KEY, "release", "--reason", "-"])
+        ra.main(["ask", KEY, "owner", "--who", "the owner"])
+        ra.main(["answer", KEY, "owner", "pause", "--link", "$e1"])
+        self.assertEqual(self.missing(), [])
+        self.assertIn("-> pause", ra.status(self.ws))
+        self.assertNotIn("EXCEPTION", ra.status(self.ws).splitlines()[0])
+
+    def test_an_ask_of_the_owner_goes_to_the_shared_ledger(self):
+        self.add()
+        ra.main(["ask", KEY, "owner", "--who", "the owner", "--link", "$e1"])
+        row, = owner_asks.read_rows(owner_asks.path(self.ws))
+        self.assertEqual([row[k] for k in ("repo", "pr", "sha", "kind", "link")],
+                         ["acme/shop", 12, "h1", "merge", "$e1"])
+        self.assertEqual(ra.load(self.ws)[KEY]["asks"], {})
+        self.assertNotIn("owner", self.missing())
 
     def test_an_answer_needs_a_link(self):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
@@ -251,14 +330,23 @@ class Asks(Base):
         self.assertIn("review: not needed (text only)", ra.status(self.ws))
 
     def test_a_review_is_the_answer(self):
-        self.add(baseRefName="dev", latestReviews=[
-            {"author": {"login": "b"}, "state": "APPROVED", "submittedAt": "2026-12-31T10:00:00Z"}])
+        self.add(baseRefName="dev", latestReviews=[review("APPROVED")])
+        self.assertEqual(self.missing(), [])
+        self.assertIn("-> yes from b", ra.status(self.ws))
+
+    def test_a_bots_comment_is_not_an_answer_and_one_approval_settles_it(self):
+        self.add(baseRefName="dev", latestReviews=[review("COMMENTED", "helper", "Bot"), review("DISMISSED")])
+        self.assertEqual(self.missing(), ["review"])
+        self.asked_review(ago=45)
+        self.add(baseRefName="dev", latestReviews=[review("APPROVED", ago=90)])
+        self.assertEqual(self.missing(), ["review"], "asked after the approval, and GitHub doesn't call it enough")
+        self.add(baseRefName="dev", latestReviews=[review("APPROVED", ago=90)], reviewDecision="APPROVED")
         self.assertEqual(self.missing(), [])
         self.assertIn("-> yes from b", ra.status(self.ws))
 
     def test_a_card_that_no_longer_waits_is_shown_as_closed(self):
         self.add()
-        owner_asks.record(self.ws, "q1", [("acme/shop", 12)])
+        self.asked_owner()
         for waiting, closed in (([{"ask_id": "q1"}], False), ([], True)):
             with mock.patch("pending_questions_reader.gather_recent",
                             return_value={"waiting": waiting, "unavailable": False}):
@@ -305,7 +393,7 @@ class Hook(Base):
             self.assertIn("review", ra.hook(STOP, self.ws))
             self.assertFalse(self.spawned.called, "fresh facts")
             with ra.changing(self.ws) as record:
-                record[KEY]["facts"]["at"] -= ra.FACTS_TTL_S + 1
+                record[KEY]["facts"]["at"] -= ra.REREAD_S + 1
             ra.hook(STOP, self.ws)
         self.assertTrue(self.spawned.called, "old facts are read again beside the turn")
 
@@ -351,11 +439,55 @@ class Hook(Base):
         (self.dir / "gh.json").unlink()
         self.assertIn("not read", self.main("add", KEY)[2])
 
-    def test_a_failed_read_keeps_the_last_facts(self):
+    def age(self, seconds):
+        with ra.changing(self.ws) as record:
+            record[KEY]["facts"]["at"] -= seconds
+
+    def test_old_facts_are_not_judged_and_speak_once_read_again(self):
+        self.add(baseRefName="dev")
+        self.asked_review(ago=720)
+        self.age(12 * 3600)
+        self.assertEqual(ra.hook(STOP, self.ws), "", "nobody knows whether that review arrived")
+        self.assertEqual(ra.load(self.ws)[KEY]["told"], [])
+        self.assertTrue(self.spawned.called)
+        self.assertEqual(len(self.main("refresh")[2]), 0)
+        self.assertIn("has not answered", ra.hook(STOP, self.ws))
+
+    def test_unreachable_github_ends_in_silence_not_in_old_news(self):
         self.add()
         (self.dir / "gh.json").unlink()
         self.assertEqual(len(ra.refresh(self.ws, max_age=-1)), 1)
-        self.assertEqual(self.missing(), ["review", "release", "owner"])
+        self.assertEqual(self.missing(), ["review", "release", "owner"], "read minutes ago")
+        with ra.changing(self.ws) as record:
+            record[KEY]["told"] = []
+        self.age(3600)
+        self.assertEqual(self.missing(), [])
+        self.assertIn("facts from", ra.status(self.ws))
+
+    def test_an_unknown_commit_is_empty(self):
+        self.assertEqual(owner_asks.head_sha("acme/shop", 12), "h1")
+        (self.dir / "gh.json").unlink()
+        self.assertEqual(owner_asks.head_sha("acme/shop", 12), "")
+        (self.dir / "bin" / "gh").unlink()
+        with mock.patch.dict(os.environ, {"PATH": str(self.dir)}):
+            self.assertEqual(owner_asks.head_sha("acme/shop", 12), "")
+
+    def test_a_long_turn_reads_again_while_it_works(self):
+        """Through the hook script: any tool call, at most every five minutes, never waiting for GitHub."""
+        self.add(baseRefName="dev")
+        self.age(3600)
+        before = ra.load(self.ws)[KEY]["facts"]["at"]
+        work = json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {"file_path": "x"}})
+        self.run_cli("hook", text=work)
+        until = time.time() + 60
+        while ra.load(self.ws)[KEY]["facts"]["at"] == before and time.time() < until:
+            time.sleep(0.05)
+        self.assertGreater(ra.load(self.ws)[KEY]["facts"]["at"], before)
+        self.assertEqual(self.names(self.turn()), ["review"])
+        mark = next(self.dir.glob("ready-asks-*"))
+        seen = mark.stat().st_mtime_ns
+        self.run_cli("hook", text=work)
+        self.assertEqual(mark.stat().st_mtime_ns, seen, "no second start of Python")
 
     def test_the_hooks_are_registered_only_while_it_is_on(self):
         import skill_hooks

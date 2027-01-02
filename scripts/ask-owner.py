@@ -27,7 +27,8 @@ the asking agent to make through its own MCP tool, then `--asked` (or `--not-ask
 it as text). Its answer is a new turn of that task, and `pending_questions_reader.py answered`
 closes the row.
 --pr names each pull request the question is about (repeat it when several share the card). Once the
-owner is asked, it is written to <workspace>/state/owner-asks.jsonl (src/owner_asks.py).
+owner is asked, it is written to <workspace>/state/owner-asks.jsonl (src/owner_asks.py) with the kind
+and the commit it is at. Only --kind merge counts as the ask to merge.
 A question whose own text lists its choices ("1. … 2. …") without --option or --default is
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
 --acts-on-answer says who acts on the answer: self, or the id of the agent that will. Naming another
@@ -156,13 +157,34 @@ def _pr(text: str):
         raise argparse.ArgumentTypeError(str(e)) from e
 
 
-def _note_prs(ws: Path, ask_id, prs) -> None:
+def _heads(args) -> list:
+    """(repo, number, commit it is at) per --pr, read before the owner is asked; only a merge ask needs it."""
+    return [(repo, n, owner_asks.head_sha(repo, n) if args.kind == "merge" else "") for repo, n in args.pr]
+
+
+def _note_prs(ws: Path, ask_id, refs, kind, ts="") -> None:
     """Write down which pull requests the owner now has a question about; a fault never fails the ask."""
     try:
-        if prs:
-            owner_asks.record(ws, ask_id, prs)
+        if refs:
+            owner_asks.record(owner_asks.path(ws), ask_id, refs, kind=kind or "", ts=ts)
+            if not kind:
+                print("ask-owner: --pr counts as the ask to merge only with --kind merge", file=sys.stderr)
     except OSError as e:
         print(f"ask-owner: the owner is asked, but --pr was not recorded ({e})", file=sys.stderr)
+
+
+def _note_open_card(ws: Path, dup: dict, refs, kind) -> None:
+    """Nothing was sent: a card that is open stands for the commits it was sent about, never for newer ones."""
+    had = {(r["repo"], r["pr"], r.get("kind")): r.get("sha") for r in owner_asks.read_rows(owner_asks.path(ws))
+           if r.get("ask_id") == dup.get("ask_id")}
+    asked_at = dup.get("asked_at")
+    ts = iso(asked_at) if isinstance(asked_at, (int, float)) else "1970-01-01T00:00:00Z"
+    _note_prs(ws, dup.get("ask_id"), [(repo, n, "") for repo, n, _ in refs if (repo, n, kind or "") not in had], kind, ts)
+    moved = [f"{repo}#{n}" for repo, n, sha in refs if not sha or had.get((repo, n, "merge")) != sha]
+    if kind == "merge" and moved:
+        print(f"ask-owner: the owner was not asked about the commits {', '.join(moved)} has now; that card is "
+              "older or doesn't say. If they changed, ask again with a question that says what changed.",
+              file=sys.stderr)
 
 
 def _asker(name: str, ws: Path):
@@ -350,6 +372,7 @@ def main(argv=None) -> int:
     if refusals:
         print("\n".join(refusals), file=sys.stderr)
         return 3
+    refs = _heads(args)
     args.context = shown_context(args.context, args.users_get_it, args.work_together)
     mod, why = reader._adapter(declared(reader.DECLARATION, ws, override=args.store_adapter))
     if mod is None or not hasattr(mod, "ask_owner"):
@@ -359,12 +382,12 @@ def main(argv=None) -> int:
         lines = ask_without_store(args.question, args.context, ws, why, args.default, args.reason, args.option)
         print("\n".join(lines))
         if any(line.startswith("sent: queued") for line in lines):
-            _note_prs(ws, None, args.pr)
+            _note_prs(ws, None, refs, args.kind)
         return 0
     dup = reader.open_duplicate(ws, args.question, mod) if args.unless_open else None
     if dup is not None:
         print(f"already open: [{dup.get('ask_id')}] {dup.get('title')} — not filed again")
-        _note_prs(ws, dup.get("ask_id"), args.pr)
+        _note_open_card(ws, dup, refs, args.kind)
         return 0
     kw = dict(context=args.context, urgency=args.urgency, task_file=args.task_file, workspace=ws,
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
@@ -374,7 +397,7 @@ def main(argv=None) -> int:
     out = mod.ask_owner(args.question, store=store, **kw)
     lines = mod.report_lines(out)
     if any(out.get(k) for k in ("room_question", "card", "proactive_file")):
-        _note_prs(ws, out.get("ask_id"), args.pr)
+        _note_prs(ws, out.get("ask_id"), refs, args.kind)
     if out.get("outbox") and out.get("db_error"):
         print(f"ask-owner: ROOM DATABASE WRITE FAILED ({out['db_error']}); the question is held in "
               f"{out['outbox']} until the next reconcile", file=sys.stderr)
