@@ -138,6 +138,8 @@ TS_CANONICAL = re.compile(
 # non-workspace purposes (e.g. walking the checkout for git operations).
 # Each entry is justified, not silently allowed.
 ALLOWLIST = {
+    # asked_menu names state/asked-menus under the workspace its card handler passes in.
+    "src/asked_menu.py",
     # task_lifecycle names tasks/, results/ and state/ under a caller-given work
     # dir and is vendored where src/ (the resolver) is not importable.
     "src/task_lifecycle.py",

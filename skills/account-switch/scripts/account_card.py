@@ -95,6 +95,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
+import asked_menu  # noqa: E402
 import claude_add  # noqa: E402
 import claude_api_keys as api_keys  # noqa: E402
 import claude_setup_token  # noqa: E402
@@ -668,7 +669,7 @@ def signin_here(cur: dict, signed_out: bool) -> bool:
 
 
 def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "", retry: bool = False,
-              names: Optional[dict] = None) -> tuple:
+              names: Optional[dict] = None, until: Optional[int] = None) -> tuple:
     """(body, card): the "Account" and "Runs on" rows (choice_rows), each a menu any client draws.
     `lead`, when given, opens the card's words and its fallback line. `signed_out`: the core's login was
     refused, so the card drops the account in use and, with no `lead`, opens with SIGNED_OUT. `retry`
@@ -726,7 +727,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     words = words or "Pick an account below."
     # Out of usage or signed out, the core waits on the owner: `pending`, as the app's needs-you bar lists it.
     stuck = signed_out or retry
-    body, card = ac.build(CARD_ID, "pending" if stuck else "info", title="Account", avatar_=ac.avatar(initial="A"),
+    body, card = ac.build(CARD_ID, "pending" if stuck or until else "info", expires_at_ms=until, title="Account", avatar_=ac.avatar(initial="A"),
                           text=words, groups=choice_rows(cur, others, names, signed_out, retry), buttons=buttons,
                           note=note, note_tone="dim",
                           body=" ".join(w for w in (lead, using, held_words(cur), 'Reply "switch account" for options.') if w))
@@ -832,19 +833,21 @@ def worker_switches(ws: Path) -> bool:
     return cdir is not None and worker_shares(ws) is True
 
 
-def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Optional[dict] = None) -> tuple:
+def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Optional[dict] = None,
+                until: Optional[int] = None) -> tuple:
     """(body, card) of a worker's own account card: which sign-in it uses and, when that is the core's own
     saved-sign-in folder, a "Use" per saved sign-in that only asks. Adding stays on the core's card."""
     shared = worker_shares(ws)
+    state = "pending" if until else "info"
     if shared is False:
-        return ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=WORKER_OWN,
+        return ac.build(WORKER_CARD_ID, state, expires_at_ms=until, title="Account", avatar_=ac.avatar(initial="A"), text=WORKER_OWN,
                         body=WORKER_OWN)
     picks = [s for s in others if not s.get("dead") and KEY_RE.fullmatch(s["key"])] if worker_switches(ws) else []
     using = in_use_words(cur)
     words = " ".join(w for w in (lead, using, WORKER_SHARED if picks else WORKER_ELSEWHERE, WORKER_ADD if picks else "")
                      if w)
     if not picks:
-        return ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=words, body=words)
+        return ac.build(WORKER_CARD_ID, state, expires_at_ms=until, title="Account", avatar_=ac.avatar(initial="A"), text=words, body=words)
     cap, names = ac.LIMITS["label"], names if names is not None else shown_names(others)
     items = [ac.button(((cur.get("shown") or "In use") + CURRENT_TAG)[-cap:], "reply", reply="In use", disabled=True)]
     items += [ac.button(_fit(names[s["key"]], signin_labels.number_of(names[s["key"]])), "reply",
@@ -852,7 +855,7 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Option
                         command=ac.reply(KIND, TARGET, f"switch-ask.{s['key']}"))
               for s in picks[:ac.LIMITS["menu_items"] - 1]]
     menu = ac.button("Change", "menu", items=items)
-    body, card = ac.build(WORKER_CARD_ID, "info", title="Account", avatar_=ac.avatar(initial="A"), text=words,
+    body, card = ac.build(WORKER_CARD_ID, state, expires_at_ms=until, title="Account", avatar_=ac.avatar(initial="A"), text=words,
                           groups=[{"rows": [ac.row("Account", actions=[menu])]}], body=words)
     return body, dict(card, **{CONTROLS: {"runtime": cur["runtime"]}})
 
@@ -1008,7 +1011,7 @@ def confirm_tap(ws: Path, headers: dict, kind: str, nonce: str, *, core=None, ex
                               avatar_=ac.avatar(initial="A"), status="Cancelled", text=kept, body=kept)
         posted = _post(ws, room, body, card, f"account-card:confirm-outcome:{nonce}", reply_to=event,
                        core=core, execute=execute)
-        return _emit({"status": "say", "say": kept, **_where(posted)}), "", {}
+        return _emit({"status": "say", "say": kept, "waits": True, **_where(posted)}), "", {}
     return None, key, read
 
 
@@ -1032,7 +1035,7 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
         return _emit({"status": "refused", "say": GONE}, 2), "", {}
     try:
         if tap and not take_tap(ws, tap, t):
-            return _emit({"status": "say", "say": WORKER_ASKED}), "", {}
+            return _emit({"status": "say", "say": WORKER_ASKED, "waits": True}), "", {}
         full = signins.no_room(ws, claude_core_dir(), verb)
         if full:
             release_tap(ws, tap)
@@ -1074,7 +1077,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None) -> dict:
+          execute=None, record: bool = True) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
     try:
         core = core if core is not None else _core(ws)
@@ -1087,6 +1090,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
         return {"status": "failed", "why": str(e)}
     except Exception as e:  # noqa: BLE001 - no core lane or no credential: named, nothing posted
         return {"status": "failed", "why": type(e).__name__}    # its text may hold the card's
+    if not record:
+        return {"status": "posted", "event_id": eid}
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
     except OSError as e:
@@ -1215,8 +1220,11 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     others = [s for s in every if not s["current"]]
     try:
         names = shown_names(every)   # numbered over every saved entry, the one in use included
-        body, card = worker_card(ws, cur, others, args.lead or "", names=names) if WORKER else \
-            menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "", retry=args.retry, names=names)
+        asks = bool(getattr(args, "asks", False))
+        until = asked_menu.ends_ms(asks, now())
+        body, card = worker_card(ws, cur, others, args.lead or "", names=names, until=until) if WORKER else \
+            menu_card(cur, others, signed_out=args.signed_out, lead=args.lead or "", retry=args.retry, names=names,
+                      until=until)
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}, 1
     if args.print:
@@ -1257,6 +1265,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
                 signins.mark_told(ws, cur["held"])
         except OSError:
             pass  # shown again on the next card
+    asked_menu.posted(ws, card, room, out, asks)
     return out, 0 if out["status"] == "posted" else 1
 
 
@@ -1446,8 +1455,16 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
                            codex_read=codex_read)
     if other is not None:
         return _emit(other, 1)
-    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: _act(
-        ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read))
+    room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+
+    def close():
+        asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, headers,
+                           lambda body, card, op: _post(ws, room, body, card, op, reply_to=event, core=core or None,
+                                                        execute=execute, record=False),
+                           also=(WORKER_CONFIRM_ID if WORKER else CORE_CONFIRM_ID,))
+    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: asked_menu.if_answered(lambda: _act(
+        ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read),
+        close))
     if code is not None:
         return code
     return _emit({"status": "say", "say": told}) if told else _emit({"status": "failed", "say": NOT_STARTED}, 1)
@@ -1526,11 +1543,11 @@ def _act(ws: Path, args, headers: dict, verdict, *, core, execute, popen, now, r
     try:
         if tap and not take_tap(ws, tap, t):
             audit(ws, headers, key, "refused:tap_acted_on", t)
-            return _emit({"status": "say", "say": ACTED})
+            return _emit({"status": "say", "say": ACTED, "waits": True})
         admitted = admit(ws, rec, t)
         if not admitted:
             audit(ws, headers, key, "busy", t)
-            return _emit({"status": "say", "say": BUSY})
+            return _emit({"status": "say", "say": BUSY, "waits": True})
     except OSError as e:
         release_tap(ws, tap)
         audit(ws, headers, key, "failed", t)
@@ -1577,7 +1594,7 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
     try:
         if tap and not take_tap(ws, tap, t):
             audit(ws, headers, audit_key, "refused:tap_acted_on", t)
-            return _emit({"status": "say", "say": ACTED})
+            return _emit({"status": "say", "say": ACTED, "waits": True})
     except OSError as e:
         audit(ws, headers, audit_key, "failed", t)
         return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",
@@ -1940,7 +1957,7 @@ def codex_forget(ws: Path, headers: dict, key: str, t: float, *, core=None, exec
     try:
         if tap and not take_tap(ws, tap, t):
             audit(ws, headers, audit_key, "refused:tap_acted_on", t)
-            return _emit({"status": "say", "say": ACTED})
+            return _emit({"status": "say", "say": ACTED, "waits": True})
     except OSError as e:
         audit(ws, headers, audit_key, "failed", t)
         return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",
@@ -2302,6 +2319,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     s.add_argument("--lead", default="", help="a line that opens the card's words")
     s.add_argument("--retry", action="store_true", help="add a Retry button (the quota card)")
     s.add_argument("--print", action="store_true")
+    s.add_argument("--asks", action="store_true",
+                   help="the agent asks this of the owner on its own: the menu waits (pending) until they press")
     s.add_argument("--signed-out", action="store_true", help="the core's login was refused: say so first")
     r = sub.add_parser("reply")
     r.add_argument("--task-file", required=True)
