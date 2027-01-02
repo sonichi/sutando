@@ -188,6 +188,9 @@ class TestResolve(_Ws):
         a = self.ask("first?", self.store())  # a confirmed row: the store has history
         shutil.rmtree(self.ws / "skills")
         rc, out, _ = self.cli("resolve", "ask-nope", "--workspace", str(self.ws))
+        self.assertEqual(rc, 1, "no whole ask id: nothing is recorded")
+        self.assertIn("is not a whole ask id; `list` prints", out)
+        rc, out, _ = self.cli("resolve", "ask-1798873467000-123-abcdef", "--workspace", str(self.ws))
         self.assertEqual(rc, 0, out)
         self.assertIn("recorded locally as Resolved", out)
         self.assertIn("outage mode", out)

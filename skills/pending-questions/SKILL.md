@@ -76,7 +76,8 @@ count (`python3 src/pending_questions_reader.py summary`).
   a close record, a legacy file entry), and keeps that evidence when the commit fails. `ask`
   and `remind` run it; `list` does not.
 - `resolve` closes a row as Resolved (or Answered with `--answered`). It never reopens a
-  closed row. When the room cannot be written, the closure is recorded locally
+  closed row. The id of the question's card (`hitl_…`) or row (`q-ask-…`) is turned into its ask id;
+  one that names no question here is refused, and so is a cut-off id while the room cannot be read. When the room cannot be written, the closure is recorded locally
   (`<outbox>/closed/<ask_id>.json`) and applied by the next `reconcile` — but only for a
   question the outbox holds, or in outage mode (a row was confirmed here before); an unknown
   id with neither is refused and changes no count. The replay retires a local close only
