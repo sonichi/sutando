@@ -9,6 +9,7 @@ import importlib.util
 import io
 import os
 import signal
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -286,6 +287,24 @@ class VoiceLockBranchesTest(unittest.TestCase):
                     mock.patch.object(voice_lock, "_terminate_and_wait", return_value=(dead, False)), \
                     mock.patch.object(voice_lock, "_unlink_after_revalidate", return_value=revalidated):
                 self.assert_emit(expected, lambda: voice_lock._takeover_owned(args()))
+
+
+class StartTimeLocaleTest(unittest.TestCase):
+    """`ps` must be asked for English dates whatever language the user runs in."""
+
+    LOCALE = "ar_AE.UTF-8"
+
+    def test_ps_is_run_in_the_c_locale(self):
+        done = SimpleNamespace(returncode=0, stdout="Mon Dec 28 18:50:55 2026\n")
+        with mock.patch.dict(os.environ, {"LANG": self.LOCALE, "LC_ALL": self.LOCALE}), \
+                mock.patch.object(voice_lock.subprocess, "run", return_value=done) as run:
+            self.assertIsNotNone(voice_lock._ps(["-p", "1", "-o", "lstart="]))
+        self.assertEqual(run.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS localizes lstart")
+    def test_own_start_time_is_read_under_an_arabic_locale(self):
+        with mock.patch.dict(os.environ, {"LANG": self.LOCALE, "LC_ALL": self.LOCALE}):
+            self.assertIsNotNone(voice_lock.pid_start_time_ms(os.getpid()))
 
 
 if __name__ == "__main__":

@@ -72,7 +72,8 @@ def out_json(proc):
 
 def my_start_time_ms(pid):
     out = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True
+        ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+        env={**os.environ, "LC_ALL": "C"},
     ).stdout.strip()
     return int(time.mktime(time.strptime(out)) * 1000)
 
