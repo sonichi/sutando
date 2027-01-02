@@ -31,9 +31,11 @@ headroom, and says when going over the limit restarts the whole container
 an earlier restart's cause.
 
 `run` starts the command in its own process group and checks the container's working set
-every 0.25 s. The working set is `memory.current` minus `inactive_file` from `memory.stat`:
-reclaimable file cache does not count, the same figure the kubelet uses for eviction. When
-it reaches the threshold, the guard sends the group SIGTERM, then SIGKILL to anything in the
+every 0.25 s. The working set is `memory.current` minus `inactive_file` and `active_file` from
+`memory.stat`: the kernel reclaims both before it kills for the container's limit, so file cache
+does not count. (The kubelet subtracts only `inactive_file`, for evicting pods when the node is
+short of memory.) When it
+reaches the threshold, the guard sends the group SIGTERM, then SIGKILL to anything in the
 group still alive after 5 s (a worker that outlives its launcher included), prints one line
 on stderr and exits 3. The line names only the program and how many arguments it had, never
 the arguments, which can carry a token or a signed URL:
@@ -45,16 +47,20 @@ memory-guard: stopped npm (1 argument): container memory 2611 MiB reached 85% of
 Otherwise `run` returns the command's own exit status, or 128 plus the signal number when a
 signal killed it, as a shell reports it. SIGTERM, SIGINT or SIGHUP sent to the guard is passed
 to the group the same way (SIGKILL after 5 s) and the guard exits 128 plus the signal number,
-with or without a limit, so a cancelled run leaves no orphans. Under a limit, workers that
+with or without a limit, so a cancelled run leaves no orphans. A signal the caller already
+ignores (`nohup`, a script's background job) stays ignored, by the guard and the command.
+Under a limit, workers that
 outlive the command's own process stay guarded: `run` returns only once the whole group has
-exited. If `memory.current` cannot be read during a run, the guard says so once on stderr and
+exited. If `memory.current` or `memory.stat` cannot be read during a run, the guard says so once on
+stderr and
 keeps running the command unguarded until it can. A command that cannot start exits 127 (not
 found) or 126 (not executable), with one stderr line.
 
 ## Threshold
 
 `MEMORY_GUARD_MAX_FRACTION` (default `0.85`, bounded to 0.1–0.98), read CLI `--max-fraction` >
-env > the host's `.env` > `skills/memory-guard/manifest.json`. At 85% of 3 GiB the guard
+env > the host's `.env` > `skills/memory-guard/manifest.json`. A bad `--max-fraction` is refused;
+a bad stored value gets one warning line and the default. At 85% of 3 GiB the guard
 stops at about 2.6 GiB and leaves about 460 MiB for the core session. The threshold is
 for the whole container, not the command alone, so the session's own use counts toward it.
 

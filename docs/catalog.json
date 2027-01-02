@@ -237,7 +237,7 @@
    ],
    "status": "canonical",
    "canonical_for": "optional memory-guard skill: reading the container's cgroup v2 memory limit and stopping a heavy command before the container reaches it",
-   "last_verified": "2026-12-08"
+   "last_verified": "2027-01-02"
   },
   "docs/migration-transition-window.md": {
    "title": "Migration transition window (moved from CLAUDE.md)",

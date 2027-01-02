@@ -6,7 +6,7 @@
 
 `status` prints the limit, what is in use and the headroom. `run` starts CMD in its own
 process group and stops that group when the container's working set (memory.current minus
-inactive file cache, the figure the kubelet evicts on) reaches F of memory.max; it then
+file cache, which the kernel reclaims before it kills) reaches F of memory.max; it then
 prints one `memory-guard: stopped ...` line on stderr and exits 3. With no cgroup v2 limit
 found (a Mac, cgroup v1, an unlimited cgroup) `run` only runs CMD and returns its exit status.
 """
@@ -48,12 +48,16 @@ def _int(text: "str | None") -> "int | None":
         return None
 
 
-def _keyed(cg: Path, name: str, key: str) -> "int | None":
-    for line in (_read(cg, name) or "").splitlines():
+def _field(text: "str | None", key: str) -> "int | None":
+    for line in (text or "").splitlines():
         k, _, v = line.partition(" ")
         if k == key:
             return _int(v.strip())
     return None
+
+
+def _keyed(cg: Path, name: str, key: str) -> "int | None":
+    return _field(_read(cg, name), key)
 
 
 def limit_bytes(cg: Path) -> "int | None":
@@ -64,9 +68,12 @@ def limit_bytes(cg: Path) -> "int | None":
 
 def working_set(cg: Path) -> "int | None":
     current = _int(_read(cg, "memory.current"))
-    if current is None:
+    # One read, so a page moving between the two lists is not missed or counted twice.
+    stat = _read(cg, "memory.stat")
+    inactive, active = _field(stat, "inactive_file"), _field(stat, "active_file")
+    if current is None or inactive is None or active is None:
         return None
-    return max(0, current - (_keyed(cg, "memory.stat", "inactive_file") or 0))
+    return max(0, current - inactive - active)
 
 
 def snapshot(cg: Path) -> dict:
@@ -101,10 +108,15 @@ def fraction(cli: "str | None") -> float:
     try:
         value = float(raw) if raw else DEFAULT_FRACTION
     except ValueError:
-        raise SystemExit(f"memory-guard: --max-fraction must be a number, got {raw!r}")
-    if not 0.1 <= value <= 0.98:
-        raise SystemExit(f"memory-guard: --max-fraction must be between 0.1 and 0.98, got {value}")
-    return value
+        value = None
+    if value is not None and 0.1 <= value <= 0.98:
+        return value
+    # Only a value typed for this run may refuse it; a stored one must not block every command.
+    if cli is not None and cli.strip():
+        raise SystemExit(f"memory-guard: --max-fraction must be a number from 0.1 to 0.98, got {raw!r}")
+    print(f"memory-guard: ignoring MEMORY_GUARD_MAX_FRACTION={raw!r} (need a number from 0.1 to "
+          f"0.98); using {DEFAULT_FRACTION}.", file=sys.stderr, flush=True)
+    return DEFAULT_FRACTION
 
 
 def _live_group_members(pgid: int, proc_dir: Path = Path("/proc")) -> "int | None":
@@ -185,7 +197,9 @@ def run(cmd: "list[str]", cg: Path, max_fraction: float, interval_s: float = 0.2
 
     # The command has its own session, so the wrapper forwards cancellation on every path.
     sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-    previous = {sig: signal.signal(sig, forward) for sig in sigs}
+    # One the caller ignores (nohup, a script's background job) stays ignored.
+    previous = {sig: signal.signal(sig, forward) for sig in sigs
+                if signal.getsignal(sig) != signal.SIG_IGN}
     try:
         if limit is None:
             return _exit_status(proc.wait())
@@ -227,8 +241,9 @@ def _watch(proc: subprocess.Popen, cmd: "list[str]", cg: Path, limit: int, max_f
         used = working_set(cg)
         if used is None and not warned:
             warned = True
-            print(f"memory-guard: cannot read memory.current; {_describe(cmd)} is running "
-                  f"unguarded until it can be read.", file=sys.stderr, flush=True)
+            print(f"memory-guard: cannot read memory.current or memory.stat; "
+                  f"{_describe(cmd)} is running unguarded until both can be read.",
+                  file=sys.stderr, flush=True)
         if used is not None and used >= threshold:
             _stop_group(proc, grace_s, emergency=emergency)
             print(f"memory-guard: stopped {_describe(cmd)}: container memory "

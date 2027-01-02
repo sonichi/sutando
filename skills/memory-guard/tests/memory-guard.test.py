@@ -31,12 +31,12 @@ MIB = 1024 ** 2
 
 
 def fake_cgroup(root: Path, limit="3221225472", current=str(800 * MIB), inactive_file=0,
-                oom_group="1", oom_kill=0) -> Path:
+                oom_group="1", oom_kill=0, active_file=0) -> Path:
     cg = root / "cg"
     cg.mkdir(exist_ok=True)
     (cg / "memory.max").write_text(f"{limit}\n")
     (cg / "memory.current").write_text(f"{current}\n")
-    (cg / "memory.stat").write_text(f"anon 1\ninactive_file {inactive_file}\nactive_file 2\n")
+    (cg / "memory.stat").write_text(f"anon 1\ninactive_file {inactive_file}\nactive_file {active_file}\n")
     (cg / "memory.oom.group").write_text(f"{oom_group}\n")
     (cg / "memory.events").write_text(f"low 0\nhigh 0\nmax 0\noom 0\noom_kill {oom_kill}\n")
     return cg
@@ -156,6 +156,43 @@ class RunTests(unittest.TestCase):
         cg = fake_cgroup(self.tmp, current=str(3 * GIB), inactive_file=GIB)
         self.assertEqual(self.run_guard(cg, sys.executable, "-c", "import time; time.sleep(0.4)"),
                          (0, ""))
+
+    def test_active_file_cache_does_not_stop_a_run(self):
+        cg = fake_cgroup(self.tmp, current=str(3 * GIB), active_file=GIB)
+        self.assertEqual(mg.working_set(cg), 2 * GIB)
+        self.assertEqual(self.run_guard(cg, sys.executable, "-c", "import time; time.sleep(0.4)"),
+                         (0, ""))
+
+    def test_an_unreadable_memory_stat_is_unknown_and_the_command_runs(self):
+        for stat in (None, "", "inactive_file 0\n", "active_file 0\n"):
+            with self.subTest(stat=stat):
+                cg = fake_cgroup(self.tmp, current=str(3 * GIB))
+                if stat is None:
+                    (cg / "memory.stat").unlink()
+                else:
+                    (cg / "memory.stat").write_text(stat)
+                self.assertIsNone(mg.working_set(cg))
+                code, err = self.run_guard(cg, "sh", "-c", "sleep 0.3")
+                self.assertEqual(code, 0)
+                self.assertEqual(err.count("cannot read memory.current or memory.stat"), 1)
+
+    def test_signals_the_caller_ignores_stay_ignored(self):
+        def ignore():
+            for sig in (signal.SIGHUP, signal.SIGINT):
+                signal.signal(sig, signal.SIG_IGN)
+
+        for sig in (signal.SIGHUP, signal.SIGINT):
+            for limit in ("3221225472", "max"):
+                with self.subTest(sig=sig.name, limit=limit):
+                    cg = fake_cgroup(self.tmp, limit=limit)
+                    pidfile = self.tmp / f"{sig.name}-{limit}.pid"
+                    guard = subprocess.Popen(
+                        [sys.executable, str(SCRIPT), "--cgroup-dir", str(cg), "run", "--grace", "0.2",
+                         "--", "sh", "-c", f"echo $$ > {pidfile}; sleep 1; exit 6"], preexec_fn=ignore)
+                    wait_for(pidfile)
+                    time.sleep(0.2)
+                    guard.send_signal(sig)
+                    self.assertEqual(guard.wait(timeout=15), 6)
 
     def test_crossing_the_threshold_stops_the_whole_process_group(self):
         cg = fake_cgroup(self.tmp)
@@ -386,6 +423,17 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(SystemExit) as cm:
                 mg.fraction(bad)
             self.assertIn("--max-fraction", str(cm.exception.code))
+
+    def test_a_bad_stored_setting_warns_once_and_uses_the_default(self):
+        for bad in ("85", "85%", "0.99", "nan"):
+            with self.subTest(bad=bad), mock.patch.dict(os.environ, {"MEMORY_GUARD_MAX_FRACTION": bad}):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(mg.fraction(None), mg.DEFAULT_FRACTION)
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertIn("MEMORY_GUARD_MAX_FRACTION", err.getvalue())
+                self.assertNotIn("--max-fraction", err.getvalue())
+                self.assertEqual(mg.fraction("0.6"), 0.6)
 
     def test_fraction_reads_cli_then_env_then_manifest(self):
         with mock.patch.dict(os.environ, {"MEMORY_GUARD_MAX_FRACTION": "0.5"}):
