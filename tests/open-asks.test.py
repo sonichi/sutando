@@ -39,7 +39,7 @@ ME, US, THEM, OWNER = "w1", "@me.agent:hs", "@peer:other.hs", "@boss:hs"
 ROOM, DM = "!r:hs", "!dm:hs"
 T = 1_800_000_000.0
 LINK = f"https://matrix.to/#/{ROOM}/$q?via=hs"
-ON = {"COMMITMENTS_OPEN_ASKS": "on", "COMMITMENTS_OPEN_ASKS_ONLY": f"other {ME}", "SUTANDO_INSTANCE_ID": ME}
+ON = {"COMMITMENTS_OPEN_ASKS": "on", "COMMITMENTS_OPEN_ASKS_ONLY": f"other,{ME}", "SUTANDO_INSTANCE_ID": ME}
 
 
 def message(event, sender, body="", at=T, **more):
@@ -58,10 +58,11 @@ class _Ws(unittest.TestCase):
         for p in (mock.patch.dict(os.environ, self.env),
                   mock.patch("connections.read_rows", return_value=[{"agent_mxid": US}]),
                   mock.patch("connections.is_owner_dm", side_effect=lambda room, ws=None: room == DM),
+                  mock.patch.object(asks, "_task_waits", side_effect=lambda: self.waiting),
                   mock.patch("time.time", side_effect=lambda: self.now)):
             p.start()
             self.addCleanup(p.stop)
-        self.now, self.room = T, []
+        self.now, self.room, self.waiting = T, [], False
 
     def task(self, tid, words="build the blue page", **headers):
         h = {"id": tid, "source": "ag2space", "channel_id": ROOM, "access_tier": "owner", **headers}
@@ -156,22 +157,50 @@ class TurnEnd(_Ws):
 
     def test_those_shown_before_take_turns(self):
         idents = [self.record(f"task-{n}", f"ask {n}") for n in range(6)]
-        shown = [self.end(after=900, sent=True) for _ in range(18)]
+        shown = [self.end(after=1800, sent=True) for _ in range(18)]
         seen = [sum(i in s for s in shown) for i in idents]
         self.assertEqual((sum(seen), min(seen)), (18, 3))
 
-    def test_it_never_loops_within_one_chain_of_turn_ends(self):
-        idents = {self.record(f"task-{n}", f"ask {n}") for n in range(3)}
-        shown = [self.end(after=5, chained=n > 0, sent=True) for n in range(12)]
-        self.assertEqual([bool(s) for s in shown], [True] * 3 + [False] * 9)
-        self.assertEqual({i for i in idents for s in shown if i in s.split("\n")[0]}, idents)
-
-    def test_at_most_four_an_hour(self):
-        for n in range(9):
+    def test_one_in_a_chain_of_turn_ends_however_long(self):
+        for n in range(3):
             self.record(f"task-{n}", f"ask {n}")
-        shown = [bool(self.end(after=60, sent=True)) for _ in range(59)]
-        self.assertEqual(sum(shown), asks.PER_HOUR)
-        self.assertTrue(self.end(after=300, sent=True))
+        shown = [bool(self.end(after=1800, chained=n > 0, sent=True)) for n in range(12)]
+        self.assertEqual(shown, [True] + [False] * 11)
+        self.assertTrue(self.end())
+
+    def test_what_was_done_about_a_reminder_does_not_count_for_a_later_idle_turn(self):
+        self.record()
+        self.assertTrue(self.end())
+        self.assertEqual(self.end(after=5, chained=True, sent=True), "")
+        for _ in range(4):
+            self.assertEqual(self.end(after=1800), "")
+        self.assertTrue(self.end(sent=True))
+
+    def test_one_step_ends_the_turn_for_what_cannot_be_shown(self):
+        ident = self.record()
+        self.assertIn("that is enough to end this turn", self.end())
+        self.assertEqual(self.cli("step", ident, "--did", "my helper is still on it")[0], 0)
+        self.assertEqual(self.end(after=5, chained=True, sent=True), "")
+        for _ in range(5):  # nor at the ends of the next turns, until an hour has passed
+            self.assertEqual(self.end(after=600, sent=True), "")
+        self.assertIn("Last noted: my helper is still on it", self.end(after=600, sent=True))
+
+    def test_the_hourly_limit_is_a_setting(self):
+        for n in range(20):
+            self.record(f"task-{n}", f"ask {n}")
+        for value, most in (("", 2), ("lots", 2), ("-1", 2), ("0", 0), ("5", 5)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"COMMITMENTS_OPEN_ASKS_PER_HOUR": value}):
+                self.now += 7200
+                self.assertEqual(sum(bool(self.end(after=60, sent=True)) for _ in range(58)), most)
+                self.assertEqual(bool(self.end(after=300, sent=True)), most > 0)
+
+    def test_nothing_while_a_task_waits_then_at_the_end_of_the_turn_that_took_it(self):
+        self.record(), self.record("task-2", "paint the door")
+        self.assertTrue(self.end())
+        self.waiting = True
+        self.assertEqual(self.end(after=1800, sent=True), "")
+        self.waiting = False
+        self.assertTrue(self.end(after=5, chained=True))
 
     def test_raised_most_often_then_most_recently_comes_first(self):
         old, often = self.record("task-a", "a"), self.record("task-b", "b")
@@ -180,7 +209,7 @@ class TurnEnd(_Ws):
         self.now += 10
         new = self.record("task-c", "c")
         for n, ident in enumerate((often, new, old)):
-            self.assertIn(ident, self.end(chained=n > 0))
+            self.assertIn(ident, self.end(after=1800), n)
 
     def test_what_moved_in_the_turn_is_skipped_and_raising_it_again_brings_it_back(self):
         ident = self.record()
@@ -237,6 +266,29 @@ class Hook(_Ws):
         self.assertIn("build the blue page", said["reason"])
         again = self.child(HOOK, text='{"stop_hook_active": true}')
         self.assertEqual((again.stdout, again.returncode), ("", 0))
+
+    def test_the_real_hook_is_silent_while_a_task_waits_for_this_session(self):
+        own = {"SUTANDO_INBOX_KIND": "", "SUTANDO_TASKS_DIR": str(self.ws / "own"), "SUTANDO_WORKER_ID": ME}
+        (self.ws / "deliveries" / ME).mkdir(parents=True)
+        (self.ws / "own").mkdir()
+        core = {"SUTANDO_INSTANCE_ID": "", "SUTANDO_CORE_SESSION": "1", "COMMITMENTS_OPEN_ASKS_ONLY": "core"}
+        asks.record(self.ws, "core", self.task("task-c"), None, self.now)
+        self.record()
+        answered = [self.ws / "results" / f"task-{n}.txt" for n in ("1", "c")]
+        for path in answered:
+            path.write_text("here\n")
+        for name, env, inbox in (("routed", {}, self.ws / "deliveries" / ME / "task-9.txt"),
+                                 ("own folder", own, self.ws / "own" / "task-9.txt"),
+                                 ("core", core, self.ws / "tasks" / "task-9.txt")):
+            with self.subTest(name):
+                inbox.write_text("id: task-9\naccess_tier: owner\ntask: hello\n")
+                before = sorted((self.ws / "state").rglob("*"))
+                done = self.child(HOOK, text="{}", **env)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+                self.assertEqual(sorted((self.ws / "state").rglob("*")), before)
+                inbox.unlink()
+                self.assertIn('"block"', self.child(HOOK, text="{}", **env).stdout)
+                asks._change(self.ws, lambda rows: [r.update(shown_at=None) for r in rows if r.get("raised")])
 
     def test_the_hook_and_the_list_within_one_process(self):
         ident = self.record()
@@ -322,6 +374,13 @@ class Gate(_Ws):
         self.assertEqual(self.publish("task-1", "Soon.\ncommitment: none\n").returncode, 0)
         self.assertEqual((self.ws / "results" / "task-1.txt").read_text(), "Soon.\n")
 
+    def test_a_tap_is_never_turned_back_and_can_still_be_recorded(self):
+        tid = self.task("task-1", "Yes, build it", hitl_click="true")
+        self.assertEqual(self.publish(tid, "On it.\nask: none\n").returncode, 0)
+        self.assertEqual((self.ws / "results" / "task-1.txt").read_text(), "On it.\n")
+        self.assertEqual(self.cli("record", "--task", tid)[0], 0)
+        self.assertIn('"Yes, build it"', self.end())
+
     def test_finished_none_or_recorded_passes_and_the_line_is_not_delivered(self):
         for n, line in enumerate(("ask: finished\n", "ask: none\n", ""), 1):
             tid = self.task(f"task-{n}")
@@ -331,9 +390,9 @@ class Gate(_Ws):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual((self.ws / "results" / f"{tid}.txt").read_text(), "Here it is.\n")
 
-    def test_others_tasks_and_events_are_never_asked_about_a_card_answer_is(self):
+    def test_others_tasks_events_and_taps_are_never_asked_about(self):
         for tid, headers, asked in (("task-g", {"access_tier": "guest"}, False), ("task-c", {"source": "cron"}, False),
-                                    ("task-e", {"event_type": "room.joined"}, False), ("task-h", {"hitl_click": "true"}, True)):
+                                    ("task-e", {"event_type": "room.joined"}, False), ("task-h", {"hitl_click": "true"}, False), ("task-o", {}, True)):
             why, _ = gate.check(self.ws / "results" / f"{self.task(tid, **headers)}.txt", "x\ncommitment: none\n", self.ws)
             self.assertEqual(bool(why), asked, tid)
 
@@ -503,8 +562,30 @@ class Ending(_Ws):
         self.assertEqual(self.end(sent=True), "")
 
 
-class Installer(unittest.TestCase):
-    """The removed late-date-check hook: silent while it is still registered, gone at the next install."""
+class Installer(_Ws):
+    """The real installer on a throwaway settings file."""
+
+    def install(self, work, **env):
+        done = subprocess.run(["bash", str(REPO / "src" / "install-claude-hooks.sh")], capture_output=True, text=True,
+                              timeout=120, env=isolated_child_env(**{
+                                  "SUTANDO_CLAUDE_WORKING_DIR": str(work), "HOME": str(self.ws),
+                                  "COMMITMENTS_OPEN_ASKS": "off", **env}))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        stop = json.loads((work / ".claude" / "settings.json").read_text())["hooks"]["Stop"]
+        return [h for block in stop for h in block["hooks"] if HOOK.name in h["command"]]
+
+    def test_off_registers_nothing_and_on_registers_a_command_that_starts_and_has_time(self):
+        work = self.ws / "work"
+        self.assertEqual(self.install(work), [])
+        for _ in range(2):
+            found = self.install(work, COMMITMENTS_OPEN_ASKS="on")
+            self.assertEqual(len(found), 1)
+        # Claude Code gives a command hook without a `timeout` 600 seconds. Slowest here: the queue, two reads, two locks.
+        self.assertGreater(found[0].get("timeout", 600), 3 * asks.NET_S + 2 * asks.LOCK_S)
+        self.record()
+        said = subprocess.run(["sh", "-c", found[0]["command"]], input='{"stop_hook_active": false}', text=True,
+                              capture_output=True, cwd=self.ws, timeout=60, env=isolated_child_env(**self.env))
+        self.assertEqual(json.loads(said.stdout)["decision"], "block", said.stderr)
 
     def test_its_registration_is_taken_out_and_others_stay(self):
         with tempfile.TemporaryDirectory() as td:
@@ -517,13 +598,10 @@ class Installer(unittest.TestCase):
                 {"type": "command", "command": c} for c in (old, own)]}]}}))
             ran = subprocess.run(["bash", "-c", old], input='{"tool_name": "Bash"}', capture_output=True, text=True)
             self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (0, "", ""))
-            done = subprocess.run(["bash", str(REPO / "src" / "install-claude-hooks.sh")], capture_output=True, text=True,
-                                  env=isolated_child_env(SUTANDO_CLAUDE_WORKING_DIR=str(work), HOME=td), timeout=120)
-            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.install(work), [])
             left = [h["command"] for b in json.loads(settings.read_text())["hooks"]["PreToolUse"] for h in b["hooks"]]
             self.assertNotIn(old, left)
             self.assertIn(own, left)
-            self.assertFalse(any(HOOK.name in json.dumps(v) for v in json.loads(settings.read_text()).values()))
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ import commitments_triggers as triggers  # noqa: E402
 
 NAME = "open-asks.json"
 LOCK_S, NET_S = 2, 15
-PER_HOUR, HOUR_S = 4, 3600
+HOUR_S = 3600
 LOOK_AGAIN_S = 600  # how often a wait is read again, one entry per turn end
 KEEP_CLOSED, KEEP_ASKED, SHOWN_CHARS = 200, 200, 400
 MARKER = re.compile(r"^[ \t]*ask:[ \t]*(finished|none)[ \t]*(?:\n|$)", re.M)
@@ -67,6 +67,13 @@ def on(me: str) -> bool:
         me in skill_config.config_value("COMMITMENTS_OPEN_ASKS_ONLY", MANIFEST).replace(",", " ").split()
 
 
+def per_hour() -> int:
+    """How many asks may be brought up in any 60 minutes; an unreadable setting is the shipped one."""
+    import skill_config
+    value = skill_config.config_value("COMMITMENTS_OPEN_ASKS_PER_HOUR", MANIFEST)
+    return int(value if value.isdecimal() else skill_config.manifest_config(MANIFEST)["COMMITMENTS_OPEN_ASKS_PER_HOUR"])
+
+
 def read(ws: Path) -> List[dict]:
     return store.read(ws, store.store_path(ws).with_name(NAME))
 
@@ -84,7 +91,7 @@ def _agent(rows, me: str) -> dict:
     for r in rows:
         if r.get("id") == f"agent:{me}":
             return r
-    rows.append({"id": f"agent:{me}", "turn_at": None, "shown": [], "chain": [], "asked": []})
+    rows.append({"id": f"agent:{me}", "turn_at": None, "shown": [], "chain": False, "asked": []})
     return rows[-1]
 
 
@@ -309,6 +316,13 @@ def quiet(ws: Path, me: str) -> bool:
                 or (worker and ((ws / "state" / "workers" / me / "paused").exists() or pool_suspension.read(ws))))
 
 
+def _task_waits() -> bool:
+    """Whether the pending-tasks Stop hook holds this turn for a task: that goes on without a reminder."""
+    done = subprocess.run(["bash", str(REPO / "src" / "check-pending-tasks.sh"), "--waiting"], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=NET_S, check=True)
+    return bool(done.stdout.strip())
+
+
 def _worked(ws: Path, me: str, since: Optional[float], mine: List[dict]) -> bool:
     """Whether the turn since the last end did something: an ask moved, or a message or result went out."""
     import turn_ledger
@@ -325,7 +339,7 @@ def _next(mine: List[dict], agent: dict, worked: bool, now: float) -> Optional[d
     """The entry to bring up, or None. One shown already needs a change, or an hour and a turn that did some work."""
     def due(r):
         shown, moved = r["shown_at"] or 0, r["moved_at"] or 0
-        if r["id"] in agent["chain"] or (moved > (agent["turn_at"] or 0) and moved >= r["changed_at"]):
+        if moved > (agent["turn_at"] or 0) and moved >= r["changed_at"]:
             return False
         if r["state"] == "open" and r["changed_at"] > shown:
             return True
@@ -343,7 +357,15 @@ def turn_end(payload: dict, ws: Path, me: str, now: Optional[float] = None) -> s
     now = time.time() if now is None else now
     rows = read(ws)
     mine = _mine(rows, me)
-    if not mine or quiet(ws, me):
+    if not mine:
+        return ""
+    chained = payload.get("stop_hook_active") is True
+    if _agent(rows, me)["chain"]:
+        if chained:  # one in a chain of turn ends, and what the chain did is used up
+            _change(ws, lambda live: _agent(live, me).update(turn_at=now))
+            return ""
+        _change(ws, lambda live: _agent(live, me).update(chain=False))
+    if quiet(ws, me) or _task_waits():
         return ""
     looked, why = None, ""
     waits = [r for r in mine if r["state"] == "waiting" and now - r["wait"]["looked"] >= LOOK_AGAIN_S]
@@ -357,9 +379,7 @@ def turn_end(payload: dict, ws: Path, me: str, now: Optional[float] = None) -> s
     worked = _worked(ws, me, since, mine)
 
     def _pick(live):
-        agent, chained = _agent(live, me), payload.get("stop_hook_active") is True
-        if not chained:
-            agent["chain"] = []
+        agent = _agent(live, me)
         for r in _mine(live, me):
             if looked and r["id"] == looked["id"] and r.get("wait") == looked["wait"]:
                 if why:
@@ -368,13 +388,14 @@ def turn_end(payload: dict, ws: Path, me: str, now: Optional[float] = None) -> s
                     r["wait"]["looked"] = now
         agent["shown"] = [t for t in agent["shown"] if 0 <= now - t < HOUR_S]
         # Another turn end that got here first has used up this turn's work.
-        found = _next(_mine(live, me), agent, worked and agent["turn_at"] == since, now) if len(agent["shown"]) < PER_HOUR else None
+        room = not agent["chain"] and len(agent["shown"]) < per_hour()
+        found = _next(_mine(live, me), agent, worked and agent["turn_at"] == since, now) if room else None
         agent["turn_at"] = now
         if found is None:
             return None
         found["shown_at"] = now
         agent["shown"].append(now)
-        agent["chain"].append(found["id"])
+        agent["chain"] = True
         return dict(found)
     found = _change(ws, _pick)
     return _shown(found) if found else ""
@@ -400,7 +421,8 @@ def _shown(r: dict) -> str:
     lines += [
         "Do its next step now, or show whom you wait for. Before you wait: could you go on without them? "
         "Did you ask for it now?",
-        f"- moved: `{CLI} step {ident} --did \"<what you did>\"`",
+        f"- moved, or waiting for what you cannot show (your own helper, a running check): `{CLI} step {ident} "
+        "--did \"<one short line>\"`; that is enough to end this turn",
         f"- waiting: `{CLI} wait {ident} --on <link of the message or pull request with your question>`",
         f"- the owner can see or use it: `{CLI} done {ident} --link <message, page or pull request>` "
         "(merged but not installed, or built but switched off, is not done)",

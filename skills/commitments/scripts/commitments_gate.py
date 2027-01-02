@@ -77,8 +77,8 @@ def _open_ask(path: Path, body: str, workspace: Optional[Path]) -> Tuple[str, st
             return "", body
         workspace = _workspace(workspace)
         task_id, headers = _task_headers(path, workspace)
-        if headers is None or not _owner_message({**headers, "hitl_click": ""}):
-            return "", body
+        if headers is None or not _owner_message(headers):
+            return "", open_asks.MARKER.sub("", body)
         return open_asks.gate(task_id, body, workspace)
     except Exception:  # noqa: BLE001
         return "", body
