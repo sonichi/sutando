@@ -192,7 +192,8 @@ is a room question, for the core and every pool worker alike:
   Questions asked before this was recorded are left as they are, and so are those of another agent (a pool
   worker's), whose tasks this session cannot read.
 - **A newer question names it, or its pull request is merged.** Ask with `--replaces <ask id>` when a question
-  takes the place of one this session asked before: the older one is closed once the new one has been posted. The
+  takes the place of one this session asked before: the older one is closed once the new one has been posted, also
+  when that one is answered first and a first try to close the older one failed. The
   id of its card or row will do; one that isn't a waiting card or room question of this session is refused, and
   nothing is sent. Nothing else makes a newer question replace an older one. Two that read the same, for the same
   task and about the same pull request, both stay open, since somebody may be waiting for each answer. So when you

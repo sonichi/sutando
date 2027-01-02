@@ -57,7 +57,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_pr as pull
 from local_record import new_name, write_text_whole
 from sutando_config import resolve_macos_notifications
-from pending_questions_outbox import Outbox, RoomAsks, one_line_title
+from pending_questions_outbox import Outbox, Replacements, RoomAsks, one_line_title
 from proactive_routing import BRIDGE_CHANNELS, proactive_filename, should_claim_proactive
 from result_markers import neutralize_markers
 from undelivered_quarantine import quarantine_dir
@@ -796,6 +796,8 @@ def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional
            "where": f"{CARD_BRIDGE} {rec['room']} (room question)", "outbox": None, "outbox_error": None}
     if rec.get("question_id") is None:
         out["outbox"] = str(Outbox(ws).save(rec["question"], sent, redeliver=True))
+        if rec.get("replaces"):  # before it is linked: an answer can take its record from then on
+            Replacements(ws).save(ask_id, rec["replaces"], rec.get("asker") or "")
         RoomAsks(ws).link(ask_id, question_id, operation, created_by)
     return out
 
@@ -880,6 +882,9 @@ def create_card(out: dict, link: Optional[str] = None) -> str:
     from hitl.cards import manager_for  # noqa: PLC0415
     try:
         manager = manager or manager_for(Path(out["workspace"]))
+        if (card.subject or {}).get("replaces"):  # first: once stored it can be posted, answered and archived
+            Replacements(Path(out["workspace"])).save(out["ask_id"], card.subject["replaces"],
+                                                       card.subject.get("asker") or "", card.id)
         manager.create(card)
         out["card_outcome"] = CARD_STORED
         return CARD_STORED

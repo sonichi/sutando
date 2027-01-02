@@ -45,7 +45,7 @@ for p in (REPO / "src", REPO / "skills" / "pending-questions" / "scripts", REPO 
 import connections as C
 import pending_questions_ask as pqa
 import pending_questions_pr as pull
-from pending_questions_outbox import Withdrawals
+from pending_questions_outbox import Replacements, Withdrawals
 import pending_questions_reader as reader
 import pending_questions_room_db as room_db
 import pending_questions_room_question as room_q
@@ -53,6 +53,7 @@ import result_publish
 import pending_questions_store as pqs
 import pq as pq_cli
 from ag2_sparrow import task_attempts
+import hitl.manager as hitl_manager
 from hitl.schema import ActionReply
 
 _spec = importlib.util.spec_from_file_location("ask_owner_cli_rq", REPO / "scripts" / "ask-owner.py")
@@ -2435,6 +2436,150 @@ class AboutAPullRequest(_Ws):
         self.press(new["ask_id"])
         room_db.reconcile_pass(self.ws)
         self.assertEqual(self.live(), [])
+
+    def notes(self):
+        return [r["replaces"] for _, r in Replacements(self.ws).entries()]
+
+    def pass_later(self, hours=1):
+        """The next pass, in a session started afresh: everything it knows is read from disk, and its wait is over."""
+        hitl_manager._PARSED.clear()
+        return room_db.withdraw_ended(self.ws, room_db._close_for_good, now=time.time() + hours * 3600)
+
+    def replacing(self, new_is, fails):
+        """(the older room question, the newer one) where closing the older one failed once, on the server or at its row."""
+        old = self.out(qid="rq_old", now=NOW - 9000 + 1)["ask_id"]
+        newer = {"qid": "rq_new"} if new_is == "room question" else {"text": task_text(rule=False)}
+        row = room_db._close_row
+        busy = mock.patch.object(room_db, "_close_row", lambda ws, a, *k: (False, "busy") if a == old else row(ws, a, *k))
+        with busy if fails == "row" else contextlib.nullcontext():
+            self.platform.refuses = "not now" if fails == "server" else None
+            new = self.out(now=NOW - 9000 + 2, replaces=old, **newer)
+            if new_is == "card":
+                self.posted_card(new)
+                room_db.reconcile_pass(self.ws)
+        self.platform.refuses = None
+        self.assertEqual(len(self.platform.sent), 1)
+        self.assertEqual(self.pending("rq_old"), fails == "server")
+        self.assertIsNone(self.cells({"ask_id": old}).get("closed"))
+        return old, new
+
+    def answered(self, new, new_is):
+        """The owner answers the newer one, and what held it is gone."""
+        if new_is == "room question":
+            self.platform.answer("rq_new")
+            got = room_db.room_question_answered(self.ws, WAKE)
+            self.assertIn((new["ask_id"], True), [(g["ask_id"], g["closed"]) for g in got])
+            self.assertIsNone(room_db.RoomAsks(self.ws).get(new["ask_id"]))
+        else:
+            self.assertTrue(room_db.cards.manager_for(self.ws).store.archive(self.press(new["ask_id"]).id))
+
+    def test_a_replaced_question_is_closed_although_the_newer_one_was_answered_before_the_retry(self):
+        for new_is in ("room question", "card"):
+            for fails in ("server", "row"):
+                for answer in (True, False):
+                    with self.subTest(new=new_is, fails=fails, answered=answer):
+                        self.setUp()
+                        old, new = self.replacing(new_is, fails)
+                        if answer:
+                            self.answered(new, new_is)
+                        self.assertEqual(self.pass_later(), ([f"{old}: withdrawn, a newer question replaced it"], []))
+                        self.assertFalse(self.pending("rq_old"))
+                        self.assertEqual(self.closed_line(old),
+                                         "superseded, no answer given. No longer needed: a newer question replaced it.")
+                        self.assertEqual(len(self.platform.sent), 2 if fails == "server" else 1)
+                        if not answer and new_is == "room question":
+                            self.assertTrue(self.pending("rq_new"))
+                        self.assertEqual((self.notes(), self.pass_later(9)), ([], ([], [])), "nothing is left to do")
+
+    def test_the_retry_keeps_its_waits_its_limit_and_its_report_after_the_newer_one_was_answered(self):
+        old, new = self.replacing("room question", "server")
+        self.answered(new, "room question")
+        self.platform.refuses = "not now"
+        t0, errors, tried = time.time(), [], []
+        for minutes in range(0, 60 * 24, 5):
+            before = len(self.platform.sent)
+            _, errors = room_db.withdraw_ended(self.ws, room_db._close_for_good, now=t0 + minutes * 60)
+            tried += [minutes] * (len(self.platform.sent) - before)
+        self.assertEqual((len(tried), len(self.platform.sent)), (4, 5))
+        self.assertGreaterEqual(tried[0], 10)
+        self.assertEqual(errors, [f"question {old}: a newer question replaced it, but it is not withdrawn after 5 tries (not now)"])
+
+    def test_one_answered_before_any_pass_still_replaces_the_older_one(self):
+        """As a room question linked and answered by the same woken task, and as a card archived before a pass ran."""
+        for new_is in ("room question", "card"):
+            for old_is in ("room question", "card"):
+                with self.subTest(new=new_is, old=old_is):
+                    self.setUp()
+                    old = self.out(qid="rq_old")["ask_id"] if old_is == "room question" else self.card_out()
+                    with mock.patch.object(room_db, "_withdraw_replaced"):
+                        if new_is == "card":
+                            new = self.out(text=task_text(rule=False), replaces=old)
+                            self.posted_card(new)
+                        else:
+                            new = self.out(replaces=old)
+                            self.platform.post(new["room_question"], "rq_new")
+                        self.answered(new, new_is)
+                    self.assertTrue(self.waits(old))
+                    self.assertEqual(self.pass_later(), ([f"{old}: withdrawn, a newer question replaced it"], []))
+                    self.assertFalse(self.waits(old))
+                    self.assertEqual(self.notes(), [])
+
+    def test_a_card_archived_without_being_posted_replaces_nothing(self):
+        old = self.card_out()
+        new = self.out(text=task_text(rule=False), replaces=old)
+        room_db.cards.manager_for(self.ws).store.archive(new["card"])
+        self.assertEqual(self.pass_later(), ([], []))
+        self.assertTrue(self.waits(old))
+
+    def test_an_answered_newer_question_closes_no_unrelated_one_and_none_of_another_asker(self):
+        old, new = self.replacing("room question", "server")
+        other = self.out(qid="rq_other", now=NOW - 9000 + 3)["ask_id"]
+        self.answered(new, "room question")
+        asks = room_db.RoomAsks(self.ws)
+        asks._recs.write(old, {**asks.get(old), "asker": W})
+        self.assertEqual(self.pass_later(), ([], []))
+        self.assertEqual((self.pending("rq_old"), self.pending("rq_other")), (True, True))
+        asks._recs.write(old, {**asks.get(old), "asker": room_db.cards.CORE})
+        self.pass_later()
+        self.assertEqual((self.pending("rq_old"), self.waits(other)), (False, True))
+
+    def test_a_late_answer_to_the_older_question_counts_for_it_and_leaves_the_newer_one_alone(self):
+        for answered in (True, False):
+            with self.subTest(newer_answered=answered):
+                self.setUp()
+                old, new = self.replacing("room question", "server")
+                if answered:
+                    self.answered(new, "room question")
+                before = dict(self.cells(new))
+                self.platform.answer("rq_old", option=self.platform.questions["rq_old"]["question"]["options"][0]["id"])
+                self.assertEqual(self.pass_later(), ([], []))
+                self.assertIn((old, True), [(g["ask_id"], g["closed"]) for g in room_db.room_question_answered(self.ws, WAKE)])
+                self.assertTrue(self.cells({"ask_id": old})["closed"].startswith("Answered"))
+                self.assertEqual((self.cells(new), len(self.platform.sent)), (before, 1))
+                self.assertEqual(self.pending("rq_new"), not answered)
+                self.assertEqual((self.pass_later(9), self.notes()), (([], []), []))
+
+    def test_a_newer_card_whose_file_is_damaged_holds_up_no_other_question(self):
+        old, third = self.card_out(), self.card_out()
+        new = self.out(text=task_text(rule=False), replaces=old)
+        self.posted_card(new)
+        self.card_out(replaces=third)
+        path = room_db.cards.manager_for(self.ws).store.root / f"{new['card']}.json"
+        path.write_text("{")
+        done, errors = self.pass_later()
+        self.assertEqual(done, [f"{third}: withdrawn, a newer question replaced it"])
+        self.assertEqual([e.partition(": skipped, ")[0] for e in errors], [f"question {new['ask_id']}"])
+        self.assertTrue(self.waits(old))
+
+    def test_a_note_that_cannot_be_written_leaves_the_newer_question_unlinked_for_the_next_try(self):
+        old = self.out(qid="rq_old")["ask_id"]
+        new = self.out(replaces=old)
+        self.platform.post(new["room_question"], "rq_new")
+        with mock.patch.object(pqa.Replacements, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            room_db.room_question_linked(self.ws, new["ask_id"], "rq_new")
+        self.assertIsNone(room_db.RoomAsks(self.ws).get(new["ask_id"])["question_id"])
+        room_db.room_question_linked(self.ws, new["ask_id"], "rq_new")
+        self.assertFalse(self.pending("rq_old"))
 
     def test_another_sessions_question_is_never_replaced(self):
         """A worker with no agent of its own posts as the core does; the core's card is still not its own."""

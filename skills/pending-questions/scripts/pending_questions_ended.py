@@ -3,7 +3,8 @@
 - the owner stopped its task after it was asked, by the server's own record (`NO_ANSWER_NEEDED`). Any other end of
   a task says nothing: an agent asks, ends its task with a reply, and carries on when the answer comes;
 - the session that asked it named it as replaced (`ask-owner.py --replaces`) by a newer one, and that one is posted.
-  Two that read the same are two questions: each may have somebody waiting for its answer; or
+  Two that read the same are two questions: each may have somebody waiting for its answer. A note on disk
+  (`Replacements`) keeps this when the newer one is answered before the older one is closed; or
 - it asks to merge a pull request that was merged after it was asked, or closed then and over an hour ago.
 
 A press wins. A card is cancelled first, under the store lock a press takes, and its row is closed only after
@@ -27,7 +28,7 @@ import pending_questions_clicks as cards
 import pending_questions_pr as pull
 import pending_questions_room_question as room_q
 from file_lock import LockTimeout, locked_file
-from pending_questions_outbox import RoomAsks, Withdrawals
+from pending_questions_outbox import Replacements, RoomAsks, Withdrawals
 
 TASK_LIST, CLOSE, NO_LONGER_NEEDED = "room.task.list", "room.question.close", "no_longer_needed"
 ENDED_PHASES = ("responded", "suppressed", "dead")
@@ -162,13 +163,27 @@ def _questions(ws: Path, manager, asks: list, live: list, errors: list) -> list:
     return [q for q in found if q]
 
 
-def _replaced(ws: Path, manager, questions: list) -> dict:
+def _replaced(ws: Path, manager, questions: list, errors: list) -> dict:
     """{ask id: the reason} for each that its own session named as replaced by a question the owner can see, or
-    could: one answered at once still takes the older one's place."""
-    newer = [(cards.asker_of(r.subject), r.subject.get("replaces")) for r in manager.store.all()
-             if r.runtime == cards.CARD_RUNTIME and (r.subject or {}).get("replaces") and manager.projection_target(r.id)]
-    newer += [(r.get("asker") or cards.CORE, r.get("replaces")) for _, r in RoomAsks(ws).entries() if r.get("question_id")]
+    could: one answered at once still takes the older one's place, also when its own record or card is gone."""
+    def of_note(r):
+        seen = not r.get("card") or manager.projection_target(r["card"])
+        return {(r.get("asker") or cards.CORE, r["replaces"])} if seen else set()
+
+    newer = set()
+    for ask_id, r in Replacements(ws).entries():
+        newer |= _apart(errors, ask_id, lambda r=r: of_note(r)) or set()
     return {q.id: REPLACED for q in questions if (q.who, q.id) in newer}
+
+
+def _forget_settled(ws: Path, manager) -> None:
+    """Drop each note of a replacement whose older question has no record and no waiting card any more."""
+    notes = Replacements(ws).entries()
+    held = {r.subject["ask_id"] for r in _waiting_cards(manager)} if notes else set()
+    for ask_id, note in notes:
+        old = note.get("replaces")
+        if old not in held and RoomAsks(ws).get(old) is None:
+            Replacements(ws).delete(ask_id)
 
 
 def replaceable(ws: Path, ask_id: str, manager) -> bool:
@@ -210,7 +225,8 @@ def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: b
     about tasks nor GitHub: it is for the moment a new question has gone out."""
     now = datetime.now(timezone.utc).timestamp() if now is None else now
     manager = manager or cards.manager_for(ws)
-    if not (_waiting_asks(ws) or _waiting_cards(manager) or Withdrawals(ws).entries()):
+    if not (_waiting_asks(ws) or _waiting_cards(manager) or Withdrawals(ws).entries()
+            or Replacements(ws).entries()):
         return [], []  # and nothing is written
     try:
         with locked_file(Withdrawals(ws).dir / ".lock", timeout=0):
@@ -223,7 +239,7 @@ def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> 
     notes, asks, live = Withdrawals(ws), _waiting_asks(ws), _waiting_cards(manager)
     done, errors = [], []
     questions = _questions(ws, manager, asks, live, errors)
-    over = _replaced(ws, manager, questions)
+    over = _replaced(ws, manager, questions, errors)
     if not only_replaced:
         over.update(_ended_prs([q for q in questions if q.id not in over], now))
         over.update(_stopped_tasks(ws, [q for q in questions if q.id not in over]))
@@ -250,6 +266,7 @@ def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> 
     for ask_id, note in notes.entries():
         if _apart(errors, ask_id, lambda a=ask_id, n=note: _finish(ws, close_row, manager, a, n, errors)):
             done.append(f"{ask_id}: withdrawn, {note['reason']}")
+    _forget_settled(ws, manager)
     return done, errors
 
 
