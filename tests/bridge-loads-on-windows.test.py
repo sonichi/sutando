@@ -6,6 +6,7 @@ import contextlib
 import errno
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,32 @@ class Base(unittest.TestCase):
 
 
 class Loads(Base):
+    def test_turn_publication_and_close_preserve_read_only_links(self):
+        import agent_turn
+        from ag2_sparrow import agent_turn as packaged
+
+        for turns in (agent_turn, packaged):
+            with self.subTest(module=turns.__name__):
+                state = self.dir / turns.__name__
+                ctx = turns.build_turn_context(task_id="task-1", execution_generation=1, state_dir=state)
+                path = turns.write_turn_context(state, ctx)
+                with self.assertRaises(FileExistsError):
+                    turns.write_turn_context(state, dict(ctx, room_id="other"))
+                self.assertEqual(list(path.parent.iterdir()), [path])
+                self.assertEqual(turns.read_turn_context(path), ctx)
+                alias = state / "retained.json"
+                os.link(path, alias)
+                if os.name == "nt" and hasattr(os, "fchmod"):
+                    self.assertTrue(path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+                    with self.assertRaises(PermissionError):
+                        path.open("r+").close()
+                self.assertTrue(turns.close_turn(state, ctx["turn_id"]))
+                self.assertTrue(turns.is_closed(state, ctx["turn_id"]))
+                self.assertFalse(path.exists())
+                self.assertEqual(turns.read_turn_context(alias), ctx)
+                if os.name == "nt" and hasattr(os, "fchmod"):
+                    self.assertTrue(alias.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+
     def load(self, code):
         env = hermetic_env(self.dir, SUTANDO_WORKSPACE=self.dir / "ws", SUTANDO_TEST_MODE="1")
         done = subprocess.run([sys.executable, "-c", LIKE_WINDOWS + code], env=env, cwd=str(self.dir),
