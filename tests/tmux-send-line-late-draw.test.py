@@ -6,10 +6,12 @@ sender that read the pane back a single time withheld Enter for good and left th
 
 Run: python3 tests/tmux-send-line-late-draw.test.py
 """
+import os
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.claude_pane import HAS_TMUX, OnTmux  # noqa: E402
@@ -24,6 +26,12 @@ class LateDraw(OnTmux):
                 self.assertEqual(self.send(), 0, self.said)
                 self.until(lambda: self.got() == "continue\n")
                 self.until(lambda: "Thinking" in self.screen() and self.box() == "")
+
+    def test_a_notifiers_stop_file_does_not_hold_back_a_line_sent_by_itself(self):
+        self.pane()
+        with mock.patch.dict(os.environ, SUTANDO_NOTIFIER_STOP_FILE=__file__):
+            self.assertEqual(self.send(), 0, self.said)
+        self.until(lambda: self.got() == "continue\n")
 
     def test_an_enter_that_is_not_taken_is_pressed_again(self):
         self.pane(ignore=2)

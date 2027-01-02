@@ -19,9 +19,18 @@ from workspace_default import write_status
 EVENTS = {"startup", "enqueued", "submitted", "yielded", "completed", "send_failed", "abandoned", "held", "refused"}
 
 
+def inflight_dir(workspace, worker=""):
+    state = Path(workspace) / "state"
+    if not worker:
+        return state / "codex-notifier-inflight"
+    if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", worker):
+        raise ValueError("invalid worker id")
+    return state / "codex-worker-inflight" / worker / "inflight"
+
+
 def paths(workspace):
     state = Path(workspace) / "state"
-    return state / "codex-notifier-inflight", state / "codex-notifier-yielded"
+    return inflight_dir(workspace), state / "codex-notifier-yielded"
 
 
 def mark(workspace, filename, incarnation, prompt):
@@ -72,7 +81,7 @@ def yielded(workspace, filename, incarnation, session, timeout=3600, now=None):
     if current_time - marker.stat().st_mtime >= float(timeout):
         record_event(workspace, "held", filename)
     record, _ = load(workspace, "core", current_time)
-    if len(lines) != 2 or not record:
+    if len(lines) not in (2, 3) or not record:        # a third says what stood below the box
         return False
     receipt = record.get("completed_task")
     if (record["observer"] != "codex-observer" or record["session"] != session
@@ -175,15 +184,33 @@ def warning(workspace):
 
 def send_keys(socket, target, incarnation, *keys):
     from tmux_pane_keys import argv
-    if not re.fullmatch(r"%[0-9]+", target) or not re.match(r"[0-9]+:", incarnation):
+    pane = r"%[0-9]+"
+    if os.name == "nt":
+        # The Windows multiplexer numbers panes per session, so a bare id can name another
+        # session's pane: the notifier sends the id qualified by its session and window.
+        pane = r"(=[^:.\s]+:[0-9]+\.)?%[0-9]+"
+    if not re.fullmatch(pane, target) or not re.match(r"[0-9]+:", incarnation):
         return 2
     pid = int(incarnation.split(":", 1)[0])
+    if os.name == "nt" and keys[:1] == ("--look-again",):
+        from tmux_pane_keys import fence_keys_argv
+        if len(keys) < 6 or keys[2] != "--fence-keys" or keys[4] != "--" or not keys[1] or not keys[3]:
+            return 2
+        # The key guard accepts a predicate or --expected-pid, never both.
+        predicate = "#{&&:#{==:#{pane_pid},%d},%s}" % (pid, keys[3])
+        command = fence_keys_argv(socket, target, predicate, *keys[5:])
+        at = command.index("--fence-keys")
+        command[at:at] = keys[:2]
+        return subprocess.run(command).returncode
     return subprocess.run(argv(socket, target, *keys, expected_pid=pid)).returncode
 
 
 def main():
     command, workspace, *args = sys.argv[1:]
     try:
+        if command == "inflight-dir":
+            print(inflight_dir(workspace, *args).as_posix())
+            return 0
         if command == "ready":
             return 0 if ready(workspace, *args) else 1
         if command == "retry-interval":
@@ -199,8 +226,8 @@ def main():
         elif command == "yielded":
             return 0 if yielded(workspace, *args) else 1
         elif command == "recover":
-            from delivery.codex_recovery import recover
-            return 0 if recover(workspace, *args) else 1
+            from delivery.codex_recovery import recovery_status
+            return recovery_status(workspace, *args)
         elif command == "refused":
             refused(workspace, *args)
         elif command == "record":

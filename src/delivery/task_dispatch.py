@@ -56,6 +56,7 @@ answering about an archived body while reading an untouched live placeholder ins
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -410,7 +411,8 @@ def _inflight_path(inflight_dir: "Path | str", filename: str) -> Path:
     return Path(inflight_dir) / filename
 
 
-def mark_inflight(inflight_dir: "Path | str", filename: str, incarnation: str, prompt_digest: str = "") -> None:
+def mark_inflight(inflight_dir: "Path | str", filename: str, incarnation: str, prompt_digest: str = "",
+                  below: str = "") -> None:
     """Record that `filename`'s prompt was submitted to the core incarnation `incarnation`.
 
     Terminal history is a lossy record of what was submitted: the prompt scrolls
@@ -433,6 +435,8 @@ def mark_inflight(inflight_dir: "Path | str", filename: str, incarnation: str, p
             fh.write(incarnation + "\n")
             if prompt_digest:
                 fh.write(prompt_digest + "\n")
+            if below:
+                fh.write(below + "\n")
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -469,6 +473,41 @@ def inflight_is_live(inflight_dir: "Path | str", filename: str, incarnation: str
 
 def clear_inflight(inflight_dir: "Path | str", filename: str) -> None:
     _inflight_path(inflight_dir, filename).unlink(missing_ok=True)
+
+
+def prompt_marker(action: str, directory: "Path | str", filename: str, incarnation: str, prompt: str,
+                  below: str = "") -> "bool | str":
+    """A withheld Enter moves the replay fence to a separate proof of unsent text."""
+    marker = _inflight_path(directory, filename)
+    staged = _inflight_path(str(directory) + "-staged", filename)
+    digest = hashlib.sha256(prompt.encode()).hexdigest()
+    if action == "staged-match":
+        proof = staged.read_text().splitlines() if staged.is_file() and staged.stat().st_size <= 1024 else []
+        if not incarnation or proof[:2] != [incarnation, digest]:
+            return False
+        return proof[2] if len(proof) > 2 else True
+    if action == "staged-mark":
+        mark_inflight(staged.parent, filename, incarnation, digest, below)
+    elif action == "begin-enter":
+        # A crash between these writes must leave the replay fence in force.
+        mark_inflight(directory, filename, incarnation, digest, below)
+        staged.unlink(missing_ok=True)
+    elif action == "withheld":
+        if marker.read_text().splitlines()[:2] != [incarnation, digest]:
+            return False
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(marker, staged)
+    else:
+        raise ValueError("unknown prompt marker action")
+    return True
+
+
+def overdue_marker(directory: "Path | str", filename: str, timeout: str) -> "str | None":
+    marker = _inflight_path(directory, filename)
+    stamp = marker.stat().st_mtime_ns
+    if time.time() - stamp / 1e9 < float(timeout):
+        return None
+    return f"{filename}-{stamp}"
 
 
 def mark_partial_paste(partial_dir: "Path | str", filename: str, incarnation: str, composer_text: str = "") -> None:
@@ -686,6 +725,34 @@ def _main(argv: list[str]) -> int:
             return 1
         print(found)
         return 0
+    if cmd == "delivery-finished":
+        if len(rest) > 1:
+            return 2
+        try:
+            for directory in [*rest, first + "-staged", first]:
+                clear_inflight(directory, second)
+            return 0
+        except (ValueError, OSError):
+            return 2
+    if cmd in ("staged-match", "staged-mark", "begin-enter", "withheld", "inflight-overdue"):
+        if len(rest) not in (1, 2):
+            return 2
+        try:
+            if cmd == "inflight-overdue":
+                episode = overdue_marker(first, second, rest[0])
+                if not episode:
+                    return 1
+                print(episode)
+                return 0
+            prompt = sys.stdin.read(1024 * 1024 + 1)
+            if not prompt or len(prompt) > 1024 * 1024:
+                return 2
+            found = prompt_marker(cmd, first, second, rest[0], prompt, *rest[1:])
+            if isinstance(found, str):
+                print(found)
+            return 0 if found else 1
+        except (OSError, ValueError):
+            return 2
     if cmd in ("inflight-mark", "inflight-live", "inflight-clear"):
         want = 0 if cmd == "inflight-clear" else 1
         if len(rest) != want:

@@ -22,7 +22,16 @@ sys.path.insert(0, str(REPO / "src"))
 import tmux_pane_keys
 from delivery import codex_pickup as pickup
 from delivery.codex_pickup import mark, paths, yielded, record_event, warning, ready
+from host_bash import bash_exe
 from runtime_observation import write
+
+
+def run_harness(ws, text, env):
+    """From a file: on Windows a long script given to `bash -c` is quoted twice on its way."""
+    script = ws / "harness.sh"
+    script.write_text(text, encoding="utf-8", newline="\n")
+    return subprocess.run([bash_exe(), script.as_posix()], env=env, capture_output=True, text=True,
+                          timeout=40)        # a busy Windows PC needs up to 9 s
 
 
 def idle_record(incarnation="7:start", session="core"):
@@ -61,6 +70,12 @@ class ReceiptTests(unittest.TestCase):
         (self.ws / "state/runtime-observations/core.json").unlink()
         self.assertTrue(yielded(self.ws, "task-a.txt", "7:start", "core"))
         self.assertFalse(yielded(self.ws, "task-a.txt", "8:new", "core"))
+
+    def test_a_marker_that_also_names_the_rows_below_the_box_yields(self):
+        marker = paths(self.ws)[0] / "task-a.txt"
+        marker.write_text(marker.read_text().rstrip("\n") + "\n0123456789abcdef\n")
+        observation(self.ws, "task-a.txt")
+        self.assertTrue(yielded(self.ws, "task-a.txt", "7:start", "core"))
 
     def test_wrong_prompt_stale_observer_and_wrong_incarnation_do_not_yield(self):
         observation(self.ws, "task-a.txt", digest="0" * 64)
@@ -208,7 +223,7 @@ class SchedulerTests(unittest.TestCase):
                 (ws/"payload"/name).write_text(str(ws/"tasks"/name))
             (ws/"queue/task-a.txt").write_text("low")
             write(idle_record() if runtime is None else runtime, ws)
-            script = Path(os.environ.get("PICKUP_TEST_NOTIFIER", REPO/"src/agent/codex/cli/task-notifier.sh")).read_text()
+            script = Path(os.environ.get("PICKUP_TEST_NOTIFIER", REPO/"src/agent/codex/cli/task-notifier.sh")).read_text(encoding="utf-8")
             names = ["has_result", "task_payload", "log_notifier", "queue_head", "submit_task",
                      "pickup_event", "finish_responsive_task", "reconcile_finished_pickups", "process_responsive_queue", "process_announced_queue"]
             functions = []
@@ -244,7 +259,7 @@ deliver_prompt() {
                    "COMPLETION_TIMEOUT":"120", "POLL_INTERVAL":".01", "workstream_context_file":"",
                    "PROOF":str(proof)}
             try:
-                result = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, timeout=6)
+                result = run_harness(ws, harness, env)
             except subprocess.TimeoutExpired:
                 raise AssertionError("notifier still waits for delegated result instead of accepting the next idle turn") from None
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -350,7 +365,7 @@ elif sys.argv[1] == 'send':
         if os.environ.get('FAIL_PASTE') == '1': sys.exit(1)
         (root/'staged').touch()
 """)
-            source = (REPO / "src/agent/codex/cli/task-notifier.sh").read_text()
+            source = (REPO / "src/agent/codex/cli/task-notifier.sh").read_text(encoding="utf-8")
             functions = '\n'.join(re.search(rf"^{name}\(\) \{{.*?^\}}", source, re.M|re.S).group()
                                   for name in ["deliver_prompt", "deliver_prompt_owned", "send_prompt_keys"])
             harness = """set -euo pipefail
@@ -371,7 +386,7 @@ restore_window() { :; }
                    "PICKUP_PY": str(shim), "NOTIFIER_PY": sys.executable, "TMUX_SOCKET": str(ws/'socket'),
                    "SESSION": "core", "TRACK_INFLIGHT": "1", "POLL_INTERVAL": ".01", "SUBMIT_CONFIRM_TIMEOUT": "1", "SUBMIT_RETRIES": "1", "STAGE_CHECKS": "4",
                    "LINE_WAIT": "0.2", "REPLACEMENT": str(int(replacement)), "FAIL_PASTE": str(int(fail_paste))}
-            proc = subprocess.run(['bash', '-c', harness], env=env, capture_output=True, text=True, timeout=5)
+            proc = run_harness(ws, harness, env)
             if not owned_by_other:
                 with tmux_pane_keys.line_lock_path(ws / "socket", "core").open("ab") as line:
                     self.assertTrue(tmux_pane_keys.wait_line(line.fileno(), 0), "given back")
@@ -459,7 +474,7 @@ class RetryCadenceTests(unittest.TestCase):
             if queued:
                 (ws/"queue/task-a.txt").write_text("normal")
             write(runtime, ws)
-            source = Path(os.environ.get("PICKUP_TEST_NOTIFIER", REPO/"src/agent/codex/cli/task-notifier.sh")).read_text()
+            source = Path(os.environ.get("PICKUP_TEST_NOTIFIER", REPO/"src/agent/codex/cli/task-notifier.sh")).read_text(encoding="utf-8")
             match = re.search(r"^queue_retry_interval\(\) \{.*?^\}", source, re.M|re.S)
             normalize = re.search(r"^normalize_retry_interval\(\) \{.*?^\}", source, re.M|re.S)
             start = source.index('# `read || rc=$?`')

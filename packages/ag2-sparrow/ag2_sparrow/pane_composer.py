@@ -274,14 +274,53 @@ def pending_text(capture: str, adapter, width: int = 0) -> Optional[str]:
 # What Codex moves to the next row in one piece (Unicode line breaking): a word, and behind a blank also a closing sign,
 # a comma, a "/" and the like with what hangs on it, or the word behind an opening bracket.
 _CODEX_PIECE = re.compile(
-    r"""[^ ]*(?:\ +(?=[/}!?)\],.:;\u3001\u3002\uff01\uff09\uff0c\uff1a\uff1b\uff1f])[/}!?\u3001\u3002\uff01\uff09\uff0c\uff1a\uff1b\uff1f]*
-    (?:[)\],.:;][^ ]*|(?<=/)[0-9][^ ]*)?|(?<=[(\[{])\ +[^ ]*|(?<=["'\u00ab\u00bb\u2018-\u201d])\ +(?=[(\[{])[^ ]*)*""", re.X)
-# Where it also breaks inside a word: behind one of these, and on both sides of a Chinese letter or a dash.
-_CODEX_BREAKS = re.compile(r"[/\-}!?|\u2026].|.?[\u2014\u2e80-\uffef].?", re.S)
+    r"""[^ ]*(?:\ +(?=[/}!?)\],.:;\u3001\u3002\uff01\uff09\uff0c\uff1a\uff1b\uff1f])[^ ]*|(?<=[(\[{])\ +[^ ]*
+    |(?<=["'\u00ab\u00bb\u2018-\u201d])\ +(?=[(\[{])[^ ]*)*""", re.X)
+# Where it also breaks inside a word: taken from textwrap 0.16.2, which Codex 0.144 to 0.179 uses, for every pair of ASCII
+# signs and for the letters named here.
+_LATIN, _CJK = r"A-Za-z\u00c0-\u024f\u0386-\u0481\u048a-\u052f", r"\u4e00-\u9fff\uac00-\ud7a3"
+_CODEX_BREAK = re.compile("|".join(f"(?<=[{before}])(?=[{after}])" for before, after in (
+    ("!?|", rf"#$%&(*+<=>@\[\\^_`{{~0-9{_LATIN}{_CJK}"), ("/", rf"#$%&(*+<=>@\[\\^_`{{~{_LATIN}{_CJK}"), ("}", rf"#&(*<=>@\[^_`{{~0-9{_LATIN}{_CJK}"),
+    (",.:;", rf"$%(+\[\\{{{_CJK}"), ("%", _CJK), (r"$%+\\", r"$%+\\"), (r")\]", rf"(\[{{{_CJK}"), (_CJK, rf"#$&(*+<=>@\[\\^_`{{~0-9{_LATIN}{_CJK}"),
+    (rf"#&*<=>@^_`~0-9{_LATIN}", _CJK))) + r"|(?<=[^\W_]-)(?=[^\W_])")
+# Beside any other letter or sign it may break or not.
+_CODEX_MAYBE = re.compile(rf"[^ -~{_LATIN}{_CJK}]")
+
+
+def _codex_rows(text: str, room: int, seen=()) -> list:
+    """`text` in the rows of `room` columns Codex gives it. `seen`: where rows start on the screen, which settles the breaks
+    that are uncertain."""
+    ends, at = [], 0
+    while at < len(text):
+        piece = _CODEX_PIECE.match(text, at).end()
+        sure = {found.start() for found in _CODEX_BREAK.finditer(text, at, piece)}
+        ends += sorted(end for end in sure.union(end for end in seen if end < piece and _CODEX_MAYBE.search(text[end - 1:end + 1]))
+                       if end > at)
+        at = len(text) - len(text[piece:].lstrip(" "))
+        ends.append(at)
+    if text.endswith("-"):      # such a line loses its last break that isn't behind a "-"
+        lost = next((end for end in reversed(ends[:-1]) if text[end - 1] != "-"), None)
+        ends = [end for end in ends if end != lost]
+    rows, row, taken, start = [], "", 0, 0
+    for end in ends:
+        part, start = text[start:end], end
+        while part:
+            used = cut = 0      # of the word, what fits into an empty row
+            word = len(part.rstrip(" "))
+            while cut < word and used + _columns(part[cut]) <= room:
+                used, cut = used + _columns(part[cut]), cut + 1
+            if word and not cut:        # a letter wider than the row
+                used, cut = _columns(part[0]), 1
+            if row and taken + used > room:
+                rows, row, taken = rows + [row], "", 0
+            piece = part if cut == word else part[:cut]
+            row, taken, part = row + piece, taken + _columns(piece), part[len(piece):]
+    return [row.rstrip(" ") for row in rows + [row]]
 
 
 def _columns(text: str) -> int:
-    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+    # An accent that is a letter of its own stands on the letter before it.
+    return sum(0 if unicodedata.category(ch) == "Mn" else 2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
 
 def _box_rows(shown, at: int, adapter) -> Optional[int]:
@@ -326,10 +365,10 @@ def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
     """(`capture` with the rows a program wrapped `line` onto put back into its prompt row, how many rows went into it, how
     many rows below it the cursor may stand). Both programs wrap between words, indent the next row by two and cut a long
     word at their edge; the blanks at a break are gone. Only `line` can say what stood there. So every row of a whole box
-    must be one of its pieces, and each break one where the next word did not fit: anything else is left as it is."""
+    must be one of its pieces, and each break one the program itself makes there: anything else is left as it is."""
     asis, rows = (capture, 0, 0), capture.split("\n")
     at = prompt_index(rows, adapter)
-    if at is None or not line:
+    if at is None or not line or 0 < width < 5:
         return asis
     try:
         cells = [[(ch, style.hint) for ch, style in row] for row in styled_cells(capture)]
@@ -352,24 +391,30 @@ def joined(capture: str, adapter, line: str, width: int = 0) -> tuple:
     cells[at] = _behind_glyph(cells[at], glyph)
     hinted = [any(hint for ch, hint in row if ch.strip()) for row in cells[at:at + len(block)]]
     held = "".join(ch for ch, _hint in cells[at]).rstrip()
+    whole, drawn, starts = held, [held], []
     lead = 0        # Claude Code starts a row with the blank behind an exactly full one, and does not show it
     for i, row in enumerate(block[1:], 1):
         rest = line[len(held):].lstrip(" ") if line.startswith(held) else ""
         gap, body = len(line) - len(held) - len(rest), row[2:]
+        if codex:       # its row may begin with a blank; the comparison below sees it
+            body = body.lstrip(" ")
         if not rest and held.startswith(line):
             if not (body and all(hint for ch, hint in cells[at + i] if ch.strip())):
                 held += " \u23ce " + body      # somebody's row below ours
             continue
-        word, room = _columns(_CODEX_PIECE.match(rest)[0] if codex else rest.split(" ")[0]), full - lead - _columns(block[i - 1]) - gap
+        word, room = _columns(rest.split(" ")[0]), full - lead - _columns(block[i - 1]) - gap
         # Claude Code may move a word down that would have ended at the very edge; one longer than a row only to save a cut.
-        fits = word < room + codex or not codex and word > full - 2 and gap and (word - room - 1) // (full - 2) < (word - 1) // (full - 2)
+        fits = word < room or word > full - 2 and gap and (word - room - 1) // (full - 2) < (word - 1) // (full - 2)
         # Elsewhere a word is cut only where the row is full.
-        early = not gap and _columns(block[i - 1] + rest[:1]) <= full - lead and not (codex and _CODEX_BREAKS.fullmatch(held[-1:] + rest[:1]))
-        if (hinted[i - 1] or hinted[i] or width <= 0 or fits or early or not (rest and body and row.startswith("  "))
+        early = not gap and _columns(block[i - 1] + rest[:1]) <= full - lead
+        if (hinted[i - 1] or hinted[i] or width <= 0 or not codex and (fits or early) or not (rest and body and row.startswith("  "))
                 or not (rest.startswith(body) or body.startswith(rest))):
             return asis
         held += " " * gap + body
+        whole, drawn, starts = held, drawn + [row[2:]], starts + [len(held) - len(body)]
         lead = int(not codex and gap > 0 and _columns(block[i - 1]) + lead == full)
+    if codex and starts and drawn != _codex_rows(whole, full - 2, starts):
+        return asis
     taken = len(block) - 1
     if taken or spare:
         rows = self_contained(capture).split("\n")

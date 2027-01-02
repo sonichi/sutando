@@ -15,9 +15,10 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(REPO / "src"), str(REPO / "src/delivery")]
+sys.path[:0] = [str(REPO / "src"), str(REPO / "src/delivery"), str(REPO / "tests")]
 import pane_composer  # noqa: E402
 import pane_gate as pg  # noqa: E402
+from _helpers.codex_rows import IMPORT  # noqa: E402
 
 TMUX = shutil.which("tmux") if os.name != "nt" else None
 TASK = ("A new task has arrived: /Users/somebody/Library/Application Support/space.ag2.desktop/workspace/tasks/"
@@ -121,6 +122,78 @@ class ReadingAWrappedLine(unittest.TestCase):
                                      (a + b[:9], " ", "done and , more"), (a + "wo", "", "rd and more")):
             self.assertNotEqual(self.ask(pg.CODEX, codex([first, second]), first + blank + second, width=40), "may", (first, second))
 
+    def test_codex_breaks_a_windows_path_behind_its_drive_letter_and_the_sender_knows_it(self):
+        task, rest = "task-s_dspace~task-", "82fbdb65851f3cc807.txt"
+        # (width, rows, what stood at each break), as Codex 0.179 drew them. A lost blank is named.
+        for width, rows, gaps in (
+                (120, ["Read the task file C:\\Users\\ANNA~1\\AppData\\space.ag2.desktop\\workspace\\tasks\\" + task,
+                       rest + " and do it; write the answer to C:",
+                       "\\Users\\ANNA~1\\AppData\\space.ag2.desktop\\workspace\\results\\" + task + rest + " when done."], ("", "")),
+                (152, ["Read the task file D:\\My Files\\Anna B\\space.ag2.desktop\\workspace\\tasks\\" + task + rest + " and do it; write the answer to D:",
+                       "\\My Files\\Anna B\\space.ag2.desktop\\workspace\\results\\" + task + rest + " when done."], ("",)),
+                (151, ["Read the task file \\\\server\\share\\My Files\\workspace\\tasks\\" + task + rest + " and do it; write the answer to \\",
+                       "\\server\\share\\My Files\\workspace\\results\\" + task + rest + " when done."], ("",)),
+                # It does not break between "/" and ".", so the end of this row had room for "somebody/".
+                (155, ["Read the task file /home/somebody/.claude-sutando/a//b--c/tasks/" + task + rest + " and do it; write the answer to /home/",
+                       "somebody/.claude-sutando/a//b--c/results/" + task + rest + " when done."], ("",))):
+            line = rows[0] + "".join(gap + row for gap, row in zip(gaps, rows[1:]))
+            self.assertEqual(self.ask(pg.CODEX, codex(rows), line, width=width), "may", (width, rows))
+
+    def test_somebodys_own_break_in_a_windows_path_is_not_ours(self):
+        task = "task-s_dspace~task-82fbdb65851f3cc807.txt"
+        path = "\\Users\\ANNA~1\\AppData\\space.ag2.desktop\\workspace\\"
+        line = f"Read the task file C:{path}tasks\\{task} and do it; write the answer to C:{path}results\\{task} when done."
+        # Codex 0.179 at 120 columns, with one break typed by hand: "\Users\" to the first "-" had still fitted above it.
+        for why, rows in (
+                ("behind the first drive letter", ["Read the task file C:", f"{path}tasks\\{task} and do it; write",
+                                                   f"the answer to C:{path}results\\{task}", "when done."]),
+                ("instead of the blank behind Read", ["Read", f"the task file C:{path}tasks\\{task} and",
+                                                      f"do it; write the answer to C:{path}results\\{task[:19]}", f"{task[19:]} when done."])):
+            self.assertEqual("".join(rows).replace(" ", ""), line.replace(" ", ""))
+            self.assertNotEqual(self.ask(pg.CODEX, codex(rows), line, width=120), "may", why)
+
+    def test_a_path_with_other_letters_is_judged_by_the_same_breaks(self):
+        name = "task-s_dspace~task-82fbdb65851f3cc807.txt"
+        # As Codex 0.179 drew them. In the last two somebody broke the line behind "C:", where more had still fitted.
+        for width, home, first, second, want in (
+                (155, "C:\\Users\\\u4efb\u52a1", "C:\\Users\\\u4efb\u52a1", "", True),
+                (155, "C:\\Users\\\u4efb\u52a1", "C:", "\\Users\\\u4efb\u52a1", False),
+                (165, "C:\\Users\\Andr\u00e9-Marie", "C:", "\\Users\\Andr\u00e9-Marie", False)):
+            rows = [f"Read the task file {home}\\workspace\\tasks\\{name} and do it; write the answer to {first}",
+                    f"{second}\\workspace\\results\\{name} when done."]
+            self.assertEqual(self.ask(pg.CODEX, codex(rows), "".join(rows), width=width) == "may", want, (width, rows))
+        rows = ["Read the task file /home/anna/workspace/tasks/task-123.txt and save to /tmp/", "test/out--"]
+        self.assertEqual(self.ask(pg.CODEX, codex(rows), "".join(rows), width=86), "may")
+
+    def test_a_row_ends_only_where_codexs_own_wrapping_ends_it(self):
+        # Laid out with textwrap 0.16.2, which Codex 0.144 to 0.179 uses. False: somebody's break, in the same line.
+        for width, rows, blank, want in (
+                (51, ["(see) answer Read now ~/a+b/Application Support/", "workspace/a-b/My Files/ now /Anna/task-", "7/.claude-sutando now"], "", True),
+                (51, ["(see) answer Read now ~/a+b/Application Support/", "workspace/a-b/My Files/ now /Anna/task-7/", ".claude-sutando now"], "", False),
+                (60, ["space.ag2.desktop/.claude-sutando.txt the task file", "(see) /task-7/.claude-sutando/workspace/My Files/Anna"], " ", True),
+                (60, ["space.ag2.desktop/.claude-sutando.txt the task file (see)", "/task-7/.claude-sutando/workspace/My Files/Anna"], " ", False),
+                (63, ["now the task file Read answer now C:", "\\x_y\\space.ag2.desktop\\space.ag2.desktop\\ANNA~1\\Anna\\space.a", "g2.desktop\\x_y"], "", True),
+                (63, ["now the task file Read answer now C:\\x_y\\sp", "ace.ag2.desktop\\space.ag2.desktop\\ANNA~1\\Anna\\space.ag2.desk", "top\\x_y"], "", False),
+                (67, ["Read the task file and write the result to this path C:\\Users\\\u738b", "\\workspace\\results\\task-123.txt"], "", True),
+                (67, ["Read the task file and write the result to this path C:", "\\Users\\\u738b\\workspace\\results\\task-123.txt"], "", False),
+                (69, ["Read the task file and write the result to this path C:", "\\Users\\Ann!Lee\\results\\task-123.txt"], "", False),
+                (68, ["Read the task file and write the result to this path", "C:\\Users\\Ann\\task-123--"], " ", True),
+                (67, ["Read the task file C:\\Users\\Anna\\AppData\\Local\\space.ag2.desktop", "\\workspace\\tasks\\task-123.txt"], "", False),
+                (41, ["Read the task file C:", "\\Users\\Anna\\100%\u5b8c\u6210\\workspace\\tasks\\task-1.", "txt"], "", False),
+                (66, ["Read the task file and write the result to this path C:\\Users\\", "\u738b\\workspace\\results\\task-123.txt"], "", False),
+                (39, ["Please run git diff --cached", "--stat --"], " ", True),
+                (39, ["Please run git diff --cached --stat", "--"], " ", False),
+                (76, ["now /ANNA~1/a-b (see) Read ~/ANNA~1/ANNA~1/--x/Application Support/e\u0301a now", "the task file"], " ", True),
+                (40, ["Read /tmp/\u30ed\u30af\u3099/file.txt and send the", "result"], " ", True),
+                (40, ["Read /tmp/\u30ed\u30af\u3099/file.txt and send", "the result"], " ", False),
+                (40, ["Copy", "production_configuration_backup.jsonl", " /tmp/backup"], " ", True),
+                (3, ["a", "b"], " ", False)):
+            self.assertEqual(self.ask(pg.CODEX, codex(rows), blank.join(map(str.strip, rows)), width=width) == "may", want, (width, rows))
+
+    def test_claude_code_does_not_break_behind_a_drive_letter(self):
+        rows = ["Read C:", "\\Users\\x\\tasks\\a.txt"]
+        self.assertNotEqual(self.ask(pg.CLAUDE, claude(rows), "".join(rows), width=28), "may")
+
     def test_a_dialog_is_no_box_even_when_our_line_reads_like_it(self):
         for text, line in (("See instructions below:\n  Press Enter to continue", "See instructions below: Press Enter to continue"),
                            ("1. Yes, allow once\n  2. No, cancel", "1. Yes, allow once 2. No, cancel")):
@@ -196,12 +269,12 @@ class ReadingAWrappedLine(unittest.TestCase):
         self.assertEqual(run("after", f"--staged={TASK}").strip(), "gpt-5 \u00b7 90% left \u00b7 /tmp")
 
 
-BOX = r'''
+BOX = IMPORT + r'''
 import os, sys, textwrap, tty
 top, kind, width = sys.argv[1], sys.argv[2], 80
 tty.setraw(0)
 def draw(typed):
-    rows = textwrap.wrap(typed, width - (4 if kind == "claude" else 3), break_on_hyphens=False) or [""]
+    rows = (textwrap.wrap(typed, width - 4, break_on_hyphens=False) if kind == "claude" else codex_rows(typed, width)) or [""]
     rule = "\u2500" * width
     if kind == "claude":
         out, at = ["hello", rule, "\u276f\u00a0" + "\r\n  ".join(rows), rule, "  \u23f5\u23f5 bypass permissions on (shift+tab to cycle)"], 3

@@ -8,14 +8,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "src"))
+sys.path[:0] = [str(REPO / "src"), str(REPO / "tests")]
+from _helpers.codex_rows import IMPORT, codex_rows  # noqa: E402
 spec = importlib.util.spec_from_file_location("pane_gate", REPO / "src/delivery/pane_gate.py")
 gate = importlib.util.module_from_spec(spec)
 sys.modules["pane_gate"] = gate
@@ -23,19 +23,19 @@ spec.loader.exec_module(gate)
 
 LINE = "Sutando task ready: task-1.txt. Read /w/tasks/task-1.txt, follow AGENTS.md, and write the result to /w/results/task-1.txt."
 WIDTH = 60
-WRAPPED = "› " + "\n  ".join(textwrap.wrap(LINE, WIDTH - 3, break_on_hyphens=False))
+WRAPPED = "› " + "\n  ".join(codex_rows(LINE, WIDTH))
 FOOT = "\n\n  gpt-5.5 high · ~/work\n"
 
 # Draws an input box the way Codex does. MODE: what it does with the text and the Enter it gets.
-PROGRAM = r'''
-import os, sys, textwrap, tty
+PROGRAM = IMPORT + r'''
+import os, sys, tty
 mode, log = sys.argv[1], sys.argv[2]
 import shutil, signal, time
 tty.setraw(0)
 text, enters, lost = "", 0, 0
 def draw():
     cols, lines = shutil.get_terminal_size()
-    rows = textwrap.wrap(text, cols - 3, break_on_hyphens=False) or ["\x1b[2mAsk Codex to do anything\x1b[22m"]
+    rows = codex_rows(text, cols) or ["\x1b[2mAsk Codex to do anything\x1b[22m"]
     if mode == "question" and text:
         rows = ["1. Yes, proceed", "2. No"]
     if mode == "short":
@@ -67,7 +67,7 @@ while True:
         text += " and mine"
     draw()
     if mode == "behind" and text:
-        os.write(1, b"\x1b[" + str(len(textwrap.wrap(text, shutil.get_terminal_size().columns - 3, break_on_hyphens=False)) + 2).encode() + b";1H  and mine\x1b[K\r\n\r\n  gpt-5.5 high \xc2\xb7 ~/work")
+        os.write(1, b"\x1b[" + str(len(codex_rows(text, shutil.get_terminal_size().columns)) + 2).encode() + b";1H  and mine\x1b[K\r\n\r\n  gpt-5.5 high \xc2\xb7 ~/work")
 '''
 
 
@@ -77,7 +77,7 @@ class WhatTheBoxHolds(unittest.TestCase):
         return gate.box_holds(capture, staged, width, below)
 
     def test_each_answer(self):
-        words, parts = LINE.split(" "), textwrap.wrap(LINE, WIDTH - 3, break_on_hyphens=False)
+        words, parts = LINE.split(" "), codex_rows(LINE, WIDTH)
         self.assertGreater(len(parts), 2)
         wrapped, tail = WRAPPED, "› " + "\n  ".join(parts[1:])
         for capture, want in (
