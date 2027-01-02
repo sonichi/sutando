@@ -186,7 +186,7 @@ class Chose(Row):
         self.assertIn("It asked: Merge ask-1?", fallback_body(req))
 
     def test_a_close_without_a_button_says_why_on_the_cards_first_line(self):
-        for n, (how, first) in enumerate((("superseded", "Closed, no answer needed: replaced by a newer question"),
+        for n, (how, first) in enumerate((("superseded", "Closed, no answer needed"),
                                           ("expired", "Closed, no answer needed: it expired"),
                                           ("chat", "Answered in chat"), (None, "Closed, no answer needed"))):
             ask = f"ask-how-{n}"
@@ -200,6 +200,21 @@ class Chose(Row):
             body = fallback_body(self.m.get(card.id))
             self.assertEqual(body.split("\n")[0], first, how)
             self.assertNotIn("needs a decision", body)
+
+    def test_a_reason_given_with_why_is_on_the_card_and_the_row(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Resolved", how="superseded", why="this change  was dropped")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.answer_cell(), "superseded, no answer given. this change was dropped")
+        self.assertEqual(fallback_body(self.m.get(self.card.id)).split("\n")[0],
+                         "Closed, no answer needed: this change was dropped")
+
+    def test_why_is_refused_with_an_answer_or_when_long_and_nothing_changes(self):
+        for kw in ({"chose": "Approve"}, {"how": "chat"}, {"how": "superseded", "why": "x" * 121}):
+            ok, msg = adapter.resolve(self.ws, "ask-1", "Resolved", **{"why": "dropped", **kw})
+            self.assertFalse(ok, kw)
+            self.assertIn("--why", msg)
+        self.assertEqual(self.m.get(self.card.id).status, "pending")
+        self.assertIsNone(self.answer_cell())
 
     def test_the_option_id_names_it_too(self):
         ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="option-1")
