@@ -183,6 +183,24 @@ class Drive(unittest.TestCase):
         with mock.patch.object(chi, "win_path", return_value="//localhost/below"):
             self.assertEqual(self.link("S:/app"), "invalid-home")
 
+    def test_a_short_name_for_a_folder_above_the_owners_is_refused(self):
+        os.makedirs(f"{HOME}/plain", exist_ok=True)
+        real, calls = chi.win_path, []
+
+        def long_name(fd):
+            calls.append(fd)                                # the drive root, then the opened folder
+            return real(fd) if len(calls) == 1 else HOME
+        with mock.patch.object(chi, "win_path", side_effect=long_name):
+            self.assertEqual(self.link(f"{HOME}/plain"), "owner-home")
+        self.assertEqual(os.listdir(f"{HOME}/plain"), [])
+        # ~/.codex leads to a folder that is gone: nothing is made there, whatever name leads to it.
+        os.symlink("../../Long Directory/vault", f"{HOME}/.codex")
+        os.makedirs("C:/LONGDI~1")
+        real = chi._win_undevice
+        with mock.patch.object(chi, "_win_undevice", lambda path: real(path).replace("LONGDI~1", "Long Directory")):
+            self.assertEqual(self.link("C:/LONGDI~1/vault"), "owner-home")
+        self.assertEqual(os.listdir("C:/LONGDI~1"), [])
+
     def test_spellings_windows_would_rewrite_are_invalid(self):
         for home in ("//server/share/codex", "relative/codex", "C:codex", "C:/app./codex", "C:/app /codex",
                      "C:/app/a:b", "C:/app/../codex"):
@@ -302,6 +320,21 @@ class Drive(unittest.TestCase):
         note.unlink()
         self.assertEqual((self.link(), target.read_text(encoding="utf-8")), ("foreign", "host\n"))
         self.assertFalse(note.exists())
+
+    def test_a_read_only_file_is_not_linked_again_and_leaves_nothing_behind(self):
+        target = self.hard_links_only()
+        self.update()
+        made = []
+        real = os.link
+        for path in (target, Path(self.host)):
+            os.chmod(path, 0o444)
+            with mock.patch.object(os, "link", lambda *args: (made.append(args), real(*args))), \
+                    self.assertRaises(PermissionError):
+                self.link()
+            os.chmod(path, 0o644)
+            self.assertEqual(target.read_text(encoding="utf-8"), "host\n")
+        self.assertEqual(made, [])
+        self.assertEqual(self.link(), "linked")
 
     def test_a_link_that_cannot_be_renewed_leaves_the_old_text(self):
         target = self.hard_links_only()

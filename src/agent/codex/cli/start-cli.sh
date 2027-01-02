@@ -490,30 +490,12 @@ ensure_task_notifier() {
     "${NOTIFIER_ENV_ARGS[@]}" "${supervisor_cmd[@]}"
 }
 
-# Windows: the folder a core is started in, kept with its session: a later launch may have another one
-# set while this core keeps running. The observer knows the core's own session file by it.
-note_core_folder() {
-  sutando_host_windows || return 0
-  tmux -S "$TMUX_SOCKET" set-environment -t "=$SESSION" SUTANDO_CODEX_CORE_FOLDER "$(sutando_native_path "$WORKING_DIR")" 2>/dev/null || true
-}
-core_folder() {
-  local noted
-  noted="$(tmux -S "$TMUX_SOCKET" show-environment -t "=$SESSION" SUTANDO_CODEX_CORE_FOLDER 2>/dev/null \
-    | tr -d '\r' | sed -n 's/^SUTANDO_CODEX_CORE_FOLDER=//p')" || noted=""
-  printf '%s\n' "${noted:-$(sutando_native_path "$WORKING_DIR")}"
-}
-
 # HealthStatus evidence for the core, read from the rollout file Codex holds open. The observer
 # exits once the core session is gone; a changed script restarts it like the notifier.
 ensure_codex_observer() {
-  local node_bin expected_version active_version folder=""
+  local node_bin expected_version active_version
   node_bin="$(command -v node 2>/dev/null)" || return 0
   expected_version="$(cksum "$REPO/src/agent/codex/cli/codex-observer.mjs" | awk '{print $1 "-" $2}')"
-  if sutando_host_windows; then
-    # An observer started for another folder is replaced too.
-    folder="$(core_folder)"
-    expected_version="$expected_version-$(printf '%s' "$folder" | cksum | awk '{print $1}')"
-  fi
   if session_exists "$OBSERVER_SESSION"; then
     active_version="$(
       tmux -S "$TMUX_SOCKET" show-environment -t "=$OBSERVER_SESSION" \
@@ -532,7 +514,7 @@ ensure_codex_observer() {
     [ -f "$node_bin.exe" ] && node_bin="$node_bin.exe"
     args=(--engine "$(sutando_native_path "$REPO")" --tmux-socket "$TMUX_SOCKET" --session "$SESSION")
     [ -n "$ws" ] && args+=(--workspace "$ws")
-    args+=(--codex-home "$(sutando_native_path "${CODEX_HOME:-$HOME/.codex}")" --working-dir "$folder")
+    args+=(--codex-home "$(sutando_native_path "${CODEX_HOME:-$HOME/.codex}")")
     [ -n "$_HB_PY" ] && args+=(--python "$(sutando_native_path "$_HB_PY")")
     tmux -S "$TMUX_SOCKET" new-session -d -s "$OBSERVER_SESSION" -e "SUTANDO_OBSERVER_VERSION=$expected_version" \
       -- "$(sutando_native_path "$node_bin")" "$(sutando_native_path "$REPO/src/agent/codex/cli/codex-observer.mjs")" "${args[@]}" 2>/dev/null || true
@@ -961,7 +943,6 @@ heal_core_window() {
   fi
   tmux -S "$TMUX_SOCKET" select-window -t "=$SESSION:$idx" 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" set-environment -t "=$SESSION" SUTANDO_CORE_RUNTIME codex 2>/dev/null || true
-  note_core_folder
   wait_core_up "the healed core window" codex_core_live || return 1
   log_session_start
   record_confirmed_core_runtime codex "$(heartbeat_python)"
@@ -992,7 +973,6 @@ start_core_session_and_helpers() {
   prepare_codex_home
   tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" "${CORE_ENV_ARGS[@]}" "${CODEX_EXEC[@]}" "${CODEX_ARGS[@]}"
   wait_core_up "$SESSION" session_exists "$SESSION" || return 1
-  note_core_folder
   log_session_start
   record_confirmed_core_runtime codex "$(heartbeat_python)"
   clear_shutdown_sentinel

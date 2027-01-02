@@ -25,6 +25,7 @@ class OffWindows(unittest.TestCase):
     def test_other_systems_get_no_answer(self):
         with mock.patch.object(windows_process.os, "name", "posix"):
             self.assertEqual(windows_process.creation_usec(os.getpid()), (None, None))
+            self.assertIsNone(windows_process.processes())
 
 
 @unittest.skipUnless(os.name == "nt", "the Windows process list")
@@ -40,6 +41,10 @@ class ProcessList(unittest.TestCase):
         listed, usec = windows_process.creation_usec(os.getpid())
         self.assertIs(listed, True)
         self.assertEqual(usec, outbox.process_identity(os.getpid()).start_usec)
+
+    def test_this_process_is_listed_below_the_one_that_started_it(self):
+        mine = [row for row in windows_process.processes() if row[0] == os.getpid()]
+        self.assertEqual(mine, [(os.getpid(), os.getppid(), outbox.process_identity(os.getpid()).start_usec)])
 
     def test_a_pid_nobody_has_is_not_listed(self):
         self.assertEqual(windows_process.creation_usec(ABSENT), (False, None))

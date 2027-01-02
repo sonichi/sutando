@@ -204,6 +204,9 @@ export function pickRollout(metas) {
   return top.length === 1 ? top[0].path : null;
 }
 
+const threadKind = (meta) => ({parent_thread_id: meta.parent_thread_id || null, agent_path: meta.agent_path || null,
+  subagent: Boolean(meta.source?.subagent)});
+
 export function descendants(rootPid, psText) {
   const children = new Map();
   for (const row of psText.split('\n')) {
@@ -264,7 +267,7 @@ export class Observer {
       let kind = this.metas.get(p);
       if (!kind) {
         const meta = await this.deps.readMeta(p);
-        if (meta) kind = {parent_thread_id: meta.parent_thread_id || null, agent_path: meta.agent_path || null, subagent: Boolean(meta.source?.subagent)};
+        if (meta) kind = threadKind(meta);
       }
       if (kind) kept.set(p, kind);
     }
@@ -375,10 +378,9 @@ export function parseArgs(argv) {
   // The seat the record is written for: the core, or a pool worker by its 32-hex id.
   const seat = out.seat || 'core';
   if (!/^(core|[0-9a-f]{32})$/.test(seat)) throw new Error('bad --seat');
-  // The last three are given by a Windows launcher, where neither lsof nor a bare bash answers.
+  // The last two are given by a Windows launcher, where neither lsof nor a bare bash answers.
   return {engine: out.engine, tmuxSocket: out['tmux-socket'], session: out.session, workspace: out.workspace || '', seat,
-    ...(out['codex-home'] ? {codexHome: out['codex-home']} : {}), ...(out.python ? {python: out.python} : {}),
-    ...(out['working-dir'] ? {workingDir: out['working-dir']} : {})};
+    ...(out['codex-home'] ? {codexHome: out['codex-home']} : {}), ...(out.python ? {python: out.python} : {})};
 }
 
 // partialOk: exit 1 with output is a result (lsof exits 1 when one listed pid has gone).
@@ -429,109 +431,74 @@ export function sessionRollouts(codexHome, since, io = fs) {
   return found.sort((a, b) => a.born - b.born || (a.path < b.path ? -1 : 1)).map((f) => f.path);
 }
 
-// Windows has no lsof to say which rollout the core's process holds open. The core writes under
-// its own home and opens its thread as it starts, so its rollout is the first top-level one created
-// since its process started; a later one is a thread it launched. Returns the rollouts up to and
-// including that one. An unreadable one ends the list: discovery reads it as ambiguous.
-//
-// A pool worker shares that home with the core and every other seat, so the first thread since its
-// start can be another seat's. `names(path)` then says whether a rollout is this seat's own: the
-// one top-level rollout it names is returned alone, and none while no rollout names the seat yet.
-//
-// The core is given `foreign(path)` instead: a rollout a worker's launcher opened is passed over
-// wherever it falls, so a worker that opens its thread before the core opens its own (a core
-// restart beside a running pool) is never read as the core's. `elsewhere(meta)` passes over a
-// thread of another folder: a Codex a person runs in the same home can write its rollout first.
-export async function rolloutsSinceStart(codexHome, incarnation, readMeta, io = fs, names = null, foreign = null, elsewhere = null) {
-  const since = incarnationStart(incarnation);
-  if (!since) return [];
-  const out = [];
-  // The start time is cut to whole seconds, so the core's own file is never older than it.
-  for (const p of sessionRollouts(codexHome, since, io)) {
-    const meta = await readMeta(p);
-    if (meta?.source === 'exec') continue;  // `codex exec` in the same home, never the core's TUI
-    const topLevel = !meta || (!meta.parent_thread_id && !meta.agent_path && !meta.source?.subagent);
-    if (names) {
-      if (meta && topLevel && names(p)) return [p];
-      continue;
-    }
-    if (elsewhere) {
-      if (!meta) return [];  // still being written: whose it is can't be told, so the next tick asks again
-      if (elsewhere(meta)) continue;
-    }
-    if (foreign && foreign(p)) continue;
-    out.push(p);
-    if (topLevel) break;
-  }
-  return out;
-}
+const ASK_AT_ONCE = 20;
+const ASK_AGAIN_MS = 60000;
+const ASK_NEWER_TIMES = 3;
 
-// True when two Windows paths name one folder: drive, slashes, case, a device prefix, and a link
-// or a mapped drive where the folder can still be opened.
-export function sameWindowsFolder(a, b, real = fs.realpathSync.native) {
-  const key = (folder) => {
-    let name = String(folder || '');
-    if (!name) return '';
-    try { name = real(name); } catch { /* compared as written */ }
-    name = name.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
-    return path.win32.normalize(name).replace(/\\+$/, '').toLowerCase();
+// Windows has no lsof, so the system is asked which program has each rollout open
+// (src/windows_file_holders.py), and the seat's are those its own processes hold: a thread of another
+// Codex in the same home and folder is never taken. `ask(incarnation, paths)` answers
+// {files: [[holder, pid], ...]} or {error}; `say(why)` gets one line when there is no session to follow.
+// A start time only narrows down what to ask about. Each file takes about a tenth of a second, so once
+// the seat's one thread is found, only that file (once a minute, for a seat that goes back to an older
+// thread) and newer ones (a few times) are asked about.
+export function heldRollouts(codexHome, readMeta, ask, say, io = fs, clock = Date.now) {
+  let seen = '', known = new Map(), found = '', said = '';
+  const tell = (why) => { if (why !== said) { said = why; if (why) say(why); } };
+  const due = (files) => files.filter((file, n) => {
+    const was = known.get(file);
+    if (!was) return true;
+    if (was.kind?.exec) return false;
+    if (was.holder === 'own' && !found) return true;  // after /new two are open until Codex closes the older one
+    // Again after a while: a program that only reads the file can be named for a moment, and Codex can
+    // open it a moment after it is there.
+    if (clock() - was.asked <= ASK_AGAIN_MS) return false;
+    return !found || file === found || (n > files.indexOf(found) && was.holder !== 'own' && was.times < ASK_NEWER_TIMES);
+  });
+  const learn = async (incarnation, files) => {
+    for (let i = 0; i < files.length; i += ASK_AT_ONCE) {
+      const paths = files.slice(i, i + ASK_AT_ONCE);
+      const answer = await ask(incarnation, paths);
+      if (!Array.isArray(answer?.files) || answer.files.length !== paths.length) return answer?.error || 'no answer';
+      for (const [n, [holder, pid]] of answer.files.entries()) {
+        const was = known.get(paths[n]);
+        known.set(paths[n], {holder, pid, asked: clock(), times: (was?.times || 0) + 1, kind: was?.kind});
+      }
+    }
+    return '';
   };
-  return key(a) !== '' && key(a) === key(b);
-}
-
-// The line a worker's launcher opens its session with (launch-codex-worker-session.sh), which
-// Codex records as the thread's first user message.
-export const workerBootMarker = (seat) => `You are Sutando worker ${seat}.`;
-
-// The boot line of any seat, at the start of a message.
-const WORKER_BOOT = /^\s*You are Sutando worker [0-9a-f]{32}\./;
-
-// True when a worker's launcher opened the thread in `file`: a user message of its first turn
-// starts with a seat's boot line. Only that: the same words further on (a core that reads a
-// worker's log) name nothing. Lines still being written do not parse and are passed over, so a
-// thread with no first message yet is not a worker's, and the next tick asks again.
-export function openedByWorker(file, io = fs, limit = 2 * 1024 * 1024) {
-  let head;
-  try {
-    const fd = io.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(Math.min(limit, io.fstatSync(fd).size));
-      const n = buf.length ? io.readSync(fd, buf, 0, buf.length, 0) : 0;
-      head = buf.subarray(0, n).toString('utf8');
-    } finally {
-      io.closeSync(fd);
+  return async (panePid, incarnation) => {
+    const since = incarnationStart(incarnation);
+    if (!since) return [];
+    if (incarnation !== seen) [seen, known, found] = [incarnation, new Map(), ''];
+    const files = sessionRollouts(codexHome, since, io);
+    for (const file of known.keys()) if (!files.includes(file)) known.delete(file);
+    const failed = await learn(incarnation, due(files));
+    if (failed) {
+      found = '';
+      tell(`no session: Windows did not say which program has a session file open (${failed})`);
+      return [];
     }
-  } catch { return false; }
-  for (const line of head.split('\n')) {
-    let row;
-    try { row = JSON.parse(line); } catch { continue; }
-    const p = row?.payload;
-    if (!p || typeof p !== 'object') continue;
-    if (row.type === 'response_item' && p.type === 'message') {
-      if (p.role === 'assistant') return false;
-      if (p.role === 'user' && Array.isArray(p.content)
-        && p.content.some((part) => typeof part?.text === 'string' && WORKER_BOOT.test(part.text))) return true;
-    } else if (row.type === 'event_msg') {
-      if (p.type === 'user_message' && typeof p.message === 'string' && WORKER_BOOT.test(p.message)) return true;
-      if (p.type === 'task_complete') return false;
+    const own = [];
+    for (const file of files) {
+      const was = known.get(file);
+      if (was.holder !== 'own') continue;
+      const meta = !was.kind && await readMeta(file);
+      if (meta) was.kind = {...threadKind(meta), exec: meta.source === 'exec'};
+      if (!was.kind?.exec) own.push(file);  // a `codex exec` the core runs is not its thread
     }
-  }
-  return false;
-}
-
-// True when the head of `file` holds `text`. The head is session_meta (base instructions, up to
-// hundreds of KB) and then the first turn; a file that cannot be read does not hold it.
-export function headHolds(file, text, io = fs, limit = 2 * 1024 * 1024) {
-  try {
-    const fd = io.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(Math.min(limit, io.fstatSync(fd).size));
-      const n = buf.length ? io.readSync(fd, buf, 0, buf.length, 0) : 0;
-      return buf.subarray(0, n).includes(text);
-    } finally {
-      io.closeSync(fd);
-    }
-  } catch { return false; }
+    const kinds = own.map((file) => known.get(file).kind);
+    found = pickRollout(kinds.map((kind, n) => kind && {...kind, path: own[n]})) || '';
+    const last = files.at(-1);
+    if (found || !last) tell('');
+    else if (kinds.some((kind) => !kind)) tell('no session yet: one this seat has open has no first line');
+    else if (kinds.filter((kind) => !kind.subagent && !kind.parent_thread_id && !kind.agent_path).length > 1) {
+      tell('no session yet: this seat has more than one open; after /new, Codex closes the older one within a minute or so');
+    } else if (own.length || known.get(last).holder === 'own') tell('no session yet: this seat has only a side thread open');
+    else if (known.get(last).holder === 'none') tell(`no session: no program has ${path.basename(last)} open`);
+    else tell(`no session: ${path.basename(last)} is open in process ${known.get(last).pid}, not in this seat's`);
+    return kinds.every(Boolean) ? own : [];
+  };
 }
 
 // One fd, one size snapshot: the returned end is exactly where the bytes read stop, so a write
@@ -630,12 +597,11 @@ export function fileDeps(opts, io = fs, platform = process.platform) {
       if (!py) return '';
       return ((await run(py, [path.join(opts.engine, 'src', 'process_incarnation.py'), String(panePid)])) || '').trim();
     },
-    // A worker seat takes only the rollout its own boot prompt opened; the core takes none that
-    // a worker's boot prompt opened.
-    openRollouts: (panePid, incarnation) => (opts.seat && opts.seat !== 'core'
-      ? rolloutsSinceStart(codexHome, incarnation, deps.readMeta, io, (file) => headHolds(file, workerBootMarker(opts.seat), io))
-      : rolloutsSinceStart(codexHome, incarnation, deps.readMeta, io, null, (file) => openedByWorker(file, io),
-        opts.workingDir ? (meta) => !sameWindowsFolder(meta.cwd, opts.workingDir) : null)),
+    openRollouts: heldRollouts(codexHome, deps.readMeta, async (incarnation, paths) => {
+      const py = await resolvePython();
+      const said = py && await run(py, [path.join(opts.engine, 'src', 'windows_file_holders.py'), incarnation], JSON.stringify(paths));
+      try { return JSON.parse(said); } catch { return null; }
+    }, (why) => console.error(`codex-observer: ${why}`), io),
   };
 }
 

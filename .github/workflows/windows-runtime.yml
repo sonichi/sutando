@@ -394,6 +394,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-process.test.py failed' }
           python tests/windows-process-list.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-list.test.py failed' }
+          python tests/windows-file-holders.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-file-holders.test.py failed' }
           python tests/windows-process-readers.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-readers.test.py failed' }
           python tests/core-monitor-windows-socket.test.py
