@@ -589,6 +589,23 @@ class Engine(unittest.TestCase):
         self.assertEqual(pane.answer(), sag.ANSWERED)
         self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
 
+    def test_a_dont_ask_row_wrapped_at_80_columns_is_left_for_the_copy_row(self):
+        """The wrapped row can get no Enter, so choosing it would leave the session stopped."""
+        start, dest = "first.middle.lastname@example.com", "second.account.name@example.org"
+        account = sag.Account(start, dest, "")
+        for caret in (0, 1, 2, 3):
+            pane = FakePane(caret=caret, email=dest, four=True)
+            whole = pane.text
+            pane.text = lambda: word_wrap(whole().replace(STARTED, start), 80)
+            d = sag.parse(pane.text())
+            self.assertEqual((len(d.rows), d.caret, d.lines[3]), (4, caret, ""), "the fourth row is wrapped")
+            self.assertEqual((sag.picks_dont_ask(d), sag.target(d)), (False, 2), caret)
+            trace = []
+            got = sag.answer(pane.read, pane.send, account, sleep=lambda s: None, trace=trace)
+            self.assertEqual(got, sag.ANSWERED, (caret, trace))
+            self.assertEqual((pane.stage, pane.exited), (None, False), caret)
+            self.assertNotIn("Escape", pane.keys)
+
     def test_the_dont_ask_again_row_is_chosen_and_the_screen_after_it_answered(self):
         for caret in (0, 1, 2, 3):
             pane = FakePane(caret=caret, four=True)
@@ -1281,6 +1298,17 @@ class EscapeNeverReachesIt(unittest.TestCase):
             got = ra._execute(verb, None, req, t, mock.Mock(), 1.0, [])
             self.assertEqual((got[0], pane.keys), ("done", keys), verb)
 
+    def test_a_card_answer_that_did_not_go_through_says_so(self):
+        for outcome, said in ((sag.UNVERIFIED, "NOT carried out"), (sag.MISMATCH, "NOT carried out"),
+                              (sag.UNCONFIRMED, "may still be stopped"), (sag.NOT_SHOWN, "nothing was sent")):
+            req = mock.Mock(subject={"account_email": EMAIL, "account_ref": "r", "account_start": STARTED,
+                                     "account_org": "", "account_paired": True})
+            t = self.target(account_screen(), answer=lambda a, d, o=outcome: o)
+            t.approve_pair = lambda a: True
+            got = ra._execute(recovery.CONTINUE_ACCOUNT_ALWAYS, None, req, t, mock.Mock(), 1.0, [])
+            self.assertIn(said, got[2], outcome)
+            self.assertEqual("still stopped" in got[2], outcome in (sag.UNVERIFIED, sag.MISMATCH), outcome)
+
 
 class MonitorHook(unittest.TestCase):
     def setUp(self):
@@ -1335,6 +1363,27 @@ class MonitorHook(unittest.TestCase):
         title, body = M.account_card_copy(card)
         self.assertIn("never pressed", body)
         self.assertNotIn("sutando", body.lower())
+
+    def test_the_monitor_answers_a_screen_whose_dont_ask_row_is_wrapped_at_80_columns(self):
+        start, dest = "first.middle.lastname@example.com", "second.account.name@example.org"
+        pane = FakePane(email=dest, four=True)
+        whole = pane.text
+        pane.text = lambda: word_wrap(whole().replace(STARTED, start), 80)
+        self.info = {"status": "expected", "email": dest, "label": "L", "ref": "r", "approved": True}
+        self.answer = lambda socket, session, account, **kw: sag.answer(pane.read, pane.send, account,
+                                                                        sleep=lambda s: None, **kw)
+        acted, _, card = self.step(prompt=pane.text())
+        self.assertEqual((acted, card["why"], card["dont_ask"]), (True, sag.ANSWERED, False))
+        self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
+
+    def test_the_cards_reason_survives_a_tick_that_is_not_blocked(self):
+        self.outcome = sag.UNVERIFIED
+        _, memo, _ = self.step()
+        _, memo, _ = M.account_dialog_step(memo, self.ws, "x", "/tmp/none.sock", "sutando-core", "", "claude",
+                                           "running", None, "", lookup=self.lookup, answer=self.answer)
+        _, _, card = self.step(memo, prompt=account_screen(caret=2))
+        self.assertEqual(card["why"], sag.UNVERIFIED)
+        self.assertIn("could not confirm the selection", M.account_card_copy(card)[1])
 
     def test_a_question_the_filters_cut_is_read_from_the_pane_itself(self):
         screen = account_screen(started=STARTED, four=True)

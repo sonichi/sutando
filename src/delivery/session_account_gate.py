@@ -262,9 +262,9 @@ def draws_dont_ask(d: Dialog) -> bool:
 
 
 def picks_dont_ask(d: Dialog) -> bool:
-    """Whether an answer may choose the "don't ask again" row: drawn, and the account has no organisation.
-    The screen it opens may not name one, where the copy screen does, so there it could not be confirmed."""
-    return draws_dont_ask(d) and org_of(d) == ""
+    """Whether an answer may choose the "don't ask again" row: drawn whole (a wrapped one gets no Enter), and no
+    organisation: the screen it opens may not name one, so there it could not be confirmed."""
+    return draws_dont_ask(d) and org_of(d) == "" and bool(d.lines[d.rows.index(dont_ask_label(d.started, d.shown))])
 
 
 def target_label(d: Dialog, dont_ask: Optional[bool] = None) -> str:
