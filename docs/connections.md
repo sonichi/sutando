@@ -1024,7 +1024,9 @@ nothing. With `--apply` it switches the worker over:
 It prints one JSON line and is idempotent: a refusal, or a file that could not be moved, says why, and a
 re-run finishes. It restarts no session: respawn the worker so its session takes the new inbox.
 `--undo --apply` clears the field, relaunches the lane, and returns the worker's live tasks (touched; one
-already answered stays) and results to the shared folders.
+already answered stays) and results to the shared folders. A notice without the worker's tag, which an older
+bridge wrote, stays in the worker's results folder: in the shared one the primary lane would send it. The output
+gives only how many are held and the age of the oldest (`results_held`), and the lane logs the same at each start.
 
 ### The core bridge under sparrowd (opt-in)
 

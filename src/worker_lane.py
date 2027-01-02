@@ -337,6 +337,22 @@ def install(ns: dict, worker: str, *, workspace, results_dir, log, who: str, own
     ns["TASK_PRE_PUBLISH"] = router(worker, argv, log)
 
 
+def held_untagged(worker: str, names) -> "list[str]":
+    """Of `names` in `worker`'s own results folder, the proactive files that lack the tag its lane sends by and
+    name no other bridge. No lane sends them while they lie there."""
+    from proactive_routing import stamp_worker
+    return [n for n in names if stamp_worker(n, worker) != n]
+
+
+def _held_told(results, names) -> dict:
+    """How many files are held and for how long the oldest, and nothing else about them."""
+    since = []
+    for name in names:
+        with contextlib.suppress(OSError):
+            since.append((Path(results) / name).stat().st_mtime)
+    return {"count": len(names), "oldest_s": max(0, int(time.time() - min(since))) if since else 0}
+
+
 def _install_own(ns: dict, worker: str, argv, *, workspace, results_dir, log, who: str, interval_s: float):
     import threading
     log(f"{who} runs as worker {worker}'s own agent on its own folders: its tasks are queued there for that "
@@ -345,6 +361,11 @@ def _install_own(ns: dict, worker: str, argv, *, workspace, results_dir, log, wh
         ns["TASK_PRE_PUBLISH"] = attributor(worker, argv, log)
     else:
         log(f"lane for worker {worker}: no task-event handler is declared; its tasks are not attributed")
+    held = held_untagged(worker, _live_txt(results_dir))
+    if held:
+        told = _held_told(results_dir, held)
+        log(f"lane for worker {worker}: {told['count']} notice(s) without its tag are held in its results folder and "
+            f"never sent; the oldest has waited {told['oldest_s'] // 3600}h")
     stop = threading.Event()
     threading.Thread(target=_adopt_loop, args=(worker, Path(workspace) / "results", Path(results_dir), log, stop,
                                                interval_s), name=f"adopt-{worker}", daemon=True).start()
@@ -783,7 +804,13 @@ def migrate_dirs(worker: str, workspace, undo: bool = False, handler=None, run=s
         for name in moved:
             with contextlib.suppress(OSError):
                 os.utime(ws / "tasks" / name)  # the core's watcher picks it up again
-        out.update(tasks_returned=moved, results_returned=_move_live(results, ws / "results", _live_txt(results), failed))
+        # In the shared results/ the primary lane would send an untagged notice: those stay here.
+        live = _live_txt(results)
+        held = held_untagged(worker, live)
+        out.update(tasks_returned=moved, results_returned=_move_live(
+            results, ws / "results", [n for n in live if n not in held], failed))
+        if held:
+            out["results_held"] = _held_told(results, held)
         return out, _failed(out, failed)
     # Nothing is committed until it is known who can move the worker's delivered work.
     handler, problem = handler_lookup(ws) if handler is None else (handler, "")
@@ -908,7 +935,11 @@ def preview_migrate(worker: str, workspace, undo: bool = False, procs=None) -> "
     if len(lanes) > 1:
         out["lanes"] = lanes
     if undo:
-        out.update(would_return_tasks=_live_txt(tasks), would_return_results=_live_txt(results))
+        live = _live_txt(results)
+        held = held_untagged(worker, live)
+        out.update(would_return_tasks=_live_txt(tasks), would_return_results=[n for n in live if n not in held])
+        if held:
+            out["would_hold_results"] = _held_told(results, held)
         return out, ""
     handler, problem = handler_lookup(ws)
     out["handler"] = handler or ""

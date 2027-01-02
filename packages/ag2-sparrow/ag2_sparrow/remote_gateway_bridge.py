@@ -14341,8 +14341,29 @@ def _own_proactive_name(name: str) -> str:
     return stamp_worker(name, (TASK_ADDRESSEE() or "") if TASK_ADDRESSEE is not None else "")
 
 
+def _untagged_waiting(names) -> bool:
+    """Whether these files, waiting in results/, all lack the tag this lane sends by: an older version wrote them,
+    and this lane never sends them. Never so on a lane that adds no tag."""
+    names = list(names)
+    return bool(names) and all(_own_proactive_name(name) != name for name in names)
+
+
+HELD_UNTAGGED = ("a notice an older version wrote without this lane's tag is waiting, and this lane does not send it. "
+                 "Its owner was not told, and no other notice is queued")
+
+
+def _owner_mention_untagged_name(tid: str) -> str:
+    return proactive_filename(f"owner-mention-{tid}", "ag2space")
+
+
 def _owner_mention_dm_name(tid: str) -> str:
-    return _own_proactive_name(proactive_filename(f"owner-mention-{tid}", "ag2space"))[:-len(".txt")]
+    return _own_proactive_name(_owner_mention_untagged_name(tid))[:-len(".txt")]
+
+
+def _owner_mention_held(tid: str) -> bool:
+    """Whether all there is of this mention's notice is an untagged file this lane never sends."""
+    old = RESULTS_DIR / _owner_mention_untagged_name(tid)
+    return old.exists() and _untagged_waiting([old.name]) and not _dm_copy_exists(_owner_mention_dm_name(tid))
 
 
 def _queue_watched_dm(tid: str, text: str) -> bool:
@@ -14350,7 +14371,11 @@ def _queue_watched_dm(tid: str, text: str) -> bool:
     agent, the owner the server wrote on the message, and that owner's DM, and the send checks all three. When it
     is not for the owner of now it goes nowhere. False = the write failed; retried next pass."""
     stem = f"{OWNER_NOTICE_PREFIX}{watched_tasks.token(tid)}-b"
-    if not text.strip() or _proactive_handed_over(stem):
+    if not text.strip():
+        return True
+    if _proactive_handed_over(stem):
+        if _untagged_waiting(p.name for p in RESULTS_DIR.glob(f"{glob.escape(stem)}*.txt")):
+            _log(f"read-only {tid}: {HELD_UNTAGGED}")
         return True
     agent, owner, room = _connection_for(tid)
     if not (agent and owner and room) and _task_folder_unreadable():
@@ -14385,7 +14410,7 @@ def _proactive_handed_over(name: str) -> bool:
 def _owner_mention_dm_queued(tid: str) -> bool:
     """A copy already handed to the proactive leg (pending, claimed, sent or parked), under this lane's own name
     or the untagged one."""
-    untagged = proactive_filename(f"owner-mention-{tid}", "ag2space")[:-len(".txt")]
+    untagged = _owner_mention_untagged_name(tid)[:-len(".txt")]
     return any(_dm_copy_exists(name) for name in dict.fromkeys((_owner_mention_dm_name(tid), untagged)))
 
 
@@ -14424,6 +14449,9 @@ def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
         return refused
     if _is_only_read(tid):
         return True if _queue_watched_dm(tid, parse_markers(raw).body) else None
+    if _owner_mention_held(tid):
+        _log(f"owner mention {tid}: {HELD_UNTAGGED}")
+        return True
     if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
         return None
     _log(f"owner mention {tid}: result sent to the owner's DM, not the room")
