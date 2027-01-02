@@ -161,12 +161,17 @@ class RequestStore:
 
     @_serialized
     def get(self, request_id: str):
-        cur = self._db.execute(
+        query = (
             "SELECT request_id, request_type, task_id, execution_id, actor_id,"
             " method, params_json, status, result_json, created_at, expires_at,"
             " resolved_at, resolved_by, consumed_at FROM runtime_requests"
-            " WHERE request_id = ?", (request_id,))
-        row = cur.fetchone()
+            " WHERE request_id = ?")
+        row = self._db.execute(query, (request_id,)).fetchone()
+        if (row is not None and row[7] == "pending" and row[10]
+                and time.time() > row[10]):
+            self.transition(request_id, "expired")
+            # Return the committed tuple, including a competing terminal writer's result.
+            row = self._db.execute(query, (request_id,)).fetchone()
         if row is None:
             return None
         rec = {
@@ -177,12 +182,6 @@ class RequestStore:
             "createdAt": row[9], "expiresAt": row[10], "resolvedAt": row[11],
             "resolvedBy": row[12], "consumedAt": row[13],
         }
-        # Lazy expiry: a pending request past its deadline reads as expired —
-        # and is transitioned durably so every later reader agrees.
-        if (rec["status"] == "pending" and rec["expiresAt"]
-                and time.time() > rec["expiresAt"]):
-            if self.transition(request_id, "expired"):
-                rec["status"] = "expired"
         return rec
 
     @_serialized
