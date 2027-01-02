@@ -664,15 +664,21 @@ def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:
 
 # ---- the ask ----------------------------------------------------------------------
 
+NOT_POSTED = "it is not posted itself yet, and if it goes out as text instead, it stays open"
+
+
 def question_to_replace(workspace: Path, given: str, manager=None) -> tuple:
-    """(ask id, '') of the waiting question a new one is to take the place of, or (None, why not). It has to be one
-    this session asked; the id of its card or row will do."""
+    """(ask id, '' or what stands in the way still) of the waiting question a new one is to take the place of, or
+    (None, why not). It has to be one this session asked; the id of its card or row will do."""
     ws = Path(workspace)
     manager = manager or cards.manager_for(ws)
     ask_id, why = _question_named(manager, given)
     if ask_id is not None and not replaceable(ws, ask_id, manager):
         ask_id, why = None, f"{given!r} is no card or room question of this session that still waits for an answer"
-    return ask_id, why and f"{why}; {LIST_PRINTS_IT}"
+    if ask_id is not None:
+        asked = RoomAsks(ws).get(ask_id)
+        return ask_id, NOT_POSTED if asked and not asked.get("question_id") else ""
+    return None, f"{why}; {LIST_PRINTS_IT}"
 
 
 def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live",

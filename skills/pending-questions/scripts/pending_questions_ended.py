@@ -11,6 +11,11 @@ A press wins. A card is cancelled first, under the store lock a press takes, and
 that; a note on disk (`Withdrawals`) lets a later pass finish what this one could not. The server decides between a
 press and the close of a room question, which goes out as `no_longer_needed`. The card and the row say why.
 
+A reason is confirmed once: it is written down with the question before the first close is tried (`_Over`), and the
+next passes go on from there, whatever the server's list of tasks or GitHub says by then. The server keeps an ended
+task ended, and a merge is final. A pull request closed without a merge can be opened again: then the question is
+needed again and its note goes, unless the server has closed it already or a close sent earlier may still do so.
+
 The server lists only the tasks of the agent that asks it, so a pass acts on its own agent's questions. Only asks
 recorded with a `withdraw` part, and cards that name their task or their pull request, are looked at for the first
 and the last: the ones made before are left as they are. Each refused or lost close is counted on the ask's record before it is sent, waits
@@ -44,6 +49,17 @@ TASK_STOPPED, REPLACED = "its task was stopped", "a newer question replaced it"
 # confirmed, or the owner closed the task without waiting for that. The list names no reason for a task's end.
 NO_ANSWER_NEEDED = {"cancel_confirmed": TASK_STOPPED, "closed_by_owner_unconfirmed": TASK_STOPPED}
 MAX_TRIES, FIRST_WAIT_SEC = 5, 600.0
+
+
+class _Over(NamedTuple):
+    """Why a question needs no answer any more, in words, and the pull request that makes it needed again once that
+    is open again: None for a reason that is final."""
+    reason: str
+    reopens: Optional[str] = None
+
+
+def _over_of(note: dict) -> _Over:
+    return _Over(str(note["reason"]), str(note.get("reopens") or "") or None)
 
 
 def tasks_needing_no_answer(ws: Path, room: str, wanted: set) -> dict:
@@ -83,29 +99,44 @@ def _withdrawn(question: dict) -> bool:
     return question.get("status") == "cancelled" and question.get("cancel_reason") in WITHDRAWN
 
 
-def _close_question(ws: Path, ask_id: str, rec: dict, now: float) -> tuple:
+def _close_question(ws: Path, ask_id: str, rec: dict, now: float, over: _Over, needed: Optional[bool]) -> tuple:
     """(closed, why not): the question is withdrawn on the server, now or before. `why not` is '' while
-    there is nothing to report: answered or expired, not readable now, or waiting for its next try."""
+    there is nothing to report: answered or expired, not readable now, or waiting for its next try. `needed` is False
+    for a reason that holds, True when its pull request is open again, None when that is not known now: nothing is
+    sent for the last two."""
+    asks, noted = RoomAsks(ws), rec["withdraw"].get("over")
     state, rcpt, _ = room_q.inspect_question(ws, rec["room"], rec["question_id"])
+    if state == room_q.FOUND and rcpt["status"] != "pending" and not _withdrawn(rcpt):
+        if noted:
+            asks.withdrawing(ask_id, over=None)  # answered or expired
+        return False, ""
+    if over.reason != REPLACED and noted != over._asdict():  # `Replacements` keeps that one
+        asks.withdrawing(ask_id, over=over._asdict())  # also while the question cannot be read
     if state != room_q.FOUND:
         return False, ""
     if rcpt["status"] != "pending":
-        return _withdrawn(rcpt), ""
+        return True, ""
+    if needed is not False:
+        if needed:
+            lands = rec["withdraw"].get("lands", bool(rec["withdraw"].get("tries")))
+            asks.withdrawing(ask_id, tries=0, last=0, why="", lands=lands, over=over._asdict() if lands else None)
+        return False, ""
     tries, last = int(rec["withdraw"].get("tries") or 0), float(rec["withdraw"].get("last") or 0)
     op = int(rec["withdraw"].get("op") or 1)
     if tries >= MAX_TRIES:
         return False, f"not withdrawn after {tries} tries ({rec['withdraw'].get('why') or 'no answer'})"
     if tries and now - last < FIRST_WAIT_SEC * 4 ** (tries - 1):
         return False, ""
-    asks, tries = RoomAsks(ws), tries + 1
-    asks.withdrawing(ask_id, tries, now, op)
+    tries += 1
+    asks.withdrawing(ask_id, tries=tries, last=now, op=op, why="", lands=True)
     got = room_q.platform_execute(ws, rec["room"], CLOSE, {"question_id": rec["question_id"], "reason": NO_LONGER_NEEDED},
                                   f"pqw-{ask_id}-{op}")
     result = got.get("result") if got.get("ok") else None
     if isinstance(result, dict) and result.get("status"):
         return bool(result.get("closed")) or _withdrawn(result), ""
     why = str(got.get("reason") or got.get("state") or "no answer")
-    asks.withdrawing(ask_id, tries, now, op + (got.get("state") in NOT_DONE), why)
+    not_done = got.get("state") in NOT_DONE
+    asks.withdrawing(ask_id, op=op + not_done, why=why, lands=not not_done)
     return False, f"not withdrawn, try {tries} of {MAX_TRIES} ({why})"
 
 
@@ -164,7 +195,7 @@ def _questions(ws: Path, manager, asks: list, live: list, errors: list) -> list:
 
 
 def _replaced(ws: Path, manager, questions: list, errors: list) -> dict:
-    """{ask id: the reason} for each that its own session named as replaced by a question the owner can see, or
+    """{ask id: `_Over`} for each that its own session named as replaced by a question the owner can see, or
     could: one answered at once still takes the older one's place, also when its own record or card is gone."""
     def of_note(r):
         seen = not r.get("card") or manager.projection_target(r["card"])
@@ -173,16 +204,18 @@ def _replaced(ws: Path, manager, questions: list, errors: list) -> dict:
     newer = set()
     for ask_id, r in Replacements(ws).entries():
         newer |= _apart(errors, ask_id, lambda r=r: of_note(r)) or set()
-    return {q.id: REPLACED for q in questions if (q.who, q.id) in newer}
+    return {q.id: _Over(REPLACED) for q in questions if (q.who, q.id) in newer}
 
 
 def _forget_settled(ws: Path, manager) -> None:
-    """Drop each note of a replacement whose older question has no record and no waiting card any more."""
+    """Drop each note of a replacement whose older question has no record and no waiting card any more, or
+    went out as text, which nothing withdraws."""
     notes = Replacements(ws).entries()
     held = {r.subject["ask_id"] for r in _waiting_cards(manager)} if notes else set()
     for ask_id, note in notes:
         old = note.get("replaces")
-        if old not in held and RoomAsks(ws).get(old) is None:
+        rec = RoomAsks(ws).get(old)
+        if old not in held and (rec is None or rec.get("texted_at")):
             Replacements(ws).delete(ask_id)
 
 
@@ -195,7 +228,7 @@ def replaceable(ws: Path, ask_id: str, manager) -> bool:
 
 
 def _ended_prs(questions: list, now: float) -> dict:
-    """{ask id: the reason} for each that asks to merge a pull request merged or closed after it was asked.
+    """{ask id: `_Over`} for each that asks to merge a pull request merged or closed after it was asked.
     `PR_READS` are looked up at a time, the next ones on a later pass; GitHub not answering at all ends the look-up."""
     prs = sorted({q.pr for q in questions if q.pr})
     at = int(now // PR_TURN_SEC) * PR_READS % len(prs) if len(prs) > PR_READS else 0
@@ -205,18 +238,31 @@ def _ended_prs(questions: list, now: float) -> dict:
             ended[pr] = pull.ended(pr, now)
         except (OSError, subprocess.TimeoutExpired):
             break
-    return {q.id: ended[q.pr][1] for q in questions if ended.get(q.pr) and ended[q.pr][0] > q.asked}
+    return {q.id: _Over(ended[q.pr][1], None if ended[q.pr][2] else q.pr)
+            for q in questions if ended.get(q.pr) and ended[q.pr][0] > q.asked}
+
+
+def _open_again(prs: set) -> set:
+    """Which of these pull requests GitHub says are open. `PR_READS` at most; not answering at all ends the look-up."""
+    found = set()
+    for pr in sorted(prs)[:PR_READS]:
+        try:
+            if pull.is_open(pr):
+                found.add(pr)
+        except (OSError, subprocess.TimeoutExpired):
+            break
+    return found
 
 
 def _stopped_tasks(ws: Path, questions: list) -> dict:
-    """{ask id: the reason} for each whose task the owner stopped after it was asked. One asked later, for example
+    """{ask id: `_Over`} for each whose task the owner stopped after it was asked. One asked later, for example
     about what to do now, stays."""
     wanted: dict = {}
     for q in questions:
         if q.task:
             wanted.setdefault(q.task[0], set()).add(q.task[1])
     ended = {(room, t): end for room, tasks in wanted.items() for t, end in tasks_needing_no_answer(ws, room, tasks).items()}
-    return {q.id: ended[q.task][1] for q in questions if q.task in ended and ended[q.task][0] > q.asked}
+    return {q.id: _Over(ended[q.task][1]) for q in questions if q.task in ended and ended[q.task][0] > q.asked}
 
 
 def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: bool = False) -> tuple:
@@ -240,30 +286,46 @@ def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> 
     done, errors = [], []
     questions = _questions(ws, manager, asks, live, errors)
     over = _replaced(ws, manager, questions, errors)
+    found = {**dict(notes.entries()), **{a: r["withdraw"].get("over") for a, r in asks}}
+    noted = {q.id: _apart(errors, q.id, lambda n=found[q.id]: _over_of(n))
+             for q in questions if q.id not in over and found.get(q.id)}
+    noted = {a: o for a, o in noted.items() if o}
+    over.update({a: o for a, o in noted.items() if not o.reopens})
     if not only_replaced:
         over.update(_ended_prs([q for q in questions if q.id not in over], now))
         over.update(_stopped_tasks(ws, [q for q in questions if q.id not in over]))
+    # Closed without a merge when it was noted, and not known to be now.
+    unsure = {a: o for a, o in noted.items() if a not in over}
+    opened = set() if only_replaced else _open_again({o.reopens for o in unsure.values()})
+    needed = {**{a: False for a in over}, **{a: True if o.reopens in opened else None for a, o in unsure.items()}}
+    over.update(unsure)
     for ask_id, rec in asks:
         if ask_id not in over:
             continue
-        closed, why = _apart(errors, ask_id, lambda a=ask_id, r=rec: _close_question(ws, a, r, now)) or (False, "")
+        reason = over[ask_id].reason
+        closed, why = _apart(errors, ask_id, lambda a=ask_id, r=rec: _close_question(ws, a, r, now, over[a], needed[a])) \
+            or (False, "")
         if why:
-            errors.append(f"question {ask_id}: {over[ask_id]}, but it is {why}")
+            errors.append(f"question {ask_id}: {reason}, but it is {why}")
         if closed:
-            row = _apart(errors, ask_id, lambda a=ask_id: close_row(ws, a, f"{REASON}{over[a]}."))
+            row = _apart(errors, ask_id, lambda a=ask_id, r=reason: close_row(ws, a, f"{REASON}{r}."))
             if row is None:
                 continue  # reported; the next pass closes the row
             _, msg, settled = row
             if settled:
                 RoomAsks(ws).delete(ask_id)
-                done.append(f"{ask_id}: withdrawn, {over[ask_id]}")
+                done.append(f"{ask_id}: withdrawn, {reason}")
             else:
-                errors.append(_row_open(ask_id, over[ask_id], msg))
+                errors.append(_row_open(ask_id, reason, msg))
     for req in live:
         ask_id = req.subject["ask_id"]
-        if ask_id in over:
-            notes.save(ask_id, {"card": req.id, "reason": over[ask_id]})
+        if needed.get(ask_id):
+            notes.delete(ask_id)
+        elif ask_id in over:
+            notes.save(ask_id, {"card": req.id, **over[ask_id]._asdict()})
     for ask_id, note in notes.entries():
+        if needed.get(ask_id, False) is not False:
+            continue
         if _apart(errors, ask_id, lambda a=ask_id, n=note: _finish(ws, close_row, manager, a, n, errors)):
             done.append(f"{ask_id}: withdrawn, {note['reason']}")
     _forget_settled(ws, manager)

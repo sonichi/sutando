@@ -169,6 +169,10 @@ def text_choices(default, options) -> list:
     return opts
 
 
+def replaces_nothing(ask_id: str) -> str:
+    return f"replaces: nothing. This went out as text, so [{ask_id}] stays open"
+
+
 def ask_without_store(question: str, context, ws: Path, why: str, default=None, reason=None,
                       options=()) -> list:
     """Core's part alone: the DM through the proactive path, then one generic local record.
@@ -349,16 +353,17 @@ def main(argv=None) -> int:
         why = why if mod is None else f"adapter {why} has no ask_owner"
         print(f"ask-owner: NO STORE ({why}); the owner is asked, and nothing holds the question — "
               "ask by hand if he does not answer", file=sys.stderr)
-        print("\n".join(ask_without_store(args.question, args.context, ws, why, args.default,
-                                           args.reason, args.option)))
+        lines = ask_without_store(args.question, args.context, ws, why, args.default, args.reason, args.option)
+        print("\n".join(lines + ([replaces_nothing(args.replaces)] if args.replaces else [])))
         return 0
-    replaces = None
+    replaces, unposted = None, ""
     if args.replaces:
         replaces, why = (mod.question_to_replace(ws, args.replaces) if hasattr(mod, "question_to_replace")
                          else (None, "this store cannot withdraw a question"))
         if replaces is None:
             print(f"ask-owner: --replaces: {why}. Nothing was sent.", file=sys.stderr)
             return 2
+        unposted = why
     dup = reader.open_duplicate(ws, args.question, mod) if args.unless_open else None
     if dup is not None:
         print(f"already open: [{dup.get('ask_id')}] {dup.get('title')} — not filed again")
@@ -378,8 +383,8 @@ def main(argv=None) -> int:
     out = mod.ask_owner(args.question, store=store, **kw)
     lines = mod.report_lines(out)
     if replaces:
-        lines.append(f"replaces: [{replaces}] is withdrawn once this one is posted" if out.get("card") or out.get("room_question")
-                     else f"replaces: nothing. This went out as text, so [{replaces}] stays open")
+        lines.append(f"replaces: [{replaces}] is withdrawn once this one is posted{unposted and f'; {unposted}'}"
+                     if out.get("card") or out.get("room_question") else replaces_nothing(replaces))
     if out.get("outbox") and out.get("db_error"):
         print(f"ask-owner: ROOM DATABASE WRITE FAILED ({out['db_error']}); the question is held in "
               f"{out['outbox']} until the next reconcile", file=sys.stderr)

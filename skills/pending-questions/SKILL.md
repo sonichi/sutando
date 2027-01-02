@@ -195,13 +195,19 @@ is a room question, for the core and every pool worker alike:
   takes the place of one this session asked before: the older one is closed once the new one has been posted, also
   when that one is answered first and a first try to close the older one failed. The
   id of its card or row will do; one that isn't a waiting card or room question of this session is refused, and
-  nothing is sent. Nothing else makes a newer question replace an older one. Two that read the same, for the same
+  nothing is sent. One that isn't posted yet can still go out as text; then it stays open, and the command says so, as it
+  does when the new one goes out as text. Nothing else makes a newer question replace an older one. Two that read the same, for the same
   task and about the same pull request, both stay open, since somebody may be waiting for each answer. So when you
   ask the same thing twice, name the first one. Name the pull request a question is about with `--pr`; none is ever
   read from its words or its links. One sent with `--kind merge` is closed too once
   GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a merge over an
   hour ago. That doesn't apply to a question sent with `--work-together`, which is about more than that one pull
   request.
+- **A reason that was confirmed once stays.** It is written down with the question before the first close is tried, so a
+  later pass carries on when the task is no longer listed, or when GitHub doesn't answer about a merge. The exception
+  is a pull request that was closed without a merge: once it is open again, its question is needed again and stays
+  open, unless the server had closed it already; then only its row is closed. While GitHub doesn't say which,
+  nothing is sent.
 - **What a withdrawn question shows.** The card's last line and the row's Answer say why ("No longer needed:
   #12 is merged."); the server words the last line of a room question itself. A press wins: the card is
   cancelled first, only while nobody has pressed it, and its row is closed after that, by a later pass if this
