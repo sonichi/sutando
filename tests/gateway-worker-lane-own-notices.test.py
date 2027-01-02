@@ -76,13 +76,16 @@ class Lane(watch.Base):
 
     def mention(self, words="Sam asked about the deck"):
         """An owner mention served, answered by the agent, and the answer collected."""
+        self.served()
+        self.collect(words)
+
+    def served(self):
         self.now += 1
         task = {"id": SERVED, "task": "@owner can you look?", "source": "ag2space", "channel_id": ROOM,
                 "source_room_id": ROOM, "source_message_id": "$m1", "user_id": watch.MEMBER, "access_tier": "team",
                 "timestamp": self.stamp(), "owner_mentioned": "true"}
         self.m._take_served_task(task, set(), [], {})
         self.assertEqual(self.task_files(), [f"{self.tid}.txt"])
-        self.collect(words)
 
     def collect(self, words):
         (self.m.RESULTS_DIR / f"{self.tid}.txt").write_text(words)
@@ -96,6 +99,12 @@ class Lane(watch.Base):
     @staticmethod
     def count(said, words):
         return sum(words in line for line in said)
+
+    def told(self, said):
+        """(lines that say held, lines that say queued) about the mention; none may say it was sent."""
+        mine = [line for line in said if line.startswith("owner mention ")]
+        self.assertEqual([line for line in mine if "result sent" in line or "delivered" in line], [])
+        return self.count(mine, self.m.HELD_UNTAGGED), self.count(mine, self.m.MENTION_QUEUED)
 
     def waiting(self):
         return sorted(p.name for p in self.m.RESULTS_DIR.glob("proactive-*"))
@@ -127,7 +136,7 @@ class AWorkersLane(Lane):
         said = self.logged()
         self.mention()
         self.assertEqual((self.waiting(), self.drain(), self.waiting()), ([self.untagged], [], [self.untagged]))
-        self.assertEqual((self.count(said, self.m.HELD_UNTAGGED), self.count(said, "result sent to the owner")), (1, 0))
+        self.assertEqual(self.told(said), (1, 0))
         self.assertEqual([r["body"] for r in self.gw.results], ["[no-send]"], "the room still gets nothing")
 
     def test_a_delivered_notice_is_not_told_as_held(self):
@@ -139,7 +148,32 @@ class AWorkersLane(Lane):
                     (self.m.RESULTS_DIR / name).write_text("x")
                 said = self.logged()
                 self.assertIs(self.m._owner_mention_disposition(self.tid, "Sam asked about the deck"), True)
-                self.assertEqual((self.count(said, self.m.HELD_UNTAGGED), self.count(said, "result sent to the owner")), (0, 1))
+                self.assertEqual(self.told(said), (0, 1))
+
+    def test_a_queued_or_parked_notice_is_told_as_queued_never_as_sent(self):
+        self.served()
+        results, parked = self.m.RESULTS_DIR, self.m.UNDELIVERABLE_RESULTS_DIR
+        parked.mkdir(parents=True, exist_ok=True)
+        stem = self.tagged[:-len(".txt")]
+        for case, there in (("newly queued", ()), ("old pending, tagged pending", (results / self.untagged, results / self.tagged)),
+                            ("tagged claimed", (results / f"{stem}.sending.1.2",)),
+                            ("tagged parked", (parked / f"{stem}-1784700000.txt",)),
+                            ("old pending, tagged parked", (results / self.untagged, parked / f"{stem}-1784700000.txt"))):
+            with self.subTest(case):
+                for path in there:
+                    path.write_text("x")
+                before, said = self.waiting(), self.logged()
+                self.assertIs(self.m._owner_mention_disposition(self.tid, "Sam asked about the deck"), True)
+                self.assertEqual(self.told(said), (0, 1))
+                self.assertEqual(self.waiting(), before if there else [self.tagged], "nothing is queued twice")
+                for path in (*there, results / self.tagged):
+                    path.unlink(missing_ok=True)
+
+    def test_a_result_with_no_words_is_not_told_as_queued(self):
+        said = self.logged()
+        with mock.patch.object(self.m, "_owner_mention_refused", return_value=True):
+            self.assertIs(self.m._owner_mention_disposition(self.tid, " "), True)
+        self.assertEqual((self.told(said), self.waiting()), ((0, 0), []))
 
     def test_a_copy_under_either_name_counts_wherever_it_lies(self):
         for name in (self.untagged, self.tagged):

@@ -14352,6 +14352,10 @@ HELD_UNTAGGED = ("a notice an older version wrote without this lane's tag is wai
                  "Its owner was not told, and no other notice is queued")
 
 
+# No receipt is read where this is logged, so it never says sent.
+MENTION_QUEUED = "result queued for the owner's DM, not the room; delivery not confirmed"
+
+
 def _owner_mention_untagged_name(tid: str) -> str:
     return proactive_filename(f"owner-mention-{tid}", "ag2space")
 
@@ -14452,9 +14456,11 @@ def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
     if _owner_mention_held(tid):
         _log(f"owner mention {tid}: {HELD_UNTAGGED}")
         return True
-    if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
+    body = parse_markers(raw).body
+    if not _queue_owner_mention_dm(tid, body):
         return None
-    _log(f"owner mention {tid}: result sent to the owner's DM, not the room")
+    if body.strip():
+        _log(f"owner mention {tid}: {MENTION_QUEUED}")
     return True
 
 
