@@ -5101,7 +5101,7 @@ def _resolved_bare_python3() -> "str | None":
     override = os.environ.get("SUTANDO_PY", "")
     if override and os.access(override, os.X_OK):
         return override
-    bundled = REPO_DIR.parent / "runtime" / "python" / "bin" / "python3"
+    bundled = REPO_DIR.resolve().parent / "runtime" / "python" / "bin" / "python3"
     if os.access(bundled, os.X_OK):
         return str(bundled)
     path_py = shutil.which("python3")
