@@ -118,22 +118,25 @@ def intend(workspace: Path, operation_id: str, *, now: Optional[float] = None) -
 
 def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: str = "", lane: str = "",
            handler: str = "", now: Optional[float] = None, ttl_s: float = TTL_S,
-           issued_at: Optional[float] = None, edited: bool = False) -> bool:
+           issued_at: Optional[float] = None, edited: bool = False, ends_at: Optional[float] = None) -> bool:
     """Remember that this agent posted `card` as `event_id` in `room` on connection `lane`; `handler` is
     the script that runs its commands. Older records of the same card id in that room are dropped; a card
     issued before a live one of its id (`issued_at`, from intend()) is retired instead. With `edited`,
     `card` is what `event_id` shows now (an accepted edit of a card this agent posted there): that event's
-    earlier record, live or retired, gives way to it. False when the card offers no reply to remember, or
-    was not kept."""
+    earlier record, live or retired, gives way to it. `ends_at` is the end the card itself shows: its buttons
+    act until then, however long the send took, and a card already past it is not kept. False when the card
+    offers no reply to remember, or was not kept."""
     if not (isinstance(event_id, str) and event_id.startswith("$")):
         return False
     payloads, picker, card_id = offered(card), has_picker(card), str(card.get("id") or "")
     sealed = {"sealed": sealed_offers(card)} if sealed_offers(card) else {}
     from file_lock import locked_file
-    from local_record import write_whole
-    now = time.time() if now is None else now
     path = ledger_path(workspace)
     with locked_file(path.with_name(path.name + ".lock")):
+        now = time.time() if now is None else now    # read under the lock: the wait for it counts too
+        until = now + ttl_s if ends_at is None else float(ends_at)
+        if until <= now:
+            return False
         live_cards = {k: v for k, v in _read(path).items()
                       if isinstance(v, dict) and float(v.get("expires_at") or 0) > now}
         retired = _retired(path, now)
@@ -156,7 +159,7 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
                 # Recorded after the card that replaced it: kept as it would be had it been recorded first.
                 by = max(newer, key=lambda k: float(same[k].get("issued_at") or 0))
                 mine = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room, "lane": lane,
-                        "handler": handler, "expires_at": now + ttl_s, **sealed}
+                        "handler": handler, "expires_at": until, **sealed}
                 retired[event_id] = _retire(mine, "replaced", now, by=by)
                 _save(path, cards, retired)
                 return False
@@ -165,7 +168,7 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
                 retired[k] = _retire(v, "replaced", now, by=event_id)
         if payloads or picker:
             cards[event_id] = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room,
-                               "lane": lane, "handler": handler, "expires_at": now + ttl_s, "issued_at": order,
+                               "lane": lane, "handler": handler, "expires_at": until, "issued_at": order,
                                **sealed}
         _save(path, cards, retired)
     return bool(payloads or picker)

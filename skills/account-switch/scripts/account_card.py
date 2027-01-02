@@ -801,7 +801,7 @@ def worker_of_room(ws: Path, room: str) -> Optional[str]:
 def workers_tap(headers: dict, command) -> bool:
     """Whether a tap is on a worker's card: by the card its click names, or by a verb only a worker's card and
     the core's own confirmation carry."""
-    card = (ac.card_click(headers) or {}).get("card_id")
+    card = asked_menu.menu_id((ac.card_click(headers) or {}).get("card_id"))
     return card in (WORKER_CARD_ID, WORKER_CONFIRM_ID) or (
         card != CORE_CONFIRM_ID and command is not None and command.kind == KIND and bool(WORKER_VERB_RE.fullmatch(command.verb)))
 
@@ -978,7 +978,8 @@ def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core
         posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
                        execute=execute)
         if posted.get("event_id") and not posted.get("why"):
-            remember_keys(ws, posted["event_id"], [key], t, asked=asked_unsaved(ws, event))
+            remember_keys(ws, posted["event_id"], [key], t, asked=asked_unsaved(ws, event),
+                          menu=menu_behind(ws, event))
             if bind_confirm(ws, who, nonce, posted["event_id"]):
                 return {"event_id": posted["event_id"], "say": card["text"]}
         why = posted.get("why", "")
@@ -1077,8 +1078,10 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None, record: bool = True) -> dict:
+          execute=None, record: bool = True, ends_at: Optional[float] = None) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
+    if asked_menu.over(ends_at):
+        return {"status": "failed", "why": asked_menu.ENDED}
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -1093,11 +1096,13 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
     if not record:
         return {"status": "posted", "event_id": eid}
     try:
-        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
+        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued,
+                                   ends_at=ends_at)
     except OSError as e:
         return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})"}
     if not kept and (issued_cards.offered(card) or issued_cards.has_picker(card)):
-        return {"status": "posted", "event_id": eid, "why": "a newer card is the one that acts"}
+        return {"status": "posted", "event_id": eid, "why": asked_menu.ENDED if asked_menu.over(ends_at)
+                else "a newer card is the one that acts"}
     return {"status": "posted", "event_id": eid}
 
 
@@ -1109,9 +1114,11 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "", asked: bool = False) -> None:
+def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "", asked: bool = False,
+                  menu: str = "") -> None:
     """Keep which saved keys the card posted as `event_id` offered, the fingerprint of the sign-in its
-    Replace was shown for, and whether it `asked` before leaving an unsaved one; fixed once kept."""
+    Replace was shown for, whether it `asked` before leaving an unsaved one, and for a confirmation the
+    `menu` its switch was picked on; fixed once kept."""
     from file_lock import locked_file
     from local_record import write_whole
     path = ws.joinpath(*ISSUED)
@@ -1120,7 +1127,7 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "
         cards = cards if isinstance(cards, dict) else {}
         if event_id not in cards:
             cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {}),
-                               **({"asked": True} if asked else {})}
+                               **({"asked": True} if asked else {}), **({"menu": menu} if menu else {})}
         newest = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-ISSUED_KEPT:]
         write_whole(path, dict(_read_json(path), cards=dict(newest)))
 
@@ -1156,6 +1163,12 @@ def asked_unsaved(ws: Path, event_id: str) -> bool:
     """Whether the card posted as `event_id` asked before a switch that leaves an unsaved sign-in."""
     entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
     return isinstance(entry, dict) and entry.get("asked") is True
+
+
+def menu_behind(ws: Path, event_id: str) -> str:
+    """The menu a press on the card posted as `event_id` answers: a confirmation's own menu, else that card."""
+    entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
+    return str((entry.get("menu") if isinstance(entry, dict) else "") or event_id)
 
 
 def offered_keys(ws: Path, event_id: str) -> list:
@@ -1251,7 +1264,9 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
     op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
-    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
+    card, ask = asked_menu.own(ws, card, op, asks, now())
+    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
+                ends_at=ask.ends_at if ask else None)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
@@ -1265,7 +1280,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
                 signins.mark_told(ws, cur["held"])
         except OSError:
             pass  # shown again on the next card
-    asked_menu.posted(ws, card, room, out, asks)
+    asked_menu.posted(ws, card, room, out, ask)
     return out, 0 if out["status"] == "posted" else 1
 
 
@@ -1456,12 +1471,13 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if other is not None:
         return _emit(other, 1)
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+    menu = asked_menu.answering(ws, WORKER_CARD_ID if WORKER else CARD_ID, menu_behind(ws, event))
 
     def close():
-        asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, headers,
+        asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, menu,
                            lambda body, card, op: _post(ws, room, body, card, op, reply_to=event, core=core or None,
                                                         execute=execute, record=False),
-                           also=(WORKER_CONFIRM_ID if WORKER else CORE_CONFIRM_ID,))
+                           now())
     code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: asked_menu.if_answered(lambda: _act(
         ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read),
         close))
