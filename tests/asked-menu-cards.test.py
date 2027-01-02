@@ -11,6 +11,7 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 
 import importlib.util
+import json
 import sys
 import tempfile
 import time
@@ -65,25 +66,39 @@ class Asked:
         [closed] = self.closings()
         self.assertNotIn("buttons", closed)
 
-    def test_a_menu_opened_after_it_takes_its_place(self):
+    def test_a_press_on_a_menu_the_owner_opened_since_closes_the_waiting_one(self):
         self.menu("--asks")
         self.menu("--reply-to", "$again")
-        self.press()
+        self.press(event="$card2")
+        self.assertEqual(len(self.closings()), 1)
+
+    def test_a_refused_press_closes_nothing_and_the_menu_keeps_waiting(self):
+        self.menu("--asks")
+        with self.refusing():
+            self.press()
         self.assertEqual(self.closings(), [])
+        self.press()
+        self.assertEqual(len(self.closings()), 1)
 
 
 class Model(Asked, model.Base):
     CARD_ID, SLACK = model.mc.CARD_ID, 60
 
-    def press(self):
-        self.tap("sonnet")
+    def press(self, event="$card1"):
+        self.tap("sonnet", event=event)
+
+    def refusing(self):
+        return mock.patch.object(model.mc, "tapped_model", lambda *a: "")
 
 
 class Runtime(Asked, runtime.Base):
     CARD_ID, SLACK = runtime.rtc.CARD_ID, 10 ** 10  # its clock is a fake
 
-    def press(self):
-        self.tap("Switch the core to Claude Code")
+    def press(self, event="$card1"):
+        self.tap("Switch the core to Claude Code", event=event)
+
+    def refusing(self):
+        return mock.patch.object(runtime.rtc, "NAMES", {})
 
 
 class Account(Asked, account.Base):
@@ -94,8 +109,12 @@ class Account(Asked, account.Base):
         self.signed_in(account.A)
         self.keep(account.B)
 
-    def press(self):
-        self.tap("Add account")
+    def press(self, event="$card1"):
+        self.tap("Add account", event=event)
+
+    def refusing(self):
+        return mock.patch.object(account.acc, "_act",
+                                 lambda *a, **k: account.acc._emit({"status": "refused", "say": "no"}, 2))
 
 
 class WorkersOwnAccountCard(unittest.TestCase):
@@ -129,7 +148,8 @@ class FailedWrites(unittest.TestCase):
         post = lambda body, card, op: sent.append(op) or {"status": "posted"}
         with mock.patch.object(Path, "unlink", side_effect=PermissionError):
             for _ in range(2):
-                asked_menu.pressed(self.ws, "a-menu", "Model", "!r", "$menu", post)
+                headers = {"card_click": json.dumps({"card_id": "a-menu", "action": "Opus"})}
+                asked_menu.pressed(self.ws, "a-menu", "Model", "!r", headers, post)
         self.assertEqual(len(set(sent)), 1)
         self.assertEqual(len(sent), 2)
 

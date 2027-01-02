@@ -1454,11 +1454,14 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if other is not None:
         return _emit(other, 1)
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
-    asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, event,
-                       lambda body, card, op: _post(ws, room, body, card, op, reply_to=event, core=core or None,
-                                                    execute=execute))
-    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: _act(
-        ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read))
+
+    def close():
+        asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, headers,
+                           lambda body, card, op: _post(ws, room, body, card, op, reply_to=event, core=core or None,
+                                                        execute=execute))
+    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: asked_menu.unless_refused(lambda: _act(
+        ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read),
+        close))
     if code is not None:
         return code
     return _emit({"status": "say", "say": told}) if told else _emit({"status": "failed", "say": NOT_STARTED}, 1)

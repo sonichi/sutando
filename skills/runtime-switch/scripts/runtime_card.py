@@ -808,10 +808,10 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         return _emit(other, 1)
     rt, room = verdict.command.verb, str(headers.get("channel_id") or "")
     event = str(headers.get("reply_to_event") or "")
-    asked_menu.pressed(ws, CARD_ID, "Runtime", room, event, lambda body, card, op: _post(
-        ws, room, body, card, op, reply_to=event, core=core or None, execute=execute))
     if verdict.command.target != TARGET or rt not in NAMES:
         return _emit({"status": "refused", "say": GONE}, 2)
+    asked_menu.pressed(ws, CARD_ID, "Runtime", room, headers, lambda body, card, op: _post(
+        ws, room, body, card, op, reply_to=event, core=core or None, execute=execute))
     current = runtime()
     if rt == current:
         return _emit({"status": "say", "say": f"The core is already running on {name(rt)}. Nothing changed."})

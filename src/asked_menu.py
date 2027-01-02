@@ -2,7 +2,9 @@
 once the owner presses on it."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Callable, Optional
@@ -24,29 +26,27 @@ def _at(ws: Path, card_id: str, room: str) -> Path:
 
 
 def posted(ws: Path, card: dict, room: str, out: dict, asks: bool) -> None:
-    """Record a menu that went out: an asked one waits for a press; any other takes its place unasked."""
-    if out.get("status") != "posted" or not out.get("event_id"):
+    """Record an asked menu that went out. A menu the owner opened leaves a waiting one waiting."""
+    if not asks or out.get("status") != "posted" or not out.get("event_id"):
         return
     path = _at(ws, card["id"], room)
     try:
-        if asks:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_whole(path, {"event": out["event_id"]})
-        else:
-            path.unlink(missing_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_whole(path, {"event": out["event_id"]})
     except OSError as e:
         out["why"] = f"the menu will not be closed ({type(e).__name__})"
 
 
-def pressed(ws: Path, card_id: str, title: str, room: str, event: str,
+def pressed(ws: Path, card_id: str, title: str, room: str, headers: dict,
             post: Callable[[str, dict, str], dict]) -> Optional[dict]:
-    """Post the asked menu's id once more as done, if `event` is that menu. `post(body, card, operation_id)`
-    is the caller's sender; a failed send keeps the record for the next press."""
+    """After an accepted press on any menu of this id, post the waiting one's id once more as done.
+    `post(body, card, operation_id)` is the caller's sender; a failed send keeps the record."""
+    if (ac.card_click(headers) or {}).get("card_id") != card_id:
+        return None
     path = _at(ws, card_id, room)
     try:
-        if not event or json.loads(path.read_text(encoding="utf-8")).get("event") != event:
-            return None
-    except (OSError, ValueError, AttributeError):
+        event = str(json.loads(path.read_text(encoding="utf-8"))["event"])
+    except (OSError, ValueError, KeyError, TypeError):
         return None
     words = f"{title}: answered."
     body, card = ac.build(card_id, "done", title=title, avatar_=ac.avatar(initial=title[0]), status="Answered",
@@ -58,3 +58,20 @@ def pressed(ws: Path, card_id: str, title: str, room: str, event: str,
         except OSError:
             pass  # a repeat send has the same operation id
     return out
+
+
+def unless_refused(run: Callable, close: Callable[[], object]):
+    """`run()`, a card handler's action that prints its answer; `close()` after one that took the press."""
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            got = run()
+    finally:
+        print(said.getvalue(), end="")
+    try:
+        status = json.loads(said.getvalue().strip().splitlines()[-1]).get("status")
+    except (IndexError, ValueError, AttributeError):
+        return got
+    if status not in ("refused", "failed", ac.FORGED):
+        close()
+    return got

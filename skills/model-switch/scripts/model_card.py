@@ -760,17 +760,16 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     verdict = ac.click_verdict(headers, words, ws, ac.lane_owner(ws, str(core.get("owner_mxid") or "")))
     other, code = ac.click_answer(verdict, words, (KIND,)), 1
     slug = verdict.command.verb if other is None else ""
-    if other is None:
-        event = str(headers.get("reply_to_event") or "")
-        menu_room = str(headers.get("channel_id") or "")
-        asked_menu.pressed(ws, card_id(), "Model", menu_room, event, lambda body, card, op: _post(
-            ws, menu_room, body, card, op, reply_to=event, core=core or None, execute=execute))
     alias = tapped_model(ws, str(headers.get("reply_to_event") or ""), slug) if other is None else ""
     if other is None and (verdict.command.target != target() or not alias):
         other, code = {"status": "refused", "why": GONE}, 2
     elif other is None and current_model(ws)["model"] == alias:
         other, code = {"status": "say", "say": f"I'm already using {name_of(alias)}. Nothing changed."}, 0
     room, attempt = str(headers.get("channel_id") or ""), new_attempt(now())
+    if other is None or (other["status"] == "say" and slug):
+        event = str(headers.get("reply_to_event") or "")
+        asked_menu.pressed(ws, card_id(), "Model", room, headers, lambda body, card, op: _post(
+            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute))
     if other is None:
         try:
             save_outcome(ws, attempt, room, alias, None, now())
