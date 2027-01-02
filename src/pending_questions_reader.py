@@ -568,7 +568,7 @@ def click_line(c: dict) -> str:
 
 def _click_line(c: dict) -> str:
     """Only an actionable click reads as `chose`, with its exact action id and consequence."""
-    q = " ".join(c["question"].split())[:120]
+    q = " ".join(c["question"].split())[:240]
     what = f"{c['action_id']} {c['label']!r}" + (f" -> {c['consequence']}" if c.get("consequence") else "")
     if c.get("retired"):
         return f"- [{c['ask_id']}] settled meanwhile — not a decision ({what}) — {q}"
@@ -626,14 +626,16 @@ def open_cards(workspace, adapter=None) -> list:
         return []
 
 
-def open_duplicate(workspace, question: str, adapter=None) -> Optional[dict]:
-    """The open item whose title is this question's (whitespace and case aside), or None —
-    also None when the store cannot be read: an unread store proves no duplicate."""
+def open_duplicate(workspace, question: str, adapter=None, same=None) -> Optional[dict]:
+    """The open item that is this question: the one `same(item)` accepts when `same` is given, else the one with
+    its title (whitespace and case aside). None when there is none, and when the store cannot be read: an
+    unread store proves no duplicate."""
     g = gather(workspace, adapter)
     if g["unavailable"]:
         return None
     want = _norm_title(question)
-    return next((it for it in g["waiting"] if _norm_title(it.get("title", "")) == want), None)
+    return next((it for it in g["waiting"]
+                 if (same(it) if same else _norm_title(it.get("title", "")) == want)), None)
 
 
 def summary_line(g: dict) -> str:

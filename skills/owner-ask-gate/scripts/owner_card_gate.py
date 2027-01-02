@@ -59,7 +59,7 @@ def word_count(text: str) -> int:
 
 def card_text(card: dict) -> str:
     """Everything the owner would read: question, context, reason, each choice, and the card's fields."""
-    parts = [card.get("question"), card.get("context"), card.get("reason"), card.get("default"),
+    parts = [card.get("question"), card.get("changes"), card.get("context"), card.get("reason"), card.get("default"),
              card.get("users_get_it"), card.get("work_together")]
     for label, what in card.get("options") or ():
         parts += [label, what]
@@ -181,6 +181,11 @@ def problems(card: dict) -> "tuple[list, list]":
 
 def _merge_problems(card: dict, prs: dict, has_default: bool, together: bool) -> list:
     out = []
+    # ask-owner.py itself refuses a declared merge ask without them.
+    if not card.get("kind"):
+        missing = [flag for flag in ("--changes", "--code", "--code-short") if not card.get(flag[2:].replace("-", "_"))]
+        if missing:
+            out.append(f"it does not say what changes: pass --kind merge with {', '.join(missing)}")
     if len(prs) > 1 and not together:
         out.append(f"{len(prs)} pull requests on one merge card ({', '.join(prs)}): send one card each, "
                    "or, if they only work together, pass --work-together '<why, and the order>'")
@@ -205,6 +210,9 @@ def _merge_problems(card: dict, prs: dict, has_default: bool, together: bool) ->
     if (card.get("acts_on_answer") or "").strip() != "self":
         out.append("it does not say that you merge it: pass --acts-on-answer self; if another agent "
                    "drives the pull request, that agent sends the card")
+    if out and not card.get("kind"):
+        out.append("it is read as a merge ask, because it links a pull request and its question says merge. "
+                   "If this does not ask to merge, pass --kind other")
     return out
 
 

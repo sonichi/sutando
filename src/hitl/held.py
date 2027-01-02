@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 KEY = "held"   # on a requirement's subject: {taps: {event id: {words, check, code}}, check, code, answered, label, at, ...}
 TAPS_KEPT = 8
 CLIENT_LINE_MAX = 200        # UTF-16 units: the clients drop a longer effect line and cut a longer outcome
-CLIENT_FIRST_LINE_MAX = 120  # the web client cuts a longer first line at its first sentence end, "find ." too
+CLIENT_FIRST_LINE_MAX = 120  # a longer first line is cut at its first sentence end, "find ." too: `headline`
 FOUND = "What I found: "
 FINDING_MAX = CLIENT_LINE_MAX - len(FOUND)      # the whole finding shows with the buttons
 UNREAD_AFTER_S = 600.0       # no finding for this long: the card says nobody has checked
@@ -192,16 +192,32 @@ def _standing(req: Any) -> str:
 _LEAD_ONLY = re.compile(r"\(tmux session [^)\s]+\)\s*$|^(?:[^\W_]| ){1,24}[:：]$")
 
 
+_SENTENCE_END = re.compile(r"[。？！](?=.)|[.?!](?=\s)")
+
+
+def _asked_at(lines: list) -> int:
+    """Which line of a message the clients show; they fold all the others behind "Details"."""
+    filled = [i for i, said in enumerate(lines) if said.strip()] or [0]
+    return filled[1] if len(filled) > 1 and _LEAD_ONLY.search(lines[filled[0]].strip()) else filled[0]
+
+
+def headline(message: str) -> str:
+    """All the owner sees of a card's message before opening "Details", on web and phone."""
+    lines = re.sub(r"\r\n?", "\n", message).split("\n")
+    line = lines[_asked_at(lines)].strip()
+    end = _SENTENCE_END.search(line) if units(line) > CLIENT_FIRST_LINE_MAX else None
+    return line[:end.start() + 1] if end else line
+
+
 def _headed(req: Any) -> tuple:
     """(the message with where the words stand before its question, whether that fitted). The clients fold all
     but the question's line, and cut a long one, so a line that would become too long stays as it was."""
     standing, lines = _standing(req), req.message.split("\n")
     if not standing:
         return req.message, True
-    filled = [i for i, said in enumerate(lines) if said.strip()] or [0]
-    at = filled[1] if len(filled) > 1 and _LEAD_ONLY.search(lines[filled[0]].strip()) else filled[0]
+    at = _asked_at(lines)
     block = lines[at].lstrip().startswith("```")     # a command comes first: its code block stays whole
-    asked = lines[filled[-1] if block else at].strip()
+    asked = (req.message.strip().split("\n")[-1] if block else lines[at]).strip()
     line = f"{standing}: {asked}" if asked.endswith("?") or not block else f"{standing}."
     if units(line) > CLIENT_FIRST_LINE_MAX:
         if not block:

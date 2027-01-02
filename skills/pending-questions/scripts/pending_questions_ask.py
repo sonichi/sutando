@@ -598,14 +598,17 @@ def note_has_lane(worker: str, room: str, ws: Path) -> bool:
 def build_card(ask_id: str, question: str, context: Optional[str], host: str,
                default_action: Optional[str], reason: Optional[str], options,
                link: Optional[str] = None, intro: Optional[str] = None, room: str = "",
-               who: str = "", by_worker: str = "", asker: str = ""):
+               who: str = "", by_worker: str = "", asker: str = "", approve_note: str = ""):
     """The question's card, built but not stored, with its id already allocated. `by_worker` names the
     pool worker whose own agent asks it; only that worker's lane posts it. `asker` is the session that
-    sends it (`session_asker`), the one `clicks` hands the answer to."""
+    sends it (`session_asker`), the one `clicks` hands the answer to. `approve_note` is the line the
+    apps show above the buttons without a tap, under Approve's id: at most held.CLIENT_LINE_MAX long."""
     from hitl.cards import choice_request, new_id  # noqa: PLC0415
     subject = {"ask_id": ask_id, "choices": card_consequences(default_action, options)}
     if by_worker:
         subject["by_worker"] = by_worker
+    if approve_note and (default_action or "").strip():
+        subject["effects"] = {"approve": approve_note}
     if asker:
         subject["asker"] = asker
     return choice_request(
@@ -632,7 +635,7 @@ def notify_macos(text: str) -> tuple:
     (None, None) when notifications.macos is off: nothing was attempted."""
     if not resolve_macos_notifications():
         return None, None
-    esc = text.replace("\\", "\\\\").replace('"', '\\"')[:200]
+    esc = text.replace("\\", "\\\\").replace('"', '\\"')[:260]
     try:
         r = subprocess.run(["osascript", "-e",
                             f'display notification "{esc}" with title "Sutando"'],
@@ -651,7 +654,7 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
                    workspace: Optional[Path] = None, host: Optional[str] = None, now: Optional[float] = None,
                    link: Optional[str] = None, intro: Optional[str] = None,
                    default_action: Optional[str] = None, reason: Optional[str] = None,
-                   options=(), priority: str = "Medium", manager=None) -> dict:
+                   options=(), priority: str = "Medium", manager=None, approve_note: str = "") -> dict:
     """Hold the question in the outbox, naming how it is asked: by a card built here (a default or
     options, bound for AG2 Space) but NOT yet stored — the caller writes its row, then calls
     `create_card` — or by the proactive file, queued here. Nothing raises past here: `card_error`
@@ -687,7 +690,8 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
             if by_worker:
                 out["question"]["asked_by"] = agent
             card = build_card(ask_id, question, context, host, default_action, reason, options, link, intro,
-                              card_room(dest), who=who, by_worker=by_worker, asker=session_asker())
+                              card_room(dest), who=who, by_worker=by_worker, asker=session_asker(),
+                              approve_note=approve_note)
         except Exception as e:  # noqa: BLE001 — asked as text below
             out["card_error"] = f"{type(e).__name__}: {e}"
     if card is not None:
@@ -896,10 +900,10 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
-              options=(), priority: str = "Medium") -> dict:
+              options=(), priority: str = "Medium", approve_note: str = "") -> dict:
     """The whole ask with no room store: queue, hold in the outbox, notify."""
     out = queue_question(question, context, task_file, workspace, host, now, None, None,
-                         default_action, reason, options, priority)
+                         default_action, reason, options, priority, approve_note=approve_note)
     create_card(out)
     out.update({"record": f"outbox {out['outbox']}" if out["outbox"] else None,
                 "db_error": out["outbox_error"] or "no room database store", "link": None,

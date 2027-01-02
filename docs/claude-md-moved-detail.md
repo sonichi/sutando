@@ -187,6 +187,7 @@ When you review a PR (including another agent's), you MUST follow `CONTRIBUTING.
 - Review the current head and, for a stack, the child-only layer plus cumulative interaction. Re-check CI and approval freshness after every update/rebase.
 - Scan added lines for hardcoded host paths on every review; keep fixture exclusions token-specific so they cannot hide another real path on the same line.
 - Once a requested change is verified fixed, dismiss or replace the stale REQUEST_CHANGES state. If it remains, cite the exact unresolved behavior.
+- Ask the owner to merge with `scripts/ask-owner.py --kind merge --pr <link>`: `--changes` says what the owner or a user notices, `--code` and `--code-short` what changes in the code. Its `--help` says how.
 - Merge only when the current head is mergeable, required CI + CLA are green, and it has the approvals the `main` ruleset requires. Never substitute a comment, bot recommendation, stale approval, or admin bypass.
 
 ## Chat-path task and result recipes

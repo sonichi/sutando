@@ -7,8 +7,10 @@ Usage:
       [--task-file <workspace>/tasks/task-<id>.txt] \
       [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA" \
        --acts-on-answer self] \
-      [--kind merge|other --users-get-it "next release" --work-together "<why>"] \
-      [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
+      [--kind merge --pr <link> --changes "so that <after>, instead of <before>" \
+       --code "<part>: <before> -> <after>" --code-short "<the main parts>" \
+       --users-get-it "next release" --work-together "<why>"] \
+      [--kind other] [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
   python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
   python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
 
@@ -37,11 +39,15 @@ which callers that pass the code on see. A gate that is configured but cannot ru
 with its script missing, a load failure, or it raises) holds the question: nothing is sent or
 recorded and the exit is 4, retryable once the gate is fixed. With no skill declaring a gate, nothing
 changes. --question-gate adds one more gate; it never replaces a declared one. A gate whose `refusal` takes a third argument also gets the whole card: the choices, the
-reason, and what --kind, --users-get-it, --work-together and --acts-on-answer say. --kind merge marks
+reason, and what --kind, --changes, --code, --code-short, --users-get-it, --work-together and --acts-on-answer say. --kind merge marks
 a card that asks to merge a pull request. Ask as soon as the change exists, in parallel with its
-reviews, and say on the card that it merges only once approved. --users-get-it says when users get the change and
---work-together why several pull requests share the card, and both are shown to the owner as lines
-of the context.
+reviews, and say on the card that it merges only once approved. The apps show a card's first line and what
+Approve's line above the buttons says, and fold everything else behind "Details". So --changes, what the owner or a
+user notices, becomes part of the question, and --code-short, after the size read from GitHub, stands above the
+buttons. Each --code stands first under Details. A merge ask without them, or whose question would not be shown
+whole, is refused (exit 3). --users-get-it says when
+users get the change and --work-together why several pull requests share the card; both are shown as
+lines after the context.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
 --unless-open, a question whose title matches one the store holds open is reported
 (`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
@@ -56,13 +62,17 @@ report says so.
 import argparse
 import importlib.util
 import inspect
+import json
 import re
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 sys.path.insert(0, str(REPO / "src"))
 import pending_questions_reader as reader  # noqa: E402
+from hitl import held
 from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
 from result_publish import worker_published_path
@@ -73,6 +83,24 @@ from watched_tasks import REFUSED as ONLY_READ, file_only_read
 
 RECORDS = "ask-owner"
 GATE = "owner_question_gate"
+PLACEHOLDER = "so that <after>, instead of <before>"
+CODE_PLACEHOLDER = "<part>: <before> -> <after>"
+LINE_MAX = 220  # what fits in the question before it is hard to read on a phone
+NO_CHANGES = (f"it does not say what is different. Pass --changes \"{PLACEHOLDER}\", filled in: the rest of the "
+              "question, saying what the owner or a user notices, for example --changes \"so that a sync takes 60 "
+              "seconds, instead of 90\". If nobody notices anything yet, say that: --changes \"which nobody notices "
+              "yet and which prepares faster syncs\"")
+NO_CODE = (f"it does not say what changes in the code. Pass --code \"{CODE_PLACEHOLDER}\" once for each main file or "
+           "part, for example --code \"sync.py: reads each folder once per file -> reads each folder once\"")
+NO_SHORT = ("it has no short form of the code changes. Pass --code-short with the one to three most important parts, for "
+            "example --code-short \"sync.py now reads each folder once.\" It stands above the buttons, after the size")
+# "part: before -> after", on one line, with something in each place.
+_CODE = re.compile(r"[^\n]*?\S[^\n]*?[:：]\s*\S[^\n]*?(?:->|→)\s*\S[^\n]*")
+_ENDS = "?？.。!！ "
+_PR = re.compile(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:/pull/|#)(\d+)(?:[/?#].*)?")
+# The line of code_list that names a pull request, and no line of --context that only starts like it.
+_SIZED = re.compile(r"^([\w.-]+/[\w.-]+)#(\d+): (?:size unknown|[\d,]+ files?, \+[\d,]+ -[\d,]+)\s*$", re.M)
+READ_LIMIT_S = 5.0  # the owner's card waits for this read
 # A line that starts a listed choice: "1." "2)" "A)" "(b)" "Option A:".
 _CHOICE = re.compile(r"^\s*(?:\(?(?:\d{1,2}|[A-Za-z])[.)]|option\s+\w+\s*[:.)-])\s+\S", re.I)
 
@@ -122,9 +150,82 @@ def gate_refusals(question: str, context, scripts, card=None) -> list:
     return [r for r in (gate_refusal(question, context, s, card) for s in scripts) if r]
 
 
-def shown_context(context, users_get_it=None, work_together=None):
-    """The context the owner reads: the caller's, then one line per card field that was given."""
+def asked_line(question: str, changes) -> str:
+    """The question with what changes in the same sentence: the apps fold whatever stands below it."""
+    question, changes = question.strip(), (changes or "").strip().lstrip(",， ").rstrip(_ENDS)
+    if not changes:
+        return question
+    comma, end = ("，", "？") if question.endswith("？") else (", ", "?")
+    return question.rstrip(_ENDS) + comma + changes + end
+
+
+def line_problem(line: str) -> str:
+    """Why the owner would not see the whole question before opening "Details", or ""."""
+    seen, length = held.headline(line), held.units(line)
+    why = ("it has a line break" if len(line.splitlines()) > 1 else
+           f"it is {length} characters long, and the most is {LINE_MAX}" if length > LINE_MAX else
+           f"the apps show it only up to \u201c{seen}\u201d" if seen != line else "")
+    return why and (f"the owner would not see the whole question: {why}. It is \u201c{line}\u201d. Make the question and "
+                    f"--changes one sentence of at most {LINE_MAX} characters, and put links and the rest into --context; "
+                    "for example: Merge #12, so that a sync takes 60 seconds, instead of 90?")
+
+
+def pulls_size(refs, pulls) -> str:
+    """The size of the change as GitHub counts it, never as the asker does."""
+    if not refs or not all(pulls):
+        return "size unknown"  # never longer than a real one, so that it can't make the line too long
+    files, added, removed = (sum(p[k] for p in pulls) for k in ("files", "added", "removed"))
+    many = f" in {len(refs)} pull requests" if len(refs) > 1 else ""
+    return f"{files:,} file{'' if files == 1 else 's'}, +{added:,} -{removed:,}{many}"
+
+
+def code_note(size: str, short: str) -> str:
+    """The line above the buttons, all an owner sees of the code without a tap."""
+    return f"Code: {size}. {short.strip().rstrip('.')}. All parts under Details."
+
+
+def code_list(code, refs, pulls) -> str:
+    """Every code change, and each pull request's size: whole, for the text and for "Details"."""
+    sizes = [f"{repo}#{n}: {pulls_size([(repo, n)], [p])}" for (repo, n), p in zip(refs, pulls)]
+    return "\n".join(["What changes in the code:", *(f"- {c.strip()}" for c in code), *sizes])
+
+
+def merge_problems(args) -> list:
+    """What a merge card lacks, by its form only: every part, and a question that is shown whole."""
+    out = []
+    if (args.changes or "").strip(_ENDS + ",，\n") in ("", PLACEHOLDER):
+        out.append(NO_CHANGES)
+    bad = [c for c in args.code if not _CODE.fullmatch(c.strip()) or c.strip() == CODE_PLACEHOLDER]
+    if bad or not args.code:
+        out.append(NO_CODE + (f". This one has another form: \u201c{bad[0]}\u201d" if bad else ""))
+    if not (args.code_short or "").strip():
+        out.append(NO_SHORT)
+    elif len(args.code_short.strip().splitlines()) > 1:
+        out.append("--code-short has a line break: make it one line")
+    if not args.pr:
+        out.append("it names no pull request. Pass --pr <link> for each one; the size of the change is read from it")
+    if args.option and not (args.default or "").strip():
+        out.append("it has no Approve button, which carries the code changes. Pass --default with what Approve does")
+    return out
+
+
+def note_problem(note: str) -> str:
+    over = held.units(note) - held.CLIENT_LINE_MAX
+    return (f"--code-short is {over} characters too long: with the size, the line above the buttons is at most "
+            f"{held.CLIENT_LINE_MAX} characters, and the apps drop a longer one. The line is \u201c{note}\u201d"
+            if over > 0 else "")
+
+
+def refused(problems: list) -> str:
+    return "\n".join(["ask-owner: this card can't go out like this. Nothing was sent or recorded. Change this, then "
+                      "ask again:", *(f"- {p}." for p in problems)])
+
+
+def shown_context(context, users_get_it=None, work_together=None, code=""):
+    """The context the owner reads: the code changes, the caller's own, then one line per other card field."""
     lines = [(context or "").strip()]
+    if code:
+        lines.insert(0, code + ("\n" if lines[0] else ""))
     if (users_get_it or "").strip():
         lines.append(f"Users get it: {users_get_it.strip()}")
     if (work_together or "").strip():
@@ -143,6 +244,46 @@ def _option(text: str):
     if not sep or not label.strip():
         raise argparse.ArgumentTypeError("an option is 'Label=what it does'")
     return label.strip(), consequence.strip()
+
+
+def _pr(text: str):
+    m = _PR.fullmatch(text.strip())
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a pull request: {text!r}; use its full link or owner/repo#N")
+    return m[1], int(m[2])
+
+
+def read_pulls(refs, limit: float = READ_LIMIT_S) -> list:
+    """`files`, `added` and `removed` of each (repo, number), or {} where GitHub doesn't say. All are read at
+    once, so that the whole read takes about `limit` seconds at most."""
+    def read(ref) -> dict:
+        try:
+            out = subprocess.run(
+                ["gh", "api", f"repos/{ref[0]}/pulls/{ref[1]}", "--jq",
+                 "{files: .changed_files, added: .additions, removed: .deletions}"],
+                capture_output=True, text=True, timeout=limit)
+            found = json.loads(out.stdout) if out.returncode == 0 else {}
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return {}
+        return found if isinstance(found, dict) and all(
+            isinstance(found.get(k), int) for k in ("files", "added", "removed")) else {}
+
+    with ThreadPoolExecutor(max_workers=max(len(refs), 1)) as pool:
+        return list(pool.map(read, refs))
+
+
+def same_question(question: str, line: str, refs, item: dict) -> bool:
+    """An open card is this question if it is about the same pull requests and asks the same, with its change in
+    any words. A card that names none is matched by its title, whose first 120 characters are all an old one has."""
+    def words(text):
+        return " ".join(neutralize_markers(text or "").split()).casefold()
+    title, asked, stem = words(item.get("title")), (words(question), words(line)), words(question).rstrip(_ENDS)
+    there = {(repo.casefold(), int(n)) for repo, n in _SIZED.findall(item.get("body") or "")}
+    if not there:
+        return title[:120] in [a[:120] for a in asked]
+    if refs and there != {(repo.casefold(), n) for repo, n in refs}:
+        return False
+    return title in asked or bool(refs) and title.startswith((stem + ",", stem + "，"))
 
 
 def _asker(name: str, ws: Path):
@@ -175,7 +316,7 @@ def ask_without_store(question: str, context, ws: Path, why: str, default=None, 
     Returns the report lines; nothing raises past here."""
     from workspace_default import status_path  # noqa: PLC0415 — heavy loader
     name = new_name("ask")
-    title = " ".join(neutralize_markers(question).split())[:120]
+    title = " ".join(neutralize_markers(question).split())[:240]
     lines = [f"recorded: NO STORE — {why}; nothing lists, counts, closes or reminds this question"]
     queued, send_error, asker, target = None, None, None, None
     try:
@@ -272,16 +413,31 @@ def main(argv=None) -> int:
     ap.add_argument("--acts-on-answer", metavar="self|AGENT_ID", default=None,
                     help="who acts on the answer: self, or another agent's id (refused, exit 5)")
     ap.add_argument("--kind", choices=("merge", "other"), default=None,
-                    help="merge: this card asks to merge a pull request; ask as soon as the change exists, in "
+                    help="merge: this card asks to merge a pull request, and needs --pr, --changes, --code and --code-short; ask as soon as the change exists, in "
                          "parallel with its reviews, and say on the card that it merges only once approved. "
                          "other: it does not")
+    ap.add_argument("--changes", metavar="CLAUSE", default=None,
+                    help="needed with --kind merge: what the owner or a user NOTICES, before and after, as the rest of "
+                         "the question: 'so that <after>, instead of <before>'. Not how it is built, why it was made or "
+                         "whether tests pass. If nobody notices anything yet, say so: 'which nobody notices yet and "
+                         "which prepares <what>'. It stands in the question itself, since the apps fold the rest")
+    ap.add_argument("--code", action="append", default=[], metavar="'PART: BEFORE -> AFTER'",
+                    help="needed with --kind merge, once for each main file or part: what changes in the code, in plain "
+                         "words. All of them stand under Details")
+    ap.add_argument("--code-short", metavar="TEXT", default=None,
+                    help="needed with --kind merge: the one to three most important code changes, short. It stands above "
+                         f"the buttons after the size, which is read from GitHub; at most {held.CLIENT_LINE_MAX} characters with it")
     ap.add_argument("--users-get-it", default=None,
                     help="when users get the change, e.g. 'live on merge', 'next release'")
     ap.add_argument("--work-together", metavar="WHY", default=None,
                     help="why more than one pull request shares this card")
+    ap.add_argument("--pr", action="append", type=_pr, default=[], metavar="LINK",
+                    help="needed with --kind merge: the pull request, its full link or owner/repo#N; repeat it when "
+                         "several share the card. The size of the change is read from it")
     ap.add_argument("--priority", choices=("High", "Medium", "Low"), default="Medium")
     ap.add_argument("--unless-open", action="store_true",
-                    help="file nothing when an open question already has this title")
+                    help="file nothing when an open question already has this title; a merge ask needs all its "
+                         "parts even then")
     ap.add_argument("--store-adapter", default=None,
                     help="a store adapter file; default: the one an installed skill declares")
     ap.add_argument("--asked", metavar="ASK_ID", default=None,
@@ -317,7 +473,8 @@ def main(argv=None) -> int:
         print(f"ask-owner: {ONLY_READ}.", file=sys.stderr)
         return 3
     card = {"default": args.default, "reason": args.reason, "options": list(args.option),
-            "kind": args.kind, "users_get_it": args.users_get_it, "work_together": args.work_together,
+            "kind": args.kind, "changes": args.changes, "code": list(args.code),
+            "code_short": args.code_short, "users_get_it": args.users_get_it, "work_together": args.work_together,
             "acts_on_answer": acts}
     try:
         refusals = gate_refusals(args.question, args.context, resolve_gates(ws, args.question_gate), card)
@@ -325,10 +482,24 @@ def main(argv=None) -> int:
         print(f"ask-owner: QUESTION GATE UNAVAILABLE: {e}. Nothing was sent or recorded; fix or "
               "reinstall the skill that declares it, then ask again.", file=sys.stderr)
         return 4
+    args.pr = list({(repo.casefold(), n): (repo, n) for repo, n in args.pr}.values())
+    asked = args.question.strip()
+    args.question = asked_line(asked, args.changes)
+    problems = merge_problems(args) if args.kind == "merge" else []
+    if (args.changes or "").strip():
+        problems += filter(None, [line_problem(args.question)])
+    if problems:
+        refusals.append(refused(problems))
     if refusals:
         print("\n".join(refusals), file=sys.stderr)
         return 3
-    args.context = shown_context(args.context, args.users_get_it, args.work_together)
+    pulls = read_pulls(args.pr) if args.kind == "merge" else []
+    note = code_note(pulls_size(args.pr, pulls), args.code_short) if args.kind == "merge" else ""
+    if note_problem(note):
+        print(refused([note_problem(note)]), file=sys.stderr)
+        return 3
+    args.context = shown_context(args.context, args.users_get_it, args.work_together,
+                                 code_list(args.code, args.pr, pulls) if args.kind == "merge" else "")
     mod, why = reader._adapter(declared(reader.DECLARATION, ws, override=args.store_adapter))
     if mod is None or not hasattr(mod, "ask_owner"):
         why = why if mod is None else f"adapter {why} has no ask_owner"
@@ -337,12 +508,16 @@ def main(argv=None) -> int:
         print("\n".join(ask_without_store(args.question, args.context, ws, why, args.default,
                                            args.reason, args.option)))
         return 0
-    dup = reader.open_duplicate(ws, args.question, mod) if args.unless_open else None
+    dup = (reader.open_duplicate(ws, args.question, mod, lambda item: same_question(
+        asked, args.question, args.pr, item))
+           if args.unless_open else None)
     if dup is not None:
         print(f"already open: [{dup.get('ask_id')}] {dup.get('title')} — not filed again")
         return 0
     kw = dict(context=args.context, urgency=args.urgency, task_file=args.task_file, workspace=ws,
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
+    if note:
+        kw["approve_note"] = note
     store, where = mod.room_store(ws)
     if store is None:
         print(f"room database: not used ({where}); the question is held in the outbox")

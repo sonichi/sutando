@@ -149,7 +149,7 @@ A skill whose feature needs a **long-running loop** declares it here, and `sparr
 pending questions — its `room_store(workspace)` opens the room database, `gather`/`waiting`/`count`
 read it (read-only; `unavailable: True` and `done: None` when the room cannot be read, never a zero),
 `reconcile_pass` replays the local outbox and close records, `resolve` closes a row, `ask_owner`
-records a question and `remind(argv, workspace, resolved=None)` runs the reminder — `resolved` is optional:
+records a question (for a merge card it also gets `approve_note`, the line above the buttons) and `remind(argv, workspace, resolved=None)` runs the reminder — `resolved` is optional:
 the core entry passes its one resolution of the adapter when `remind` accepts the keyword, and a
 two-arg `remind(argv, workspace)` still works. The field is in `schemas/skill-manifest.schema.json`
 (a relative `.py` path, no `..`), and `scripts/lint-skill.py` checks the script exists inside the skill. Core reaches it only through
@@ -280,8 +280,8 @@ roots; containment is as for `pending_questions_store`; `--question-gate <path>`
 runs them all in skill-name order after its own input checks, and when any refuses prints each
 reason, sends and records nothing, and exits 3. With none declared it asks as it always has. A gate
 whose `refusal` takes a third argument, `refusal(question, context, card)`, also gets the card as a
-dict: `default`, `reason`, `options` (a list of `(label, what)`), `kind`, `users_get_it`,
-`work_together` and `acts_on_answer`, each as the sender gave it or `None`. Every declaration
+dict: `default`, `reason`, `options` (a list of `(label, what)`), `kind`, `changes`, `code` (a list), `code_short`,
+`users_get_it`, `work_together` and `acts_on_answer`, each as the sender gave it or `None`. Every declaration
 counts: if any declared gate cannot run (its script missing or outside the skill, a load failure, or
 it raises), ask-owner holds the question even when another declaration works: it names the problem,
 sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to

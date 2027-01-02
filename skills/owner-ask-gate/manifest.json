@@ -4,7 +4,7 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "A result for the owner's DM must declare how it asks for anything: a question card, one link, nothing, or why no card or link is possible. A result with no declaration is refused, so the owner is not left to type, forward or go to another app when a tap would do. A second gate, also off until a computer turns it on, is a lint on the shape of a question card that links a pull request: what was changed and in which files, a recommendation, the merge wording, each version, and when users get it.",
+  "description": "A result for the owner's DM must declare how it asks for anything: a question card, one link, nothing, or why no card or link is possible. A result with no declaration is refused, so the owner is not left to type, forward or go to another app when a tap would do. A second gate, also off until a computer turns it on, is a lint on the shape of a question card that links a pull request: what changes for the owner or users and in the code, what was changed and in which files, a recommendation, the merge wording, each version, and when users get it.",
   "result_gate": "scripts/owner_ask_gate.py",
   "result_gate_results": ["task", "proactive"],
   "owner_question_gate": "scripts/owner_card_gate.py",

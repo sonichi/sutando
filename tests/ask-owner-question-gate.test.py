@@ -18,12 +18,18 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("ask_owner_gate", REPO / "scripts" / "ask-owner.py")
@@ -153,13 +159,13 @@ class QuestionGate(unittest.TestCase):
 
     def test_a_gate_that_takes_the_card_gets_it(self):
         gate = ("def refusal(question, context, card):\n"
-                "    return '|'.join([card['default'], card['kind'], card['users_get_it'], "
+                "    return '|'.join([card['default'], card['kind'], card['users_get_it'], card['changes'], "
                 "card['acts_on_answer'], card['options'][0][0]])\n")
         with self.without_shipped_skills():
             self.owner_skill("card", gate=gate)
             rc, err = self.ask("--default", "do it", "--kind", "merge", "--users-get-it", "next release",
-                               "--acts-on-answer", "self", "--option", "Not now=nothing happens")
-        self.assertEqual((rc, err), (3, "do it|merge|next release|self|Not now\n"))
+                               "--changes", "so that it is fast", *CODE, "--pr", "acme/shop#1", "--acts-on-answer", "self", "--option", "Not now=nothing happens")
+        self.assertEqual((rc, err), (3, "do it|merge|next release|so that it is fast|self|Not now\n"))
 
 
 def ask_owner_main(case, argv):
@@ -171,6 +177,222 @@ def ask_owner_main(case, argv):
         except Proceeded:
             rc = "proceeded"
     return rc, err.getvalue()
+
+
+CODE = ("--code", "sync.py: reads each folder once per file -> reads each folder once",
+        "--code", "docs: nothing about it -> one line", "--code-short", "sync.py now reads each folder once.")
+
+
+PULL = {"files": 16, "added": 1639, "removed": 45}
+
+
+class SeenOnTheCard(unittest.TestCase):
+    """What the owner sees of a merge card before they open "Details"."""
+
+    CARDS = (
+        ("Merge the Windows change (#8066)?",
+         "so that under Git Bash on Windows the monitor sees that the agent is running, instead of \"unknown\" or \"stopped\"",
+         "Merge the Windows change (#8066), so that under Git Bash on Windows the monitor sees that the agent is running, "
+         "instead of \"unknown\" or \"stopped\"?"),
+        ("Merge the faster sync (#12) and a small test repair (#13)?",
+         "so that a workspace is copied to your other computer in one minute, instead of after two",
+         "Merge the faster sync (#12) and a small test repair (#13), so that a workspace is copied to your other computer "
+         "in one minute, instead of after two?"),
+        ("Merge the rule that every merge card says what changes (#8070)?",
+         "so that you read it in the question itself, instead of behind Details",
+         "Merge the rule that every merge card says what changes (#8070), so that you read it in the question itself, "
+         "instead of behind Details?"),
+        ("Merge #8066?", "which nobody notices yet and which prepares running Sutando in Git Bash on Windows",
+         "Merge #8066, which nobody notices yet and which prepares running Sutando in Git Bash on Windows?"),
+        ("合并 #8066？", "这样同步只要一分钟，而不是两分钟。", "合并 #8066，这样同步只要一分钟，而不是两分钟？"),
+    )
+
+    given = ("--pr", "acme/shop#1", *CODE)
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="seen-on-card-"))
+        self.pull = PULL
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        sys.path.insert(0, str(REPO / "skills" / "pending-questions" / "scripts"))
+        self.addCleanup(sys.path.remove, str(REPO / "skills" / "pending-questions" / "scripts"))
+
+    def ask(self, question, *more, waiting=()):
+        """(exit code, what was printed, the card's message or None) with a store that only takes the question."""
+        import pending_questions_ask as pq
+        store, out = mock.Mock(), io.StringIO()
+        store.room_store.return_value = (None, "none here")
+        store.ask_owner.return_value = {"ask_id": "q9", "card": "c1", "record": "here"}
+        store.report_lines.return_value = []
+        with mock.patch.object(ask_owner.reader, "_adapter", return_value=(store, "")), \
+                mock.patch.object(ask_owner.reader, "gather", return_value={"waiting": list(waiting), "unavailable": False}), \
+                mock.patch.object(ask_owner, "read_pulls", lambda refs: [self.pull] * len(refs)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = ask_owner.main([question, "--kind", "merge", "--context", "Approved and green.", "--default", "I merge it",
+                                 "--reason", "small", "--acts-on-answer", "self", "--workspace", str(self.ws), *self.given, *more])
+        call = store.ask_owner.call_args
+        self.asked = call and call.args[0]
+        if not call:
+            return rc, out.getvalue(), None
+        self.sent = (call.args[0], *(call.kwargs[k] for k in ("context", "default_action", "reason", "options")))
+        self.wire = pq.build_card("q9", *self.sent[:2], "host", *self.sent[2:], approve_note=call.kwargs["approve_note"]).to_wire()
+        return rc, out.getvalue(), self.wire["message"]
+
+    def test_a_merge_ask_without_a_part_is_refused_with_no_gate_at_all(self):
+        whole = {"--changes": "so that it is fast", "--code": "sync.py: slow -> fast", "--code-short": "sync.py is fast",
+                 "--pr": "acme/shop#1", "--default": "I merge it"}
+        for part, wrong in (("--changes", None), ("--changes", "  "), ("--changes", "."), ("--changes", "so that <after>, instead of <before>"),
+                            ("--code", None), ("--code", "sync.py is fast"), ("--code", "sync.py: -> fast"),
+                            ("--code", "<part>: <before> -> <after>"), ("--code", "sync.py: slow\n-> fast"),
+                            ("--code-short", None), ("--code-short", " "), ("--code-short", "one\ntwo"),
+                            ("--pr", None), ("--default", None)):
+            with self.subTest(part=part, wrong=wrong):
+                flags = [x for k, v in {**whole, part: wrong}.items() if v is not None for x in (k, v)]
+                rc, out = self.bare("--kind", "merge", "--option", "Hold=wait", *flags)
+                self.assertEqual(rc, 3, out)
+                self.assertIn(part, out)
+                self.assertIn("Nothing was sent or recorded", out)
+                self.assertEqual(out.count("\n- "), 1, "only what is missing")
+                self.assertEqual(list(self.ws.rglob("*")), [])
+        self.assertEqual(self.bare("--kind", "other")[0], 0)
+        self.assertEqual(self.bare()[0], 0)
+        with self.assertRaises(SystemExit):
+            self.bare("--pr", "the big one")
+
+    def bare(self, *argv):
+        """An ask with no store, and with nothing passed for it."""
+        out = io.StringIO()
+        with mock.patch.object(ask_owner.reader, "_adapter", return_value=(None, "none")), \
+                mock.patch.object(ask_owner, "read_pulls", lambda refs: [PULL] * len(refs)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            return ask_owner.main(["Merge it?", *argv, "--workspace", str(self.ws)]), out.getvalue()
+
+    def test_the_size_is_what_github_says_and_a_github_that_hangs_costs_one_limit(self):
+        gh = self.ws / "gh"
+        pulls = [("acme/shop", n) for n in range(5)]
+        with mock.patch.dict(os.environ, {"PATH": f"{self.ws}:{os.environ['PATH']}"}):
+            for says, read in (('echo \'{"files": 16, "added": 1639, "removed": 45}\'', PULL), ("exit 1", {}),
+                               ("echo no", {}), ("echo '{}'", {})):
+                gh.write_text(f"#!/bin/bash\n{says}\n")
+                gh.chmod(0o755)
+                self.assertEqual(ask_owner.read_pulls(pulls[:2]), [read] * 2, says)
+            gh.write_text("#!/bin/bash\nexec sleep 20\n")
+            start = time.monotonic()
+            self.assertEqual(ask_owner.read_pulls(pulls, limit=1), [{}] * 5)
+            self.assertLess(time.monotonic() - start, 4)
+        with mock.patch.dict(os.environ, {"PATH": str(self.ws / "none")}):
+            self.assertEqual(ask_owner.read_pulls(pulls[:1]), [{}])
+        self.assertLessEqual(ask_owner.READ_LIMIT_S, 5)
+
+    def test_the_change_is_in_the_line_the_owner_sees(self):
+        from hitl.held import headline
+        self.assertEqual(self.ask(self.CARDS[0][0], "--changes", "so that it is fast", "--context", "")[0], 0)
+        for question, changes, seen in self.CARDS:
+            with self.subTest(question):
+                rc, out, card = self.ask(question, "--changes", changes)
+                self.assertEqual((rc, headline(card)), (0, seen), out)
+                self.assertEqual(card.count(seen[-30:]), 1, "said once")
+
+    def test_the_code_stands_above_the_buttons_and_whole_under_details(self):
+        from hitl import held
+        _, _, card = self.ask("Merge #1?", "--changes", "so that it is fast")
+        note = "Code: 16 files, +1,639 -45. sync.py now reads each folder once. All parts under Details."
+        self.assertEqual(self.wire["subject"]["effects"], {"approve": note})
+        self.assertIn("approve", [a["id"] for a in self.wire["actions"]])
+        self.assertTrue(card.startswith(
+            "Merge #1, so that it is fast?\n\nWhat changes in the code:\n- sync.py: reads each folder once per file -> reads each "
+            "folder once\n- docs: nothing about it -> one line\nacme/shop#1: 16 files, +1,639 -45\n\nApproved and green."), card)
+        self.ask("Merge both?", "--changes", "so that it is fast", "--pr", "acme/shop#2")
+        self.assertIn("Code: 32 files, +3,278 -90 in 2 pull requests. ", self.wire["subject"]["effects"]["approve"])
+        self.ask("Merge #1?", "--changes", "so that it is fast", "--pr", "https://github.com/Acme/Shop/pull/1")
+        self.assertIn("Code: 16 files, +1,639 -45. ", self.wire["subject"]["effects"]["approve"], "named twice, counted once")
+        self.pull = {}
+        rc, out, card = self.ask("Merge #1?", "--changes", "so that it is fast")
+        self.assertEqual(rc, 0, "a card never waits for GitHub")
+        self.assertIn("Code: size unknown. sync.py", self.wire["subject"]["effects"]["approve"])
+        room = held.CLIENT_LINE_MAX - held.units("Code: size unknown. . All parts under Details.")
+        for length, rc in ((room, 0), (room + 1, 3)):
+            got, out, card = self.ask("Merge #1?", "--changes", "so that it is fast", "--code-short", "x" * length)
+            self.assertEqual(got, rc, out)
+        self.assertIn("--code-short is 1 characters too long", out)
+        self.assertIsNone(card, "refused, never cut")
+
+    def test_in_a_room_question_the_code_follows_the_question(self):
+        import pending_questions_ask as pq
+        self.ask("Merge #1?", "--changes", "so that it is fast")
+        dest = pq.Destination(bridge=pq.CARD_BRIDGE, channel="!r:x", question={
+            "task_id": "t", "execution_generation": 1, "owner": "@o:x", "reply_to": None, "thread_root": None})
+        lines = pq.room_question_call("q9", *self.sent[:4], self.sent[4], dest, "m" * 32)["arguments"]["prompt"].split("\n")
+        self.assertEqual(lines[0], "Merge #1, so that it is fast?")
+        self.assertEqual(lines[2], "What changes in the code:")
+        self.assertLess(lines.index("What changes in the code:"), lines.index("Approved and green."))
+
+    def test_a_line_that_would_be_folded_or_is_too_long_is_refused(self):
+        question, changes, _ = self.CARDS[0]
+        links = "Merge the fix (https://github.com/acme/shop/pull/12) and a test repair (https://github.com/acme/shop/pull/13)?"
+        for asked, said, why in ((question, f"{changes}. On a Mac nothing changes", "only up to"),
+                                 ("Merge the Windows change (#8066)? It is small, and it is one step of several.", changes, "only up to"),
+                                 (question, "so that it is fast,\ninstead of slow", "line break"),
+                                 ("Merge it?\n\nIt is small", "so that it is fast, instead of slow", "line break"),
+                                 (links, changes, "characters")):
+            with self.subTest(asked + said):
+                rc, out, card = self.ask(asked, "--changes", said)
+                self.assertEqual((rc, card), (3, None))
+                self.assertIn(why, out)
+                self.assertIn("Nothing was sent or recorded", out)
+                self.assertIn("for example", out)
+                self.assertEqual(list(self.ws.rglob("*")), [])
+        self.assertEqual(self.ask("Merge it? It is small.", "--changes", "so that it is fast")[0], 0, "short: shown whole")
+
+    def test_an_open_card_is_found_however_its_change_was_worded(self):
+        question, changes, seen = self.CARDS[1]
+        old, new = {"ask_id": "q1", "title": question}, {"ask_id": "q1", "title": seen}
+        cut = {"ask_id": "q1", "title": seen[:120]}
+        for card in (old, new, cut):
+            rc, out, sent = self.ask(question, "--changes", changes, "--unless-open", waiting=[card])
+            self.assertEqual((rc, sent), (0, None))
+            self.assertIn("already open: [q1]", out)
+        self.assertEqual(self.ask(question, "--changes", changes)[0], 0)
+        other = "so that nobody waits for the slowest answer"
+        asked = {"ask_id": "q9", "title": self.asked, "body": self.wire["message"]}
+        self.assertIsNone(self.ask(question, "--changes", other, "--unless-open", waiting=[asked])[2])
+        longer = {"ask_id": "q2", "title": "Merge #1, #2 and #3?", "body": "acme/shop#1: 1 file\nacme/shop#2: 1 file"}
+        self.assertIsNotNone(self.ask("Merge #1?", "--changes", other, "--unless-open", waiting=[longer])[2], "another card")
+
+    def test_a_card_about_another_pull_request_is_never_taken_for_this_one(self):
+        quiet = "which nobody notices yet and which prepares the next release"
+        ask = ("Merge the version bump?", "--changes", quiet)
+        self.ask(*ask)
+        for title in (self.asked, ask[0], self.asked[:120]):
+            there = {"ask_id": "q1", "title": title, "body": self.wire["message"].replace("shop#1:", "shop#12:")}
+            self.assertIsNotNone(self.ask(*ask, "--unless-open", waiting=[there])[2], title)
+
+    def test_questions_that_differ_only_after_120_characters_are_two(self):
+        long = "Merge the change that copies every folder of a workspace to the owner's other computer once per pass and not per file, "
+        self.assertGreaterEqual(len(long), 118)
+        self.ask(long + "for the Mac?", "--changes", "so that it is fast")
+        there = {"ask_id": "q1", "title": self.asked, "body": self.wire["message"]}
+        same = self.ask(long + "for the Mac?", "--changes", "so that it is fast", "--unless-open", waiting=[there])
+        self.assertIsNone(same[2], same[1])
+        self.assertIsNotNone(self.ask(long + "for Linux?", "--changes", "so that it is fast", "--unless-open", waiting=[there])[2])
+
+    def test_a_line_of_the_context_does_not_count_as_a_pull_request(self):
+        ask = ("Merge #1?", "--changes", "so that it is fast", "--context", "acme/shop#9: a later step")
+        self.ask(*ask)
+        there = {"ask_id": "q1", "title": self.asked, "body": self.wire["message"]}
+        self.assertIsNone(self.ask(*ask, "--unless-open", waiting=[there])[2])
+
+    def test_no_title_or_text_loses_the_change(self):
+        import pending_questions_outbox as outbox
+        _, changes, seen = self.CARDS[0]
+        self.assertEqual(outbox.one_line_title(seen), seen)
+        with mock.patch.object(ask_owner.reader, "_adapter", return_value=(None, "none")), \
+                mock.patch.object(ask_owner, "read_pulls", lambda refs: [PULL]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ask_owner.main([self.CARDS[0][0], "--kind", "merge", "--changes", changes, *self.given, "--workspace", str(self.ws)])
+        text, = (self.ws / "results").glob("proactive-*.txt")
+        self.assertIn(seen, text.read_text())
+        record, = (self.ws / "state" / "ask-owner").glob("*.json")
+        self.assertEqual(json.loads(record.read_text())["title"], seen)
 
 
 if __name__ == "__main__":

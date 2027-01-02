@@ -50,6 +50,12 @@ count (`python3 src/pending_questions_reader.py summary`).
   If the outbox cannot hold the question, NO row is written: the owner is still
   asked, and the report says nothing holds it. Read the output: a `FAILED` line is not an
   ask. Then continue; never block.
+- An ask to merge a pull request is `ask "<question>" --kind merge --pr <link>` with `--changes`, `--code` and
+  `--code-short`, plus the choices. The apps show only the question and the line above the buttons, so
+  `--changes "so that <after>, instead of <before>"` (what the owner or a user notices) becomes part of the
+  question, and `--code-short` stands above the buttons after the size from GitHub. Each
+  `--code "<part>: <before> -> <after>"` stands under Details. Without them the ask is refused (exit 3, nothing
+  sent or recorded).
 - From a pool worker that acts as its own agent, the text ask is queued under the name
   `result_publish.worker_published_path` gives it (`.by-<worker>`, unless it is bound for
   Discord, Slack or Telegram, which deliver it themselves), so that worker's own lane asks as its

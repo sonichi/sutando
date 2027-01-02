@@ -906,6 +906,26 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
                 self.assertEqual(first, head + asked if fits else asked)
                 self.assertEqual(above.startswith("Not run yet. "), not fits)
 
+    def test_the_headline_is_what_the_clients_show_before_details(self):
+        from hitl import held
+        long = "Merge it, so that " + "the sync is faster and " * 5 + "nothing waits"
+        for message, seen in (("Merge it? It's small.\n\nWhy", "Merge it? It's small."),
+                              (f"{long}?\n\nWhy", f"{long}?"), (f"{long}? It's small.", f"{long}?"),
+                              (f"{long}, e.g. here?", f"{long}, e.g."), (f"{long}。Ja", f"{long}。"),
+                              ("Heads up:\r\n\r\nMerge it?\r\nWhy", "Merge it?"), ("\n Merge it? \n", "Merge it?"),
+                              ("worker A (tmux session x-1)\nMerge it?", "Merge it?"), ("Merge it:", "Merge it:"), ("", "")):
+            with self.subTest(message):
+                self.assertEqual(held.headline(message), seen)
+
+    def test_a_long_one_sentence_question_stays_whole_while_its_words_are_checked(self):
+        from hitl import held
+        self._tap(answer="if safe")
+        card = self.mgr.get(self.req.id)
+        question = "Merge the change, so that " + "a sync reads each folder once and " * 4 + "takes less time?"
+        card.message = question + "\n\nWhy"
+        self.assertEqual(held.headline(held.shown(card)), question)
+        self.assertTrue(held.effects(card)["allow"].startswith("Not run yet. "))
+
     def test_a_yes_from_an_old_card_is_not_held_and_a_late_note_never_replaces_a_finding(self):
         shown = self.req.revision
         self._tap(answer="if safe")
