@@ -18,6 +18,7 @@ isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -399,8 +400,13 @@ class TheLaunchers(Base):
             self.assertNotIn("--allow-core", text, name)
         core = [p for p in (ROOT / "src" / "agent").rglob("*") if p.is_file() and p.suffix in (".sh", ".py", ".ts")]
         self.assertTrue(core)
+        guard = ROOT / "src" / "agent" / "tmux-socket-guard.sh"
+        self.assertIn(guard, core)
         for p in core:
-            self.assertNotIn(C.MCP_WORKER_CREDENTIAL_ENV, p.read_text(errors="ignore"), p)
+            text = p.read_text(errors="ignore")
+            if p == guard:  # it may name it, only in the one list of worker variables the core clears
+                text = re.sub(r"^SUTANDO_WORKER_ROUTING_VARS=\(.*?^\)$", "", text, count=1, flags=re.M | re.S)
+            self.assertNotIn(C.MCP_WORKER_CREDENTIAL_ENV, text, p)
 
 
 if __name__ == "__main__":
