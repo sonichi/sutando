@@ -280,8 +280,8 @@ roots; containment is as for `pending_questions_store`; `--question-gate <path>`
 runs them all in skill-name order after its own input checks, and when any refuses prints each
 reason, sends and records nothing, and exits 3. With none declared it asks as it always has. A gate
 whose `refusal` takes a third argument, `refusal(question, context, card)`, also gets the card as a
-dict: `default`, `reason`, `options` (a list of `(label, what)`), `kind`, `users_get_it`,
-`work_together` and `acts_on_answer`, each as the sender gave it or `None`. Every declaration
+dict: `default`, `reason`, `options` (a list of `(label, what)`), `kind`, `changes`, `code` (a list), `code_short`,
+`users_get_it`, `work_together` and `acts_on_answer`, each as the sender gave it or `None`. Every declaration
 counts: if any declared gate cannot run (its script missing or outside the skill, a load failure, or
 it raises), ask-owner holds the question even when another declaration works: it names the problem,
 sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to

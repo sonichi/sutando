@@ -1398,6 +1398,7 @@ class OwnerQuestion(_Ws):
                                               "Escalate=Ping Pro Dev again now, marked urgent"])
         self.assertIn("--unless-open", argv)
         self.assertEqual(argv[argv.index("--acts-on-answer") + 1], "self", "the click comes back to this loop")
+        self.assertEqual(argv[argv.index("--kind") + 1], "other", "a linked change never makes it a merge ask")
 
     def test_no_proposal_is_no_question(self):
         for proposal in (None, {}, {"option": "drop", "at": "2026-12-20T00:00:00+00:00"}, "drop",

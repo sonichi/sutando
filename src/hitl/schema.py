@@ -265,7 +265,7 @@ class HumanRequirement:
                                      and 0 <= at <= WIRE_INT_MAX else {})}
         if (self.subject or {}).get("superseded") is True:
             subject["superseded"] = True  # closed for a fresh card: a done receipt here is not success
-        effects = held.effects(self)
+        effects = {**((self.subject or {}).get("effects") or {}), **held.effects(self)}
         if effects:
             subject["effects"] = effects
         if subject:

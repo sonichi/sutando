@@ -63,13 +63,24 @@ SUMMARY author=<login> email=<owner email> repos=1 prs=44 not_mine=3 due=12 comp
 | `conflicting` | `merge-base` | Merge the base into the branch (`git merge origin/<base>`), resolve, run the tests the conflict touched, push. No rebase, no force-push. |
 | `ci_red` | `triage-ci` | `python3 skills/review-preflight/scripts/ci-triage.py <N> --repo <o/r>` maps failing checks to filed issues. Caused by this PR: fix and push. Already failing on the base or filed: comment the issue link once and record it. |
 | `behind` | `merge-base` | `gh pr update-branch <N> --repo <o/r>` (a merge, not a rebase). A mechanical base merge needs no reviewer ping. |
-| `approved` | `ask-owner` | Approved on the current head, mergeable, CI not red: ask the owner once with `scripts/ask-owner.py` (with `--option` and `--acts-on-answer self`, so it is a card). Do not merge and do not enqueue: a merge queue merges, and merging is the owner's call. |
+| `approved` | `ask-owner` | Approved on the current head, mergeable, CI not red: ask the owner once with `scripts/ask-owner.py --kind merge --pr <link>` and the parts below (with `--default`, `--option` and `--acts-on-answer self`, so it is a card). Do not merge and do not enqueue: a merge queue merges, and merging is the owner's call. |
 | `needs_reviewer` | `request-review` | No reviewer requested and no review yet. Pick reviewers with the `collaboration-intelligence` skill, request them on GitHub, and notify them where they read (step 4). |
 | `approved_ci_pending`, `waiting_review`, `queued` | `none` | Nothing to do this pass. |
 | `unknown` | `recheck` | GitHub has not computed mergeability yet; the next pass sees it. |
 
 A PR can carry several classes; fixing the primary one often clears the rest in the same
 push. Before each push, re-read the PR (`gh pr view`): another session may have moved it.
+
+**What a merge card says.** The apps show a card's question and one line above its buttons, and fold the
+rest behind "Details". So `--kind merge` needs these, and the card is refused without them:
+
+- `--changes "so that <after>, instead of <before>"`: what he or a user NOTICES. It becomes the rest of the
+  question. Not how it is built, why it was made or whether tests pass. If nobody notices anything yet, say
+  that: `"which nobody notices yet and which prepares <what>"`.
+- `--code "<part>: <before> -> <after>"`, once for each main file or part: what changes in the code, in
+  plain words. All of them stand first under Details.
+- `--code-short "<the one to three main parts>"`: the line above the buttons, after the size, which is read
+  from GitHub for each `--pr`.
 
 **Pace.** Fixes are real work. Take at most five fix-class PRs (`fix`, `merge-base` with a
 conflict, `triage-ci` that needs a fix) per pass, oldest update first; heavy ones go to a

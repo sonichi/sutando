@@ -58,7 +58,7 @@ def safe_ask_id(ask_id) -> str:
 
 
 def one_line_title(question: str) -> str:
-    return " ".join(neutralize_markers(question or "").split())[:120] or "(empty question)"
+    return " ".join(neutralize_markers(question or "").split())[:240] or "(empty question)"
 
 
 def store_history(workspace) -> bool:
