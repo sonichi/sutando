@@ -432,9 +432,49 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'task_workstreams Windows import failed' }
           if ($failures.Count) { throw ($failures -join "; ") }
 
+      - name: Run Windows TypeScript integrations
+        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
+        shell: pwsh
+        run: |
+          .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\task-bridge-result-scan-error.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'task-bridge-result-scan-error.test.ts failed' }
+          .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\windows-clipboard-failures.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'windows-clipboard-failures.test.ts failed' }
+          .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\voice-agent-crash-only.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'voice-agent-crash-only.test.ts failed' }
+
+      - name: Compile Windows Python entry points
+        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
+        run: >-
+          python -m py_compile
+          src/screen-capture-server.py
+          src/sutando_platform.py
+          src/health-check.py
+          src/cli_wedge.py
+          src/file_lock.py
+          src/task_workstreams.py
+
+  # Beside the job above, so that together they can't reach its time limit.
+  windows-psmux:
+    name: Real psmux panes
+    runs-on: windows-latest
+    timeout-minutes: 20
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'windows-ci'))
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       # The multiplexer the desktop app ships as tmux.exe, at the same version and checksum.
       - name: Run guarded sends in a real psmux pane
-        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
         shell: pwsh
         env:
           PSMUX_VERSION: 3.4.0
@@ -457,25 +497,3 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'codex-core-windows-live.test.py failed' }
           python tests/claude-core-windows-live.test.py
           if ($LASTEXITCODE -ne 0) { throw 'claude-core-windows-live.test.py failed' }
-
-      - name: Run Windows TypeScript integrations
-        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
-        shell: pwsh
-        run: |
-          .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\task-bridge-result-scan-error.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'task-bridge-result-scan-error.test.ts failed' }
-          .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\windows-clipboard-failures.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'windows-clipboard-failures.test.ts failed' }
-          .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\voice-agent-crash-only.test.ts
-          if ($LASTEXITCODE -ne 0) { throw 'voice-agent-crash-only.test.ts failed' }
-
-      - name: Compile Windows Python entry points
-        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
-        run: >-
-          python -m py_compile
-          src/screen-capture-server.py
-          src/sutando_platform.py
-          src/health-check.py
-          src/cli_wedge.py
-          src/file_lock.py
-          src/task_workstreams.py
