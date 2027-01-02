@@ -1450,6 +1450,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(media_path.read_bytes())
         elif path == "/logs/voice":
+            # The same gate as /tasks/history. The web client's "Copy logs" reads it through its own /api/voice-log.
+            if not self.check_private_history_auth():
+                return
             # Return last 30 lines of voice-agent.log for debugging.
             # Canonical path is logs/voice-agent.log (see startup.sh:153,
             # health-check.py:288, check-pending-questions.py:24). The
@@ -1459,9 +1462,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log_file = WORKSPACE_DIR / "logs" / "voice-agent.log"
             if log_file.exists():
                 lines = log_file.read_text().splitlines()[-30:]
-                self.send_json(200, {"lines": lines})
+                self.send_private_json(200, {"lines": lines})
             else:
-                self.send_json(404, {"error": "voice-agent.log not found"})
+                self.send_private_json(404, {"error": "voice-agent.log not found"})
         elif path == "/":
             # Serve task submission form (works from phone on same Wi-Fi)
             self.send_response(200)

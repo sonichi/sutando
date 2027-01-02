@@ -194,7 +194,12 @@ def test_all_three_display_paths_share_order_and_history_is_quiet() -> None:
     proxy = SOURCE[SOURCE.index("Task history carries owner prompts"):SOURCE.index("if (url.pathname === BROWSER_TRANSPORT_ROUTE)")]
     assert "SUTANDO_API_TOKEN" in proxy
     assert "isLoopbackAddress(req.socket.remoteAddress)" in proxy
-    assert "task history is local-only" in proxy
+    assert "task history and the voice log are local-only" in proxy
+
+    # "Copy logs" reads the voice log through the same proxy, never from the agent API directly.
+    assert "'/api/voice-log': '/logs/voice'" in proxy
+    assert "fetch('/api/voice-log')" in SOURCE
+    assert "+ '/logs/voice'" not in SOURCE
 
 
 def main() -> None:

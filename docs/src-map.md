@@ -264,6 +264,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`reachability-endpoints.ts`** — Direct-reachability endpoint detection (US-10, Tier 2b) — "call your agent from another device and still reach YOUR core, directly, without routing through the cloud."
 - **`read-event.sh`** — shellcheck shell=bash Read lines with a time limit: the watcher's announcements in a notifier, and fswatch's paths in the watcher.
 - **`read_discord_channel.py`** — Gated Discord channel reader — compatibility wrapper over the shared reader and the shared contextNotFrom policy.
+- **`rebinding-safe-host.ts`** — Which Host names a private route of the web client answers to: the rule of local_api_gate.rebinding_safe_host (loopback names, *.localhost, IP literals and declared names).
 - **`recording-state.ts`** — Shared recording state — used by both browser-tools.ts (describeScreenTool) and recording-tools.ts (scrollAndDescribeTool, screenRecordTool, etc.)
 - **`recording-tools.ts`** — Recording, video playback, and scroll-and-describe tools.
 - **`recovery_actions.py`** — recovery_actions.py — the host executor for recovery buttons on blocked cards (C2 -> C3).

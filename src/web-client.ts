@@ -19,6 +19,7 @@ import { CHAT_HTML } from './chat-ui.js';
 import { OVERLAY_MANAGER_HTML } from './overlay-manager-ui.js';
 import { resolveWorkspace, statusReadPath } from './workspace_default.js';
 import { readBodyCapped } from './http-body-limit.js';
+import { rebindingSafeHost } from './rebinding-safe-host.js';
 
 const HTTP_PORT = Number(process.env.CLIENT_PORT) || 8080;
 const HTTP_HOST = process.env.CLIENT_HOST || '0.0.0.0'; // '0.0.0.0' binds to all interfaces for EC2
@@ -2833,8 +2834,7 @@ window.toggle = toggle;
 
 // ─── Suggestion chips ─────────────────────────────────────
 function copyLogs() {
-  var apiBase = 'http://' + location.hostname + ':7843';
-  fetch(apiBase + '/logs/voice').then(function(r) { return r.json(); }).then(function(d) {
+  fetch('/api/voice-log').then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(function(d) {
     var text = (d.lines || []).join(String.fromCharCode(10));
     navigator.clipboard.writeText(text).then(function() {
       addSystem('Logs copied to clipboard (last 30 lines). Paste in Discord or GitHub issue.');
@@ -4298,12 +4298,16 @@ tick();setInterval(tick,1000);
 const server = createServer((req, res) => {
 	const url = new URL(req.url || '/', `http://${req.headers.host}`);
 
-	// Task history carries owner prompts and result bodies. Keep it behind the
+	// Task history carries owner prompts and result bodies, the voice log is private too. Keep them behind the
 	// dashboard's same-origin server, forward the configured bearer token, and
 	// reject LAN callers unless the owner explicitly enabled LAN sharing.
-	if (url.pathname === '/api/task-history' || url.pathname === '/api/task-workstreams/infer') {
-		const isHistory = url.pathname === '/api/task-history';
-		const expectedMethod = isHistory ? 'GET' : 'POST';
+	const privatePath = ({
+		'/api/task-history': '/tasks/history',
+		'/api/voice-log': '/logs/voice',
+		'/api/task-workstreams/infer': '/tasks/workstreams/infer',
+	} as Record<string, string | undefined>)[url.pathname];
+	if (privatePath) {
+		const expectedMethod = url.pathname === '/api/task-workstreams/infer' ? 'POST' : 'GET';
 		if (req.method !== expectedMethod) {
 			res.writeHead(405, { 'Content-Type': 'application/json', 'Allow': expectedMethod });
 			res.end(JSON.stringify({ error: 'method not allowed' }));
@@ -4311,7 +4315,13 @@ const server = createServer((req, res) => {
 		}
 		if (!LAN_SHARE && !isLoopbackAddress(req.socket.remoteAddress)) {
 			res.writeHead(403, { 'Content-Type': 'application/json' });
-			res.end(JSON.stringify({ error: 'task history is local-only' }));
+			res.end(JSON.stringify({ error: 'task history and the voice log are local-only' }));
+			return;
+		}
+		// The agent API's own Host rule, applied here because this request carries the bearer.
+		if (privatePath === '/logs/voice' && !rebindingSafeHost(url.hostname, process.env.AGENT_API_ALLOWED_HOSTS)) {
+			res.writeHead(403, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ error: 'host not allowed' }));
 			return;
 		}
 		const token = process.env.SUTANDO_API_TOKEN || '';
@@ -4320,7 +4330,7 @@ const server = createServer((req, res) => {
 		const proxyReq = httpRequest({
 			host: '127.0.0.1',
 			port: 7843,
-			path: isHistory ? '/tasks/history' : '/tasks/workstreams/infer',
+			path: privatePath,
 			method: expectedMethod,
 			headers,
 		}, (proxyRes) => {
