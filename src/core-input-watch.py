@@ -1167,7 +1167,7 @@ def app_gateway_pattern(app_data):
     parts = [re.sub(r"([][\\.^$*+?(){}|])", r"\\\1", p) for p in re.split(r"[/\\]", app_data.rstrip("/\\"))]
     sep = r"[/\\]"
     return (sep.join(parts + ["engine", ""]) + rf"([^/\\]+{sep}\.\.{sep})?" + sep.join(["runtime", "python", ""])
-            + rf".*([/\\]| )remote-gateway-bridge\.py")
+            + r".*([/\\]| )remote-gateway-bridge\.py")
 
 
 def gateway_alive(app_data, state_dir=None):
