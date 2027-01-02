@@ -85,6 +85,17 @@ class LimitRecovery(unittest.TestCase):
         self.assertEqual(sup.pl.reset_at("resets Nov 6, 3am (UTC)", NOW), NOW + 15 * 3600)
         self.assertEqual(sup.pl.reset_at("resets Nov 5, 11:30am (UTC)", NOW), NOW - 1800)
 
+    def test_a_date_with_its_year(self):
+        now, want = (datetime(2026, 12, 31, 14, tzinfo=timezone.utc).timestamp(),
+                     datetime(2027, 1, 5, 13, tzinfo=timezone.utc).timestamp())
+        for words in ("Jan 5, 2027 at 1pm", "Jan 5, 2027, 1pm", "Jan 5, 2027 1:00pm", "Jan 5 at 1pm"):
+            with self.subTest(words):
+                self.assertEqual(sup.pl.reset_at(f"You've hit your Fable limit · resets {words} (UTC)", now), want)
+        self.assertEqual(sup.pl.reset_at("resets Jan 5, 2028 at 1pm (UTC)", now), want + 365 * 86400)
+        for wrong in ("Jan 35, 2027 at 1pm", "Foo 5, 2027 at 1pm", "Feb 29, 2027 at 1pm", "Jan 5, 2027 at 13pm"):
+            with self.subTest(wrong):
+                self.assertIsNone(sup.pl.reset_at(f"resets {wrong} (UTC)", now))
+
     def test_future_reset_waits_even_without_a_watcher(self):
         obs = self.observation(" · resets Nov 5 at 2pm (UTC)")
         state, action = self.tick(ps.SupervisionState(), obs, NOW)

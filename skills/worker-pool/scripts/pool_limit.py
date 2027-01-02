@@ -41,9 +41,10 @@ def _parse(value, now):
     explicit_today = value.lower().startswith("today ")
     value = re.sub(r"^(?:today|tomorrow)\s+", "", value, flags=re.I)
     value = re.sub(r"\s+at\s+", " ", value, flags=re.I)
+    value = re.sub(r",?\s+(\d{4}),?\s+", r" \1 ", value)        # "Jan 5, 2027, 1pm"
     value = re.sub(r"\s+(am|pm)$", r"\1", value, flags=re.I)
     for pattern in ("%b %d %I:%M%p", "%b %d %I%p", "%b %d, %I:%M%p", "%b %d, %I%p", "%I:%M%p", "%I%p", "%H:%M",
-                    "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S%z"):
+                    "%b %d %Y %I:%M%p", "%b %d %Y %I%p", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S%z"):
         try:
             parsed = datetime.strptime(f"{today.year} {value}", f"%Y {pattern}") if "%Y" not in pattern else datetime.strptime(value, pattern)
         except ValueError:

@@ -136,8 +136,8 @@ _RATE = re.compile(r"\brate_limit_error\b|\brate[ -]?limit(?:ed)?\b|\btoo many r
                    r"|\b(?:API ?Error|HTTP(?:/[\d.]+)?|status(?:_?code)?)\"?\s*[:=]?\s*429\b", re.I)
 
 _RESET_EPOCH = re.compile(r"\|(\d{10})\b")
-# "resets 3pm" / "resets Nov 28 at 1pm", and the limit menu's "continue automatically at Nov 28 at 1pm".
-_RESET_CLOCK = re.compile(r"\b(?:resets?|continue automatically)\s+(?:at\s+|on\s+)?(?:([A-Z][a-z]{2})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b(?:\s*\(([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\))?", re.I)
+# "resets 3pm" / "resets Nov 28 at 1pm" / "resets Jan 5, 2027 at 1pm", and the limit menu's "continue automatically at Nov 28 at 1pm".
+_RESET_CLOCK = re.compile(r"\b(?:resets?|continue automatically)\s+(?:at\s+|on\s+)?(?:([A-Z][a-z]{2})[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b(?:\s*\(([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)*)\))?", re.I)
 _MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 _RESET_IN = re.compile(r"\bresets?\s+in\s+(\d+)\s*(h|hours?|m|mins?|minutes?)\b", re.I)
 _RETRY_AFTER = re.compile(r"\bretry[- ]after\D{0,3}(\d+)\b", re.I)
@@ -170,22 +170,25 @@ def _zone(name: Optional[str]):
 
 def parse_reset(text: str, at: float) -> Optional[float]:
     """The lift time a refusal message states, as epoch seconds, else None. It lies after `at`, or, for a
-    clock time with no date, less than JUST_PASSED_S before it: a screen outlives the reset it names."""
+    clock time with no date or a date with its year, less than JUST_PASSED_S before it: a screen outlives
+    the reset it names."""
     m = _RESET_EPOCH.search(text)
     if m:
         return float(m.group(1))
     m = _RESET_CLOCK.search(text)
     if m:
-        month, day, hour, minute, ampm, zone = m.groups()
+        month, day, year, hour, minute, ampm, zone = m.groups()
         hour = int(hour) % 12 + (12 if ampm.lower() == "pm" else 0)
         tz = _zone(zone)
         base = datetime.fromtimestamp(at, tz) if tz else datetime.fromtimestamp(at)
         when = base.replace(hour=hour, minute=int(minute or 0), second=0, microsecond=0)
         if month:
             try:
-                when = when.replace(month=_MONTHS.index(month.lower()) + 1, day=int(day))
+                when = when.replace(year=int(year or when.year), month=_MONTHS.index(month.lower()) + 1, day=int(day))
             except ValueError:
                 return None
+            if year:
+                return when.timestamp() if at - when.timestamp() < JUST_PASSED_S else None
             if when.timestamp() <= at:
                 when = when.replace(year=when.year + 1)
         elif at - when.timestamp() >= JUST_PASSED_S:
