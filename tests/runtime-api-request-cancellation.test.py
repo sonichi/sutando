@@ -198,7 +198,7 @@ class RequestCancellationTests(unittest.TestCase):
                 self.assertEqual(cancelled["op"], "edit")
                 self.assertEqual(cancelled["event_id"], "$synthetic-" + before.id)
                 self.assertEqual(cancelled["extra_content"][WIRE_FIELD]["status"], "cancelled")
-                self.assertIn("Cancelled", cancelled["body"])
+                self.assertTrue(cancelled["body"].startswith("Closed, no answer needed\n"), cancelled["body"])
                 self.assertEqual(self.cli("task", "status", tid), {"taskId": tid, "state": "pending"})
                 snapshots[rid] = self.snapshot(rid)
                 self.cli("request", "cancel", rid)
