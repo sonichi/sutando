@@ -1,4 +1,5 @@
 """late(text, now): the sentences that set a date well ahead for work and name nothing it waits for.
+ahead(text, now): every sentence that names a time well ahead, whatever it says about it.
 
 Words only, English only: nothing is looked up, and a wrong answer costs one question.
 """
@@ -25,6 +26,14 @@ DATE = re.compile(rf"\b({_M})\b\.? (\d{{1,2}})\b(?:,? (20\d\d)\b)?", re.I)
 WEEKDAY = re.compile(rf"\b({_D})\b", re.I)
 _TIME = rf"(?:tomorrow|tonight|today|noon|midnight|(?:{_D})\b|(?:{_M})\b\.? \d|\d{{1,2}}(?::\d\d)?\s?(?:AM|PM))"
 DUE = re.compile(rf"\b(?:by|due|no later than)\b:?[\s*_~]*(?:around |about |latest |on |in |the )?{_TIME}", re.I)
+
+# One time as written, its day and clock together. A short day name needs its capital: "sat" and "sun" are words.
+_CLOCK = rf"(?:{CLOCK.pattern})(?:{ZONE.pattern}\)?)?"
+_CLOCKS = rf"{_CLOCK}(?:\s?(?:-|–|to|and)\s?{_CLOCK})?"
+_DAY = (rf"(?:(?:next )?\b(?:{'|'.join(DAYS)}|(?-i:{'|'.join(d[:3].title() for d in DAYS)}))\b"
+        rf"|{DATE.pattern}|\b(?:tomorrow|tonight|today)\b)")
+MOMENT = re.compile(rf"(?:{_CLOCKS},? (?:on )?)?{_DAY}(?:,? {_DAY})*"
+                    rf"(?:(?:(?!{_DAY}).){{0,20}}?{_CLOCKS}(?!,? (?:on )?{_DAY}))?|{_CLOCKS}", re.I)
 
 # A date somebody else set, or one that is already history.
 TOLD = re.compile(r"\b(?:promised|reminder|was|were|had|did|merged|arrived|landed|closed|missed|instead of"
@@ -76,7 +85,8 @@ def when(words: str, now: dt.datetime) -> Optional[dt.datetime]:
     if day is None and re.search(r"\btomorrow\b", words, re.I):
         day = today + dt.timedelta(1)
     elif day is None and weekday:
-        day = today + dt.timedelta((DAY[weekday[1].lower()] - today.weekday()) % 7)
+        days = (DAY[weekday[1].lower()] - today.weekday()) % 7
+        day = today + dt.timedelta(days or 7 * bool(re.search(r"\bnext $", words[:weekday.start()], re.I)))
     if day is None and clock is None:
         return None
     hour, minute = 18, 0
@@ -86,6 +96,19 @@ def when(words: str, now: dt.datetime) -> Optional[dt.datetime]:
         hour = int(clock[1]) % 12 + (12 if clock[3].upper() == "PM" else 0)
         minute = int(clock[2] or 0)
     return dt.datetime.combine(day or today, dt.time(hour, minute), now.tzinfo)
+
+
+def ahead(text: str, now: Optional[dt.datetime] = None, minutes: float = 120) -> List[str]:
+    now = now or dt.datetime.now().astimezone()
+
+    def far(words: str) -> bool:
+        at = when(words, now)
+        # Today's date with no clock sets no time.
+        return at is not None and (at - now).total_seconds() > minutes * 60 and (
+            at.date() != now.date() or bool(CLOCK.search(words)))
+
+    return [line for line in sentences(text)
+            if not TOLD.search(line) and any(far(m[0]) for m in MOMENT.finditer(line))]
 
 
 def late(text: str, now: Optional[dt.datetime] = None, minutes: float = 120) -> List[str]:

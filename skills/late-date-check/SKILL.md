@@ -1,6 +1,6 @@
 ---
 name: late-date-check
-description: "One question before a late date goes out, off until a computer turns it on (LATE_DATE_CHECK=on). When an agent is about to write that work is due more than two hours from now and names nothing it waits for, it is asked once: start it now, ask for it now, or say what it waits for. Sent again, changed or not, the text goes out. Runs inside the senders; use it directly only to read the week's counts (`late_date_gate.py report`)."
+description: "One question before a late date goes out, off until a computer turns it on (LATE_DATE_CHECK=on). When an agent is about to tell its owner any time more than two hours from now, or to write to others that work is due then and name nothing it waits for, it is asked once: start it now, ask for it now, or keep the date. Sent again, changed or not, the text goes out. Runs inside the senders; use it directly only to read the week's counts (`late_date_gate.py report`)."
 user-invocable: false
 ---
 
@@ -12,10 +12,14 @@ skill asks the same when one is written in a message.
 
 ## What it does
 
-- **It looks for** "by", "due" or "no later than" with a time more than `LATE_DATE_MINUTES` (120)
-  ahead. Quotes, code and links are left out.
-- **It stays silent** when the same or the next sentence names what the work waits for, or when the
-  sentence reports a date that is already history.
+- **In a text for the owner it looks for** any time more than `LATE_DATE_MINUTES` (120) ahead,
+  whatever the verb and whether or not a reason is named: a reason doesn't show that anybody asked for
+  it sooner. These are results only the owner reads (his own DM's tasks, and proactive results that
+  name no other room) and room messages to his DM. When that can't be told, the text counts as not his.
+- **In any other text it looks for** "by", "due" or "no later than" with such a time, and stays silent
+  when the same or the next sentence names what the work waits for.
+- **In both it leaves out** quotes, code and links, and sentences with a word that reports history
+  ("merged", "was", "promised").
 - **It asks once.** The first send is turned back with the question. The next send to the same place
   goes out, changed or not. Nothing is rewritten.
 - **Any fault of its own lets the text go out.** A question is asked only after it is on record.
@@ -53,5 +57,14 @@ again`. The log holds the sentence it asked about, so it stays on this computer,
 
 ## Limits
 
-It reads English only. It can't tell whether "waits for" is true. It doesn't see a date written in
-other words ("on Thursday"), or work that nobody dated.
+It reads English only. It can't tell whether "waits for" is true, and it doesn't see work nobody dated.
+
+In texts for the owner:
+
+- It finds a time, it doesn't understand the sentence. A weekday is read as the next one, so "on Monday
+  it failed" is asked about. A history word silences its whole sentence, so "it was approved and comes
+  on Monday" is not.
+- A weekday that is today's name means today, unless "next" stands before it. A clock with no day
+  means today, so "at 9 AM" written in the afternoon counts as past.
+- It doesn't read "in three days", "next week", "January 2nd", "2 p.m.", "17:00" or "2027-01-05".
+- `late_date_gate.py ask` doesn't know who reads the text, so it uses the narrower rule.

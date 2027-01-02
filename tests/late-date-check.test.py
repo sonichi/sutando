@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
 
@@ -103,6 +104,49 @@ class Rule(unittest.TestCase):
     def test_no_text_breaks_it(self):
         for text in ("", "by Feb 30, 5 PM", "by " * 5000, "due 99 PM", "\x00by Friday"):
             self.late(text)
+
+
+FRIDAY = dt.datetime(2027, 1, 1, 15, 57, tzinfo=ZoneInfo("America/Los_Angeles"))
+OWNER_ASKED = ("Your card for s.space comes on Monday, after 2 PM PT.", "It follows on Wednesday morning.",
+               "It starts Saturday, January 2, 9 AM.", "Not before January 5.", "It goes out after 9 PM tonight.",
+               "I'll send it tomorrow.", "It comes on Monday, after the switch, because the release waits.",
+               "Reported December 30, it goes out after 9 PM tonight.", "It runs midnight-2 AM.",
+               "It comes next Friday.", "It comes at 9 AM on Monday.", "It comes Friday at 9 PM.")
+OWNER_SILENT = ("It merged on December 30.", "It starts at 4:30 PM PT.", "He wrote \"it comes on Monday\".",
+                "`on Monday`", "> on Monday", "It ran December 30, 2 PM-9 PM.", "It ran on December 30 at 9 PM.",
+                "Today is Friday, January 1.", "It sat in the sun.", "It is done.", "You may see 5 of them.")
+
+
+class ForTheOwner(unittest.TestCase):
+    """The clock: Friday 2027-01-01 15:57 in Los Angeles."""
+    def ahead(self, text, **kw):
+        return late_date.ahead(text, FRIDAY, **kw)
+
+    def test_any_time_well_ahead_is_found_whatever_the_verb_or_the_reason(self):
+        for text in OWNER_ASKED:
+            with self.subTest(text=text):
+                self.assertEqual(self.ahead(text), [text])
+
+    def test_past_near_quoted_and_missing_times_are_not(self):
+        for text in OWNER_SILENT:
+            with self.subTest(text=text):
+                self.assertEqual(self.ahead(text), [])
+
+    def test_the_narrow_rule_is_silent_on_these_verbs(self):
+        for text in OWNER_ASKED:
+            self.assertEqual(late_date.late(text, FRIDAY), [])
+
+    def test_the_times_are_read_right(self):
+        for words, want in (("Monday, after 2 PM PT", (4, 14)), ("Wednesday morning", (6, 18)),
+                            ("Saturday, January 2, 9 AM", (2, 9)), ("January 5", (5, 18)),
+                            ("9 PM tonight", (1, 21)), ("tomorrow", (2, 18)), ("next Friday", (8, 18))):
+            with self.subTest(words=words):
+                at = late_date.when(words, FRIDAY)
+                self.assertEqual((at.day, at.hour), want)
+
+    def test_no_text_breaks_it(self):
+        for text in ("", "Feb 30, 5 PM", "Monday " * 3000, "99 PM", "2 PM-" * 3000, "\x00 on Friday"):
+            self.ahead(text)
 
 
 class _Ws(unittest.TestCase):
@@ -235,6 +279,61 @@ class Switch(_Ws):
     def test_a_bad_limit_falls_back(self):
         with mock.patch.dict(os.environ, {"LATE_DATE_CHECK": "on", "LATE_DATE_MINUTES": "soon"}):
             self.assertTrue(self.ask(FAR))
+
+
+class WhoReadsIt(_Ws):
+    """The wide rule is for what the owner alone reads; `TEXT` is silent under the narrow one."""
+    TEXT = "Your card comes on January 1, 2099, after the switch."
+    OWNER_DM = "id: {tid}\nsource: ag2space\nchannel_id: !dm:hs\nchannel_kind: dm\naccess_tier: owner\ntask: hi\n"
+
+    def setUp(self):
+        super().setUp()
+        (self.ws / "state" / "owner-routing.json").write_text(json.dumps({"owner_dm": "!dm:hs", "private": True}))
+
+    def asked(self, name, text=TEXT):
+        return gate.check(self.ws / "results" / name, text, self.ws)[0]
+
+    def test_results_of_tasks(self):
+        other_room = self.OWNER_DM.replace("!dm:hs", "!r:hs").replace("kind: dm", "kind: room")
+        for tid, task, wide in (("task-1", self.OWNER_DM, True), ("task-2", other_room, False),
+                                ("task-3", self.OWNER_DM.replace("tier: owner", "tier: team"), False),
+                                ("task-4", None, False)):
+            with self.subTest(tid=tid):
+                if task:
+                    (self.ws / "tasks" / f"{tid}.txt").write_text(task.format(tid=tid))
+                self.assertEqual(bool(self.asked(f"{tid}.txt", f"{self.TEXT} {tid}")), wide)
+        (self.ws / "tasks" / "task-5.txt").write_text(self.OWNER_DM.format(tid="task-5"))
+        self.assertEqual(self.asked("task-5.txt", f"[channel: !r:hs]\n{self.TEXT} 5"), "")
+
+    def test_proactive_results(self):
+        for name, lead, wide in (("proactive-a.txt", "", True), ("proactive-b.to-ag2space.txt", "", True),
+                                 ("proactive-c.txt", "[channel: !r:hs]\n", False),
+                                 ("proactive-d.txt", "[channel: !dm:hs]\n", True),
+                                 ("proactive-about-task-6--1.txt", "", True),
+                                 ("proactive-about-task-6--2.txt", "[channel: !r:hs]\n", False)):
+            with self.subTest(name=name):
+                self.assertEqual(bool(self.asked(name, f"{lead}{self.TEXT} {name}")), wide)
+
+    def test_room_messages(self):
+        for room, wide in (("!r:hs", False), ("!dm:hs", True), (None, False)):
+            with self.subTest(room=room):
+                payload = {"tool_name": "x__room_action_execute", "tool_input": {
+                    "action": "room.message.send", "room_id": room, "arguments": {"body": f"{self.TEXT} {room}"}}}
+                self.assertEqual(bool(gate.hook(payload, self.ws)), wide)
+
+    def test_who_reads_it_cannot_be_told_means_not_the_owner(self):
+        (self.ws / "tasks" / "task-8.txt").write_text(self.OWNER_DM.format(tid="task-8"))
+        with mock.patch("connections.task_home", side_effect=OSError), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.asked("task-8.txt"), "")
+            self.assertTrue(self.asked("task-8.txt", FAR), "the narrow rule still runs")
+
+    def test_the_question_asks_in_order_and_the_same_text_then_goes_out(self):
+        said = self.asked("proactive-a.txt")
+        parts = ("(a) Is it work only an agent", "(b) Does it wait for somebody else", "asked them",
+                 "(c) Will it need the owner's yes?", "in parallel with the reviews", "(d)", "send the same text again")
+        at = [said.find(p) for p in parts]
+        self.assertTrue(-1 not in at and at == sorted(at), said)
+        self.assertEqual(self.asked("proactive-a.txt"), "")
 
 
 class Callers(_Ws):
