@@ -16,23 +16,32 @@ from local_record import write_whole
 
 ASK_TTL_S = 86400  # an unanswered ask ends after a day, and its buttons with it
 MENUS = ("state", "asked-menus")
+ENDED = "this ask has already ended; ask again as a new one"
+
+
+def _end(first: float) -> int:
+    return int((first + ASK_TTL_S) * 1000)
 
 
 def ends_ms(asks: bool, now: float) -> Optional[int]:
     """When an asked menu ends (`expires_at`); None for one the owner opened."""
-    return int((now + ASK_TTL_S) * 1000) if asks else None
+    return _end(now) if asks else None
 
 
 def _short(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
-def own(card: dict, operation_id: str, asks: bool) -> tuple:
-    """(card, how long its buttons act). An asked menu gets an id no other menu has, the same one for a
-    repeat of the same send, so closing it says nothing about the next menu of its kind."""
+def own(ws: Path, card: dict, operation_id: str, asks: bool, now: float) -> tuple:
+    """(card, how long its buttons act). An asked menu gets an id no other menu has, and its end counts from
+    when this send was first meant: a repeat of the same send has the same id and the same end."""
     if not asks:
         return card, issued_cards.TTL_S
-    return dict(card, id=f"{card['id']}.{_short(operation_id)}"), ASK_TTL_S
+    try:
+        first = issued_cards.intend(ws, operation_id, now=now)
+    except OSError:
+        first = now  # the send needs the same ledger, so it fails and says so
+    return dict(card, id=f"{card['id']}.{_short(operation_id)}", expires_at=_end(first)), first + ASK_TTL_S - now
 
 
 def menu_id(card_id: object) -> str:
@@ -69,27 +78,35 @@ def _waiting(ws: Path, card_id: str, room: str) -> list:
     return sorted(found, key=lambda one: one[1]["expires_at"])
 
 
-def pressed(ws: Path, card_id: str, title: str, room: str, headers: dict,
-            post: Callable[[str, dict, str], dict], now: float, also: tuple = ()) -> None:
-    """After a press that answers the ask, on any menu of the kind `card_id` (or on a card in `also`), post
-    the id of each asked menu of that kind still waiting once more as done. A press on an asked menu answers
-    that one and older ones, never one asked since. One whose time is over is only forgotten. `post(body,
-    card, operation_id)` is the caller's sender; a failed send keeps the record."""
-    clicked = (ac.card_click(headers) or {}).get("card_id")
-    if menu_id(clicked) != card_id and clicked not in also:
+def answering(ws: Path, card_id: str, event: str) -> Optional[tuple]:
+    """(event, the end an ask posted at the same moment has) of the live menu of the kind `card_id` posted as
+    `event`, for `pressed`; None for any other card. Read before the press acts: that may replace the menu."""
+    entry = issued_cards.live(ws, event)
+    if entry is None or menu_id(entry.get("card_id")) != card_id:
+        return None
+    return event, _end(float(entry.get("issued_at") or 0))
+
+
+def pressed(ws: Path, card_id: str, title: str, room: str, menu: Optional[tuple],
+            post: Callable[[str, dict, str], dict], now: float) -> None:
+    """After a press that answers the ask, on `menu` (from `answering`), post the id of each asked menu of
+    that kind still waiting once more as done, and end its buttons unless it is the one pressed. Only that
+    one and older ones are answered, never one asked since. One whose time is over is only forgotten.
+    `post(body, card, operation_id)` is the caller's sender; a failed send keeps the record."""
+    if menu is None:
         return
-    waiting = _waiting(ws, card_id, room)
-    if clicked != card_id and clicked not in also:
-        ids = [asked["id"] for _, asked in waiting]
-        waiting = waiting[:ids.index(clicked) + 1] if clicked in ids else []
     words = f"{title}: answered."
-    for path, asked in waiting:
+    for path, asked in _waiting(ws, card_id, room):
+        if asked["expires_at"] > menu[1]:
+            continue
         if asked["expires_at"] > now * 1000:
             body, card = ac.build(asked["id"], "done", title=title, avatar_=ac.avatar(initial=title[0]),
                                   status="Answered", text=words, body=words)
             if post(body, card, f"asked-menu:{asked['id']}:{asked['event']}:done").get("status") != "posted":
                 continue
         try:
+            if asked["event"] != menu[0]:
+                issued_cards.settle(ws, asked["event"])
             path.unlink(missing_ok=True)
         except OSError:
             pass  # a repeat send has the same operation id

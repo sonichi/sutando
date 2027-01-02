@@ -501,6 +501,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
           execute=None, record: bool = True, ttl_s: float = issued_cards.TTL_S) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps; a newer
     menu retires the older one there, and a card with no buttons retires none."""
+    if ttl_s <= 0:
+        return {"status": "failed", "why": asked_menu.ENDED}
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -723,7 +725,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
     shown = offered(picks)
     reply_to = args.reply_to or ""
     op = f"model-card:menu:{ac.send_key(room, reply_to, now)}:{issuance(shown)}"
-    card, ttl_s = asked_menu.own(card, op, asks)
+    card, ttl_s = asked_menu.own(ws, card, op, asks, now())
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute, ttl_s=ttl_s)
     if out.get("event_id"):
         try:
@@ -770,10 +772,11 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     elif other is None and current_model(ws)["model"] == alias:
         other, code = {"status": "say", "say": f"I'm already using {name_of(alias)}. Nothing changed."}, 0
     room, attempt = str(headers.get("channel_id") or ""), new_attempt(now())
+    event = str(headers.get("reply_to_event") or "")
+    menu = asked_menu.answering(ws, card_id(), event)
 
     def close():
-        event = str(headers.get("reply_to_event") or "")
-        asked_menu.pressed(ws, card_id(), "Model", room, headers, lambda body, card, op: _post(
+        asked_menu.pressed(ws, card_id(), "Model", room, menu, lambda body, card, op: _post(
             ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False), now())
     if other is None:
         try:

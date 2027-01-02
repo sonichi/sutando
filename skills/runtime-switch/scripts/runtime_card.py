@@ -268,6 +268,8 @@ def _owner_dm(ws: Path, core: dict) -> str:
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
           execute=None, record: bool = True, ttl_s: float = issued_cards.TTL_S) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
+    if ttl_s <= 0:
+        return {"status": "failed", "why": asked_menu.ENDED}
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -355,7 +357,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
     reply_to = args.reply_to or ""
     # The runtime shown is part of the id: a retry after the runtime changed is a new card, not the old one.
     op = f"runtime-card:menu:{ac.send_key(args.room, reply_to, now)}:{shown}"
-    card, ttl_s = asked_menu.own(card, op, asks)
+    card, ttl_s = asked_menu.own(ws, card, op, asks, now())
     out = _post(ws, args.room, body, card, op, reply_to=reply_to, core=core, execute=execute, ttl_s=ttl_s)
     asked_menu.posted(ws, card, args.room, out, asks)
     return _emit(out, 0 if out["status"] == "posted" else 1)
@@ -814,8 +816,10 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     event = str(headers.get("reply_to_event") or "")
     if verdict.command.target != TARGET or rt not in NAMES:
         return _emit({"status": "refused", "say": GONE}, 2)
+    menu = asked_menu.answering(ws, CARD_ID, event)
+
     def close():
-        asked_menu.pressed(ws, CARD_ID, "Runtime", room, headers, lambda body, card, op: _post(
+        asked_menu.pressed(ws, CARD_ID, "Runtime", room, menu, lambda body, card, op: _post(
             ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False), now())
     current = runtime()
     if rt == current:

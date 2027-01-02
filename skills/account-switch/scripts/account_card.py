@@ -978,7 +978,8 @@ def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core
         posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
                        execute=execute)
         if posted.get("event_id") and not posted.get("why"):
-            remember_keys(ws, posted["event_id"], [key], t, asked=asked_unsaved(ws, event))
+            remember_keys(ws, posted["event_id"], [key], t, asked=asked_unsaved(ws, event),
+                          menu=menu_behind(ws, event))
             if bind_confirm(ws, who, nonce, posted["event_id"]):
                 return {"event_id": posted["event_id"], "say": card["text"]}
         why = posted.get("why", "")
@@ -1079,6 +1080,8 @@ def _owner_dm(ws: Path, core: dict) -> str:
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
           execute=None, record: bool = True, ttl_s: float = issued_cards.TTL_S) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
+    if ttl_s <= 0:
+        return {"status": "failed", "why": asked_menu.ENDED}
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
@@ -1110,9 +1113,11 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "", asked: bool = False) -> None:
+def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "", asked: bool = False,
+                  menu: str = "") -> None:
     """Keep which saved keys the card posted as `event_id` offered, the fingerprint of the sign-in its
-    Replace was shown for, and whether it `asked` before leaving an unsaved one; fixed once kept."""
+    Replace was shown for, whether it `asked` before leaving an unsaved one, and for a confirmation the
+    `menu` its switch was picked on; fixed once kept."""
     from file_lock import locked_file
     from local_record import write_whole
     path = ws.joinpath(*ISSUED)
@@ -1121,7 +1126,7 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "
         cards = cards if isinstance(cards, dict) else {}
         if event_id not in cards:
             cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {}),
-                               **({"asked": True} if asked else {})}
+                               **({"asked": True} if asked else {}), **({"menu": menu} if menu else {})}
         newest = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-ISSUED_KEPT:]
         write_whole(path, dict(_read_json(path), cards=dict(newest)))
 
@@ -1157,6 +1162,12 @@ def asked_unsaved(ws: Path, event_id: str) -> bool:
     """Whether the card posted as `event_id` asked before a switch that leaves an unsaved sign-in."""
     entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
     return isinstance(entry, dict) and entry.get("asked") is True
+
+
+def menu_behind(ws: Path, event_id: str) -> str:
+    """The menu a press on the card posted as `event_id` answers: a confirmation's own menu, else that card."""
+    entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
+    return str((entry.get("menu") if isinstance(entry, dict) else "") or event_id)
 
 
 def offered_keys(ws: Path, event_id: str) -> list:
@@ -1252,7 +1263,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
     op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
-    card, ttl_s = asked_menu.own(card, op, asks)
+    card, ttl_s = asked_menu.own(ws, card, op, asks, now())
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute, ttl_s=ttl_s)
     if out.get("event_id"):
         try:
@@ -1458,12 +1469,13 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if other is not None:
         return _emit(other, 1)
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
+    menu = asked_menu.answering(ws, WORKER_CARD_ID if WORKER else CARD_ID, menu_behind(ws, event))
 
     def close():
-        asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, headers,
+        asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, menu,
                            lambda body, card, op: _post(ws, room, body, card, op, reply_to=event, core=core or None,
                                                         execute=execute, record=False),
-                           now(), also=(WORKER_CONFIRM_ID if WORKER else CORE_CONFIRM_ID,))
+                           now())
     code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: asked_menu.if_answered(lambda: _act(
         ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read),
         close))

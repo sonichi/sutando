@@ -39,6 +39,7 @@ import asked_menu  # noqa: E402
 class Asked:
     """Shared checks; each subclass names its card's id and how its owner presses."""
     CARD_ID = BUTTON = ""
+    STALE = model.ac.FORGED
 
     def menu(self, *flags):
         rc, out = self.run_(["post", "--room", model.DM, *flags])
@@ -198,6 +199,32 @@ class Asked:
         _, closed, _ = self.press_on(5, third)
         self.assertEqual(closed, [third[1]["id"]])
 
+    def test_a_press_on_an_earlier_menu_of_the_owners_does_not_answer_an_ask_posted_since(self):
+        mine, ask = self.ask(0), self.ask(1, "--asks")
+        self.assertEqual(self.press_on(2, mine)[1:], ([], 1))
+        self.assertEqual(self.press_on(5, ask)[1:], ([ask[1]["id"]], 1))
+
+    def test_a_repeat_of_the_same_send_keeps_the_first_end(self):
+        import issued_cards
+        self.fake.replay = True
+        event, card = self.ask(0, "--asks", "--reply-to", "$question")
+        self.at(20)
+        again = self.menu("--asks", "--reply-to", "$question")
+        self.assertEqual((again["id"], again["expires_at"]), (card["id"], card["expires_at"]))
+        self.assertEqual(self.press_on(25, (event, card))[1:], ([], 0))
+        sent = len(self.fake.calls)
+        rc, out = self.run_(["post", "--room", model.DM, "--asks", "--reply-to", "$question"])
+        self.assertEqual((rc, out["status"], out["why"]), (1, "failed", asked_menu.ENDED))
+        self.assertEqual(len(self.fake.calls), sent)
+        self.assertIsNone(issued_cards.live(self.ws, event))
+
+    def test_an_older_ask_stops_acting_when_a_newer_answer_closes_it(self):
+        old, new = self.ask(0, "--asks"), self.ask(1, "--asks")
+        self.assertEqual(self.press_on(2, new)[1:], ([old[1]["id"], new[1]["id"]], 1))
+        answer, closed, acted = self.press_on(3, old)
+        self.assertEqual((closed, acted, answer["status"]), ([], 0, self.STALE), answer)
+        self.assertEqual(self.press_on(4, new)[1:], ([], 1))    # the one answered still gives its answer
+
     def test_only_an_asked_menu_acts_for_a_shorter_time(self):
         import issued_cards
         asked, opened = self.ask(0, "--asks"), self.ask(1)
@@ -241,7 +268,7 @@ class Account(Asked, account.Base):
         self.signed_in(account.A)
         self.keep(account.B)
 
-    BUTTON = "Add account"
+    BUTTON, STALE = "Add account", "say"    # a stale account card is answered with the current one
 
     def acted(self):
         return len([c for c in self.fake.cards() if c["id"] == account.acc.NOTE_ID])
@@ -267,29 +294,91 @@ class WorkersOwnAccountCard(unittest.TestCase):
         self.assertNotIn("expires_at", opened)
 
 
+class AccountConfirmation(account.SelfRunBase):
+    """A switch that asks "Switch?" first: the confirmation answers the menu it came from."""
+    USE = "Use alice@example.com · Acme"
+
+    def ask(self, *flags):
+        rc, out = self.run_(["post", "--room", account.DM, *flags])
+        self.assertEqual((rc, out["status"]), (0, "posted"), out)
+        return out["event_id"], self.fake.cards()[-1]["id"]
+
+    def confirmed(self, menu):
+        """Pick the other account on `menu` and confirm: the ids closed by that."""
+        before = len(self.fake.cards())
+        with mock.patch.object(account.acc, "consent", lambda ws, cdir, key: ("This is why I ask.", {"left": "x", "pairs": []})), \
+                mock.patch.object(account.acc.signins, "switch", lambda *a, **k: (True, "Switched.")):
+            rc, out = self.tap(self.USE, event=menu[0], card_id=menu[1], confirm=False,
+                               source_message_id=f"$pick{before}")
+            self.assertEqual(out["status"], "asked", out)
+            self.assertEqual(self.closed(before), [])
+            self.tap(account.acc.SWITCH_WORDS, event=out["event_id"], card_id=account.acc.CORE_CONFIRM_ID,
+                     source_message_id=f"$confirm{before}")
+        return self.closed(before)
+
+    def closed(self, since):
+        return [c["id"] for c in self.fake.cards()[since:]
+                if c["state"] == "done" and asked_menu.menu_id(c["id"]) == account.acc.CARD_ID]
+
+    def setUp(self):
+        super().setUp()
+        self.both_saved()
+
+    def test_it_answers_the_menu_it_came_from_and_never_one_asked_since(self):
+        first, second = self.ask("--asks"), self.ask("--asks", "--reply-to", "$later")
+        self.assertEqual(self.confirmed(first), [first[1]])
+        self.assertEqual(self.confirmed(second), [second[1]])
+
+    def test_one_asked_again_still_answers_the_first_menu(self):
+        event = "$menu"
+        for _ in range(2):
+            headers = {"channel_id": account.DM, "reply_to_event": event, "user_id": account.OWNER}
+            with mock.patch.object(account.acc, "consent", lambda ws, cdir, key: ("Why.", {})):
+                event = account.acc.ask_confirm(self.ws, headers, "0" * 16, "Alice", time.time(), core=account.CORE,
+                                                execute=self.fake.execute)["event_id"]
+            self.assertEqual(account.acc.menu_behind(self.ws, event), "$menu")
+
+    def test_one_from_a_later_menu_answers_the_earlier_ask(self):
+        first, mine = self.ask("--asks"), self.ask("--reply-to", "$later")
+        self.assertEqual(self.confirmed(mine), [first[1]])
+
+
 class WhoseMenuItIs(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+
+    def own(self, card_id, op="op"):
+        return asked_menu.own(self.ws, {"id": card_id}, op, True, time.time())[0]["id"]
+
     def test_a_press_on_a_workers_asked_menu_is_the_workers(self):
         def tap(card_id):
             return account.acc.workers_tap({"card_click": json.dumps({"card_id": card_id, "action": "Use"})}, None)
-        card, _ = asked_menu.own({"id": account.acc.WORKER_CARD_ID}, "op", True)
-        self.assertTrue(tap(card["id"]))
-        self.assertFalse(tap(asked_menu.own({"id": account.acc.CARD_ID}, "op", True)[0]["id"]))
+        self.assertTrue(tap(self.own(account.acc.WORKER_CARD_ID)))
+        self.assertFalse(tap(self.own(account.acc.CARD_ID)))
 
     def test_a_press_leaves_the_same_menu_waiting_in_another_room(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
         for room in ("!one", "!two"):
-            asked_menu.posted(Path(tmp.name), {"id": f"a-menu.{room[1:]}", "expires_at": 5000}, room,
+            asked_menu.posted(self.ws, {"id": f"a-menu.{room[1:]}", "expires_at": 5000}, room,
                               {"status": "posted", "event_id": "$menu"}, True)
         sent = []
-        headers = {"card_click": json.dumps({"card_id": "a-menu", "action": "Opus"})}
-        asked_menu.pressed(Path(tmp.name), "a-menu", "Model", "!one", headers,
+        asked_menu.pressed(self.ws, "a-menu", "Model", "!one", ("$menu", 5000),
                            lambda body, card, op: sent.append(card["id"]) or {"status": "posted"}, 1)
         self.assertEqual(sent, ["a-menu.one"])
 
-    def test_a_repeat_of_the_same_send_has_the_same_id(self):
-        ids = [asked_menu.own({"id": "a-menu"}, op, True)[0]["id"] for op in ("one", "one", "two")]
-        self.assertEqual((ids[0] == ids[1], ids[0] == ids[2]), (True, False))
+    def test_a_press_on_another_kind_of_card_answers_no_menu(self):
+        import issued_cards
+        card = model.ac.build("another", "pending", title="t", body="b",
+                              buttons=[model.ac.button("Go", "reply", reply="Go")])[1]
+        issued_cards.record(self.ws, "$other", card, room="!r")
+        self.assertIsNone(asked_menu.answering(self.ws, "a-menu", "$other"))
+        self.assertIsNotNone(asked_menu.answering(self.ws, "another", "$other"))
+
+    def test_a_ledger_that_cannot_be_written_leaves_the_refusal_to_the_send(self):
+        with mock.patch.object(asked_menu.issued_cards, "intend", side_effect=PermissionError):
+            _, ttl_s = asked_menu.own(self.ws, {"id": "a-menu"}, "op", True, 1000.0)
+        self.assertEqual(ttl_s, asked_menu.ASK_TTL_S)
 
 
 class WhatAnswersTheAsk(unittest.TestCase):
@@ -314,17 +403,6 @@ class WhatAnswersTheAsk(unittest.TestCase):
             self.assertEqual(asked_menu.if_answered(lambda: print('{"status": "started"}') or 0, close), 0)
         self.assertIn("RuntimeError", err.getvalue())
 
-    def test_a_confirmation_card_answers_for_its_menu_only_when_named(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        ws, sent = Path(tmp.name), []
-        asked_menu.posted(ws, {"id": "a-menu.1", "expires_at": 5000}, "!r", {"status": "posted", "event_id": "$menu"}, True)
-        headers = {"card_click": json.dumps({"card_id": "a-confirm", "action": "Switch"})}
-        post = lambda body, card, op: sent.append(card["id"]) or {"status": "posted"}
-        self.assertIsNone(asked_menu.pressed(ws, "a-menu", "Account", "!r", headers, post, 1))
-        asked_menu.pressed(ws, "a-menu", "Account", "!r", headers, post, 1, also=("a-confirm",))
-        self.assertEqual(sent, ["a-menu.1"])
-
 
 class FailedWrites(unittest.TestCase):
     def setUp(self):
@@ -346,11 +424,10 @@ class FailedWrites(unittest.TestCase):
         self.posted()
         [record] = self.ws.joinpath(*asked_menu.MENUS).iterdir()
         record.with_name(record.name.replace("a-menu.1", "a-menu.0")).write_text("{")
-        headers = {"card_click": json.dumps({"card_id": "a-menu", "action": "Opus"})}
         sent, answers = [], iter(["failed", "posted"])
         post = lambda body, card, op: sent.append(op) or {"status": next(answers)}
         for _ in range(3):
-            asked_menu.pressed(self.ws, "a-menu", "Model", "!r", headers, post, 1)
+            asked_menu.pressed(self.ws, "a-menu", "Model", "!r", ("$menu", 5000), post, 1)
         self.assertEqual((len(sent), len(set(sent))), (2, 1))
 
     def test_a_record_that_cannot_be_removed_repeats_the_same_send(self):
@@ -359,8 +436,7 @@ class FailedWrites(unittest.TestCase):
         post = lambda body, card, op: sent.append(op) or {"status": "posted"}
         with mock.patch.object(Path, "unlink", side_effect=PermissionError):
             for _ in range(2):
-                headers = {"card_click": json.dumps({"card_id": "a-menu.1", "action": "Opus"})}
-                asked_menu.pressed(self.ws, "a-menu", "Model", "!r", headers, post, 1)
+                asked_menu.pressed(self.ws, "a-menu", "Model", "!r", ("$menu", 5000), post, 1)
         self.assertEqual(len(set(sent)), 1)
         self.assertEqual(len(sent), 2)
 
