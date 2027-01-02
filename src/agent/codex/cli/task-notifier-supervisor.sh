@@ -120,7 +120,7 @@ nudge_and_wait() {
   local waited=0
   while [ "$waited" -lt "$GRACE_PERIOD" ]; do
     target_alive || return 1
-    [ "$(session_role_verdict)" = "yes" ] && {
+    session_watcher_took_over && {
       echo "task-notifier-supervisor: nudge restored the session watcher; staying in standby" >&2
       return 0
     }
@@ -196,29 +196,40 @@ read_watcher_stamps() {
   WATCHER_STAMPS=""
   for f in "$1"/watch-tasks-stream*.pid; do
     line=""
-    { IFS= read -r line < "$f"; } 2>/dev/null
+    { IFS= read -r line < "$f"; } 2>/dev/null || true
     WATCHER_STAMPS+="$f=$line;"
   done
 }
 
-# run_notifier_once's look at the role. Windows: every ROLE_POLL, and at once when a watcher stamped itself,
-# since a session watcher waits only 45 s for the standby to leave. Elsewhere: each time it is asked.
-session_watcher_took_over() {
-  local verdict
-  if [ -n "$ROLE_STATE_DIR" ]; then
-    read_watcher_stamps "$ROLE_STATE_DIR"
-    [ "$SECONDS" -ge "$ROLE_LOOK_AT" ] || [ "$WATCHER_STAMPS" != "$ROLE_STAMPS" ] || return 1
-  fi
-  verdict="$(session_role_verdict)"
-  if [ "$verdict" != unknown ]; then  # an unknown answer is asked again next time
-    ROLE_STAMPS="${WATCHER_STAMPS:-}"
-    ROLE_LOOK_AT=$((SECONDS + ${ROLE_POLL%%.*}))
-  fi
-  [ "$verdict" = yes ]
+# The role's verdict, in ROLE_NOW. Windows, where asking costs about a second of CPU: while no watcher stamp changes, "no" stands for
+# 5 minutes if no stamped process is alive, "yes" for 2 while its watcher is, any other for ROLE_POLL, "unknown" and a moved inbox never.
+look_at_role() {
+  local pid alive=0 stamp rest
+  if [ -z "$ROLE_STATE_DIR" ]; then ROLE_NOW="$(session_role_verdict)"; return 0; fi
+  read_watcher_stamps "$ROLE_STATE_DIR"
+  rest="$WATCHER_STAMPS"
+  while [ -n "$rest" ]; do
+    stamp="${rest%%;*}"; rest="${rest#*;}"; pid="${stamp##*=}"
+    case "$pid" in ''|*[!0-9]*) ;; *) ! kill -0 "$pid" 2>/dev/null || alive=$((alive + 1)) ;; esac
+  done
+  [ "$WATCHER_STAMPS/$alive" != "$ROLE_STAMPS" ] || [ "$SECONDS" -ge "$ROLE_LOOK_AT" ] || ! [ "$TASKS_DIR" -ef "$ROLE_INBOX" ] || return 0
+  ROLE_NOW="$(session_role_verdict)"
+  ROLE_STAMPS="$WATCHER_STAMPS/$alive"
+  case "$ROLE_NOW$alive" in
+    no0) ROLE_LOOK_AT=$((SECONDS + 300)) ;;
+    yes1) ROLE_LOOK_AT=$((SECONDS + 120)) ;;
+    unknown*) ROLE_LOOK_AT=0 ;;
+    *) ROLE_LOOK_AT=$((SECONDS + ${ROLE_POLL%%.*})) ;;
+  esac
+  # Asking takes a while: an answer from while a watcher stamped itself, or for a moved inbox, is not kept.
+  read_watcher_stamps "$ROLE_STATE_DIR"
+  if [ "$WATCHER_STAMPS/$alive" != "$ROLE_STAMPS" ] || ! [ "$TASKS_DIR" -ef "$ROLE_INBOX" ]; then ROLE_LOOK_AT=0; fi
 }
-ROLE_STATE_DIR="" ROLE_STAMPS="" ROLE_LOOK_AT=0 STOP_FILE=""
+session_watcher_took_over() { look_at_role; [ "$ROLE_NOW" = yes ]; }
+ROLE_STATE_DIR="" ROLE_STAMPS="" ROLE_LOOK_AT=0 ROLE_NOW="" ROLE_INBOX="" STOP_FILE=""
 if sutando_host_windows && [ -n "$TASKS_DIR" ]; then
   ROLE_STATE_DIR="$(workspace_dir_for_inbox "$TASKS_DIR")/state"
+  ROLE_INBOX="$(canonical_tasks_dir "$TASKS_DIR")" || ROLE_INBOX=""
   STOP_FILE="$ROLE_STATE_DIR/notifier-stop-$$"  # tells a notifier in the middle of a line that it is being stopped
 fi
 
@@ -255,7 +266,6 @@ run_notifier_once() {
     "$NOTIFIER" &
   fi
   child_pid=$!
-  ROLE_LOOK_AT=0
   # Watch the role verdict while the child runs, UNCONDITIONALLY -- a
   # session-role watcher can arm at any moment and must end this notifier's
   # turn whether or not a pane/window was declared. Target liveness is only
@@ -274,7 +284,7 @@ run_notifier_once() {
   local status=$?
   child_pid=""
   target_alive || return 1
-  [ "$(session_role_verdict)" = "yes" ] && return 2
+  session_watcher_took_over && return 2
   echo "task-notifier-supervisor: notifier exited with status $status; restarting" >&2
   sleep "$RESTART_DELAY"
   return 0
@@ -371,7 +381,7 @@ run_alert_only() {
   local since="" alerted=0 last=0 v now fail_alert=0 fail_rem=0 hold_alert=0 hold_rem=0
   supervisor_log "alert-only standby for ${TASKS_DIR:-this host}: the task-watch Mod hosts this seat's watcher; nothing is typed into the pane"
   while target_alive; do
-    v="$(session_role_verdict)"
+    look_at_role; v="$ROLE_NOW"
     case "$v" in
       yes)
         [ "$alerted" = "1" ] && supervisor_log "a session watcher holds ${TASKS_DIR:-this host} again; the alert-only standby stands down"
@@ -429,7 +439,7 @@ unknown_since=""
 # grace the re-arm waits, so this log says why and how long the inbox was uncovered.
 prev_verdict=""
 while target_alive; do
-  verdict="$(session_role_verdict)"
+  look_at_role; verdict="$ROLE_NOW"
   if [ "$verdict" = "yes" ]; then
     prev_verdict=yes
     unknown_since=""
@@ -455,7 +465,7 @@ while target_alive; do
       target_alive || { clear_to_arm=0; break; }
       sleep "$ROLE_POLL"
       waited=$((waited + ROLE_POLL))
-      v="$(session_role_verdict)"
+      look_at_role; v="$ROLE_NOW"
       if [ "$v" = "yes" ]; then
         clear_to_arm=0
         break
