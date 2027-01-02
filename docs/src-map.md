@@ -34,6 +34,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`archive-stale-results.py`** — Archive stale `results/*.txt` files to `results/archive-YYYY-MM-DD/`.
 - **`archive-transcript.sh`** — Archive the conversation transcript on PreCompact.
 - **`artifact-cache-tools.ts`** — Active artifact cache — load a file once, answer repeated queries from in-process memory.
+- **`asked_menu.py`** — A menu card the agent posts as its own ask of the owner: remembered, and closed under its own id once the owner presses on it.
 - **`at_fd.py`** — Byte-exact positional reads from open files.
 - **`atomic_replace.py`** — Atomic publication with bounded retries for Windows sharing violations.
 - **`auth-preflight-gate.sh`** — auth-preflight-gate.sh — boot gate for the logged-out-CLI class (#2396).
@@ -83,6 +84,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`codex_host_instructions.py`** — Give a Codex core the instructions its desktop host ships beside the checkout.
 - **`codex_project_trust.py`** — Record the Codex core's own checkout as a trusted project before launch.
 - **`codex_rpc.py`** — JSON-RPC 2.0 over a child's stdio, the client every Codex app-server caller uses (the seat, the account lookup): one JSON object per line, responses matched to requests by id.
+- **`composer-keys.sh`** — Guard tmux keys for Claude Code and Codex against changes to the pane, cursor or input text.
 - **`connections.py`** — Connections: the install's directory of homeserver gateways, one row per bridge instance.
 - **`context-drop.sh`** — Sutando context drop — triggered by macOS hotkey via Automator Quick Action.
 - **`context_resume.py`** — Extract recent conversation turns from a Claude Code transcript (.jsonl).
@@ -183,6 +185,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`install-gateway-bridge-launchd.sh`** — Install / uninstall / check the launchd-supervised gateway-bridge.
 - **`install-health-check-launchd.sh`** — Install / uninstall the launchd-supervised health-check FALLBACK job.
 - **`install-sutando-app-launchd.sh`** — Install / uninstall / check the launchd-supervised Sutando.app job.
+- **`install_claude_hooks_filters.py`** — The settings.json filters of src/install-claude-hooks.sh, for a host without jq.
 - **`issued_cards.py`** — The agent panel cards this agent itself posted, so a card click counts only as an answer to one of them.
 - **`keychain_service.py`** — Shared macOS Keychain resolution for Claude Code CLI credentials.
 - **`lane_dedupe.py`** — Cross-lane duplicate guard: one room message becomes one task per agent, answered by its owner lane when known.
@@ -528,6 +531,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`codex_pickup.py`** — Codex idle pickup: correlate a completed parent turn and keep bounded local timing evidence.
 - **`codex_recovery.py`** — Bounded Codex liveness probes; terminal errors never acknowledge or replay an owner task.
 - **`disposal.py`** — Terminal disposal of a result file: claim the generation read, verify it, quarantine it once; recover the claims a crashed owner left behind.
+- **`notifier_batch.py`** — Several of the Codex notifier's read-only questions answered in ONE interpreter start.
 - **`nudge_gate.py`** — Whether a supervisor with no session-role watcher should nudge, alert, or arm.
 - **`pane_gate.py`** — Pane idle-gate and line delivery for a core CLI pane — the consumer-side policy every external task-notifier shares.
 - **`readiness.py`** — Readiness of a `results/<task-id>.txt` file, for every delivery consumer.

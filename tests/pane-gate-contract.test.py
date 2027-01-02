@@ -2312,5 +2312,38 @@ class WhatStands(unittest.TestCase):
                 self.assertEqual(pg.main(["in-box", "--runtime", runtime]), 0 if in_box else pg.EXIT_UNSAFE)
 
 
+
+class ALineInsideSomebodysDraft(unittest.TestCase):
+    """A draft's later row can start with the prompt's glyph: the program indents it, and no key goes."""
+    LINE = "Sutando task ready: task-a.txt."
+
+    def ask(self, adapter, *rows, holds=LINE):
+        foot = "\n\n  gpt-5 · 90% left" if adapter is pg.CODEX else f"\n{'─' * 60}\n  ? for shortcuts"
+        return pg.may_key("\n".join(rows) + foot, adapter, holds, 60, below="dialog", cursor=(4, len(rows) - 1))[0]
+
+    def test_no_key_for_our_line_or_an_empty_row_inside_a_draft(self):
+        for adapter in (pg.CODEX, pg.CLAUDE):
+            glyph = adapter.glyph
+            for between in ((), ("",), ("  more of it", "")):
+                for text in (self.LINE, ""):
+                    with self.subTest(glyph=glyph, between=between, text=text):
+                        self.assertEqual(self.ask(adapter, "ready", f"{glyph} my private text", *between,
+                                                  f"  {glyph} {text}".rstrip(), holds=text), "other")
+
+    def test_nor_where_the_drafts_first_row_is_above_the_window(self):
+        for adapter in (pg.CODEX, pg.CLAUDE):
+            for above in ((), ("  private text",), ("  private text", ""), ("! echo private",), ("• An answer",)):
+                for text in (self.LINE, ""):
+                    with self.subTest(glyph=adapter.glyph, above=above, text=text):
+                        self.assertEqual(self.ask(adapter, *above, f"  {adapter.glyph} {text}".rstrip(), holds=text), "other")
+
+    def test_the_box_itself_is_still_the_box(self):
+        for adapter in (pg.CODEX, pg.CLAUDE):
+            glyph = adapter.glyph
+            for above in (("ready",), (f"{glyph} an old question", "", "• An answer", "")):
+                with self.subTest(glyph=glyph, above=above):
+                    self.assertEqual(self.ask(adapter, *above, f"{glyph} {self.LINE}"), pg.MAY)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,16 @@ class HostLauncherSeed(unittest.TestCase):
                          {"history": [1], "hasTrustDialogAccepted": True})
         self.assertIs(cfg["projects"]["/home/node"]["hasTrustDialogAccepted"], True)
         self.assertFalse((self.ccd / "settings.json").exists(), "bypass ack is opt-in")
+
+    def test_names_survive_a_system_whose_text_encoding_is_not_utf_8(self):
+        self.ccd.mkdir(parents=True, exist_ok=True)
+        (self.ccd / ".claude.json").write_text(json.dumps({"account": "王"}, ensure_ascii=False), encoding="utf-8")
+        r = subprocess.run([sys.executable, str(REPO / "src/agent/claude/cli/seed_claude_config.py"),
+                            "--config-dir", str(self.ccd), "--trust-dir", "/x"], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "PYTHONIOENCODING": "utf-8",
+                                "LC_ALL": "en_US.ISO8859-1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((self.ccd / ".claude.json").read_text(encoding="utf-8"))["account"], "王")
 
     def test_the_launcher_keeps_no_second_copy_of_the_seed(self):
         self.assertNotIn("hasTrustDialogAccepted", SCRIPT.read_text())

@@ -341,7 +341,7 @@ class ASentinelLongBeforeItsPayload(Base):
         sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
         sys.path.insert(0, str(ROOT / "tests"))
         from clean_watcher_env import clean_env
-        from _helpers.process_group import popen_bound
+        from _helpers.process_group import popen_bound, term_until_exited
         inbox = self.ws / "deliveries" / W
         inbox.mkdir()
         feed = self.ws / "feed"
@@ -376,11 +376,7 @@ class ASentinelLongBeforeItsPayload(Base):
             return False
 
         def stop():
-            try:
-                os.killpg(os.getpgid(p.pid), 15)
-            except OSError:
-                pass
-            p.wait(timeout=10)
+            term_until_exited(p)
             p.stdout.close()
         self.addCleanup(stop)
         self.declare_handler()

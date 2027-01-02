@@ -23,7 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers.process_group import popen_bound  # noqa: E402
+from _helpers.process_group import popen_bound, term_until_exited  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 W = "a" * 32
@@ -77,11 +77,7 @@ def run(worker_row, bound=True):
             if any("TASK_FILE" in c for c in out):
                 break
     finally:
-        try:
-            os.killpg(os.getpgid(p.pid), 15)
-        except Exception:
-            pass
-        p.wait(timeout=5)
+        term_until_exited(p)
     delivered = sorted(str(q.relative_to(ws)) for q in (ws / "deliveries").rglob("*")
                        if q.is_file())
     return (any("TASK_FILE" in c for c in out), delivered)

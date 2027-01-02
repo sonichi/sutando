@@ -106,6 +106,8 @@ const EXIT_USAGE = 64
 
 const TASK_RE = /^TASK_FILE: (.+)$/
 const QUEUE_RE = /^QUEUE: [0-9]{1,6} pending after this$/
+/** What the watcher prints below a task it announces again (`queue_line` in src/task-emit.sh), word for word. */
+export const AGAIN_LINE = 'NOTE: you may already be working on this task. If you are, go on and do not start it a second time. If not, do it now.'
 const NAME_RE = /^[A-Za-z0-9._~+@:-]{1,255}$/
 const CONTROL_RE = /[\u0000-\u001f\u007f]/
 
@@ -125,7 +127,8 @@ export function versionAtLeast(have: string, min: string): boolean {
 
 /** The repo checkout this Mod ships in, from its plugin root; null when it is not where the repo puts it. */
 export function repoFromPluginRoot(root: string): string | null {
-  const r = root.replace(/\/+$/, '')
+  // Windows names it with backslashes; elsewhere one can belong to a folder's name.
+  const r = (/^([A-Za-z]:|\\)\\/.test(root) ? root.replace(/\\/g, '/') : root).replace(/\/+$/, '')
   return r.endsWith(MOD_DIR) && r.length > MOD_DIR.length ? r.slice(0, -MOD_DIR.length) : null
 }
 
@@ -161,10 +164,13 @@ export function taskNames(text: string): string[] {
  * `text` without the tasks in `handled`: unchanged when it names none of them, null when nothing is left.
  * Otherwise its QUEUE lines are written again, because the watcher counted tasks that are now done: each
  * task left gets the number of other tasks left in this message, and no line at 0, as the watcher prints it.
+ * A task's AGAIN_LINE stays with it.
  */
 export function withoutHandled(text: string, handled: ReadonlySet<string>): string | null {
-  const tasks = text.split('\n').filter((l) => TASK_RE.test(l))
-  const kept = tasks.filter((l) => !handled.has(TASK_RE.exec(l)?.[1] ?? ''))
+  const lines = text.split('\n')
+  const tasks = lines.flatMap((l, i) => (TASK_RE.test(l) ? [{ line: l, again: lines[i + 1] === AGAIN_LINE }] : []))
+  const kept = tasks.filter((t) => !handled.has(TASK_RE.exec(t.line)?.[1] ?? ''))
+    .map((t) => (t.again ? `${t.line}\n${AGAIN_LINE}` : t.line))
   if (kept.length === tasks.length) return text
   if (!kept.length) return null
   const others = kept.length - 1
@@ -181,11 +187,17 @@ export function ownerTasks(names: readonly string[], tiers: string | null): stri
   return names.filter((_, i) => lines[i]?.trim() === 'owner')
 }
 
+/** The names of the tasks in `text` that are announced again. */
+export function announcedAgain(text: string): Set<string> {
+  const lines = text.split('\n')
+  return new Set(lines.flatMap((l, i) => (lines[i + 1] === AGAIN_LINE ? taskNames(l) : [])))
+}
+
 /** The line the model reads after a tool result when owner tasks arrived during its turn. */
-export function midTurnNotice(names: readonly string[]): string {
+export function midTurnNotice(names: readonly string[], again: ReadonlySet<string> = new Set()): string {
   return [
     'New task(s) arrived while you were working (task-watch):',
-    ...names.map((n) => `TASK_FILE: ${n}`),
+    ...names.map((n) => (again.has(n) ? `TASK_FILE: ${n}\n${AGAIN_LINE}` : `TASK_FILE: ${n}`)),
     'Read each one. If it is quick, handle it fully now; otherwise say what you will do and when, then resume your current work.',
   ].join('\n')
 }
@@ -329,16 +341,20 @@ export async function withTaskContext<R extends ToolCallResult>(result: R, ask: 
 
 /**
  * The watcher's stdout turned into the text a Monitor notification carries: each TASK_FILE line, with the
- * QUEUE line that follows it. Every other line is returned to the caller to log and is never submitted.
+ * AGAIN_LINE and the QUEUE line that follow it. Every other line is returned to the caller to log and is never submitted.
  */
 export class Announcements {
   private open: string | null = null
   private ready: string[] = []
-  feed(line: string): 'task' | 'queue' | 'other' {
+  feed(line: string): 'task' | 'again' | 'queue' | 'other' {
     if (isTaskLine(line)) {
       this.close()
       this.open = line
       return 'task'
+    }
+    if (line === AGAIN_LINE && this.open !== null && isTaskLine(this.open)) {
+      this.open = `${this.open}\n${line}`
+      return 'again'
     }
     if (this.open !== null && QUEUE_RE.test(line)) {
       this.ready.push(`${this.open}\n${line}`)
@@ -1291,7 +1307,7 @@ export class TaskWatch {
     this.lastMidNote = ''
     this.note(`delivered mid-turn via tool result: ${named.join(' ')}`)
     this.refreshWaiting()
-    return this.warned(midTurnNotice(named))
+    return this.warned(midTurnNotice(named, announcedAgain(held)))
   }
 
   /** A mid-turn trail line, once per change: each tool call of a long turn would otherwise repeat it. */

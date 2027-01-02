@@ -28,6 +28,14 @@ case "$0" in
 esac
 REPO="$(cd "$_self_dir/../../../.." && pwd)"
 unset _self_dir
+# Windows-only helpers. A tree without the file (macOS, Linux) launches as it always did.
+if [ -r "$REPO/src/agent/host-proc.sh" ]; then
+  # shellcheck source=../../host-proc.sh
+  . "$REPO/src/agent/host-proc.sh"
+else
+  sutando_host_windows() { return 1; }
+  sutando_open_lasting_session() { shift 2; "$@"; }
+fi
 cd "$REPO"
 # Shared with the codex launcher: one owner for the in-session restart policy.
 . "$REPO/src/agent/restart-guard.sh"
@@ -54,6 +62,11 @@ resolve_claude_py
 # runtime under its app-support dir); default to the shared /tmp socket for dev/CLI.
 # Backward-compatible: unset → identical to the previous hardcoded value.
 TMUX_SOCKET="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"
+if sutando_host_windows; then
+  # The Windows multiplexer keys its server on the path text: one spelling for bash and python.
+  TMUX_SOCKET="$(sutando_native_path "$TMUX_SOCKET")"
+  export SUTANDO_TMUX_SOCKET="$TMUX_SOCKET" PSMUX_NO_WARM=1
+fi
 
 # A tmux server inherits its GLOBAL environment from whichever process starts it,
 # and `start-server` on a serverless socket is a no-op — so unset before any tmux.
@@ -143,6 +156,12 @@ ENV_ARGS+=(-e "SUTANDO_TASK_WATCH_MOD=$TASK_WATCH_MOD")
 # where the two watch different tasks/ dirs. Companion to the resolver change
 # (#2094); conditional so non-bundled/OSS installs are untouched.
 [ -n "${SUTANDO_DEFAULT_WORKSPACE:-}" ] && ENV_ARGS+=(-e "SUTANDO_DEFAULT_WORKSPACE=$SUTANDO_DEFAULT_WORKSPACE")
+# Windows: which bash to use, for the engine (SUTANDO_BASH) and for the CLI's shell tool, which else takes
+# PowerShell (CLAUDE_CODE_GIT_BASH_PATH). Forwarded for the reason above.
+if sutando_host_windows; then
+  forward_claude_bash
+  [ -n "${CLAUDE_CODE_GIT_BASH_PATH:-}" ] && ENV_ARGS+=(-e "CLAUDE_CODE_GIT_BASH_PATH=$CLAUDE_CODE_GIT_BASH_PATH")
+fi
 # Product deployments can disable autonomous repo development while keeping
 # owner tasks, health checks, and the task watcher active. Explicitly forward
 # the override because tmux may use an older server environment.
@@ -281,12 +300,51 @@ restart_core_alive() {
 }
 if [ -n "$RESTART_REQUESTED" ]; then
   log_restart_attempt "begin (session=$(claude_named_tmux_session_exists && echo up || echo none) core=$(claude_named_process_running && echo up || echo none))"
-  if claude_named_tmux_session_exists || claude_named_process_running; then
+  # Windows: read before anything is closed, while the panes still say which cores are this socket's.
+  # A same-name core may be another install's: the others are those whose command line names this checkout.
+  _own_cores=""
+  _listers=(claude_named_pids_on_socket claude_named_pids_of_checkout)
+  # A Codex core this start replaces. Asked once: what is closed below is what was read here.
+  _had_session=""
+  if claude_named_tmux_session_exists; then _had_session=1; _listers+=(sutando_core_pane_pids); fi
+  if sutando_host_windows && ! _own_cores="$(sutando_proc_marks_listed "$PY" "${_listers[@]}")"; then
+    echo "  ⚠ could not read which processes are the $SESSION core — aborting restart, nothing was stopped." >&2
+    log_restart_attempt "abort: could not list the core's processes"
+    release_orchestrator_lock
+    exit 1
+  fi
+  if [ -n "$_had_session$_own_cores" ] || claude_named_process_running; then
     echo "Killing existing $SESSION session..."
     # Snapshot first: a resumed core is found through its pane, gone once the session is.
-    _old_core_pids="$(claude_named_pids)"
+    _old_core_pids="$(claude_named_pids)" || true
     tmux -S "$TMUX_SOCKET" kill-session -t "$SESSION" 2>/dev/null || true
     tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
+    if sutando_host_windows; then
+      # No SIGTERM there: the closing pane is the graceful stop, and a console program refuses
+      # a close request. A core of this socket alive past the grace has only the forced stop left.
+      _own_core_alive() { _own_cores="$(sutando_proc_marks_left "$PY" $_own_cores)"; [ -n "$_own_cores" ]; }
+      GRACE_S="${SUTANDO_RESTART_GRACE_S:-15}"
+      case "$GRACE_S" in *[!0-9]*) GRACE_S=15 ;; esac
+      _deadline=$(( SECONDS + 10#$GRACE_S ))
+      while [ "$SECONDS" -lt "$_deadline" ] && { claude_named_tmux_session_exists || _own_core_alive; }; do
+        sleep 1
+      done
+      if claude_named_tmux_session_exists || _own_core_alive; then
+        echo "  core still alive ${GRACE_S}s after its pane closed — stopping it" >&2
+        tmux -S "$TMUX_SOCKET" kill-session -t "=$SESSION" 2>/dev/null || true
+        sutando_proc_kill_marked "$PY" $_own_cores || true
+        for _ in 1 2 3 4 5; do
+          claude_named_tmux_session_exists || _own_core_alive || break
+          sleep 1
+        done
+      fi
+      if claude_named_tmux_session_exists || _own_core_alive; then
+        echo "  ⚠ $SESSION core did not stop — aborting restart." >&2
+        log_restart_attempt "abort: core survived the forced stop"
+        release_orchestrator_lock
+        exit 1
+      fi
+    else
     for pid in $_old_core_pids $(claude_named_pids); do
       kill "$pid" 2>/dev/null || true
     done
@@ -327,6 +385,7 @@ if [ -n "$RESTART_REQUESTED" ]; then
       log_restart_attempt "abort: core survived SIGKILL"
       release_orchestrator_lock
       exit 1
+    fi
     fi
   fi
   # Hand the heartbeat over too: the old writer is still in its absence grace window, so an
@@ -375,20 +434,29 @@ watcher_session_exists() {
 watcher_process_alive() {
   local pane_pid
   pane_pid="$(tmux -S "$TMUX_SOCKET" list-panes -t "=$WATCHER_SESSION" -F '#{pane_pid}' 2>/dev/null | head -1)"
+  if sutando_host_windows; then
+    # A pane pid is native there: kill -0 cannot ask about it.
+    [ -n "$pane_pid" ] && [ "$pane_pid" -eq "$pane_pid" ] 2>/dev/null && sutando_proc_alive "$pane_pid"
+    return
+  fi
   [ -n "$pane_pid" ] && [ "$pane_pid" -eq "$pane_pid" ] 2>/dev/null && kill -0 "$pane_pid" 2>/dev/null
 }
 
 # The live core's own window and pane, read from the pane that runs it: a heal
 # may have placed it off index 0, and a plain rerun must not forget that.
 resolve_core_target() {
-  local pid row
+  local pid row pids
   CORE_PANE=""
-  for pid in $(claude_named_pids); do
+  # Windows: only this socket's panes can match below, and they answer without a process table.
+  if sutando_host_windows; then pids="$(claude_named_pids_on_socket)" || pids=""; else pids="$(claude_named_pids)"; fi
+  for pid in $pids; do
     row="$(tmux -S "$TMUX_SOCKET" list-panes -s -t "=$SESSION" -F '#{window_index} #{pane_id} #{pane_pid}' 2>/dev/null \
       | awk -v p="$pid" '$3 == p {print $1, $2; exit}')"
     if [ -n "$row" ]; then
       CORE_WINDOW="${row%% *}"
       CORE_PANE="${row##* }"
+      # The Windows multiplexer numbers panes per session: an id alone can name the watcher's own pane.
+      if sutando_host_windows; then CORE_PANE="=$SESSION:$CORE_WINDOW.$CORE_PANE"; fi
       return 0
     fi
   done
@@ -398,7 +466,7 @@ resolve_core_target() {
 # The core's standby supervisor. With the task-watch Mod installed it only alerts (never types);
 # otherwise it pastes a queued task into the idle core pane while no session watcher holds the inbox.
 ensure_task_notifier() {
-  local expected_version active_version version_files notifier_py standby_mode=type
+  local expected_version active_version version_files notifier_py supervisor_cmd standby_mode=type
   [ "${TASK_WATCH_MOD:-}" = "1" ] && standby_mode=alert
   resolve_core_target
   # The launcher-resolved interpreter or nothing: a bare PATH python3 on a Mac
@@ -462,8 +530,12 @@ ensure_task_notifier() {
   [ -n "$CORE_PANE" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_TMUX_PANE=$CORE_PANE")
   # The launcher-resolved interpreter, never a bare name from the watcher's PATH.
   NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_PY=$notifier_py")
-  tmux -S "$TMUX_SOCKET" new-session -d -s "$WATCHER_SESSION" \
-    "${NOTIFIER_ENV_ARGS[@]}" bash "$NOTIFIER_SUPERVISOR"
+  supervisor_cmd=(bash "$NOTIFIER_SUPERVISOR")
+  # Windows: an argv after `--` runs unparsed, and bash goes by path, not by a PATH search.
+  sutando_host_windows && supervisor_cmd=(-- "$(sutando_bash_exe)" "$NOTIFIER_SUPERVISOR")
+  sutando_open_lasting_session "$TMUX_SOCKET" "$WATCHER_SESSION" \
+    tmux -S "$TMUX_SOCKET" new-session -d -s "$WATCHER_SESSION" \
+    "${NOTIFIER_ENV_ARGS[@]}" "${supervisor_cmd[@]}"
 }
 
 # The heartbeat writer exits once its core pane is gone, so every launch of the core must
@@ -550,7 +622,17 @@ ensure_core_monitor() {
 # live when the tmux session exists AND a `claude --name sutando-core` process
 # runs under it. Re-running the script is idempotent: we attach/no-op instead
 # of spawning a second core (→ duplicate task consumers).
-if claude_named_session_running; then
+refuse_unread_cores() {
+  echo "  ⚠ could not read whether a $SESSION core runs — not starting a second one." >&2
+  release_orchestrator_lock
+  exit 1
+}
+# Windows: the panes answer, asked once; a list that cannot be read is not "no core here".
+_in_panes=""
+if sutando_host_windows && claude_named_tmux_session_exists; then
+  _in_panes="$(claude_named_pids_on_socket)" || refuse_unread_cores
+fi
+if [ -n "$_in_panes" ] || { ! sutando_host_windows && claude_named_session_running; }; then
   record_confirmed_core_runtime claude "$PY"
   apply_claude_tmux_defaults
   ensure_core_monitor   # re-ensure the supervisor monitor on every attach/re-run
@@ -583,7 +665,9 @@ fi
 #
 # On a private socket an orphan cannot be told from another install's core, and
 # adopting one leaves this socket with no server; launch fresh, kill nothing.
-if [ -z "$RESTART_REQUESTED" ] && claude_named_process_running; then
+_orphans=""
+if [ -z "$RESTART_REQUESTED" ] && ! _orphans="$(claude_named_pids)"; then refuse_unread_cores; fi
+if [ -n "$_orphans" ]; then
   if claude_private_socket_in_use; then
     echo "  ⚠ $SESSION claude pid(s) $(claude_named_pids | tr '\n' ' ')running outside $TMUX_SOCKET — not reusing; starting a session on this socket." >&2
   else
@@ -643,7 +727,7 @@ fail_core_start() {
 launch_core_session() {
   # In one request with the launch, so even an instant exit leaves its pane to read.
   create_claude_session ';' set-option -w -t "=$SESSION:" remain-on-exit on || return 1
-  confirm_core "$(tmux -S "$TMUX_SOCKET" display-message -p -t "=$SESSION:" '#{pane_id}' 2>/dev/null)"
+  confirm_core "$(claude_pane_of "=$SESSION:")"
 }
 
 if claude_named_tmux_session_exists; then
@@ -683,7 +767,7 @@ if claude_named_tmux_session_exists; then
   # child lives; confirm before opening intake, same check as the fresh-start path.
   CLAUDE_LAUNCH_FAILURE=""
   healed=""
-  healed_pane="$(tmux -S "$TMUX_SOCKET" display-message -p -t "=$SESSION:$healed_idx" '#{pane_id}' 2>/dev/null)" || healed_pane=""
+  healed_pane="$(claude_pane_of "=$SESSION:$healed_idx")" || healed_pane=""
   if [ -z "$healed_pane" ] || ! respawn_claude_pane "$healed_pane"; then
     # The placeholder is all this window holds.
     CLAUDE_LAUNCH_FAILURE="claude could not be started in it"

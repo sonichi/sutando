@@ -86,21 +86,20 @@ if [ -z "$CLEAROWN" ] && [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then
   case "$(stands)" in dialog) a_question ;; text) ;; *) echo "tmux-send-line: no input box can be read — not sent" >&2; exit 7 ;; esac
   echo "tmux-send-line: prompt carries pending text (${PENDING:0:60}) — not sent" >&2; exit 5
 fi
+if [ -n "$REFUSE" ] && [ "$PRC" = 0 ] && [ -z "$PENDING" ] && [ "$(stands)" = text ]; then
+  echo "tmux-send-line: the input box holds other text below an empty row — not sent" >&2; exit 5
+fi
 # Under the lock, from the same capture: the pane must still wait on the limit alone.
 if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} >/dev/null 2>&1; then
   echo "tmux-send-line: pane no longer waits on the usage limit alone — not sent" >&2; exit 8
 fi
 OUT=dialog; [ -z "$WINDOWS" ] || OUT=clear     # what may stand there as our line is taken out again
 TYPED=""; MAYBE=""; SEEN=""; WHY=""; AT=""; BELOW_WAS=""
-source "$REPO/src/bounded-wait.sh"
-# The lock's descriptor is closed for it: a check that hangs must not keep the line from everybody.
-# Claude Code asks about another account only after a sign-in changed, and there an Enter answers. On Windows no last look is
-# sure to see that, so no key goes unless the session is still on the account it was started with.
-account() {
-  ACCOUNT=""; [ "$RUNTIME$WINDOWS" = claude1 ] || return 0
-  ACCOUNT="$(run_bounded 10 -- "$PY" "$REPO/src/core_limit_hold.py" on-launch-account --session "$SESSION" 2>/dev/null 8>&- 9>&-)" || ACCOUNT=""
-  ACCOUNT="${ACCOUNT%$'\r'}"; [ -z "$ACCOUNT" ] || return 0      # the last look asks about it once more
-  echo "tmux-send-line: no key sent: the account $SESSION was started with is not the one signed in now, or is not known" >&2
+source "$REPO/src/composer-keys.sh"
+KEY_TMUX="$TMUX"; KEY_TARGET="$SESSION"; KEY_SENDER=send_keys
+send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" "$@"; }
+account_refused() {
+  echo "tmux-send-line: no key sent: $WHY" >&2
   [ -z "$MAYBE$TYPED" ] || { echo "tmux-send-line: '$LINE' may still be in the composer" >&2; exit 125; }
   exit 12
 }
@@ -112,56 +111,6 @@ no_longer() { ONLY_WHILE=""; echo "tmux-send-line: no key sent: the caller's con
 PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev/null)"
 DRAW_S=10  # how long a program may take to draw a key it was given
 STEP=0.25
-send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" "$@"; }
-# on_row <text> <printf format>: the tmux query for the first screen row that reads <text> behind nothing but a prompt glyph.
-# Nothing for a text with other characters than these. look keeps its answer in ROW.
-on_row() {
-  case "$1" in ''|' '*|*' '|*[!A-Za-z0-9\ /_.:~\[\]\$-]*) return ;; esac
-  local s="${1//\[/[[]}"; s="${s//\$/[\$]}"
-  printf "$2" "#{C/r:^[^A-Za-z0-9/]*${s//./[.]}\$}"
-}
-# look <text the composer must hold> <known|dialog|clear> [limit]: whether a key may go now, off ONE fresh screen and its cursor
-# (pane_gate.py may_key). SEEN is its word, "may" for yes; WHY, COUNT (characters held), ASKED (this question, for a last look) and AT (pane, pid, cursor, mode) go with it.
-look() {
-  local out first said args=()
-  [ -z "${3:-}" ] || args=(--limit ${ORSTOP[@]+"${ORSTOP[@]}"})
-  [ -z "$BELOW_WAS" ] || args+=(--below-was "$BELOW_WAS")
-  SEEN=unread; WHY="the pane did not answer"; COUNT=0; ASKED=""; AT=""; ROW=""
-  # One command list, so that the cursor belongs to the screen; bounded, since a server in trouble may not answer.
-  out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
-  first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW <<< "$first"; AT="${first%"${ROW:+ $ROW}"}"
-  # Git Bash would rewrite a line such as /clear as a path on its way to a native program.
-  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | MSYS2_ARG_CONV_EXCL=--holds= "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" "--holds=$1" --below "$2" ${args[@]+"${args[@]}"})"
-  [ -n "$said" ] || { AT=""; return 1; }
-  read -r SEEN COUNT ASKED WHY <<< "$said"
-  [ "${AT%% *}" = "$PANE0" ] || { SEEN=away; WHY="another pane stands in its place"; }
-  [ "$SEEN" = may ]
-}
-# key_when <text> <known|dialog|clear> <limit|""> <key...>: EVERY key of this script goes through here, but for the plain sends at
-# its end. The caller's condition, then the look, then at once the key; the server compares pane, process, cursor and the row of
-# the text with the look as the key goes: what a person typed in between can end
-# where our line ended. 0: sent. 1: nothing went (SEEN and WHY say why; "moved" when the screen did). Else as tmux-pane-keys.sh.
-key_when() {
-  local holds="$1" below="$2" limit="$3" id pid x y mode pred rc again=(); shift 3
-  still || no_longer
-  look "$holds" "$below" "$limit" || return 1
-  account
-  read -r id pid x y mode <<< "$AT"
-  [ -z "${EXPECT[1]:-}" ] || [ "$pid" = "${EXPECT[1]}" ] || { SEEN=away; WHY="another process runs in the pane"; return 1; }
-  pred="#{&&:#{==:#{pane_id} #{pane_pid},$id $pid},#{==:#{cursor_x} #{cursor_y},$x $y}}"
-  # The server names only the first such row. An earlier copy of the line scrolls up when the session takes ours.
-  [ "${ROW:-0}" = 0 ] || pred="#{&&:$pred,#{==:$(on_row "$holds" %s),$ROW}}"
-  # Typing leaves a pane's mode, as it always did; Enter and Backspace are never sent into one.
-  if [ "$1" != -l ]; then
-    [ "$mode" = 0 ] || { SEEN=away; WHY="the pane is being scrolled"; return 1; }
-    pred="#{&&:$pred,#{==:#{pane_in_mode},0}}"
-  fi
-  # Between this look and the key, Windows starts several programs: the same is asked once more right before it.
-  [ -z "$WINDOWS" ] || again=(--look-again "$ASKED${ACCOUNT:+.$ACCOUNT}")
-  send_keys ${again[@]+"${again[@]}"} --fence-keys "$pred" -- "$@"; rc=$?
-  [ "$rc" != 1 ] || { SEEN=moved; WHY="the pane changed as the key went, or it was not sent"; }
-  return "$rc"
-}
 # Takes out what stands in a composer: the whole line, or with `part`, only right after this run's own write failed part-way
 # in a composer that was empty, a beginning of it too. 1 when nothing was removed, with why in WHY.
 unstage() {
@@ -197,19 +146,11 @@ clear_own() {
 }
 # Strict: Enter only while the box holds exactly the line. Always into Claude Code's empty box, where an Enter alone could
 # run a grey suggestion. BELOW is stricter for a line with a condition of its own: nothing unknown, not only no dialog.
-# 0 once the box itself is seen empty after the Enter, its cursor there or not. A menu that stands there instead may have taken it.
-taken() {
-  local t0=$SECONDS BELOW_WAS=""
-  until look "" dialog || { [ "$SEEN" = away ] && [ "${AT%% *}" = "$PANE0" ]; }; do
-    [ $((SECONDS - t0)) -lt "$DRAW_S" ] || return 1
-    sleep "$STEP"
-  done
-}
 STRICT=""; BELOW=dialog; LIMIT=""; [ -z "$NEEDLIMIT" ] || LIMIT=limit
 # Codex on Windows too: there the time between a look and its key is long enough for another screen.
 { [ "$RUNTIME" = claude ] || [ -n "$WINDOWS" ]; } && [ "$PRC" = 0 ] && [ -z "$PENDING" ] && STRICT=1
 if [ "$RUNTIME$WINDOWS$STRICT" = codex11 ]; then  # nor may anything else have changed below it, as in the plain sends
-  BELOW_WAS="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" below-mark --runtime codex --width "${WIDTH:-0}")"
+  BELOW_WAS="$(printf '%s\n' "$CAP" | codex_below_mark)"
   [ -n "$BELOW_WAS" ] || { echo "tmux-send-line: prompt unknown or unparseable — not sending" >&2; exit 7; }
 fi
 [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT$ONLY_WHILE" ] && STRICT=1 BELOW=known

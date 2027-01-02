@@ -276,6 +276,24 @@ class Unreadable(Base):
                 self.assertRegex(err.getvalue(), r"[Pp]ermission", argv)
         self.assertEqual((self.ws / "state" / "task-queue.json").read_bytes(), before)
 
+    def test_again_follows_the_count_only_when_asked_and_only_for_a_task_handed_over_before(self):
+        f = self.task("task-1"); self.task("task-2", age=1)
+        def said(*more):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(tq.main(["waiting", "--task-file", str(f), *more]), 0)
+            return out.getvalue()
+        self.assertEqual(said("--again"), "1\n")
+        record = self.ws / "state" / "activity" / "task-1.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"task_id": "task-1", "phase": "RUNNING"}')
+        self.assertEqual((said("--again"), said()), ("1 again\n", "1\n"))
+        for odd in ("[]", "null", "{"):
+            record.write_text(odd)
+            self.assertEqual(said("--again"), "1\n", odd)
+        with unittest.mock.patch.dict(sys.modules, {"activity_bus": None}):
+            self.assertEqual(said("--again"), "1\n")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

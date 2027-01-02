@@ -38,7 +38,7 @@ WATCHER_IDENTITY="$REPO/src/watcher_identity.py"
 # a declared window is the next best; undeclared keeps the session gate.
 target_alive() {
   if [ -n "${SUTANDO_TMUX_PANE:-}" ]; then
-    [ "$(tmux -S "$TMUX_SOCKET" display-message -p -t "$SUTANDO_TMUX_PANE" '#{pane_id}' 2>/dev/null)" = "$SUTANDO_TMUX_PANE" ]
+    [ "$(tmux -S "$TMUX_SOCKET" display-message -p -t "$SUTANDO_TMUX_PANE" '#{pane_id}' 2>/dev/null)" = "${SUTANDO_TMUX_PANE##*.}" ]
   elif [ -n "${SUTANDO_TMUX_WINDOW:-}" ]; then
     tmux -S "$TMUX_SOCKET" list-panes -t "=$SESSION:$SUTANDO_TMUX_WINDOW" >/dev/null 2>&1
   else
@@ -173,11 +173,17 @@ alert_notified=0
 # The sentinel dir is derived exactly as the watcher derives it (one helper in
 # tasks-dir-resolve.sh), so both name the same file. No inbox, no gate.
 session_role_verdict() {
-  local args=(role-present session) out rc
-  [ -n "$TASKS_DIR" ] && args+=(--inbox "$TASKS_DIR" --ready "$(workspace_dir_for_inbox "$TASKS_DIR")/state")
+  local args=(role-present session) out rc state=""
+  if [ -n "$TASKS_DIR" ]; then
+    state="$(workspace_dir_for_inbox "$TASKS_DIR")/state"
+    args+=(--inbox "$TASKS_DIR" --ready "$state")
+  fi
   out="$("$PY" "$WATCHER_IDENTITY" "${args[@]}" 2>/dev/null)"
   rc=$?
   if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+    if [ "$out" = yes ] && [ -n "$state" ] && sutando_host_windows && [ -f "$state/task-notifier-inflight/nudge-$SESSION" ]; then
+      "$PY" "$REPO/src/delivery/task_dispatch.py" inflight-clear "$state/task-notifier-inflight" "nudge-$SESSION" || true
+    fi
     printf '%s\n' "$out"
   else
     echo "unknown"
@@ -210,9 +216,10 @@ session_watcher_took_over() {
   fi
   [ "$verdict" = yes ]
 }
-ROLE_STATE_DIR="" ROLE_STAMPS="" ROLE_LOOK_AT=0
+ROLE_STATE_DIR="" ROLE_STAMPS="" ROLE_LOOK_AT=0 STOP_FILE=""
 if sutando_host_windows && [ -n "$TASKS_DIR" ]; then
   ROLE_STATE_DIR="$(workspace_dir_for_inbox "$TASKS_DIR")/state"
+  STOP_FILE="$ROLE_STATE_DIR/notifier-stop-$$"  # tells a notifier in the middle of a line that it is being stopped
 fi
 
 stop_child() {
@@ -221,8 +228,11 @@ stop_child() {
   # group's ID. Stop the whole group; fall back to the leader during the tiny
   # pre-setsid race.
   # 90 s outlasts a notifier that waits 10 s for the keyboard and then takes up to 35 s to stop its watcher.
-  stop_child_group "$child_pid" 90 supervisor_log || true
+  [ -z "$STOP_FILE" ] || : > "$STOP_FILE" || true
+  # A Windows program ends on a signal to the group even where bash ignores it, so there only the notifier gets it.
+  STOP_LEADER_ONLY="$STOP_FILE" stop_child_group "$child_pid" 90 supervisor_log || true
   child_pid=""
+  [ -z "$STOP_FILE" ] || rm -f "$STOP_FILE"
 }
 
 trap 'stop_child; exit 0' HUP INT TERM
@@ -237,7 +247,8 @@ run_notifier_once() {
   # notifier's tree and never reaches this supervisor or the tmux session hosting it.
   if sutando_host_windows; then
     # No setsid or /bin/bash there: under job control a background job leads its own group.
-    set -m; "$BASH" "$NOTIFIER" & set +m
+    [ -z "$STOP_FILE" ] || rm -f "$STOP_FILE"
+    set -m; SUTANDO_NOTIFIER_STOP_FILE="$STOP_FILE" "$BASH" "$NOTIFIER" & set +m
   else
   "$PY" -c \
     'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", sys.argv[1]])' \

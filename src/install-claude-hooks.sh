@@ -55,6 +55,8 @@
 set -u
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# Git Bash: Claude Code and python are native, so the path written into settings is theirs.
+case "${OSTYPE:-}" in msys*|cygwin*) REPO_DIR="$(cygpath -m "$REPO_DIR")" ;; esac
 # Claude Code reads project settings from the directory the core LAUNCHES from, which
 # start-cli.sh lets SUTANDO_CLAUDE_WORKING_DIR move; the scripts stay anchored at REPO_DIR.
 # One resolver for every site (scripts/core-working-dir.sh); only needed when the override is set.
@@ -201,8 +203,15 @@ if [ "${SUTANDO_HOOKS_OMIT_TRANSCRIPT_ARCHIVE:-0}" != "1" ]; then
 fi
 
 if ! command -v jq >/dev/null 2>&1; then
-  echo "error: jq is required for atomic settings.json edit" >&2
-  exit 2
+  case "${OSTYPE:-}" in
+    msys*|cygwin*)
+      # Git Bash ships no jq: the same filters run in the launcher's python, by their text.
+      [ -n "$PY" ] || { echo "error: jq or a runnable python3 is required for atomic settings.json edit" >&2; exit 2; }
+      jq() { "$PY" "$REPO_DIR/src/install_claude_hooks_filters.py" "$@"; } ;;
+    *)
+      echo "error: jq is required for atomic settings.json edit" >&2
+      exit 2 ;;
+  esac
 fi
 
 mkdir -p "$TARGET_DIR/.claude"

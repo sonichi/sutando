@@ -24,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers.process_group import popen_bound  # noqa: E402
+from _helpers.process_group import popen_bound, term_until_exited  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAILURES: list[str] = []
@@ -92,9 +92,7 @@ def run(watcher_instance, receipt_owner, want_state=False):
             if log.exists() and "handle" in log.read_text(): break
             if any("TASK_FILE" in c for c in out): break
     finally:
-        try: os.killpg(os.getpgid(p.pid), 15)
-        except Exception: pass
-        p.wait(timeout=5)
+        term_until_exited(p)
         errf.seek(0); LAST_STDERR[0] = errf.read(); errf.close()
     _res = "".join(out).strip().splitlines(), (log.read_text().split() if log.exists() else [])
     return (sorted(seen_state), _res) if want_state else _res

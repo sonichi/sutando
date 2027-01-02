@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { Announcements, FAILED_STARTS, FAILED_STARTS_AGAIN_MS, FAILED_STARTS_MS, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, tasksNamed, tasksShown, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
+import { AGAIN_LINE, Announcements, FAILED_STARTS, FAILED_STARTS_AGAIN_MS, FAILED_STARTS_MS, TaskWatch, announcedAgain, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, tasksNamed, tasksShown, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
 import type { On } from 'claude-code'
 import type { Child, End, Host, Piece } from '../hooks/register'
 import { MIN_CLAUDE_VERSION } from '../hooks/version'
@@ -240,6 +240,12 @@ test('pure: version floor, repo root, task lines, line split, backoff', () => {
   expect(versionAtLeast('unknown', '2.1.303')).toBe(false)
   expect(repoFromPluginRoot('/r/src/agent/claude/task-watch-mod')).toBe('/r')
   expect(repoFromPluginRoot('/elsewhere/task-watch-mod')).toBe(null)
+  expect(repoFromPluginRoot('F:\\my engine\\src\\agent\\claude\\task-watch-mod')).toBe('F:/my engine')
+  expect(repoFromPluginRoot('F:\\r\\src\\agent\\claude\\task-watch-mod\\')).toBe('F:/r')
+  expect(repoFromPluginRoot('F:/r/src/agent/claude/task-watch-mod')).toBe('F:/r')
+  expect(repoFromPluginRoot('\\\\pc\\share\\src\\agent\\claude\\task-watch-mod')).toBe('//pc/share')
+  expect(repoFromPluginRoot('F:\\elsewhere\\task-watch-mod')).toBe(null)
+  expect(repoFromPluginRoot('/a\\b/src/agent/claude/task-watch-mod')).toBe('/a\\b')
   expect(isTaskLine('TASK_FILE: task-1730.txt')).toBe(true)
   expect(isTaskLine('TASK_FILE: /ws/deliveries/w1/task-chat-1.txt')).toBe(true)
   expect(isTaskLine(`TASK_FILE: task-1.txt ${INJECTED}`)).toBe(false)
@@ -257,6 +263,11 @@ test('pure: version floor, repo root, task lines, line split, backoff', () => {
   expect(withoutHandled(batch, new Set(['/in/task-2.txt']))).toBe('TASK_FILE: task-1.txt\nQUEUE: 1 pending after this\nTASK_FILE: task-3.txt\nQUEUE: 1 pending after this')
   expect(withoutHandled(batch, new Set(['task-1.txt', '/in/task-2.txt']))).toBe('TASK_FILE: task-3.txt')
   expect(withoutHandled(batch, new Set(['task-1.txt', '/in/task-2.txt', 'task-3.txt']))).toBe(null)
+  const again = `TASK_FILE: task-1.txt\n${AGAIN_LINE}\nQUEUE: 2 pending after this\nTASK_FILE: task-2.txt\nQUEUE: 2 pending after this\nTASK_FILE: task-3.txt\n${AGAIN_LINE}`
+  expect(withoutHandled(again, new Set(['task-2.txt']))).toBe(`TASK_FILE: task-1.txt\n${AGAIN_LINE}\nQUEUE: 1 pending after this\nTASK_FILE: task-3.txt\n${AGAIN_LINE}\nQUEUE: 1 pending after this`)
+  expect(withoutHandled(again, new Set(['task-1.txt', 'task-3.txt']))).toBe('TASK_FILE: task-2.txt')
+  expect(announcedAgain(again)).toEqual(new Set(['task-1.txt', 'task-3.txt']))
+  expect(midTurnNotice(['task-1.txt', 'task-2.txt'], announcedAgain(again)).split('\n').slice(1, 4)).toEqual(['TASK_FILE: task-1.txt', AGAIN_LINE, 'TASK_FILE: task-2.txt'])
 })
 
 test('announcements: a QUEUE line joins its TASK_FILE; nothing else is ever sent', () => {
@@ -269,6 +280,21 @@ test('announcements: a QUEUE line joins its TASK_FILE; nothing else is ever sent
   expect(a.feed(INJECTED)).toBe('other')
   expect(a.take()).toBe('TASK_FILE: task-1.txt\nQUEUE: 2 pending after this\nTASK_FILE: task-2.txt')
   expect(a.take()).toBe(null)
+})
+
+test('announcements: the line about a task announced again stays with it, once, and only word for word', () => {
+  const a = new Announcements()
+  expect(a.feed(AGAIN_LINE)).toBe('other')
+  expect(a.feed('TASK_FILE: task-1.txt')).toBe('task')
+  expect(a.feed(AGAIN_LINE)).toBe('again')
+  expect(a.names()).toEqual(['task-1.txt'])
+  expect(a.feed('QUEUE: 1 pending after this')).toBe('queue')
+  expect(a.feed('TASK_FILE: task-2.txt')).toBe('task')
+  expect(a.feed(AGAIN_LINE)).toBe('again')
+  expect(a.feed(AGAIN_LINE)).toBe('other')
+  expect(a.feed('TASK_FILE: task-3.txt')).toBe('task')
+  expect(a.feed(`${AGAIN_LINE} ${INJECTED}`)).toBe('other')
+  expect(a.take()).toBe(`TASK_FILE: task-1.txt\n${AGAIN_LINE}\nQUEUE: 1 pending after this\nTASK_FILE: task-2.txt\n${AGAIN_LINE}\nTASK_FILE: task-3.txt`)
 })
 
 test('the unchanged watcher is spawned with watcher_rearm.py\'s argv after the holder check, and each announcement starts a turn with exactly its lines', async () => {
@@ -2442,6 +2468,17 @@ test('an owner task announced mid-turn reaches the next main tool call once; ans
   expect(h.checks).toEqual(['task-1.txt', 'task-1.txt'])
   expect(h.attempts).toEqual([])
   expect(trailOf(h)).toContain('delivered mid-turn via tool result: task-1.txt')
+})
+
+test('a hand-over in the middle of a turn: the task the standby typed is named with the line that it may already be in progress', async () => {
+  const h = setup({ owner: true })
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'Sutando task ready: task-1.txt')
+  h.children[0].out(`TASK_FILE: task-1.txt\n${AGAIN_LINE}\nQUEUE: 1 pending after this\nTASK_FILE: task-2.txt\n`)
+  await h.clock.advance(5_000)
+  const said = await h.w.midTurn()
+  expect(said).toBe(midTurnNotice(['task-1.txt', 'task-2.txt'], new Set(['task-1.txt'])))
+  expect(said?.split('\n').slice(1, 4)).toEqual(['TASK_FILE: task-1.txt', AGAIN_LINE, 'TASK_FILE: task-2.txt'])
 })
 
 test('a task named mid-turn and still pending when the turn ends (deferred) is announced then, exactly once', async () => {

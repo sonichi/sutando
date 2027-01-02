@@ -73,6 +73,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
+import asked_menu  # noqa: E402
 import codex_core_model  # noqa: E402
 import core_session_model  # noqa: E402
 import issued_cards  # noqa: E402
@@ -394,7 +395,7 @@ def offered(picks: list) -> list:
     return picks[:OFFERED_MAX]
 
 
-def menu_card(model: Optional[str], picks: list, lead: str = "") -> tuple:
+def menu_card(model: Optional[str], picks: list, lead: str = "", until: Optional[int] = None) -> tuple:
     """(body, card): every choice one tap away, the one in use (by exact id) marked, laid out like the
     connectors' model card. Up to six are buttons; more are a row per family ("GPT-6 Sol") with its
     levels ("High", "Low") that row's taps."""
@@ -427,7 +428,7 @@ def menu_card(model: Optional[str], picks: list, lead: str = "") -> tuple:
     using = lead if lead else f"I'm using {name_of(model, picks)}."
     note = ("A switch takes effect after this worker finishes its current turn; the core's model stays "
             "as it is." if WORKER else "A switch takes effect after the core finishes its current turn.")
-    return ac.build(card_id(), "info", title="Model", avatar_=ac.avatar(initial="M"),
+    return ac.build(card_id(), "pending" if until else "info", expires_at_ms=until, title="Model", avatar_=ac.avatar(initial="M"),
                     text=f"{using} Pick a model to switch to.",
                     note=note, note_tone="dim",
                     body=f"{using} Reply with a model to switch.", **menu)
@@ -497,7 +498,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None) -> dict:
+          execute=None, record: bool = True) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps; a newer
     menu retires the older one there, and a card with no buttons retires none."""
     try:
@@ -511,6 +512,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
         return {"status": "failed", "why": str(e), "body": body}
     except Exception as e:  # noqa: BLE001 — no core lane or no credential: named, nothing posted
         return {"status": "failed", "why": f"{type(e).__name__}: {e}", "body": body}
+    if not record:
+        return {"status": "posted", "event_id": eid}
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
     except OSError as e:
@@ -696,8 +699,10 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
     if not picks:
         return _emit({"status": "failed", "why": NO_CHOICES}, 1)
     lead = (getattr(args, "lead", "") or "").strip()
+    asks = bool(getattr(args, "asks", False))
+    until = asked_menu.ends_ms(asks, now())
     try:
-        body, card = menu_card(current_model(ws)["model"], picks, lead)
+        body, card = menu_card(current_model(ws)["model"], picks, lead, until)
     except ac.CardError as e:
         return _emit({"status": "failed", "why": str(e)}, 1)
     if args.print:
@@ -713,7 +718,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
             return _emit({"status": "failed", "why": "the owner's DM is not known"}, 1)
     delivered = deliver_owed(ws, core=core, execute=execute, now=now())
     if delivered:
-        body, card = menu_card(current_model(ws)["model"], picks, lead)
+        body, card = menu_card(current_model(ws)["model"], picks, lead, until)
     shown = offered(picks)
     reply_to = args.reply_to or ""
     out = _post(ws, room, body, card, f"model-card:menu:{ac.send_key(room, reply_to, now)}:{issuance(shown)}",
@@ -723,6 +728,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
             remember_choices(ws, out["event_id"], shown, now())
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
+    asked_menu.posted(ws, card, room, out, asks)
     return _emit({**out, **({"delivered": delivered} if delivered else {})}, 0 if out["status"] == "posted" else 1)
 
 
@@ -762,6 +768,11 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     elif other is None and current_model(ws)["model"] == alias:
         other, code = {"status": "say", "say": f"I'm already using {name_of(alias)}. Nothing changed."}, 0
     room, attempt = str(headers.get("channel_id") or ""), new_attempt(now())
+
+    def close():
+        event = str(headers.get("reply_to_event") or "")
+        asked_menu.pressed(ws, card_id(), "Model", room, headers, lambda body, card, op: _post(
+            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False))
     if other is None:
         try:
             save_outcome(ws, attempt, room, alias, None, now())
@@ -772,6 +783,8 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     delivered = deliver_owed(ws, core=core or None, execute=execute, now=now())
     extra = {"delivered": delivered} if delivered else {}
     if other is not None:
+        if other["status"] == "say" and slug:    # the model asked for is the one in use
+            close()
         return _emit({**other, **extra}, code)
     say = switching_words(alias)
     tapped = str(headers.get("reply_to_event") or "")
@@ -786,6 +799,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         told.setdefault("say", outcome(ws, alias, -1)[1])
         return _emit({"status": "failed", "attempt": attempt, "say": told["say"], **extra,
                       "why": f"the switch could not be started ({type(e).__name__}: {e})"}, 1)
+    close()
     out = {"status": "started", "model": alias, "attempt": attempt, "pid": pid, "say": say, **extra}
     if posted.get("event_id"):
         out["event_id"] = posted["event_id"]
@@ -838,6 +852,7 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=ti
     where.add_argument("--owner-dm", action="store_true", help="the owner's checked DM (the core seat uses it)")
     s.add_argument("--reply-to", default="")
     s.add_argument("--print", action="store_true")
+    s.add_argument("--asks", action="store_true", help="the agent asks this of the owner on its own: the menu waits (pending) until they press")
     s.add_argument("--lead", default="", help="a line opening the card, saying why it was sent unasked")
     r = sub.add_parser("reply")
     r.add_argument("--task-file", required=True)

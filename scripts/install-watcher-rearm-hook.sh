@@ -5,6 +5,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# Git Bash: Claude Code and python are native, so the path written into settings is theirs.
+case "${OSTYPE:-}" in msys*|cygwin*) REPO="$(cygpath -m "$REPO")" ;; esac
 
 # shellcheck disable=SC1091
 . "$REPO/scripts/python-binary.sh"

@@ -890,6 +890,8 @@ def classify_pane(capture: Optional[str], adapter: RuntimeAdapter, workspace=Non
     if ((adapter.idle_ready.search(tail) and
          (not adapter.idle_requires_prompt or line is not None))
             or (line is not None and line.placeholder)):
+        if line is not None and adapter.pending_blocks_dispatch and pane_composer.typed_below(capture, adapter):
+            return Verdict("pending", "text below an empty row", "(below an empty row)")
         return Verdict("idle-ready", "idle footer or empty composer", "" if line else None)
     return Verdict("unknown", "no idle affordance")
 
@@ -962,6 +964,12 @@ _WAITS_FOR_THE_BOX = re.compile(r"\bSend or clear your message to answer\b")
 MAY = "may"
 
 
+def _in_a_draft(capture: str, row: int) -> bool:
+    """Whether the prompt row is a later row of somebody's draft that starts with the prompt's own glyph: both programs
+    draw the box's own first row at the left edge and indent every row below it."""
+    return pane_composer.unstyled(capture.splitlines()[row])[:1].isspace()
+
+
 def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", width: int = 0, limit: bool = False,
             or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None,
             below_was: str = "") -> tuple:
@@ -979,6 +987,8 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
     if cursor is not None and row < cursor[1] <= row + rows:
         cursor = (cursor[0], row)
     text = line.text
+    if _in_a_draft(capture, row):
+        return "other", "the input box holds other text above this row", row, text
     if not text and pane_composer.typed_below(capture, adapter):
         return "other", "the input box holds other text below an empty row", row, text
     if text != holds:
@@ -1040,13 +1050,17 @@ def codex_below(below: str) -> str:
 def below_mark(capture: str, adapter: RuntimeAdapter, width: int = 0) -> str:
     """What stands below the composer as one short word, for a later look to compare."""
     below = after_prompt(capture, adapter, width)
-    return hashlib.sha256((codex_below(below) if adapter is CODEX else below).encode("utf-8", "replace")).hexdigest()[:16]
+    if adapter is CODEX:        # a count and a rule's length change by themselves
+        below = re.sub(r"\d+", "#", re.sub(r"─+", "─", codex_below(below)))
+    return hashlib.sha256(below.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def asked_again(token: str, capture: str, cursor: tuple) -> bool:
+def asked_again(token: str, capture: str, cursor: tuple, screen_width: Optional[int] = None) -> bool:
     """A may-key answer's question (its token), asked once more of a newer screen."""
     token, with_account, account = token.partition(".")
     runtime, holds, width, limit, or_stop, below, was = json.loads(base64.urlsafe_b64decode(token))
+    if screen_width is not None and screen_width != width:
+        return False
     if may_key(capture, ADAPTERS[runtime], holds, width, limit, or_stop, below, cursor, was)[0] != MAY:
         return False
     if not with_account:
@@ -1092,7 +1106,7 @@ def what_stands(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE, width:
     menu in the box's place, whose caret row only reads like text) or "unseen" (no input box can be read)."""
     line = prompt_line(capture or "", adapter, width)
     if line is not None and not line.text:
-        return "empty"
+        return "text" if pane_composer.typed_below(capture, adapter) else "empty"
     gate = classify_pane(capture, adapter)
     if line is not None and adapter is CLAUDE and text_is_in_box(capture, adapter):
         return "text"

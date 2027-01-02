@@ -382,6 +382,12 @@ def in_progress(workspace: Path, task_id: str, max_age: float = IN_PROGRESS_MAX_
     return 0 <= age <= max_age
 
 
+def handed_over(workspace: Path, task_id: str) -> bool:
+    """A session was told about the task and it is still open. RUNNING is delivery: it doesn't say that
+    anybody works on the task."""
+    return ActivityStore(workspace).load(task_id).phase == "RUNNING"
+
+
 def _in_progress_cli(args: list[str]) -> int:
     """`in-progress <task_id> [--workspace W] [--max-age S]`: rc 0 when in progress, 1 when not,
     2 on a usage error. Unlike the emitting commands this one is a query, so it answers by rc."""

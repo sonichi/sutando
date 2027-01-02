@@ -169,6 +169,11 @@ class StopChild(unittest.TestCase):
         self.assertEqual(self.fake("stop_child_group 42 3 say", jobs=["42"] * 4 + [""]),
                          ["0 -TERM -42", "1 -TERM -42", "2 -TERM -42", said, "3 -KILL -42", "waited", "rc=0"])
 
+    def test_the_leader_alone_is_asked_and_the_group_killed(self):
+        out = self.fake("STOP_LEADER_ONLY=1 stop_child_group 42 2 say", jobs=["42"] * 3 + [""])
+        self.assertEqual([line for line in out if "said" not in line],
+                         ["0 -TERM 42", "1 -TERM 42", "2 -KILL -42", "waited", "rc=0"])
+
     def test_a_child_that_survives_kill_is_reported_not_waited_for(self):
         out = self.fake("stop_child_group 42 1 say", jobs=["42"])
         self.assertEqual(out[-2:], ["6 said stop-child: pid 42 is still there 5s after KILL; NOT stopped", "rc=1"])

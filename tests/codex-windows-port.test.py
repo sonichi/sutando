@@ -1,18 +1,116 @@
 #!/usr/bin/env python3
-"""The pane command's leading words, and the choice between the Codex screen and the app-server seat, on Windows."""
+"""The pieces the Codex core needs where there is no ps for a pane pid, no lsof and no bare pane id:
+the qualified pane target, and the pane command's leading words."""
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 REPO = Path(os.environ.get("SUTANDO_TEST_REPO", Path(__file__).resolve().parents[1])).resolve()
 # ruff: noqa: E402 — imports follow the sys.path inserts below
 sys.path.insert(0, str(REPO / "src"))
+import tmux_pane_keys  # noqa: F401  (loaded before any test patches os.name)
+from delivery import codex_pickup, codex_recovery
 from host_bash import bash_exe
 
 WINDOWS = sys.platform == "win32"
+
+
+class PaneTargetTests(unittest.TestCase):
+    def send(self, target, os_name):
+        done = subprocess.CompletedProcess([], 0)
+        with mock.patch.object(codex_pickup.os, "name", os_name), \
+                mock.patch("tmux_pane_keys.argv", return_value=["sent"]) as argv, \
+                mock.patch.object(codex_pickup.subprocess, "run", return_value=done):
+            rc = codex_pickup.send_keys("socket", target, "7:start", "C-m")
+        return rc, argv
+
+    def test_a_bare_pane_id_is_the_target_everywhere(self):
+        for name in ("posix", "nt"):
+            rc, argv = self.send("%7", name)
+            self.assertEqual(rc, 0)
+            argv.assert_called_once_with("socket", "%7", "C-m", expected_pid=7)
+
+    def test_windows_also_takes_the_id_qualified_by_session_and_window(self):
+        rc, argv = self.send("=sutando-core:0.%7", "nt")
+        self.assertEqual(rc, 0)
+        argv.assert_called_once_with("socket", "=sutando-core:0.%7", "C-m", expected_pid=7)
+
+    def test_anything_else_is_refused_before_a_key_is_sent(self):
+        for name, target in (("posix", "=sutando-core:0.%7"), ("nt", "=sutando-core:0"), ("nt", "sutando-core:0.%7"),
+                             ("nt", "=a:0.%7 ; kill-server"), ("nt", "=a.b:0.%7"), ("nt", "%7x"), ("posix", "7")):
+            rc, argv = self.send(target, name)
+            self.assertEqual(rc, 2, (name, target))
+            argv.assert_not_called()
+
+
+class LookAgainTests(unittest.TestCase):
+    """Windows: the key guard looks at the box once more in the same step as the key."""
+
+    def send(self, *keys):
+        with mock.patch.object(codex_pickup, "os", SimpleNamespace(name="nt")), \
+                mock.patch.object(codex_pickup.subprocess, "run", return_value=subprocess.CompletedProcess([], 125)) as run:
+            return codex_pickup.send_keys("socket", "=core:0.%7", "7:start", *keys), run
+
+    def test_the_guard_gets_the_look_the_process_and_the_key(self):
+        rc, run = self.send("--look-again", "the look", "--fence-keys", "#{alive}", "--", "Enter")
+        command = run.call_args.args[0]
+        at = command.index("--look-again")
+        self.assertEqual((rc, command[at + 1], command[at + 2]), (125, "the look", "--fence-keys"))
+        self.assertIn("#{&&:#{==:#{pane_pid},7},#{alive}}", command)
+        self.assertEqual(command[-1], "Enter")
+        self.assertNotIn("--expected-pid", command)
+
+    def test_an_incomplete_question_sends_nothing(self):
+        for keys in (("--look-again", "look"), ("--look-again", "", "--fence-keys", "x", "--", "Enter"),
+                     ("--look-again", "look", "--fence-keys", "", "--", "Enter"), ("--look-again", "look", "--other", "x", "--", "Enter"),
+                     ("--look-again", "look", "--fence-keys", "x", "Enter", "Enter")):
+            rc, run = self.send(*keys)
+            self.assertEqual((rc, run.called), (2, False), keys)
+
+
+class RecoveryOnWindowsTests(unittest.TestCase):
+    FAILED = {"failed_task": {"completed_at": 5.0}, "last_completed_at": None}
+
+    def recover(self, answer, os_name="nt"):
+        with tempfile.TemporaryDirectory() as top, \
+                mock.patch.object(codex_recovery, "os", SimpleNamespace(name=os_name, environ={"KEEP": "1"})), \
+                mock.patch.multiple(codex_recovery, candidate=mock.Mock(return_value=self.FAILED), capture=mock.Mock(return_value=""),
+                                    classify_pane=mock.Mock(return_value=SimpleNamespace(state="idle-ready")),
+                                    composer_text=mock.Mock(return_value=""), write_status=mock.DEFAULT), \
+                mock.patch.object(codex_recovery.subprocess, "run", return_value=subprocess.CompletedProcess([], answer)) as run:
+            (Path(top) / "state").mkdir()
+            return codex_recovery.recovery_status(top, "core", "7:start", "socket", "=core:0.%7", 9.0), run
+
+    def test_the_notifier_types_the_recovery_line_with_its_own_checks(self):
+        for answer, status in ((0, 0), (1, 1), (2, 2), (125, 125)):
+            rc, run = self.recover(answer)
+            self.assertEqual(rc, status, answer)
+        command, env = run.call_args.args[0], run.call_args.kwargs["env"]
+        self.assertTrue(command[1].endswith("src/agent/codex/cli/task-notifier.sh"))
+        self.assertEqual(command[2:], ["--recover-claimed", "=core:0.%7", "7:start", '{"completed_at":5.0}'])
+        self.assertEqual((env["KEEP"], env["SUTANDO_TMUX_SESSION"], env["SUTANDO_TMUX_SOCKET"]), ("1", "core", "socket"))
+
+    def main(self, *args, **same):
+        with mock.patch.object(sys, "argv", ["codex_recovery.py", *args]), \
+                mock.patch.multiple(codex_recovery, candidate=mock.Mock(return_value=same.get("record")),
+                                    same_incarnation=mock.Mock(return_value=same.get("alive", True))), \
+                mock.patch("builtins.print") as out:
+            return codex_recovery.main(), out
+
+    def test_the_notifier_can_ask_for_the_line_and_whether_it_still_applies(self):
+        rc, out = self.main("prompt")
+        self.assertEqual((rc, out.call_args.args), (0, (codex_recovery.BOOTSTRAP_PROMPT,)))
+        ask = ("current", "ws", "core", "7:start")
+        self.assertEqual(self.main(*ask, '{"completed_at": 5.0}', record=self.FAILED)[0], 0)
+        self.assertEqual(self.main(*ask, '{"completed_at": 6.0}', record=self.FAILED)[0], 1)
+        self.assertEqual(self.main(*ask, '{"completed_at": 5.0}', record=self.FAILED, alive=False)[0], 1)
+        self.assertEqual(self.main(*ask, '{"completed_at": 5.0}')[0], 1)
+        self.assertEqual(self.main(*ask, "no json", record=self.FAILED)[0], 2)
 
 
 class PaneExecTests(unittest.TestCase):
