@@ -318,17 +318,9 @@ def load_asks(path: Optional[Path]) -> dict:
     """{"o/r#N": latest ask ts} from an ask ledger (reviewers' or the owner's), keyed lowercase
     because GitHub resolves owner/repo case-insensitively and older rows keep any spelling."""
     out: dict = {}
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines() if path else []
-    except OSError:
-        return out
-    for line in lines:
-        try:
-            row = json.loads(line)
-            key, ts = f"{str(row['repo']).lower()}#{int(row['pr'])}", str(row.get("ts") or "")
-        except (ValueError, KeyError, TypeError):
-            continue
-        out[key] = max(out.get(key, ""), ts)
+    for row in owner_asks.read_rows(path) if path else []:
+        key = f"{row['repo']}#{row['pr']}"
+        out[key] = max(out.get(key, ""), row["ts"])
     return out
 
 

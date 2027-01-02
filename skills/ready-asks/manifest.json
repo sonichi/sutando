@@ -1,0 +1,37 @@
+{
+  "name": "ready-asks",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "Every ask a finished pull request needs goes out at the same time: a reviewer, whoever decides about merges or a pause, and the owner. The agent that opened it is told once, at the end of its turn, which ask is missing, unanswered or stopped at a pause. Off until a computer turns it on (READY_ASKS=on). READY_ASKS_ONLY limits it to the listed instance ids (`core` for the core); empty means every agent of the computer. READY_ASKS_REPOS says which asks apply per repository and branch; a repository that is not listed needs a review only. READY_ASKS_AGAIN_MINUTES is how long an ask may stay unanswered. READY_ASKS_HOLD_LABELS are the labels that mean the work is not finished.",
+  "permissions": {
+    "network": true,
+    "filesystem": "read-write",
+    "secrets": "none"
+  },
+  "hooks": [
+    {
+      "event": "PostToolUse",
+      "command": "./hooks/ready-asks-hook.sh",
+      "only_when": "READY_ASKS",
+      "description": "Records a pull request for the agent whose command opened it."
+    },
+    {
+      "event": "Stop",
+      "command": "./hooks/ready-asks-hook.sh",
+      "only_when": "READY_ASKS",
+      "description": "Tells that agent once which ask is still missing."
+    }
+  ],
+  "config": {
+    "READY_ASKS": "off",
+    "READY_ASKS_ONLY": "",
+    "READY_ASKS_REPOS": "",
+    "READY_ASKS_AGAIN_MINUTES": "30",
+    "READY_ASKS_HOLD_LABELS": "hold"
+  },
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}
