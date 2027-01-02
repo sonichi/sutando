@@ -57,6 +57,14 @@ _sutando_is_system_stub() {
 	[ "$(cd "$_d" 2>/dev/null && pwd -P)" = "$_sb" ]
 }
 
+# Echo the interpreter vendored beside engine folder $1, or NOTHING. The folder is resolved first: through a
+# link, "$1/../runtime" runs, but Python drops "<link>/.." as text and its sys.executable names no file.
+_sutando_bundled_python() {
+	_bundle="$(CDPATH='' cd "$1" 2>/dev/null && pwd -P)" || return 0
+	_bundle="${_bundle%/*}/runtime/python/bin/python3"
+	[ ! -x "$_bundle" ] || printf '%s' "$_bundle"
+}
+
 # Echo a runnable python3, or NOTHING. Never echoes the stub unless the
 # developer tools are present. $1 = repo root.
 resolve_python() {
@@ -68,8 +76,9 @@ resolve_python() {
 	fi
 
 	# The bundle vendors its interpreter beside the engine copy.
-	if [ -x "$_repo/../runtime/python/bin/python3" ]; then
-		printf '%s' "$_repo/../runtime/python/bin/python3"
+	_found="$(_sutando_bundled_python "$_repo")"
+	if [ -n "$_found" ]; then
+		printf '%s' "$_found"
 		return 0
 	fi
 
@@ -159,7 +168,7 @@ resolve_python_for_module() {
 	_mod="${2:-}"
 	[ -n "$_mod" ] || { resolve_python "$_repo"; return 0; }
 
-	for _cand in "${SUTANDO_PY:-}" "$_repo/../runtime/python/bin/python3"; do
+	for _cand in "${SUTANDO_PY:-}" "$(_sutando_bundled_python "$_repo")"; do
 		[ -n "$_cand" ] && [ -x "$_cand" ] || continue
 		if "$_cand" -c "import $_mod" >/dev/null 2>&1; then
 			printf '%s' "$_cand"

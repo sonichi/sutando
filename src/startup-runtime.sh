@@ -148,7 +148,7 @@ _voice_gate_python() {
   for _cand in \
       "$(bash "$_repo/scripts/sutando-config.sh" python-bin 2>/dev/null)" \
       "${SUTANDO_PY:-}" \
-      "$_repo/../runtime/python/bin/python3" \
+      "$(. "$_repo/scripts/python-binary.sh" 2>/dev/null && _sutando_bundled_python "$_repo")" \
       "$(command -v python3 2>/dev/null)" \
       "$_brew"; do
     if _usable_python "$_cand"; then

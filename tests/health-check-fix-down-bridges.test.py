@@ -1137,8 +1137,17 @@ def case_u_resolved_bare_python3_policy() -> list[str]:
              mock.patch.object(hc, "REPO_DIR", fake_repo), \
              mock.patch.object(hc.shutil, "which", return_value="/usr/fake/bin/python3"):
             got = hc._resolved_bare_python3()
-        if got != str(bundled):
+        if got != str(bundled.resolve()):
             fails.append(f"u) bundled runtime interpreter not preferred: {got!r}")
+        link = Path(td) / "links" / "repo"
+        link.parent.mkdir()
+        link.symlink_to(fake_repo)
+        with mock.patch.dict(hc.os.environ, clean_env, clear=True), \
+             mock.patch.object(hc, "REPO_DIR", link), \
+             mock.patch.object(hc.shutil, "which", return_value="/usr/fake/bin/python3"):
+            got = hc._resolved_bare_python3()
+        if got != str(bundled.resolve()):
+            fails.append(f"u) bundled runtime not found through a linked engine folder: {got!r}")
         bundled.unlink()
 
         # (6) nothing on PATH and no bundled runtime -> None (candidate dropped).

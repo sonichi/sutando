@@ -249,6 +249,40 @@ class Intercept(unittest.TestCase):
         self.assertTrue(self.run_with("/model"))
         self.assertTrue(self.calls[0][1].endswith("skills/model-switch/scripts/model_card.py"))
 
+    def test_a_card_not_posted_says_why_in_the_log_without_a_credential(self):
+        secret = "Abc123" * 8
+        for name, out, err, rc, want in (
+                ("json", json.dumps({"status": "failed", "why": f"HTTP 401 for {secret}"}), "", 1, "exit 1: HTTP 401 for …"),
+                ("raised", "", "Traceback (most recent call last):\n  File \"x.py\", line 1, in <module>\n    go()\n"
+                 "pkg.mod.HostError: refused for Jo\nsecond line of the same text\n", 1, "exit 1: pkg.mod.HostError"),
+                ("raised, no traceback", "", f"ModuleNotFoundError: No module named 'x' {secret}\n", 1,
+                 "exit 1: ModuleNotFoundError"),
+                ("raised, in why", json.dumps({"status": "failed", "why": "HostError: the server said Jo's plan ended"}), "", 1,
+                 "exit 1: HostError"),
+                ("raised, in brackets", json.dumps({"status": "failed", "why": "not started (OSError: [Errno 2] Jo)"}), "", 1,
+                 "exit 1: not started (OSError)"),
+                ("own words", json.dumps({"status": "failed", "why": "room.message.send did not post the card (busy)"}), "", 1,
+                 "exit 1: room.message.send did not post the card (busy)"),
+                ("stderr", "", f"usage: no such option {secret}\n", 2, "exit 2: usage: no such option …"),
+                ("address", json.dumps({"status": "failed", "why": "no sign-in for <jo.doe+x@example.com>, sorry"}), "", 1,
+                 "exit 1: no sign-in for <…>, sorry"),
+                ("stderr address", "", "no entry for 'jo.doe@example.com'\n", 1, "exit 1: no entry for '…'"),
+                ("say only", json.dumps({"status": "failed", "say": "jo.doe@example.com is signed out"}), "", 1,
+                 "exit 1: no reason given"),
+                ("silent", "", "", 2, "exit 2: no reason given")):
+            said = []
+            self.assertFalse(sci.post({"kind": "model", "room": "!dm:s.space"}, self.ws, REPO, log=said.append,
+                                      run=lambda argv, **kw: subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)))
+            self.assertEqual(said, [f"model_card.py post: {want}"], name)
+
+    def test_a_card_script_that_never_started_names_the_missing_file(self):
+        said = []
+
+        def run(argv, **kw):
+            raise FileNotFoundError(2, "No such file or directory", "/gone/python3")
+        self.assertFalse(sci.post({"kind": "runtime", "room": "!dm:s.space"}, self.ws, REPO, run=run, log=said.append))
+        self.assertEqual(said, ["runtime_card.py post did not run: FileNotFoundError (/gone/python3)"])
+
     def test_a_card_not_posted_leaves_it_to_the_core(self):
         self.assertFalse(self.run_with("switch account", status="failed", rc=1))
         self.assertFalse((self.results / "task-abc.txt").exists())

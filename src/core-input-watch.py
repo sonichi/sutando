@@ -1092,13 +1092,14 @@ _WINDOWS_PGREP = {}  # pattern -> (monotonic time, answer)
 
 
 def _pgrep(pattern):
+    """Whether a process's command line matches `pattern`, an extended regex in every branch."""
     if os.name == "nt":
         # No pgrep there, and the native query costs a second: one answer serves 15 s of ticks.
         seen = _WINDOWS_PGREP.get(pattern)
         if seen is None or time.monotonic() - seen[0] > 15:
             from sutando_platform import process_snapshot
             table = process_snapshot()
-            found = None if table is None else pattern.lower() in table.lower()  # None: unknown
+            found = None if table is None else bool(re.search(pattern, table, re.I))  # None: unknown
             seen = _WINDOWS_PGREP[pattern] = (time.monotonic(), found)
         return seen[1]
     try:
@@ -1160,6 +1161,15 @@ def _gateway_status(state_dir):
         return None
 
 
+def app_gateway_pattern(app_data):
+    """The gateway's script run by the Python bundled with this app, whatever else that Python runs. Its path
+    is spelled `engine/runtime/python` or, by older resolvers, `engine/<folder>/../runtime/python`."""
+    parts = [re.sub(r"([][\\.^$*+?(){}|])", r"\\\1", p) for p in re.split(r"[/\\]", app_data.rstrip("/\\"))]
+    sep = r"[/\\]"
+    return (sep.join(parts + ["engine", ""]) + rf"([^/\\]+{sep}\.\.{sep})?" + sep.join(["runtime", "python", ""])
+            + r".*([/\\]| )remote-gateway-bridge\.py")
+
+
 def gateway_alive(app_data, state_dir=None):
     """Whether the relay gateway is up.
 
@@ -1181,12 +1191,12 @@ def gateway_alive(app_data, state_dir=None):
     if verdict is not None:
         return verdict
     # The bundled gateway runs from the app-data interpreter (see console_status:
-    # keepalive cd's into $ENGINE so the argv is relative — match the app-unique
-    # runtime-python dir, which uniquely scopes to THIS app's gateway). Gateway
+    # keepalive cd's into $ENGINE so the script is relative — match the app-unique
+    # runtime-python dir together with the script: other services run on that Python too). Gateway
     # liveness is a supervisor concern the Console's coarse health folds into a
     # detail string; here it is elevated to its own state, so it stays local.
     if app_data:
-        return _pgrep(os.path.join(app_data, "engine", "runtime", "python"))
+        return _pgrep(app_gateway_pattern(app_data))
     # KNOWINGLY PRIMARY-ONLY (#2503): identity-blind pgrep — a live named
     # GATEWAY_INSTANCE secondary matches this pattern and can mask a dead
     # primary. Same reasoning as startup.sh's launcher P1; instance-aware

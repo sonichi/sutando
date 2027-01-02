@@ -31,13 +31,26 @@ Covers:
   k) a 4.9h outage stays down — backoff grows, last_ok_ts ages out
      (REMOTE_TASK_POLL_WAIT 25s + 10s request timeout)
 
+  n) the pgrep fallback on a bundled install, against real processes: another
+     service on the bundled Python is not a gateway; the gateway is, with its
+     script relative or absolute and in both spellings of that Python's path
+  o) the same pattern against Windows command lines
+
 Run: python3 tests/core-input-watch-gateway-probe.test.py
 Exit code: 0 on pass, 1 on fail.
 """
 
 from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 import importlib.util
 import json
+import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -238,6 +251,55 @@ def case_m_connected_without_last_ok_stays_down():
     return fails
 
 
+def case_n_only_the_gateway_script_on_the_bundled_python() -> list[str]:
+    if os.name == "nt":
+        return []
+    fails = []
+    with tempfile.TemporaryDirectory(prefix="gw probe (v1.0)+") as td:
+        app = Path(os.path.realpath(td)) / "App Support"
+        engine = app / "engine" / "sutando"
+        (engine / "src").mkdir(parents=True)
+        python = app / "engine" / "runtime" / "python" / "bin" / "python3"
+        python.parent.mkdir(parents=True)
+        python.symlink_to("/bin/bash")     # a real Python may rename itself in the process table
+        for name in ("remote-gateway-bridge.py", "switch_card_intercept.py"):
+            (engine / "src" / name).write_text("read -r _\n")
+        older = f"{engine}/../runtime/python/bin/python3"
+        gateway, watcher = "src/remote-gateway-bridge.py", "src/switch_card_intercept.py"
+        for label, argv, want in (
+            ("nothing running", None, False),
+            ("the watcher", [str(python), watcher], False),
+            ("the watcher, older spelling", [older, str(engine / watcher)], False),
+            ("the gateway, relative", [str(python), gateway], True),
+            ("the gateway, absolute", [str(python), str(engine / gateway)], True),
+            ("the gateway, older spelling", [older, str(engine / gateway)], True),
+        ):
+            p = subprocess.Popen(argv, cwd=engine, stdin=subprocess.PIPE) if argv else None
+            try:
+                time.sleep(0.3)
+                if p and p.poll() is not None:
+                    fails.append(f"n) {label}: the stand-in did not stay up")
+                got = ciw.gateway_alive(str(app))
+                if got is not want:
+                    fails.append(f"n) {label}: expected {want}, got {got!r}")
+            finally:
+                if p:
+                    p.stdin.close()
+                    p.wait(timeout=10)
+    return fails
+
+
+def case_o_windows_command_lines() -> list[str]:
+    pattern = ciw.app_gateway_pattern("C:\\Users\\o\\App Data\\app")
+    py = "C:\\Users\\o\\App Data\\app\\engine\\runtime\\python\\python.exe "
+    fails = []
+    for line, want in ((py + "src\\remote-gateway-bridge.py", True), (py + "src/remote-gateway-bridge.py", True),
+                       (py + "src\\dashboard.py\n7 1 python src\\remote-gateway-bridge.py", False)):
+        if bool(re.search(pattern, line, re.I)) is not want:
+            fails.append(f"o) expected {want} for {line!r}")
+    return fails
+
+
 def main() -> int:
     cases = [
         ("a", case_a_fresh_connected),
@@ -253,6 +315,8 @@ def main() -> int:
         ("k", case_k_sustained_outage_stays_down),
         ("l", case_l_never_connected_stays_down),
         ("m", case_m_connected_without_last_ok_stays_down),
+        ("n", case_n_only_the_gateway_script_on_the_bundled_python),
+        ("o", case_o_windows_command_lines),
     ]
     all_failures = []
     for label, fn in cases:

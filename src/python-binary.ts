@@ -99,7 +99,8 @@ export function bundledPythonCandidates(repoRoot: string | undefined, execPath: 
 	const out: string[] = [];
 	// Engine-sibling layout, documented in scripts/sutando-config.sh:
 	//   <repo>/../runtime/python/bin/python3
-	if (repoRoot) out.push(join(dirname(repoRoot), 'runtime', 'python', 'bin', 'python3'));
+	// Resolved first: beside a link to the engine folder there is no runtime.
+	if (repoRoot) out.push(join(dirname(physical(repoRoot)), 'runtime', 'python', 'bin', 'python3'));
 	// Packaged layout, derived from the RUNTIME ROOT rather than from the node
 	// binary's directory. The vendored tree is
 	//   <Resources>/runtime/{bin/node, python/bin/python3}
@@ -118,6 +119,14 @@ export function bundledPythonCandidates(repoRoot: string | undefined, execPath: 
 	// …and the flatter variant where node sits directly in the runtime root.
 	out.push(join(dirname(execPath), 'python', 'bin', 'python3'));
 	return out;
+}
+
+function physical(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
 }
 
 /** Apple's stub lives here; any other directory means a real install. */

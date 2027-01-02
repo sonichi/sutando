@@ -18,7 +18,7 @@
 import { describe, it, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, execSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -169,6 +169,16 @@ describe('bundledPythonCandidates', () => {
 			cands.includes(join('/usr/fake', 'runtime', 'python', 'bin', 'python3')),
 			`engine sibling missing from ${JSON.stringify(cands)}`,
 		);
+	});
+
+	it('looks beside the real engine folder when it is reached through a link', () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), 'engine-link-')));
+		mkdirSync(join(root, 'app', 'engine'), { recursive: true });
+		mkdirSync(join(root, 'links'));
+		symlinkSync(join(root, 'app', 'engine'), join(root, 'links', 'engine'));
+		const [first] = bundledPythonCandidates(join(root, 'links', 'engine'), '/usr/fake/node/bin/node');
+		assert.equal(first, join(root, 'app', 'runtime', 'python', 'bin', 'python3'));
+		rmSync(root, { recursive: true, force: true });
 	});
 
 	it('produces the EXACT packaged-app path, with no doubled runtime segment', () => {

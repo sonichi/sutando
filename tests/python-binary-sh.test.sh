@@ -136,7 +136,23 @@ printf '#!/bin/sh\nexit 0\n' > "$lab4/runtime/python/bin/python3"
 chmod +x "$lab4/runtime/python/bin/python3"
 mkdir -p "$lab4/engine"
 out=$(PATH="$lab4/bin:/bin" /bin/bash -c ". '$REPO/scripts/python-binary.sh'; resolve_python '$lab4/engine'")
-check "bundled <engine>/../runtime/python wins over PATH" "$out" "$lab4/engine/../runtime/python/bin/python3"
+check "bundled <engine>/../runtime/python wins over PATH" "$out" "$(cd "$lab4" && pwd -P)/runtime/python/bin/python3"
+
+# The desktop's watcher runs from a link to the engine folder (a path without spaces). Nothing stands beside
+# the link, so an interpreter named through it runs but cannot start itself: its sys.executable is no file.
+lab4b=$(mklab)
+mkdir -p "$lab4b/app dir/engine" "$lab4b/app dir/runtime/python/bin" "$lab4b/links"
+REAL_PY="$(python3 -c 'import sys; print(sys.executable)')"
+ln -s "$REAL_PY" "$lab4b/app dir/runtime/python/bin/python3"
+ln -s "$lab4b/app dir/engine" "$lab4b/links/engine"
+want="$(cd "$lab4b/app dir" && pwd -P)/runtime/python/bin/python3"
+for fn in "resolve_python" "resolve_python_for_module" "require_python"; do
+  arg=""; [ "$fn" = resolve_python_for_module ] && arg=json
+  out=$(unset SUTANDO_PY; PATH="$lab4b/bin:/bin:/usr/bin" /bin/bash -c '. "$1/scripts/python-binary.sh"; "$2" "$3" $4' t "$REPO" "$fn" "$lab4b/links/engine" "$arg")
+  check "$fn through a linked engine folder names the real file" "$out" "$want"
+  check "$fn: that interpreter can start itself" \
+    "$("$out" -c 'import subprocess,sys; print(subprocess.run([sys.executable,"-c","print(1)"],capture_output=True,text=True).stdout.strip())' 2>&1 | tail -1)" "1"
+done
 
 # --- 6b. resolve_python_for_module skips a candidate lacking the module ------
 # The production failure this pins: a host whose BUNDLED runtime has no
@@ -167,7 +183,7 @@ fi
 
 out=$(PATH="$lab6/bin:/bin:/usr/bin" /bin/bash -c ". '$REPO/scripts/python-binary.sh'; resolve_python '$lab6/engine'")
 check "control: resolve_python still returns the module-less bundled runtime" \
-      "$out" "$lab6/engine/../runtime/python/bin/python3"
+      "$out" "$(cd "$lab6" && pwd -P)/runtime/python/bin/python3"
 
 out=$(PATH="$lab6/bin:/bin:/usr/bin" /bin/bash -c ". '$REPO/scripts/python-binary.sh'; resolve_python_for_module '$lab6/engine' wantedmod")
 check "resolve_python_for_module skips it and finds the PATH interpreter" \

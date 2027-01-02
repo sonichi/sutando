@@ -533,7 +533,9 @@ enum SutandoConfig {
         if let explicit = environment["SUTANDO_PY"], !explicit.isEmpty, isExecutable(explicit) {
             return explicit
         }
+        // Resolved first: beside a link to the engine folder there is no runtime.
         let bundled = URL(fileURLWithPath: repoRoot)
+            .resolvingSymlinksInPath()
             .deletingLastPathComponent()
             .appendingPathComponent("runtime/python/bin/python3")
             .path
