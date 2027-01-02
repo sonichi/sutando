@@ -13,11 +13,17 @@ Escape — which is never typed automatically. So:
   presses it, and only if the pane still shows the frame the card was raised for.
 Every subprocess is a stub answered by argv; the hitl store is a scratch one.
 """
+import argparse
+import contextlib
 import importlib.util
+import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 from pathlib import Path
 
@@ -455,6 +461,272 @@ class CardEdges(unittest.TestCase):
             self.assertEqual(mod.ESCAPE_ACTION, "send_escape")
         finally:
             sys.modules.update(saved)
+
+
+class NoSession(Tmux):
+    """tmux answers for the worker's session with `err`; the monitor's and the pool's cards read it alike."""
+
+    def __init__(self, err=f"can't find session: {NAME}"):
+        super().__init__("")
+        self.err = err
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        return Done(1, "", self.err)
+
+
+class StoppedTmux(Tmux):
+    """The worker's session answers with `pane` until `alive` is switched off; then tmux has no such session."""
+
+    alive = True
+
+    def __call__(self, argv, **kw):
+        if self.alive:
+            return super().__call__(argv, **kw)
+        self.calls.append(list(argv))
+        return Done(1, "", f"can't find session: {NAME}")
+
+
+class TheSweepClosesAStoppedWorkersCards(unittest.TestCase):
+    """Through `pool_remedy._sweep` itself, which remembers the problem of a worker it no longer sees."""
+
+    def setUp(self):
+        self.ws, self.now = pool(), 10_000.0
+        self.args = argparse.Namespace(workspace=str(self.ws), repo=str(REPO), recipient=None, resume=False,
+                                       dry_run=False)
+        (self.ws / "tasks").mkdir()
+        (self.ws / "results").mkdir()
+        (self.ws / "deliveries" / WID).mkdir(parents=True)
+        self.owe(True)
+
+    def owe(self, owed):
+        for f in (self.ws / "deliveries" / WID / "task-9.txt", self.ws / "tasks" / "task-9.txt"):
+            f.write_text("id: task-9\ntask: x\n") if owed else f.unlink()
+
+    def sweep(self, tmux):
+        beat = sup.pb.beat_path(self.ws, "watcher", WID)
+        sup.pb.touch(beat)
+        os.utime(beat, (self.now, self.now))
+        tick, apply, nothing = sup.tick, rem.apply, lambda *a, **k: {}
+        with contextlib.ExitStack() as s:
+            for target, name, new in (
+                    (sup, "tick", lambda ws, now, **k: tick(ws, now, runner=tmux, **k)),
+                    (rem, "apply", lambda ws, repo, d, **k: apply(ws, repo, d, runner=tmux, spawn=never_spawn, **k)),
+                    (rem, "ensure_supervisors", nothing), (rem, "ensure_input_watches", nothing),
+                    (rem, "account_move_step", nothing), (subprocess, "run", tmux),
+                    (rem.time, "time", lambda: self.now)):
+                s.enter_context(mock.patch.object(target, name, new))
+            s.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(rem._sweep(self.args, runner=tmux), 0)
+        self.now += 300
+
+    def cards(self):
+        return [(r.subject or {}).get("wedge") for r in manager(self.ws).active()]
+
+    def until_carded(self, tmux):
+        for _ in range(6):
+            self.sweep(tmux)
+            if self.cards():
+                return self.cards()
+        return []
+
+    def stop(self, tmux):
+        tmux.alive = False
+        sup.set_paused(self.ws, WID, True)
+        wi.end_incarnation(self.ws, WID, wi.incarnations(self.ws, WID)[-1]["incarnation_id"], "killed")
+        self.owe(False)
+
+    def come_back(self, tmux):
+        tmux.alive = True
+        sup.set_paused(self.ws, WID, False)
+        wi.start_incarnation(self.ws, WID, "s1", tmux_socket=SOCK, tmux_session=NAME)
+        self.owe(True)
+
+    def test_each_card_closes_and_the_same_problem_is_carded_again(self):
+        for pane, which in (("logged-out", LOGIN), ("gate", HUMAN), ("abnormal", CAUSE)):
+            with self.subTest(card=which):
+                self.setUp()
+                tmux = StoppedTmux(PANES[pane])
+                self.assertEqual(self.until_carded(tmux), [which])
+                first = manager(self.ws).active()[0].id
+                self.sweep(tmux)
+                self.assertEqual(self.cards(), [which], "a worker the sweep sees keeps its card")
+                self.assertIn(WID, sup.load_state(self.ws).workers)
+                self.stop(tmux)
+                self.sweep(tmux)
+                self.assertEqual(self.cards(), [])
+                self.assertEqual(manager(self.ws).get(first).status, "cancelled")
+                self.assertNotIn(WID, sup.load_state(self.ws).workers, "what it remembered went with the card")
+                self.come_back(tmux)
+                self.assertEqual(self.until_carded(tmux), [which], "the same problem on its next session")
+                self.assertNotEqual(manager(self.ws).active()[0].id, first)
+
+    def test_a_stopped_worker_that_owes_work_keeps_its_card_and_what_is_remembered(self):
+        tmux = StoppedTmux(PANES["logged-out"])
+        self.assertEqual(self.until_carded(tmux), [LOGIN])
+        self.stop(tmux)
+        self.owe(True)
+        self.sweep(tmux)
+        self.assertEqual(self.cards(), [LOGIN])
+        self.assertIn(WID, sup.load_state(self.ws).workers)
+
+
+class AWorkerWithNoSessionLeft(unittest.TestCase):
+    """Nobody can clear these cards from a pane: the session they quote is gone."""
+
+    def setUp(self):
+        self.ws = pool()
+
+    def end_run(self):
+        wi.end_incarnation(self.ws, WID, wi.incarnations(self.ws, WID)[-1]["incarnation_id"], "killed")
+
+    def pool_card(self, pane="gate", which=HUMAN):
+        return card(self.ws, which, PANES[pane])[2]
+
+    def monitor_card(self, session=NAME):
+        from hitl import tui_gate
+        req = tui_gate.requirement_for("blocked-human", "selection", PANES["limit"], session, "awaiting user: selection",
+                                       "blocked", runtime="claude", episode=tui_gate.LIMIT_EPISODE,
+                                       guard=tui_gate.limit_guard(session))
+        self.assertEqual(req.kind, "core-blocked")
+        return manager(self.ws).create(req)
+
+    def menu_card(self, session=NAME):
+        from hitl import tui_gate
+        req = tui_gate.requirement_for("blocked-human", "permission", PANES["gate"], session, "awaiting user: permission",
+                                       "blocked", runtime="claude")
+        self.assertEqual(req.kind, "permission")
+        return manager(self.ws).create(req)
+
+    def test_the_monitors_card_for_an_ordinary_menu_closes_too(self):
+        from hitl.schema import Action, HumanRequirement
+        menu = self.menu_card()
+        hook = manager(self.ws).create(HumanRequirement(
+            kind="permission", runtime="claude", message="may I", guard="hook:1", device={"id": NAME, "name": NAME},
+            subject={"session": NAME, "tool": "Bash"}, actions=[Action("allow", "allow_once", "Allow")]))
+        self.end_run()
+        self.assertEqual(self.sweep(), [menu.id])
+        self.assertEqual(manager(self.ws).get(hook.id).status, "pending", "not the monitor's card: its own writer closes it")
+
+    def owe(self):
+        inbox = self.ws / "deliveries" / WID
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "task-9.txt").write_text("x")
+        (self.ws / "tasks").mkdir(exist_ok=True)
+        (self.ws / "tasks" / "task-9.txt").write_text("id: task-9\ntask: x\n")
+
+    def sweep(self, tmux=None, **kw):
+        # What the pool's sweep passes for a worker it can't observe: no clear, no wedge, no session.
+        kw.setdefault("observations", {WID: {"session_alive": None, "work_outstanding": False}})
+        return wc.resolve_cleared(self.ws, set(), manager=manager(self.ws), runner=tmux or NoSession(), **kw)
+
+    def test_its_pending_cards_close_and_remind_no_more(self):
+        from hitl import renotify
+        pool_card, monitor_card = self.pool_card(), self.monitor_card()
+        self.end_run()
+        self.assertEqual(sorted(self.sweep()), sorted([pool_card.id, monitor_card.id]))
+        done = manager(self.ws).get(pool_card.id)
+        self.assertEqual(done.status, "cancelled")
+        self.assertIn(done.status, renotify.TERMINAL_STATUSES)
+        self.assertEqual(self.sweep(), [])
+
+    def test_the_owner_is_not_told_that_its_work_went_on(self):
+        from hitl.projector import project
+        sent = []
+        post = lambda: project(manager(self.ws), lambda p: (sent.append(p), {"ok": True, "event_id": f"$e{len(sent)}"})[1], "!room")
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        post()
+        shown = len(sent)
+        self.sweep()
+        post(), post()
+        self.assertGreater(len(sent), shown, "the cards on screen are closed")
+        self.assertNotIn("has continued its work", str(sent))
+
+    def test_a_run_never_recorded_as_ended_closes_too(self):
+        req = self.pool_card()
+        self.assertEqual(self.sweep(), [req.id])
+
+    def test_owed_work_keeps_them(self):
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        self.owe()
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_tmux_that_gives_no_clear_answer_closes_nothing(self):
+        def boom(*a, **k):
+            raise OSError("no tmux")
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        for tmux in (NoSession("permission denied"), NoSession(""), boom):
+            self.assertEqual(self.sweep(tmux), [])
+
+    def test_a_live_session_keeps_them(self):
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        self.assertEqual(self.sweep(Tmux(PANES["limit"])), [])
+
+    def test_an_unreadable_deliveries_folder_closes_nothing(self):
+        self.pool_card(), self.monitor_card()
+        self.end_run()
+        (self.ws / "deliveries").mkdir(exist_ok=True)
+        (self.ws / "deliveries" / WID).write_text("not a folder")
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_folder_record_that_can_not_be_read_closes_nothing(self):
+        import connections
+        self.pool_card()
+        self.end_run()
+        with unittest.mock.patch.object(connections, "worker_target_dirs", side_effect=connections.ConnectionsError("unread")):
+            self.assertEqual(self.sweep(), [])
+
+    def test_a_worker_id_that_names_no_folder_closes_nothing(self):
+        self.monitor_card("sutando-worker-../elsewhere")
+        self.assertEqual(self.sweep(), [])
+
+    def test_a_pressed_card_and_another_sessions_card_stay(self):
+        pressed = self.pool_card("frozen", FROZEN)
+        press(self.ws, pressed, wc.ESCAPE_ACTION)
+        self.monitor_card("sutando-core")
+        self.end_run()
+        self.assertEqual(self.sweep(), [])
+
+    def during_tmux(self, change):
+        """tmux says the session is gone, and `change` happens while it is being asked."""
+        gone, asked = set(), []
+
+        def tmux(argv, **kw):
+            if not asked:
+                change()
+            asked.append(argv)
+            return NoSession()(argv, **kw)
+        closed = self.sweep(tmux, gone=gone)
+        self.assertTrue(asked, "tmux was asked")
+        return closed, gone
+
+    def test_a_button_pressed_while_tmux_is_asked_is_kept(self):
+        req = self.pool_card("frozen", FROZEN)
+        self.end_run()
+        self.assertEqual(self.during_tmux(lambda: press(self.ws, req, wc.ESCAPE_ACTION)), ([], set()))
+        kept = manager(self.ws).get(req.id)
+        self.assertEqual((kept.status, kept.chosen_action), ("in_progress", wc.ESCAPE_ACTION))
+
+    def test_a_card_closed_or_changed_while_tmux_is_asked_is_not_counted_as_closed_here(self):
+        def revise():
+            m = manager(self.ws)
+            with m.store.locked():
+                cur = m.store.load(req.id)
+                cur.revision += 1
+                m.store.save(cur)
+        for change, status in ((lambda: manager(self.ws).resolve(req.id), "resolved"), (revise, "pending")):
+            with self.subTest(left=status):
+                self.setUp()
+                req = self.pool_card()
+                self.end_run()
+                self.assertEqual(self.during_tmux(change), ([], set()))
+                self.assertEqual(manager(self.ws).get(req.id).status, status)
+        gone = set()
+        self.assertEqual((self.sweep(gone=gone), gone), ([req.id], {WID}), "the next sweep closes the changed card")
 
 
 if __name__ == "__main__":

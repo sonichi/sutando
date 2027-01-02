@@ -950,9 +950,13 @@ def _sweep(a, runner=None) -> int:
         clear = {w for w, o in tick["observations"].items()
                  if o.get("session_alive") is True and w not in tick.get("wedged", [])}
         now_asks = {w: ps.WEDGE_CARDS.get(k) for w, k in tick.get("wedge_kinds", {}).items()}
+        gone = set()
         acted["cards_closed"] = wc.resolve_cleared(
             a.workspace, clear, wedges=now_asks, observations=tick["observations"], recovered=recovered,
-            runner=runner)
+            runner=runner, gone=gone)
+        if gone:
+            # Its memory says "card raised": kept, the same problem on its next session would get no card.
+            _reset_ladders(a.workspace, forget=sorted(gone))
         acted["account_move"] = account_move_step(a.workspace, a.repo)
     if tick.get("sentinels_deferred"):
         acted["sentinels_deferred"] = tick["sentinels_deferred"]
