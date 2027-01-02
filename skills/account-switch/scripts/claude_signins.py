@@ -142,7 +142,8 @@ _ID_LIKE = re.compile(r"(?:\d.*){5}|(?=[a-f]*\d)[0-9a-f]{8}", re.I)
 APPS_NAMED = 3
 IF_AGAIN = " Try again. If it fails again, " + SIGN_IN_THERE
 ADD_AGAIN = " Tap \"Add account\" to sign {label} in again."
-AS_WAS = "The sign-in in use was not replaced."
+NOT_NOW = "Couldn't switch: {why}. Nothing changed. Try again in a moment."
+AS_WAS = "The switch was not made."
 RENEWAL_LOST = (" But {label}'s saved sign-in was renewed just now and I couldn't save the new one, so the saved copy may no "
                 "longer work." + ADD_AGAIN)
 RENEWAL_UNSURE = (" But {label}'s saved sign-in was renewed just now and I couldn't confirm that the new one was saved. If "
@@ -713,7 +714,7 @@ def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_mo
                 return False, REWORDED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
             moved = _switch(ws, cdir, key, by, approve, unsaved)
     except OSError as e:
-        return False, f"Couldn't switch: {type(e).__name__}. Nothing changed. Try again in a moment."
+        return False, NOT_NOW.format(why=type(e).__name__)
     if moved[0] is True and by == signin_moves.TAP:
         _release_hold(ws, key)
     return moved
@@ -820,7 +821,10 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if not still:
         return False, _renewal_told(MOVED.format(label=label), key, label, unkept)
     # So may a sign-in made in another folder, which takes no lock.
-    other = held_by(ws, cdir, key)
+    try:
+        other = held_by(ws, cdir, key)
+    except OSError as e:
+        return False, _renewal_told(NOT_NOW.format(why=type(e).__name__), key, label, unkept)
     if other and _key_in(_index(ws), cdir) != key:
         return False, _renewal_told(HELD.format(label=label, who=_named(other)), key, label, unkept)
     try:

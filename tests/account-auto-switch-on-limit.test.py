@@ -217,6 +217,29 @@ class Policy(Base):
         self.assertEqual((len(tried), self.on(), self.lines()), (1, key("A"), []))
         self.assertEqual(self.run_limit(now=T0 + 5)["status"], ls.SWITCHED, "unlocked: the next limit tries again")
 
+    def test_a_renewed_sign_in_that_was_lost_on_the_way_reaches_the_owner(self):
+        self.save("A", "B", "C")
+        told = ls.MAY_NOT_WORK.format(label=label("B"))
+        for name, said, then, status, lines in (
+                ("another is switched to", signins.HELD, "C", ls.SWITCHED, 1),
+                ("none is", signins.HELD, "", ls.NONE, 0), ("it moved", signins.MOVED, "", ls.MOVED, 0),
+                ("not confirmed", "The previous sign-in could not be put back.", "", ls.UNCONFIRMED, 0)):
+            words = said.format(label="B", who="the core").replace("Nothing changed.", signins.AS_WAS)
+
+            def lost(ws, cdir, k, expect="", **_kw):
+                if k == key("B"):
+                    return False, words + signins.RENEWAL_LOST.format(label="B")
+                return self.switch(ws, cdir, k, expect) if then else (False, signins.HELD.format(label="C", who="the core"))
+            with self.subTest(case=name):
+                self.sign_in("A")
+                ledger, before = self.ws.joinpath(*ls.LEDGER), len(self.lines())
+                ledger.unlink(missing_ok=True)
+                sent = []
+                out = ls.run(self.ws, self.cfg, now=T0, environ=ON, switch=lost, moves=lambda: None,
+                             tell=lambda ws, line, now: sent.append(line) or True)
+                self.assertEqual((out["status"], len(sent), len(self.lines())), (status, lines, before), out)
+                self.assertIn(told, sent[0] if sent else out["note"], "the line, or the note the limit card opens with")
+
     def test_a_sign_in_that_changes_under_the_switch_tries_no_other_account(self):
         self.save("A", "B", "C", "D")
         self.moving = {key("B"): "D"}             # the owner signs in to D while B is checked

@@ -26,6 +26,9 @@ import claude_signins as signins  # noqa: E402
 
 SERVICE, ACCOUNT, PASSWORD = "Made-up sign-in", "someone", "made-up"
 
+# Held by tests/credential-proxy-keeps-record.test.ts as well, for the proxy's own copy of the quoting.
+CASES = json.loads((REPO / "tests" / "fixtures" / "security-line.parity.json").read_text(encoding="utf-8"))["cases"]
+
 
 def record(size: int) -> str:
     """A made-up record of exactly `size` bytes, shaped as Claude Code's: its own sign-in and those of connected apps."""
@@ -47,6 +50,18 @@ class OneLine(unittest.TestCase):
             return signins._line(SERVICE, ACCOUNT, secret)
         except signins.TooLarge:
             return ""
+
+    def test_the_line_is_the_one_the_credential_proxy_makes_too(self):
+        for c in CASES:
+            secret = c["secret"] if "secret" in c else c["repeat"][0] * c["repeat"][1]
+            try:
+                got = signins._line(c["service"], c["account"], secret)
+            except signins.TooLarge:
+                got = "too large"
+            except signins.Unwritable:
+                got = "bad name"
+            with self.subTest(case=c["case"]):
+                self.assertEqual(len(got.encode("utf-8")) if c.get("bytes") else got, c.get("bytes") or c["line"])
 
     def test_the_limit_is_4095_bytes_the_line_end_counted(self):
         empty = len(signins._line("Café sign-in", "someone", "").encode("utf-8"))
@@ -152,6 +167,12 @@ class RealKeychain(unittest.TestCase):
         signins._write(SERVICE, ACCOUNT, full)
         self.assertEqual(self.sent, signins.LINE_MAX)
         self.assertEqual((signins._read(SERVICE, ACCOUNT), self.access()), (full, access))
+        for c in CASES:     # the real reader takes each shared line as it was meant
+            if c.get("secret") and c["line"] not in ("too large", "bad name") and c["secret"].isascii() and c["secret"].isprintable():
+                with self.subTest(case=c["case"]):
+                    signins._write(SERVICE, ACCOUNT, c["secret"])
+                    self.assertEqual(signins._read(SERVICE, ACCOUNT), c["secret"])
+        signins._write(SERVICE, ACCOUNT, full)
         asked = len(self.lines)
         for size in (5400, 12000, 60000):
             with self.subTest(size=size), self.assertRaises(signins.TooLarge):
