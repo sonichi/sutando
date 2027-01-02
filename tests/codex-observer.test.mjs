@@ -7,8 +7,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  Observer, TAIL_BYTES, apply, buildRecord, descendants, fileDeps, isEntrypoint, lineChange, lsofRollouts, newState, parseArgs,
-  pickRollout, rolloutPaths, runLoop, taskTouched, toolStep,
+  Observer, TAIL_BYTES, apply, buildRecord, descendants, fileDeps, headHolds, incarnationStart, isEntrypoint, lineChange, lsofRollouts, newState, parseArgs,
+  openedByWorker, pickRollout, rolloutPaths, rolloutsSinceStart, runLoop, sessionRollouts, taskTouched, toolStep, workerBootMarker,
 } from '../src/agent/codex/cli/codex-observer.mjs';
 
 const ev = (type, extra = {}, ts = '2026-10-06T02:57:50.000Z') => ({timestamp: ts, type: 'event_msg', payload: {type, ...extra}});
@@ -513,7 +513,8 @@ test('core incarnation uses the notifier whitespace contract for single-digit da
   try {
     fs.writeFileSync(path.join(dir, 'ps'), '#!/bin/sh\n[ "$LC_ALL" = C ] && [ "$TZ" = UTC ] || exit 1\nprintf " Thu Oct  8 02:00:00 2026 \\n"\n', {mode: 0o755});
     process.env.PATH = `${dir}:${oldPath}`;
-    const deps = fileDeps({});
+    // The ps contract, on any host: a Windows host reads a native pane pid another way.
+    const deps = fileDeps({}, fs, 'linux');
     assert.equal(await deps.coreIncarnation(42), '42:Thu Oct 8 02:00:00 2026');
     fs.writeFileSync(path.join(dir, 'ps'), '#!/bin/sh\nexit 1\n', {mode: 0o755});
     assert.equal(await deps.coreIncarnation(42), '');
@@ -757,4 +758,245 @@ test('the steps command records rules phases through the resolved python', () =>
   assert.equal(status.phase, 'Waiting');
   assert.throws(() => execFileSync(PY, [script, 'steps', '--workspace', ws], {input: '{"not": "a list"}', stdio: 'pipe'}));
   fs.rmSync(ws, {recursive: true, force: true});
+});
+
+// Windows: no lsof and no ps for a pane pid. The rollout is found under the core's home instead.
+const dirIo = (tree) => ({
+  readdirSync: (dir) => {
+    const prefix = dir.split(path.sep).join('/') + '/';
+    const names = new Set();
+    for (const p of Object.keys(tree)) if (p.startsWith(prefix)) names.add(p.slice(prefix.length).split('/')[0]);
+    if (!names.size) throw new Error('ENOENT');
+    return [...names];
+  },
+  statSync: (p) => {
+    const born = tree[p.split(path.sep).join('/')];
+    if (born === undefined) throw new Error('ENOENT');
+    return {birthtimeMs: born * 1000};
+  },
+});
+const norm = (paths) => paths.map((p) => p.split(path.sep).join('/'));
+
+test('an incarnation yields its start time; anything else yields none', () => {
+  assert.equal(incarnationStart('42:Thu Oct 8 02:00:00 2026'), Date.UTC(2026, 9, 8, 2, 0, 0) / 1000);
+  assert.equal(incarnationStart('42:Sun Oct 18 02:00:00 2026'), Date.UTC(2026, 9, 18, 2, 0, 0) / 1000);
+  for (const bad of ['', '42', '42:', '42:soon', null, undefined]) assert.equal(incarnationStart(bad), 0);
+});
+
+test('session rollouts are those born since the start, oldest first, from recent day directories only', () => {
+  const start = Date.UTC(2026, 9, 8, 2, 0, 0) / 1000;
+  const tree = {
+    'H/sessions/2026/10/08/rollout-b.jsonl': start + 30,
+    'H/sessions/2026/10/08/rollout-a.jsonl': start + 5,
+    'H/sessions/2026/10/08/rollout-old.jsonl': start - 60,
+    'H/sessions/2026/10/08/notes.txt': start + 1,
+    'H/sessions/2026/10/07/rollout-zone.jsonl': start + 1,
+    'H/sessions/2026/10/01/rollout-stale-dir.jsonl': start + 2,
+    'H/sessions/2026/x/08/rollout-odd.jsonl': start + 3,
+  };
+  assert.deepEqual(norm(sessionRollouts('H', start, dirIo(tree))), ['H/sessions/2026/10/07/rollout-zone.jsonl',
+    'H/sessions/2026/10/08/rollout-a.jsonl', 'H/sessions/2026/10/08/rollout-b.jsonl']);
+  assert.deepEqual(sessionRollouts('H', start, dirIo({})), []);
+  assert.deepEqual(sessionRollouts('missing', start), []);
+});
+
+test('the core rollout is the first top-level one since its process started', async () => {
+  const inc = '42:Thu Oct 8 02:00:00 2026';
+  const start = incarnationStart(inc);
+  const tree = {
+    'H/sessions/2026/10/08/rollout-before.jsonl': start - 0.7,
+    'H/sessions/2026/10/08/rollout-a-run.jsonl': start,
+    'H/sessions/2026/10/08/rollout-core.jsonl': start,
+    'H/sessions/2026/10/08/rollout-sub.jsonl': start + 20,
+    'H/sessions/2026/10/08/rollout-exec.jsonl': start + 40,
+  };
+  const metas = {'rollout-core.jsonl': {source: 'cli'}, 'rollout-before.jsonl': {}, 'rollout-a-run.jsonl': {source: 'exec'},
+    'rollout-sub.jsonl': {parent_thread_id: 't'}, 'rollout-exec.jsonl': {}};
+  const readMeta = async (p) => metas[path.basename(p)] ?? null;
+  const found = norm(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree)));
+  assert.deepEqual(found, ['H/sessions/2026/10/08/rollout-core.jsonl'], 'a later top-level thread is one the core launched');
+  // A subagent born first is listed with the core's; picking still names the one top-level thread.
+  tree['H/sessions/2026/10/08/rollout-core.jsonl'] = start + 1;
+  tree['H/sessions/2026/10/08/rollout-early-sub.jsonl'] = start;
+  metas['rollout-early-sub.jsonl'] = {source: {subagent: true}};
+  const two = await rolloutsSinceStart('H', inc, readMeta, dirIo(tree));
+  assert.deepEqual(norm(two), ['H/sessions/2026/10/08/rollout-early-sub.jsonl', 'H/sessions/2026/10/08/rollout-core.jsonl']);
+  const kinds = await Promise.all(two.map(async (p) => {
+    const m = await readMeta(p);
+    return {path: p, parent_thread_id: m.parent_thread_id || null, agent_path: m.agent_path || null, subagent: Boolean(m.source?.subagent)};
+  }));
+  assert.equal(path.basename(pickRollout(kinds)), 'rollout-core.jsonl');
+  // An unreadable candidate ends the list: discovery then sees an ambiguous set and selects nothing.
+  delete metas['rollout-core.jsonl'];
+  assert.deepEqual(norm(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree))),
+    ['H/sessions/2026/10/08/rollout-early-sub.jsonl', 'H/sessions/2026/10/08/rollout-core.jsonl']);
+  assert.deepEqual(await rolloutsSinceStart('H', '42:', readMeta, dirIo(tree)), [], 'no start time, no guess');
+});
+
+test('the Windows deps take the home and interpreter from the launcher and never call ps or lsof', async () => {
+  assert.deepEqual(parseArgs(['--engine', 'E:/e', '--tmux-socket', 'S', '--session', 'c', '--codex-home', 'C:/h', '--python', 'C:/py.exe']),
+    {engine: 'E:/e', tmuxSocket: 'S', session: 'c', workspace: '', seat: 'core', codexHome: 'C:/h', python: 'C:/py.exe'});
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+  try {
+    const day = path.join(home, 'sessions', '2099', '01', '01');
+    fs.mkdirSync(day, {recursive: true});
+    const rollout = path.join(day, 'rollout-core.jsonl');
+    fs.writeFileSync(rollout, JSON.stringify({type: 'session_meta', payload: {id: 'x'}}) + '\n');
+    const born = fs.statSync(rollout).birthtimeMs / 1000;
+    const deps = fileDeps({engine: REPO, codexHome: home, python: '/given/python'}, fs, 'win32');
+    assert.equal(await deps.resolvePython(), '/given/python');
+    const stamp = (epoch) => new Date(epoch * 1000).toUTCString().replace(/^(\w+), (\d+) (\w+) (\d+) ([\d:]+) GMT$/,
+      (_, wd, d, mon, y, t) => [wd, mon, Number(d), t, y].join(' '));
+    // birthtime is not kept on every filesystem; where it reads as zero the listing is empty by design.
+    const expected = born > 0 ? [rollout] : [];
+    assert.deepEqual(await deps.openRollouts(42, '42:' + stamp(Math.floor(born) - 5)), expected);
+    assert.deepEqual(await deps.openRollouts(42, '42:' + stamp(Math.floor(born) + 3600)), []);
+    assert.deepEqual(await deps.openRollouts(42, ''), []);
+    const posix = fileDeps({engine: REPO}, fs, 'linux');
+    assert.notEqual(posix.openRollouts.toString(), deps.openRollouts.toString());
+  } finally {
+    fs.rmSync(home, {recursive: true, force: true});
+  }
+});
+
+test('discovery hands the incarnation to the rollout lookup', async () => {
+  const seen = [];
+  const f = fake({'/r/main': {meta: {}, text: jl(ev('task_started'))}});
+  f.deps.coreIncarnation = async (pid) => pid + ':Thu Oct 8 02:00:00 2026';
+  const open = f.deps.openRollouts;
+  f.deps.openRollouts = async (...args) => { seen.push(args); return open(); };
+  await new Observer({session: 's'}, f.deps).tick();
+  assert.deepEqual(seen, [[42, '42:Thu Oct 8 02:00:00 2026']]);
+});
+
+test('a worker seat takes only the rollout its boot prompt opened, among the threads sharing its home', async () => {
+  const inc = '42:Thu Oct 8 02:00:00 2026';
+  const start = incarnationStart(inc);
+  const tree = {
+    'H/sessions/2026/10/08/rollout-core.jsonl': start,
+    'H/sessions/2026/10/08/rollout-other-seat.jsonl': start + 1,
+    'H/sessions/2026/10/08/rollout-mine-sub.jsonl': start + 2,
+    'H/sessions/2026/10/08/rollout-mine.jsonl': start + 3,
+    'H/sessions/2026/10/08/rollout-later.jsonl': start + 9,
+  };
+  const metas = {'rollout-core.jsonl': {}, 'rollout-other-seat.jsonl': {}, 'rollout-mine-sub.jsonl': {parent_thread_id: 't'},
+    'rollout-mine.jsonl': {}, 'rollout-later.jsonl': {}};
+  const readMeta = async (p) => metas[path.basename(p)] ?? null;
+  const mine = new Set(['rollout-mine.jsonl', 'rollout-mine-sub.jsonl']);
+  const names = (p) => mine.has(path.basename(p));
+  assert.deepEqual(norm(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), names)),
+    ['H/sessions/2026/10/08/rollout-mine.jsonl'], 'another seat came first; a thread of this seat is not its own rollout');
+  // Before the boot prompt is on disk no rollout names the seat: nothing is taken, and the next tick asks again.
+  mine.clear();
+  assert.deepEqual(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), names), []);
+  // An unreadable candidate is passed over, never taken on its position.
+  mine.add('rollout-mine.jsonl');
+  delete metas['rollout-mine.jsonl'];
+  assert.deepEqual(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), names), []);
+});
+
+test('the core passes over a rollout a worker opened, wherever it falls', async () => {
+  const inc = '42:Thu Oct 8 02:00:00 2026';
+  const start = incarnationStart(inc);
+  const tree = {
+    'H/sessions/2026/10/08/rollout-worker-first.jsonl': start,
+    'H/sessions/2026/10/08/rollout-core-sub.jsonl': start + 1,
+    'H/sessions/2026/10/08/rollout-core.jsonl': start + 2,
+    'H/sessions/2026/10/08/rollout-worker-later.jsonl': start + 3,
+  };
+  const metas = {'rollout-worker-first.jsonl': {}, 'rollout-core-sub.jsonl': {parent_thread_id: 't'}, 'rollout-core.jsonl': {},
+    'rollout-worker-later.jsonl': {}};
+  const readMeta = async (p) => metas[path.basename(p)] ?? null;
+  const asked = [];
+  const foreign = (p) => { asked.push(path.basename(p)); return path.basename(p).startsWith('rollout-worker'); };
+  // Without the question the worker that opened its thread first is taken for the core.
+  assert.deepEqual(norm(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree))), ['H/sessions/2026/10/08/rollout-worker-first.jsonl']);
+  assert.deepEqual(norm(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), null, foreign)),
+    ['H/sessions/2026/10/08/rollout-core-sub.jsonl', 'H/sessions/2026/10/08/rollout-core.jsonl']);
+  assert.deepEqual(asked, ['rollout-worker-first.jsonl', 'rollout-core-sub.jsonl', 'rollout-core.jsonl'], 'nothing past the core is read');
+  // Only workers so far: nothing is taken, and the next tick asks again.
+  delete tree['H/sessions/2026/10/08/rollout-core.jsonl'];
+  delete tree['H/sessions/2026/10/08/rollout-core-sub.jsonl'];
+  assert.deepEqual(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), null, foreign), []);
+});
+
+test('a thread is a worker\'s when a user message of its first turn starts with a seat\'s boot line', () => {
+  const seat = '0123456789abcdef0123456789abcdef';
+  const boot = workerBootMarker(seat) + ' Reply Worker ready, then wait.';
+  const user = (text) => ({type: 'response_item', payload: {type: 'message', role: 'user', content: [{type: 'input_text', text}]}});
+  const said = (text) => ({type: 'response_item', payload: {type: 'message', role: 'assistant', content: [{type: 'output_text', text}]}});
+  const meta = {type: 'session_meta', payload: {id: 'x', base_instructions: boot}};
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-head-'));
+  try {
+    const file = (name, rows, tail = '') => {
+      const p = path.join(dir, name);
+      fs.writeFileSync(p, rows.map((row) => JSON.stringify(row)).join('\n') + '\n' + tail);
+      return p;
+    };
+    assert.equal(openedByWorker(file('worker', [meta, user(boot)])), true);
+    // Codex puts its own context messages before the prompt; the prompt is still of the first turn.
+    assert.equal(openedByWorker(file('context-first', [meta, user('<environment_context>cwd</environment_context>'), user(boot)])), true);
+    assert.equal(openedByWorker(file('event', [meta, {type: 'event_msg', payload: {type: 'user_message', message: boot}}])), true);
+    // The core: its own prompt, then a later message that quotes a worker's line, or one that holds it further in.
+    assert.equal(openedByWorker(file('core', [meta, user('You are Sutando.'), said('ok'), user(boot)])), false);
+    assert.equal(openedByWorker(file('quoted', [meta, user('the log says: ' + boot)])), false);
+    assert.equal(openedByWorker(file('ended', [meta, {type: 'event_msg', payload: {type: 'task_complete'}}, user(boot)])), false);
+    assert.equal(openedByWorker(file('other-id', [meta, user('You are Sutando worker 123. Go.')])), false);
+    // No first message yet, a line still being written, an absent file: not a worker's, yet.
+    assert.equal(openedByWorker(file('new', [meta])), false);
+    assert.equal(openedByWorker(file('partial', [meta], JSON.stringify(user(boot)).slice(0, 40))), false);
+    assert.equal(openedByWorker(path.join(dir, 'absent')), false);
+    assert.equal(openedByWorker(file('far', [meta, user(boot)]), fs, 16), false, 'only the head is read');
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('the Windows deps of a worker seat read the seat from the head of the rollout', async () => {
+  const seat = '0123456789abcdef0123456789abcdef';
+  const other = 'fedcba9876543210fedcba9876543210';
+  assert.equal(workerBootMarker(seat), `You are Sutando worker ${seat}.`);
+  // The launcher's boot prompt is where the marker comes from: the two must not drift apart.
+  const launcher = fs.readFileSync(REPO + 'skills/worker-pool/scripts/launch-codex-worker-session.sh', 'utf8');
+  assert.ok(launcher.includes('BOOT_PROMPT="You are Sutando worker $SUTANDO_INSTANCE_ID. '), 'the boot prompt no longer opens with the marker');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+  try {
+    const day = path.join(home, 'sessions', '2099', '01', '01');
+    fs.mkdirSync(day, {recursive: true});
+    const write = (name, who) => {
+      const file = path.join(day, name);
+      fs.writeFileSync(file, [{type: 'session_meta', payload: {id: name}},
+        {type: 'response_item', payload: {type: 'message', role: 'user', content: [{type: 'input_text', text: workerBootMarker(who) + ' Reply Worker ready.'}]}}]
+        .map((line) => JSON.stringify(line)).join('\n') + '\n');
+      return file;
+    };
+    const theirs = write('rollout-2099-01-01T00-00-00-a.jsonl', other);
+    const ours = write('rollout-2099-01-01T00-00-01-b.jsonl', seat);
+    assert.equal(headHolds(ours, workerBootMarker(seat)), true);
+    assert.equal(headHolds(theirs, workerBootMarker(seat)), false);
+    assert.equal(headHolds(path.join(day, 'absent.jsonl'), workerBootMarker(seat)), false);
+    assert.equal(headHolds(ours, workerBootMarker(seat), fs, 16), false, 'only the head is read');
+    const born = Math.min(fs.statSync(theirs).birthtimeMs, fs.statSync(ours).birthtimeMs) / 1000;
+    const stamp = (epoch) => new Date(epoch * 1000).toUTCString().replace(/^(\w+), (\d+) (\w+) (\d+) ([\d:]+) GMT$/,
+      (_, wd, d, mon, y, t) => [wd, mon, Number(d), t, y].join(' '));
+    const since = '42:' + stamp(Math.floor(born) - 5);
+    const worker = fileDeps({engine: REPO, codexHome: home, python: '/given/python', seat}, fs, 'win32');
+    const core = fileDeps({engine: REPO, codexHome: home, python: '/given/python', seat: 'core'}, fs, 'win32');
+    // birthtime is not kept on every filesystem; where it reads as zero the listing is empty by design.
+    if (born > 0) {
+      assert.deepEqual(await worker.openRollouts(42, since), [ours]);
+      // Two workers opened their threads first: neither is the core's, and its own is, once it exists.
+      assert.deepEqual(await core.openRollouts(42, since), []);
+      const mine = path.join(day, 'rollout-2099-01-01T00-00-02-c.jsonl');
+      fs.writeFileSync(mine, [{type: 'session_meta', payload: {id: 'core'}},
+        {type: 'response_item', payload: {type: 'message', role: 'user', content: [{type: 'input_text', text: 'You are Sutando.'}]}}]
+        .map((line) => JSON.stringify(line)).join('\n') + '\n');
+      assert.deepEqual(await core.openRollouts(42, since), [mine]);
+      assert.deepEqual(await worker.openRollouts(42, since), [ours]);
+    }
+    const nobody = fileDeps({engine: REPO, codexHome: home, python: '/given/python', seat: 'a'.repeat(32)}, fs, 'win32');
+    assert.deepEqual(await nobody.openRollouts(42, since), []);
+  } finally {
+    fs.rmSync(home, {recursive: true, force: true});
+  }
 });
