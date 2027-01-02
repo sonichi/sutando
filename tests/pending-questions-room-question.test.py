@@ -2295,7 +2295,7 @@ class AboutAPullRequest(_Ws):
 
         def pressed(_):
             manager.apply_action(ActionReply(hitl_id=card.id, expected_revision=card.revision, action_id="approve",
-                                             guard=card.guard))
+                                             guard=card.guard, room=card.room))
             return time.time() + 60
 
         with mock.patch.object(pull, "ended_at", side_effect=pressed):
