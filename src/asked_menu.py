@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import sys
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -76,5 +77,8 @@ def if_answered(run: Callable, close: Callable[[], object]):
     except (IndexError, ValueError, AttributeError):
         return got
     if not waits and status not in ("refused", "failed", "asked", ac.FORGED):
-        close()
+        try:
+            close()    # the press already acted: a menu left unclosed ends at its expires_at
+        except Exception as e:  # noqa: BLE001
+            print(f"asked menu not closed: {type(e).__name__}", file=sys.stderr)
     return got

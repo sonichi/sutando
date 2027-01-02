@@ -158,6 +158,13 @@ class WhatAnswersTheAsk(unittest.TestCase):
             self.assertFalse(self.closed_by(status=status), status)
         self.assertFalse(self.closed_by(status="say", waits=True))
 
+    def test_a_close_that_raises_does_not_fail_the_press(self):
+        def close():
+            raise RuntimeError("no")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(asked_menu.if_answered(lambda: print('{"status": "started"}') or 0, close), 0)
+        self.assertIn("RuntimeError", err.getvalue())
+
     def test_a_confirmation_card_answers_for_its_menu_only_when_named(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
