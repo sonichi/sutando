@@ -49,6 +49,9 @@ def main() -> int:
             failures.append("the held task was not answered by the running watcher's retry")
         elif (results / "task-team.txt").read_text() != card_words.ACCOUNT_OWNER_ONLY + "\n":
             failures.append("wrong line: %r" % (results / "task-team.txt").read_text())
+        if not pump(p, out, lambda: any("TASK_FILE:" in line and "task-notice-team.txt" in line for line in out),
+                    timeout=12, settle=0):
+            failures.append("the core was not told the task was answered: %r" % out)
         if any("task-team" in line for line in out):
             failures.append("announced to the core: %r" % out)
     finally:
@@ -60,7 +63,7 @@ def main() -> int:
     for f in failures:
         print("FAIL", f)
     if not failures:
-        print("ok - held while unwritable, never announced, answered by the same watcher's retry")
+        print("ok - held while unwritable, never announced, answered by the same watcher's retry, core told")
     return 1 if failures else 0
 
 

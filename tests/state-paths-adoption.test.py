@@ -138,6 +138,8 @@ TS_CANONICAL = re.compile(
 # non-workspace purposes (e.g. walking the checkout for git operations).
 # Each entry is justified, not silently allowed.
 ALLOWLIST = {
+    # Takes the workspace from its --workspace argument, which the watcher resolves.
+    "src/switch_card_intercept.py",
     # task_lifecycle names tasks/, results/ and state/ under a caller-given work
     # dir and is vendored where src/ (the resolver) is not importable.
     "src/task_lifecycle.py",

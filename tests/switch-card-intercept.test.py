@@ -516,6 +516,43 @@ class NotOwner(Intercept):
         self.assertTrue(sci.intercept(self.file, self.ws, self.results, REPO, run=no_record, log=lambda m: None))
         self.assertEqual((self.results / "task-abc.txt").read_text(), sci.MODEL_UNKNOWN + "\n")
 
+    def test_the_core_is_told_which_task_was_answered_without_the_senders_words(self):
+        # #7334: a work report answered with the one line must not vanish.
+        import core_quota_notice
+        import local_task_protocol as ltp
+        import task_queue
+        self.assertIsNotNone(self.ask("which account are you on", tier="team"))
+        notice = self.ws / "tasks" / "task-notice-abc.txt"
+        text = notice.read_text()
+        self.assertEqual(task_envelope.verify_text(text, self.ws)["verdict"], "verified")
+        headers = ltp.parse_task_headers(text).headers
+        self.assertEqual((headers["source"], headers["access_tier"], headers["priority"]), ("switch-card", "owner", "low"))
+        self.assertFalse(headers.get("channel_id"), "nowhere to answer the sender a second time")
+        self.assertIn("task-abc", text)
+        self.assertNotIn("which account are you on", text)
+        self.assertEqual(task_queue.pending_files(self.ws), [], "not an owner message waiting at a usage limit")
+        self.assertEqual(core_quota_notice.owner_waiting(self.ws), [])
+        self.assertIsNone(sci.intercept(notice, self.ws, self.results, REPO, run=None, log=lambda m: None) or None,
+                          "the notice itself goes to the core")
+
+    def test_a_notice_that_cannot_be_written_does_not_undo_the_answer(self):
+        (self.ws / "tasks").write_text("not a folder")
+        self.assertEqual(self.ask("which account are you on", tier="team"), sci.ACCOUNT_OWNER_ONLY)
+
+    def test_a_notice_that_cannot_be_stamped_is_still_queued(self):
+        def broken(*_):
+            raise RuntimeError("no key")
+        real, task_envelope.stamp_text = task_envelope.stamp_text, broken
+        try:
+            self.assertTrue(sci.tell_core("task-abc", "team", self.ws))
+        finally:
+            task_envelope.stamp_text = real
+        self.assertIn("task-abc", (self.ws / "tasks" / "task-notice-abc.txt").read_text())
+
+    def test_the_owners_card_queues_no_notice(self):
+        self.assertTrue(self.run_with("switch core"))
+        self.assertFalse((self.ws / "tasks").exists())
+
     def test_an_owner_tier_collaborator_is_not_the_owner(self):
         # Review on #6877: `collaborator` with an owner tier takes no owner path (agent_card.owner_may_act).
         self.assertIsNone(sci.request(task_envelope.stamp_text(

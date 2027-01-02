@@ -102,6 +102,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- A message from someone other than the owner that the task watcher answers with one line about the account or model is no longer invisible to the core: a `task-notice-*` task names it, so a work report answered by mistake reaches the owner. ([#7334])
 - quota-tracker: old credential-proxy logs are cleaned up once, in the background.
 - quota-tracker: when the credential proxy saves a refreshed Claude sign-in, the sign-ins of connected tools in the same record are kept; they used to be dropped. An account switched while the proxy renews the previous one is kept, unless the switch falls in the instant of the write. A record it can't read is left as it is, and one too large to write (about 4 KB) is no longer renewed by the proxy; Claude Code renews it itself.
 - account-switch: after an automatic switch at a usage limit, the owner is told when another account's renewed sign-in could not be saved.
