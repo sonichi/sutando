@@ -12,6 +12,8 @@ import re
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from workspace_default import status_path
+
 _REF = re.compile(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:/pull/|#)(\d+)(?:[/?#].*)?")
 
 
@@ -24,7 +26,7 @@ def pr_ref(text: str) -> Tuple[str, int]:
 
 
 def path(workspace) -> Path:
-    return Path(workspace) / "state" / "owner-asks.jsonl"
+    return status_path("owner-asks.jsonl", Path(workspace))
 
 
 def record(workspace, ask_id: Optional[str], refs, now: Optional[dt.datetime] = None) -> None:
