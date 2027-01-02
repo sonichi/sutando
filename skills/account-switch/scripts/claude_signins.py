@@ -142,9 +142,11 @@ _ID_LIKE = re.compile(r"(?:\d.*){5}|(?=[a-f]*\d)[0-9a-f]{8}", re.I)
 APPS_NAMED = 3
 IF_AGAIN = " Try again. If it fails again, " + SIGN_IN_THERE
 ADD_AGAIN = " Tap \"Add account\" to sign {label} in again."
-AS_WAS = "The sign-in in use is as it was."
+AS_WAS = "The sign-in in use was not replaced."
 RENEWAL_LOST = (" But {label}'s saved sign-in was renewed just now and I couldn't save the new one, so the saved copy may no "
                 "longer work." + ADD_AGAIN)
+RENEWAL_UNSURE = (" But {label}'s saved sign-in was renewed just now and I couldn't confirm that the new one was saved. If "
+                  "switching to it fails again," + ADD_AGAIN.replace(" Tap", " tap"))
 KEY_IN_USE = " This folder is set to use an API key, so its sessions keep using that until the key is taken out."
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), " + KEPT + ". "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
@@ -794,46 +796,46 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if fresh is None:
         _mark_dead(ws, key)
         return False, _kept(EXPIRED.format(label=label), in_use)
-    renewed = False
+    unkept = None
     if fresh is not want:
         try:
             _keep(ws, _index(ws), key, entry["account"], fresh, renewed=True)
         except (KeychainError, OSError):
-            pass  # the switch still carries it; the next card offers to save it
+            unkept = fresh  # the switch still carries it; the next card offers to save it
         want = fresh
-        renewed = True
     left = "" if was["kept"] or not _signed_in(before) else " " + LEFT_UNSAVED.format(label=_left_label(ws, was, key))
     after = _with(base, want)
     try:
         _fit(service, account, before, after)
     except Unwritable as e:
-        return False, _renewal_told(_not_written(label, e), key, label, want if renewed else None)
+        return False, _renewal_told(_not_written(label, e), key, label, unkept)
     try:
         still = _live_blob(cdir) == before
     except Unanswered as e:
-        return False, (f"Couldn't switch to {label}: the sign-in in use could not be checked again. Nothing changed."
-                       f"{_locked_hint(e)}")
+        return False, _renewal_told(f"Couldn't switch to {label}: the sign-in in use could not be checked again. "
+                                    f"Nothing changed.{_locked_hint(e)}", key, label, unkept)
     except KeychainError:
         still = False
     # The checks above may have waited on the network: a sign-in Claude Code refreshed meanwhile is not replaced.
     if not still:
-        return False, MOVED.format(label=label)
+        return False, _renewal_told(MOVED.format(label=label), key, label, unkept)
     # So may a sign-in made in another folder, which takes no lock.
     other = held_by(ws, cdir, key)
     if other and _key_in(_index(ws), cdir) != key:
-        return False, HELD.format(label=label, who=_named(other))
+        return False, _renewal_told(HELD.format(label=label, who=_named(other)), key, label, unkept)
     try:
         _write(service, account, after, new=before is None)
     except KeychainError as e:
         words = _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).", after)
         again = IF_AGAIN.format(label=label) if words.endswith("Nothing changed.") else ""
-        return False, _renewal_told(words + (_locked_hint(e) or again), key, label, want if renewed else None)
+        return False, _renewal_told(words + (_locked_hint(e) or again), key, label, unkept)
     was_acct = _identity(oauth_account(str(cdir)))
     try:
         _put_identity(cdir, entry["account"])
     except (OSError, ValueError) as e:
-        return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
-                          f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+        ok, words = _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
+                               f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+        return ok, words if ok else _renewal_told(words, key, label, unkept)
     left_key = account_digest(was_acct) or ""
     if signin_moves.record(ws, cdir, key, by, left={"key": left_key} if left_key else None,
                             confirmed=bool(approve) and by == signin_moves.TAP) and approve:
@@ -852,12 +854,23 @@ def _not_written(label: str, e: Unwritable) -> str:
     return f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed.{e.way(label)}"
 
 
-def _renewal_told(words: str, key: str, label: str, renewed: Optional[dict]) -> str:
-    """A refusal's `words`, saying so when the sign-in `renewed` on the way is not in `key`'s saved copy: the token it
-    replaced may be spent, so "Nothing changed" would be true of the folder only."""
-    if renewed is None or _holds_saved(key, _fp(renewed)):
+def _renewal_told(words: str, key: str, label: str, unkept: Optional[dict]) -> str:
+    """A refusal's `words`, saying so when a sign-in renewed on the way, whose save failed (`unkept`, else None), is not
+    in `key`'s saved copy or can't be looked up there: the token it replaced may be spent."""
+    if unkept is None:
         return words
-    return words.replace("Nothing changed.", AS_WAS) + RENEWAL_LOST.format(label=label)
+    try:
+        saved = _usable(_parsed(_read(SAVED_SERVICE, key)))
+    except KeychainError:
+        return words.replace("Nothing changed.", AS_WAS) + RENEWAL_UNSURE.format(label=label)
+    if saved is not None and _fp(saved) == _fp(unkept):
+        return words
+    return words.replace("Nothing changed.", AS_WAS).replace(" Tap it again.", "") + RENEWAL_LOST.format(label=label)
+
+
+def said_renewal(words: str) -> bool:
+    """Whether a refusal says that a renewed sign-in was not saved, or may not have been."""
+    return "saved sign-in was renewed just now" in str(words)
 
 
 def no_room(ws: Path, cdir: Optional[Path], key: str) -> str:

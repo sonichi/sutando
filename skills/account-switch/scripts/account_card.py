@@ -1629,7 +1629,7 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
                                 reply_to=event, core=core or None, execute=execute, now=now, run=run)
             return _emit({"status": "asked" if posted.get("event_id") else "refused", "say": words,
                           **({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})})
-        if read and ok is False and signins.said_reworded(words):
+        if read and ok is False and signins.said_reworded(words) and not signins.said_renewal(words):
             lead = signins.REWORDED.format(label=names[key])
             asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute, lead=lead)
             audit(ws, headers, audit_key, "asked_again" if asked.get("event_id") else "refused:reworded", t)

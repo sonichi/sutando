@@ -1384,8 +1384,8 @@ class Edges(Base):
         body, card = acc.notice_card("info", "x", "words")
         self.assertEqual(acc._post(self.ws, ROOM, body, card, "op", core=CORE, execute=self.fake.execute)["status"],
                          "failed")
-        self.assertIn("RuntimeError", acc._post(self.ws, DM, body, card, "op", core=CORE,
-                                                 execute=mock.Mock(side_effect=RuntimeError("down")))["why"])
+        self.assertEqual(acc._post(self.ws, DM, body, card, "op", core=CORE,
+                                   execute=mock.Mock(side_effect=RuntimeError("the card's text")))["why"], "RuntimeError")
         with mock.patch.object(acc.issued_cards, "record", side_effect=OSError("ro")):
             out = acc._post(self.ws, DM, body, card, "op", core=CORE, execute=self.fake.execute)
         self.assertEqual(out["status"], "posted")
@@ -3810,24 +3810,122 @@ class SelfRunClaudeHealth(SelfRunBase):
                          {"accessToken": grown["access_token"], "refreshToken": grown["refresh_token"]},
                          "the renewed sign-in is in the saved copy")
 
-    def test_a_renewed_sign_in_that_could_not_be_saved_is_told_when_the_switch_is_refused(self):
-        real, lost = self.sg._write, " " + self.sg.RENEWAL_LOST.format(label="alice@example.com · Acme").strip()
-        for refused, mcp, grown in (("too large", 3000, 1500), ("could not be written", 10, 50)):
-            def write(service, account, secret, **kw):
-                if service == self.sg.SAVED_SERVICE or refused == "could not be written":
-                    raise self.sg.KeychainError("it did not read back")
-                return real(service, account, secret, **kw)
-            self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * mcp}})
-            self.before = (self.item(self.service), self.identity())
-            answer = {"access_token": "g" * grown, "refresh_token": SECRET_A + "-2r", "expires_in": 28800}
-            with self.subTest(refused=refused), self.answer(200, answer), mock.patch.object(self.sg, "_write", write):
-                ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
-                self.assertIs(ok, False)
-                self.assertIn(refused, words)
-                self.assertTrue(words.endswith(lost), words)
-                self.assertNotIn("Nothing changed", words)
-                self.assertTrue(self.sg.left_unchanged(ok, words), "the folder is as it was")
-                self.unchanged()
+    LABEL = "alice@example.com · Acme"
+
+    def refusals(self):
+        """{name: (patches, size of the record's rest, words)}: every way a switch is refused after the renewal."""
+        sg, live, held = self.sg, self.sg._live_blob, self.sg.held_by
+        reads, asks = [], []
+
+        def second(then):
+            def blob(cdir):
+                reads.append(1)
+                return live(cdir) if len(reads) % 2 else then(cdir)
+            return mock.patch.object(sg, "_live_blob", blob)
+
+        def locked(_cdir):
+            raise sg.Unanswered("no answer in time")
+
+        def held_later(*a):
+            asks.append(1)
+            return "core" if len(asks) % 2 == 0 else held(*a)
+        return {"too large": ([], 3000, "too large to write safely"),
+                "unwritten": ([], 10, "could not be written"),
+                "locked": ([second(locked)], 10, sg.MAY_BE_LOCKED),
+                "moved": ([second(lambda cdir: live(cdir) + " ")], 10, "changed while I was checking"),
+                "held": ([mock.patch.object(sg, "held_by", held_later)], 10, "is in use by the core"),
+                "settings": ([mock.patch.object(sg, "_put_identity", side_effect=OSError("disk"))], 10, "settings could not be updated")}
+
+    def refused_after_a_renewal(self, save, name):
+        """The words of the refusal `name` after a renewal whose save does `save(real write, service, account, secret)`."""
+        from contextlib import ExitStack
+        real = self.sg._write
+
+        def write(service, account, secret, **kw):
+            if service == self.sg.SAVED_SERVICE:
+                return save(real, service, account, secret)
+            if name == "unwritten":
+                raise self.sg.KeychainError("it did not read back")
+            return real(service, account, secret, **kw)
+        patches, rest, said = self.refusals()[name]
+        self.keychain.write_text(self.start)
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * rest}})
+        self.before = (self.item(self.service), self.identity())
+        answer = {"access_token": "g" * (1500 if rest > 1000 else 50), "refresh_token": SECRET_A + "-2r", "expires_in": 28800}
+        with ExitStack() as all_, self.answer(200, answer), mock.patch.object(self.sg, "_write", write):
+            for p in patches:
+                all_.enter_context(p)
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertIs(ok, False)
+        self.assertIn(said, words)
+        self.assertTrue(self.sg.left_unchanged(ok, words), words)
+        self.unchanged()
+        return words
+
+    def each_refusal(self):
+        self.start = self.keychain.read_text()
+        for name in self.refusals():
+            with self.subTest(refusal=name):
+                yield name
+
+    def test_every_refusal_after_a_lost_renewal_says_so(self):
+        def fails(_real, *_a):
+            raise self.sg.KeychainError("it did not read back")
+        for name in self.each_refusal():
+            words = self.refused_after_a_renewal(fails, name)
+            self.assertTrue(words.endswith(self.sg.RENEWAL_LOST.format(label=self.LABEL)), words)
+            self.assertNotIn("Nothing changed", words)
+            self.assertNotIn("Tap it again", words)
+
+    def test_a_renewal_that_was_saved_is_never_called_lost_even_when_the_keychain_then_locks(self):
+        def saved(real, *a):
+            real(*a)
+            self.lock_saved = True
+        real_read, self.lock_saved = self.sg._read, False
+
+        def read(service, account=""):
+            if self.lock_saved and service == self.sg.SAVED_SERVICE:
+                raise self.sg.Unanswered("no answer in time")
+            return real_read(service, account)
+        for name in self.each_refusal():
+            self.lock_saved = False
+            with mock.patch.object(self.sg, "_read", read):
+                words = self.refused_after_a_renewal(saved, name)
+            self.assertFalse(self.sg.said_renewal(words), words)
+            self.assertIn("Nothing changed.", words)
+
+    def test_a_save_that_landed_though_it_was_reported_failed_is_not_called_lost(self):
+        def lands(real, *a):
+            real(*a)
+            raise self.sg.Unanswered("no answer in time")
+        for name in self.each_refusal():
+            self.assertFalse(self.sg.said_renewal(self.refused_after_a_renewal(lands, name)), name)
+
+    def test_a_save_that_cannot_be_looked_up_is_told_as_not_confirmed(self):
+        def hangs(_real, *_a):
+            self.lock_saved = True
+            raise self.sg.Unanswered("no answer in time")
+        real_read, self.lock_saved = self.sg._read, False
+
+        def read(service, account=""):
+            if self.lock_saved and service == self.sg.SAVED_SERVICE:
+                raise self.sg.Unanswered("no answer in time")
+            return real_read(service, account)
+        for name in self.each_refusal():
+            self.lock_saved = False
+            with mock.patch.object(self.sg, "_read", read):
+                words = self.refused_after_a_renewal(hangs, name)
+            self.assertTrue(words.endswith(self.sg.RENEWAL_UNSURE.format(label=self.LABEL)), words)
+            self.assertNotIn("Nothing changed", words)
+            self.assertNotIn("couldn't save", words)
+
+    def test_a_confirmed_switch_that_lost_a_renewal_shows_that_and_does_not_just_ask_again(self):
+        self.post()
+        words = self.sg._renewal_told(self.sg.MOVED.format(label=self.LABEL), self.ka, self.LABEL, dict(OAUTH_A, refreshToken="other"))
+        self.assertTrue(self.sg.said_reworded(words))
+        with mock.patch.object(self.sg, "switch", return_value=(False, words)):
+            rc, out = self.tap("Use alice@example.com · Acme", event=f"$card{len(self.fake.calls)}")
+        self.assertEqual((rc, out["status"], out["say"]), (1, "refused", words), out)
 
     def test_a_refusal_that_is_not_the_endpoints_verdict_on_the_token_is_not_called_expired(self):
         for name, kw in (("waf 403", {"status": 403}), ("bare 400", {"status": 400}),
