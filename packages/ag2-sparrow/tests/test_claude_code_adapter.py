@@ -35,7 +35,7 @@ isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from claude_code_fixtures import (  # noqa: E402
-    _dirs, accepter, ActionReply, ADAPTER, BYPASS_PANE, CANARY, card, CardBase, cli, cm, cm_dict, complete_safe,
+    _dirs, accepter, ActionReply, ADAPTER, BYPASS_PANE, CANARY, card, CardBase, CHROME_PANE, cli, cm, cm_dict, complete_safe,
     ConnectBase, CONSOLE_SH, contract_scenarios, contract_set_problem, contract_shape, covered_code, detector,
     FakeTmux, fd_path, GEN, hermetic_env, hmac_policy, hold_consumer, hold_mod, holder_lock, HOST_PATH_RE, inbox,
     isolated_child_env, launcher, MOD, NONCE, OWNER_MXID, parse_task_headers, PKG, raises, ran, READY_PANE, real_ids,
@@ -3447,6 +3447,41 @@ class FolderTrust(unittest.TestCase):
         self.assertEqual(obs["dialog"], "folder-trust")
         obs = detector.derive(obs, TRUST_PANE, {"inflight": {}}, 5.0, abnormal_min_s=5)
         self.assertEqual(obs["stall"]["reason"], "abnormal:dialog:folder-trust", "an unanswered dialog raises the card")
+
+    def test_the_chrome_question_is_read_from_a_capture(self):
+        self.assertEqual(trust.dialog(CHROME_PANE), "chrome-tools")
+        moved = CHROME_PANE.replace("❯ No, keep", "  No, keep").replace("  Yes, use", "❯ Yes, use")
+        self.assertEqual(trust.dialog(moved), "chrome-tools", "the cursor on either line")
+        for text in (CHROME_PANE + READY_PANE,      # quoted in a chat: the pane goes on below it
+                     CHROME_PANE.replace("Yes, use my browser", ""), CHROME_PANE.replace("enter to confirm", "")):
+            self.assertIsNone(trust.dialog(text), text)
+
+
+class ChromeQuestionCard(CardBase):
+    def test_a_session_left_at_the_chrome_question_raises_one_card_after_a_restart_too(self):
+        """No message is in flight there (none is offered before the session is ready), so only the screen can tell."""
+        now, lines = [5000.0], []
+        self.lc.clock, self.lc.log, self.lc.tm = (lambda: now[0]), lines.append, StubTm()
+        self.lc.tm.capture = lambda pane_id: CHROME_PANE
+        self.lc.signin_check = lambda rec: (False, rec)
+
+        def pending():
+            return [r.id for r in card.pending(card.manager(self.store_root)[0])]
+
+        with mock.patch.object(launcher, "classify", return_value=("adopt", "")):
+            for pane in ("%0", "%1"):       # the first session, then the one a restart made
+                before = set(pending())
+                rec = self.lc._with_record(lambda r: dict(r, generation=dict(GEN, pane_id=pane), stall=None, hitl=None,
+                                                          incident=None))
+                self.lc.observation = {}
+                for wait, cards in ((0, 0), (detector.ABNORMAL_MIN_S - 1, 0), (1, 1), (600, 1)):
+                    now[0] += wait
+                    rc, rec = self.lc.tick(rec)
+                    self.assertIsNone(rc)
+                    self.assertEqual(len(set(pending()) - before), cards, (pane, wait))
+                self.assertEqual(rec["stall"]["reason"], "abnormal:dialog:chrome-tools")
+        self.assertIn(f"the session waits at Claude Code's chrome-tools dialog; answer it in the pane "
+                      f"({cli.COMMAND} attach --single)", lines)
 
 
 class StartupDialogAndRefusals(ConnectBase):
