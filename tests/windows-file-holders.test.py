@@ -101,6 +101,13 @@ class Classify(unittest.TestCase):
     def test_a_number_given_out_again_is_not_the_same_process(self):
         self.assertEqual(self.classify([[(13, 50)], [(12, 999)]]), [["other", 13], ["other", 12]])
 
+    def test_a_process_whose_way_up_to_the_core_has_ended_is_not_the_cores(self):
+        gone = [row for row in self.PROCESSES if row[0] != 11]
+        self.assertEqual(self.classify([[(12, 120)], [(10, 100)]], gone), [["other", 12], ["own", 10]])
+        # 11 is a newer program's number by now: that one is the core's, 12 is not.
+        again = gone + [(11, 10, 130)]
+        self.assertEqual(self.classify([[(12, 120)], [(11, 130)]], again), [["other", 12], ["own", 11]])
+
     def test_a_loop_in_the_list_ends(self):
         self.assertEqual(wfh.family(0, [(0, 0, 0), (4, 0, 1)]), {(0, 0), (4, 1)})
 
