@@ -2216,7 +2216,7 @@ class SelfRunClaude(SelfRunBase):
                                      r"[34]\.\d KB fits\)\. Nothing changed\. Trying again won't help\. To use it, sign in "
                                      r"to alice@example\.com · Acme on the computer itself: type /login in Claude Code where "
                                      r"this sign-in is used\. Or use /mcp there to clear the sign-in of a connected app you "
-                                     r"no longer use, then pick alice@example\.com · Acme on the account card again\.$")
+                                     r"no longer use, then pick alice@example\.com · Acme here again\.$")
         self.assertEqual(rc, 1)
         self.assertNotIn('["-i"]', self.security_log.read_text().splitlines()[calls:])
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
@@ -2230,6 +2230,23 @@ class SelfRunClaude(SelfRunBase):
                                    source_message_id=f"$size{size}")
                 self.assertEqual(out["status"] == "asked", asks, out)
                 self.assertEqual("type /login in Claude Code" in out["say"], not asks)
+
+    def test_the_refusal_names_the_largest_apps_on_the_card_and_nowhere_else(self):
+        self.both_saved()
+        at = "|" + "0123456789abcdef"
+        apps = {"Tiny" + at: 10, "Linear" + at: 900, "plugin:tools:Notion" + at: 700, "My_Drive" + at: 1200, "Small" + at: 300}
+        record = {k: {"serverName": "n", "serverUrl": "https://secret.example/x", "accessToken": "t" * n, "scope": "scopeword"}
+                  for k, n in apps.items()}
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {**record, "Rest" + at: {"accessToken": "t" * 650}}})
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual(rc, 1, out)
+        card = self.fake.cards()[-1]
+        self.assertIn("a connected app you no longer use (the largest: My_Drive, Linear, Notion), then pick", card["text"])
+        for other in ("secret.example", "scopeword", "0123456789abcdef", "plugin", "Tiny", "Small"):
+            self.assertNotIn(other, card["text"])
+        self.assertIn("a connected app you no longer use, then pick", out["say"])
+        kept = json.dumps(out) + "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
+        self.assertFalse([n for n in ("My_Drive", "Linear", "Notion") if n in kept], "only the card names them")
 
     def test_a_record_that_could_not_be_put_back_is_not_replaced(self):
         self.both_saved()
@@ -3372,7 +3389,10 @@ class WorkerSwitchConfirmation(WorkerBase):
         self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * 4500}})
         before = len(self.fake.calls)
         rc, out = self.tap(self.USE, eid)
-        self.assertEqual((rc, out["status"], len(self.fake.calls), self.on()), (2, "refused", before, "bob@work.io"), out)
+        self.assertEqual((rc, out["status"], len(self.fake.calls), self.on()), (2, "refused", before + 1, "bob@work.io"), out)
+        card = self.fake.cards()[-1]
+        self.assertEqual((card["state"], card.get("buttons") or [], self.fake.calls[-1][3]), ("error", [], WDM))
+        self.assertIn("type /login in Claude Code", card["text"])
         self.assertIn("type /login in Claude Code", out["say"])
 
     def test_a_use_tap_the_client_marked_confirmed_still_only_asks(self):

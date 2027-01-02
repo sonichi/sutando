@@ -132,8 +132,13 @@ LEFT_ANOTHER = " Another sign-in is there now, so I left that one in place; ask 
 MAY_BE_LOCKED = ("The Mac's Keychain didn't answer and may be locked. Look for a password window on that Mac, "
                  "then try again.")
 SIGN_IN_THERE = "sign in to {label} on the computer itself: type /login in Claude Code where this sign-in is used."
-CLEAR_APPS = (" Or use /mcp there to clear the sign-in of a connected app you no longer use, then pick {label} on the "
-              "account card again.")
+CLEAR_APPS = " Or use /mcp there to clear the sign-in of a connected app you no longer use, then pick {label} here again."
+_APPS_AT = CLEAR_APPS.split(",")[0]
+# A record's key for a connected app: its name as set up in Claude Code (a plugin's ends with it), then 16 hex.
+_APP_KEY = re.compile(r"(?:plugin:[^|]*:)?([A-Za-z][A-Za-z0-9 _-]{0,23})\|[0-9a-f]{16}")
+# A name that may be an id: five digits, or a run of eight hex ones with a digit in it.
+_ID_LIKE = re.compile(r"(?:\d.*){5}|(?=[a-f]*\d)[0-9a-f]{8}", re.I)
+APPS_NAMED = 3
 IF_AGAIN = " Try again. If it fails again, " + SIGN_IN_THERE
 ADD_AGAIN = " Tap \"Add account\" to sign {label} in again."
 KEY_IN_USE = " This folder is set to use an API key, so its sessions keep using that until the key is taken out."
@@ -221,6 +226,34 @@ def _apps_size(secret: str) -> int:
     data = _parsed(secret)
     apps = data.get("mcpOAuth") if isinstance(data, dict) else None
     return len(json.dumps(apps, separators=(",", ":"))) if apps else 0
+
+
+def _apps_named(blob: Optional[str]) -> str:
+    """The connected apps with the largest sign-ins in the record, biggest first, names only and only safe ones; "" when none."""
+    data = _parsed(blob)
+    apps = data.get("mcpOAuth") if isinstance(data, dict) else None
+    names, unnamed = [], False
+    for key in sorted(apps, key=lambda k: -len(json.dumps(apps[k]))) if isinstance(apps, dict) else ():
+        m = _APP_KEY.fullmatch(key)
+        name = m.group(1).strip() if m and not _ID_LIKE.search(m.group(1)) else ""
+        unnamed = unnamed or not name
+        if name and name not in names:
+            names.append(name)
+        if len(names) == APPS_NAMED:
+            break
+    return f"{'among the largest' if unnamed else 'the largest'}: {', '.join(names)}" if names else ""
+
+
+def on_card(words: str, cdir: Optional[Path]) -> str:
+    """A refusal's `words` for the owner's own card: one that says to clear an app also names the largest. Kept apart
+    from `words`, which are also printed, so the names are in no output or log."""
+    if _APPS_AT not in words or cdir is None:
+        return words
+    try:
+        named = _apps_named(_live_blob(cdir))
+    except KeychainError:
+        return words
+    return words.replace(_APPS_AT, f"{_APPS_AT} ({named})") if named else words
 
 
 def _write(service: str, account: str, secret: str, new: bool = False) -> None:

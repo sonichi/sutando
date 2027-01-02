@@ -737,9 +737,10 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     return body, dict(card, **{CONTROLS: marker})
 
 
-def notice_card(state: str, status: str, words: str) -> tuple:
+def notice_card(state: str, status: str, words: str, cdir: Optional[Path] = None) -> tuple:
+    """`cdir`: the folder a refused switch was for, so that the card alone, not its fallback line, may name its apps."""
     return ac.build(NOTE_ID, state, title="Account", avatar_=ac.avatar(initial="A"), status=status,
-                    text=words, body=words)
+                    text=signins.on_card(words, cdir), body=words)
 
 
 # The pool worker whose own card this run posts or answers, in the owner's DM with it; "" for the core's.
@@ -1036,7 +1037,11 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
         if full:
             release_tap(ws, tap)
             audit(ws, headers, verb, "refused:no_room", t)
-            return _emit({"status": "refused", "say": full}, 2), "", {}
+            body, card = notice_card("error", "Not switched", full, claude_core_dir())
+            posted = _post(ws, str(headers.get("channel_id") or ""), body, card,
+                           f"account-card:worker:{ac.send_key(str(headers.get('channel_id') or ''), tap, now)}",
+                           reply_to=event, core=core, execute=execute)
+            return _emit({"status": "refused", "say": full, **_where(posted)}, 2), "", {}
         asked = ask_confirm(ws, headers, verb, names[verb], t, core=core, execute=execute)
     except OSError as e:
         asked = {"why": type(e).__name__}
@@ -1660,7 +1665,7 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         posted = fresh_card(ws, room, words, op + ":card", reply_to=event, core=core or None, execute=execute,
                             now=now, run=run)
     if not posted.get("event_id"):
-        body, card = notice_card(state, status, words)
+        body, card = notice_card(state, status, words, None if ok else cdir)
         posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
     out = {"status": "done" if ok else "refused", "say": words}
     out.update({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})
@@ -1719,10 +1724,10 @@ def _title(renew: bool) -> str:
     return SIGNIN_WORDS if renew else "Add account"
 
 
-def add_card(state: str, status: str, words: str, renew: bool = False) -> tuple:
-    """The add's outcome, under the code card's own id so it takes that card's place."""
+def add_card(state: str, status: str, words: str, renew: bool = False, cdir: Optional[Path] = None) -> tuple:
+    """The add's outcome, under the code card's own id so it takes that card's place. `cdir` as in notice_card."""
     return ac.build(ADD_CARD_ID, state, title=_title(renew), avatar_=ac.avatar(initial="A"), status=status,
-                    text=words, body=words)
+                    text=signins.on_card(words, cdir), body=words)
 
 
 def code_card(link: str, nonce: str, seal: dict, expires_at: float, renew: bool = False) -> tuple:
@@ -1805,7 +1810,7 @@ def add_reply(ws: Path, headers: dict, verb: str, cdir: Path, *, core=None, exec
         return _emit({"status": "refused", "say": got["words"], **_where(posted)}, 1)
     if got["outcome"] in ("renewed", "saved"):
         done = got["outcome"] == "renewed"
-        body, card = add_card("done" if done else "error", "Signed in" if done else "Not in use", got["words"], True)
+        body, card = add_card("done" if done else "error", "Signed in" if done else "Not in use", got["words"], True, cdir)
         posted = _post(ws, room, body, card, op, reply_to=event, core=core or None, execute=execute)
         return _emit({"status": "done" if done else "refused", "say": got["words"], **_where(posted)}, 0 if done else 1)
     added = got["outcome"] == "added"

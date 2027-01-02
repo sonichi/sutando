@@ -61,6 +61,32 @@ class OneLine(unittest.TestCase):
         self.assertNotIn("/mcp", e.exception.way("a@example.com"), "no connected app, none to clear")
 
 
+class AppNames(unittest.TestCase):
+    AT = "|" + "0123456789abcdef"
+
+    def named(self, *keys) -> str:
+        """The names told for a record with these keys, biggest first."""
+        apps = {k: {"accessToken": "t" * (100 * (len(keys) - n))} for n, k in enumerate(keys)}
+        return signins._apps_named(json.dumps({"mcpOAuth": dict(reversed(apps.items()))}))
+
+    def test_at_most_three_biggest_first_and_each_once(self):
+        self.assertEqual(self.named(*(n + self.AT for n in ("Slack", "plugin:team:Linear", "my drive", "Notion"))),
+                         "the largest: Slack, Linear, my drive")
+        self.assertEqual(self.named("Slack" + self.AT, "Slack|" + "f" * 16, "Notion" + self.AT), "the largest: Slack, Notion")
+
+    def test_a_key_with_no_safe_name_is_left_out(self):
+        for bad in ("https://mcp.example.com/sse", "mcp.example.com", "3f2b8c1d-0000-4000-8000-1234567890ab",
+                    "srv-9f8e7d6c5b4a", "a1b2c3d4e", "user@example.com", "scope:read", "x" * 25, "[x](http", ""):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.named(bad + self.AT), "")
+                self.assertEqual(self.named(bad + self.AT, "Slack" + self.AT), "among the largest: Slack")
+        self.assertEqual(self.named("Slack"), "", "not a key as Claude Code makes them")
+
+    def test_a_record_of_another_shape_names_nothing(self):
+        for blob in (None, "", "[]", "{not json", '{"mcpOAuth":[1]}', '{"mcpOAuth":null}', "{}"):
+            self.assertEqual(signins._apps_named(blob), "", blob)
+
+
 @unittest.skipUnless(sys.platform == "darwin", "needs macOS's own `security`")
 class RealKeychain(unittest.TestCase):
     def setUp(self):
