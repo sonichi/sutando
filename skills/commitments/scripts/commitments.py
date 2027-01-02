@@ -275,17 +275,18 @@ def holder_text(rec: dict, urgent: bool = False) -> str:
     return f"Commitment {rec['id']} {what}: {describe(rec)}. {REMINDER} Here: {CLI_PATH} done {rec['id']}"
 
 
-def _list_text(recs: list) -> str:
-    """One reminder for several of a holder's rows: a line per summary, and only a count of the rest."""
+def _list_text(recs: list, later: int = 0) -> str:
+    """One reminder for several of a holder's rows: a line per summary, a count of the rows without one, and
+    of the `later` ones the next pass reminds of."""
     shown = [r for r in recs if store.has_summary(r)]
     bare, lines = len(recs) - len(shown), []
     if shown:
         lines.append("you promised these, and they are still open:" if len(shown) > 1
                      else "you promised this, and it is still open:")
         lines += [f"- {_plain(r)} (due {local_when(r['deadline']) if r.get('deadline') else 'now'})"
-                  for r in shown[:LIST_MAX]]
-        if len(shown) > LIST_MAX:
-            lines.append(f"and {len(shown) - LIST_MAX} more.")
+                  for r in shown]
+        if later:
+            lines.append(f"and {later} more, in my next reminder.")
     if bare:
         count = f"{bare} more thing{'s' if bare > 1 else ''}" if shown else f"{bare} things"
         lines.append(f"{count} you promised {'are' if bare > 1 else 'is'} due. {'They were' if bare > 1 else 'It was'} "
@@ -293,6 +294,11 @@ def _list_text(recs: list) -> str:
     lines.append("Please check first whether each is already done; this is only a reminder. "
                  "Please say here when each is done, or what is in the way.")
     return "A reminder: " + "\n".join(lines)
+
+
+def _posted(holder: str, room: Optional[str]) -> bool:
+    """Whether a reminder to `holder` is a message in the room; the others are printed whole by `due`."""
+    return bool(room) and not _is_self(holder, room) and not _owner_dm(room)
 
 
 def room_text(rec: dict, urgent: bool = False) -> str:
@@ -312,7 +318,7 @@ def _notify_holder(rec: dict, room: Optional[str], urgent: bool = False) -> str:
         return SELF
     if not room:
         return NOT_SENT
-    return _mention(rec["holder"], room, _list_text(rec["bundle"]) if rec.get("bundle") else room_text(rec, urgent))
+    return _mention(rec["holder"], room, _list_text(rec["bundle"], rec.get("later", 0)) if rec.get("bundle") else room_text(rec, urgent))
 
 
 def _escalate_holder(rec: dict, room: Optional[str]) -> str:
@@ -729,12 +735,18 @@ def due(ws: Path, hooks: Hooks) -> dict:
         if client is None:
             out["errors"].append(f"room: not reached ({room}); rows held locally")
             room = None
-    def tell(recs):     # a crash before _settle holds every row claimed here, none of them resent
-        return hooks.notify_holder({**recs[0], "bundle": recs} if len(recs) > 1 else recs[0], room)
+    later = set()       # not listed this time, so not recorded as reminded either
     for holder in dict.fromkeys(r["holder"] for r in pending):
-        _send_together(ws, [r for r in pending if r["holder"] == holder], "notified_at", tell, hooks, out,
+        recs = [r for r in pending if r["holder"] == holder]
+        rest = [r for r in recs if store.has_summary(r)][LIST_MAX:] if _posted(holder, room) else []
+        held = {r["id"] for r in rest}
+        later |= held
+
+        def tell(going, more=len(rest)):     # a crash before _settle holds every row claimed here, none of them resent
+            return hooks.notify_holder({**going[0], "bundle": going, "later": more} if len(going) > 1 else going[0], room)
+        _send_together(ws, [r for r in recs if r["id"] not in held], "notified_at", tell, hooks, out,
                        "notified", f"message to holder {holder}", remind, check=can_notice)
-    reminded_now = set(out["notified"]) | set(out["self_due"]) | {r["id"] for ok, r in out.get("kept", ()) if ok == "notified"}
+    reminded_now = later | set(out["notified"]) | set(out["self_due"]) | {r["id"] for ok, r in out.get("kept", ()) if ok == "notified"}
     for cid in expire_claims(ws, "escalated_at", hooks.wall()):
         out["errors"].append(f"{cid}: an earlier escalation may or may not have gone out; not repeated")
 

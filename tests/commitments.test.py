@@ -978,11 +978,30 @@ class OneMessagePerHolder(_Clocked):
             "1 more thing you promised is due. It was recorded without a line I can show here, "
             "so please ask me which one.\n" + self.ASK])
 
-    def test_at_most_ten_rows_are_listed_and_all_are_recorded(self):
+    def test_past_ten_rows_the_rest_wait_for_the_next_reminder(self):
         ids = self.rows(*(f"job {n}" for n in range(12)))
-        self.assertEqual(self.due_at(0)["notified"], ids)
-        self.assertIn("- job 9 (due now)\nand 2 more.\n", self.said()[0])
+        self.assertEqual(self.due_at(0)["notified"], ids[:10])
+        self.assertIn("- job 9 (due now)\nand 2 more, in my next reminder.\n", self.said()[0])
         self.assertNotIn("job 10", self.said()[0])
+        self.assertFalse(any(self.rec(i).get("notified_at") for i in ids[10:]))
+        self.assertEqual(self.due_at(1)["notified"], ids[10:])
+        self.assertIn("- job 10 (due now)\n- job 11 (due now)\nPlease check", self.said()[1])
+        self.due_at(2)
+        self.assertEqual(len(self.said()), 2)
+
+    def test_an_overdue_row_that_was_not_listed_is_not_taken_to_the_lead_first(self):
+        self.h.lead_agent = lambda: "@lead:hs"
+        for n in range(12):
+            self.add(FIRE, "--holder", "@agent:hs", "--deadline", (T0 + timedelta(minutes=5)).isoformat(),
+                     summary=f"job {n}")
+        out = self.due_at(600)
+        self.assertEqual([r[3] for r in self.runs if r[2] == "mention"], ["@agent:hs"])
+        self.assertEqual((len(out["notified"]), out["lead_notified"], out["unproposed"]), (10, [], []))
+
+    def test_rows_without_a_summary_never_wait_behind_ten_others(self):
+        ids = self.rows(*(f"job {n}" for n in range(11)), None)
+        self.assertEqual(sorted(self.due_at(0)["notified"]), sorted([*ids[:10], ids[11]]))
+        self.assertIn("1 more thing you promised is due.", self.said()[0])
 
     def test_each_holder_gets_their_own_and_one_row_reads_as_before(self):
         self.rows("send the notes", "share the link")
