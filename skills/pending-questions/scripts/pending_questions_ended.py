@@ -39,8 +39,9 @@ WITHDRAWN = frozenset({NO_LONGER_NEEDED, "asker_stopped"})
 NOT_DONE = frozenset({"refused", "failed", "not_sent"})
 REASON = "No longer needed: "
 TASK_STOPPED, REPLACED = "its task was stopped", "a newer question replaced it"
-# The server's reasons for a task's end that mean no answer is needed any more, with the words for the owner.
-NO_ANSWER_NEEDED = {"cancelled_by_user": TASK_STOPPED, "owner_forced_close_outcome_unknown": TASK_STOPPED}
+# What the server's list of tasks says of one the owner stopped, with the words for the owner: the stop was
+# confirmed, or the owner closed the task without waiting for that. The list names no reason for a task's end.
+NO_ANSWER_NEEDED = {"cancel_confirmed": TASK_STOPPED, "closed_by_owner_unconfirmed": TASK_STOPPED}
 MAX_TRIES, FIRST_WAIT_SEC = 5, 600.0
 
 
@@ -56,7 +57,7 @@ def tasks_needing_no_answer(ws: Path, room: str, wanted: set) -> dict:
         for t in tasks if isinstance(tasks, list) else []:
             if (isinstance(t, dict) and t.get("task_id") in wanted and t.get("terminal") is True
                     and t.get("execution_phase") in ENDED_PHASES):
-                found[t["task_id"]] = (t.get("completed_at"), t.get("terminal_reason"))
+                found[t["task_id"]] = (t.get("updated_at"), t.get("cancellation_state"))  # no time of the end is listed
         cursor = result.get("next_cursor") if isinstance(result, dict) else None
         if not cursor or wanted <= set(found):
             break

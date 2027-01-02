@@ -136,12 +136,19 @@ class Platform:
 
 
     def stopped(self, tid, room=DM, at=None):
-        self.ended(tid, "dead", "cancelled_by_user", room, at)
+        self.ended(tid, "dead", "cancel_confirmed", room, at)
 
-    def ended(self, tid, phase="responded", reason=None, room=DM, at=None):
-        self.tasks.append({"task_id": tid, "room_id": room, "execution_phase": phase, "terminal": phase in (
-            "responded", "suppressed", "consolidated", "dead"), "terminal_reason": reason,
-            "completed_at": int(time.time()) + 60 if at is None else at})
+    def ended(self, tid, phase="responded", stop=None, room=DM, at=None):
+        """As room.task.list gives it: every field the server lists, so neither a reason for the end nor its time."""
+        self.tasks.append({
+            "task_id": tid, "execution_generation": 1, "task_revision": 3, "room_id": room, "thread_root_id": None,
+            "source_kind": "room_message", "source_event_id": "$asked", "execution_phase": phase,
+            "delivery_status": "suppressed" if stop else phase,
+            "terminal": phase in ("responded", "suppressed", "consolidated", "dead"), "summary": "", "title": None,
+            "outcome": None, "parent_task_id": None, "resource_ref": None, "active_blockers": [],
+            "cancellation_state": stop, "liveness_state": None, "started_at": None,
+            "updated_at": int(time.time()) + 60 if at is None else at, "last_reported_at": None, "phase": None,
+            "line": None, "since": None, "waiting": None, "queue_ahead": None})
 
     def pr_ended(self, pr, now):
         """`prs` holds when each was merged."""
@@ -2052,11 +2059,11 @@ class TaskIsOver(_Ws):
         return [r.id for r in room_db.cards.manager_for(self.ws).active() if r.status == "pending"]
 
     def test_the_question_and_its_row_close_when_the_owner_stopped_the_task(self):
-        for reason in ("cancelled_by_user", "owner_forced_close_outcome_unknown"):
-            with self.subTest(reason):
+        for stop in ("cancel_confirmed", "closed_by_owner_unconfirmed"):
+            with self.subTest(stop):
                 self.setUp()
                 out = self.posted("rq_1")
-                self.platform.ended(TID, "dead", reason)
+                self.platform.ended(TID, "dead", stop)
                 got = room_db.reconcile_pass(self.ws)
                 self.assertEqual(got["errors"], [])
                 self.assertEqual(self.platform.sent, [(DM, "room.question.close", {
@@ -2071,12 +2078,11 @@ class TaskIsOver(_Ws):
     def test_a_question_outlives_its_task_when_the_owner_did_not_stop_it(self):
         """The agent asked and ended its task with a reply, or the task ended in another way: the answer is
         still wanted, and it still reaches the agent."""
-        for phase, reason in (("responded", None), ("suppressed", None), ("dead", None), ("dead", "agent_reported_failed"),
-                              ("dead", "deadline_exceeded")):
-            with self.subTest(phase=phase, reason=reason):
+        for phase, stop in (("responded", None), ("suppressed", None), ("dead", None), ("dead", "cancel_requested")):
+            with self.subTest(phase=phase, stop=stop):
                 self.setUp()
                 self.posted("rq_1")
-                self.platform.ended(TID, phase, reason)
+                self.platform.ended(TID, phase, stop)
                 self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
                 self.assertEqual((self.platform.sent, self.closed()), ([], None))
 
@@ -2104,7 +2110,7 @@ class TaskIsOver(_Ws):
 
     def test_a_task_not_known_to_be_over_keeps_its_question(self):
         """Still waiting, handed to another task, another task's end, another room's, not terminal, or offline."""
-        stop = "cancelled_by_user"
+        stop = "cancel_confirmed"
         for name, row in {"waiting": (TID, "waiting_input", stop), "consolidated": (TID, "consolidated", stop),
                           "another": ("task-other", "dead", stop), "room": (TID, "dead", stop, "!other:x"),
                           "none": None}.items():
@@ -2139,7 +2145,7 @@ class TaskIsOver(_Ws):
         asks._recs.write(out["ask_id"], rec)
         with mock.patch.object(pqa, "asking_task", return_value={}):
             self.card()
-        self.platform.ended(TID, "dead", "cancelled_by_user")
+        self.platform.stopped(TID)
         self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
         self.assertEqual((self.platform.sent, len(self.live())), ([], 1))
 
@@ -2152,7 +2158,7 @@ class TaskIsOver(_Ws):
     def test_a_question_stop_closed_already_only_closes_its_row(self):
         self.posted("rq_1")
         self.platform.close("rq_1", "asker_stopped")
-        self.platform.ended(TID, "dead", "cancelled_by_user")
+        self.platform.stopped(TID)
         room_db.reconcile_pass(self.ws)
         self.assertEqual(self.platform.sent, [])
         self.assertTrue(self.closed().startswith("Resolved"))
@@ -2205,12 +2211,12 @@ class TaskIsOver(_Ws):
         self.assertEqual(room_db.RoomAsks(self.ws).get(out["ask_id"])["withdraw"]["tries"], 1)
 
     def test_a_card_ends_when_the_owner_stops_its_task_and_not_when_the_task_ends_otherwise(self):
-        for reason, left in (("cancelled_by_user", 0), ("owner_forced_close_outcome_unknown", 0),
-                             ("agent_reported_failed", 1), (None, 1), ("", 1)):
-            with self.subTest(reason):
+        for phase, stop, left in (("dead", "cancel_confirmed", 0), ("dead", "closed_by_owner_unconfirmed", 0),
+                                  ("dead", "cancel_requested", 1), ("dead", None, 1), ("responded", None, 1)):
+            with self.subTest(phase=phase, stop=stop):
                 self.setUp()
                 self.card()
-                self.platform.ended(TID, "dead" if reason else "responded", reason)
+                self.platform.ended(TID, phase, stop)
                 self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
                 self.assertEqual(len(self.live()), left)
                 self.assertEqual(bool(self.closed()), not left)
@@ -2233,7 +2239,7 @@ class TaskIsOver(_Ws):
                 self.posted("rq_1")
                 self.card()
                 self.platform.stopped(TID, at=at or 0)
-                self.platform.tasks[-1]["completed_at"] = at or None
+                self.platform.tasks[-1]["updated_at"] = at or None
                 self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
                 self.assertEqual((self.platform.sent, len(self.live())), ([], 1))
 

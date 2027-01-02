@@ -184,7 +184,7 @@ is a room question, for the core and every pool worker alike:
 - **The owner stopped its task.** Every reconcile pass asks the server which of the tasks that asked were
   stopped by the owner (`room.task.list`, this agent's own tasks). An open question of such a task is closed
   with the reason `no_longer_needed`, and its row as Resolved; its decision card is cancelled. One asked after
-  the stop stays, and so does one whose task is listed without the time it ended. A task that
+  the stop stays, and so does one whose task is listed without the time of its last change. A task that
   ended in any other way keeps its question: you may ask, end the task with a reply and carry on when the
   answer comes. A close that fails is tried five times over about 14 hours; after that every pass reports it.
   Questions asked before this was recorded are left as they are, and so are those of another agent (a pool
