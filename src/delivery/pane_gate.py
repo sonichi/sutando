@@ -964,6 +964,12 @@ _WAITS_FOR_THE_BOX = re.compile(r"\bSend or clear your message to answer\b")
 MAY = "may"
 
 
+def _in_a_draft(capture: str, row: int) -> bool:
+    """Whether the prompt row is a later row of somebody's draft that starts with the prompt's own glyph: both programs
+    draw the box's own first row at the left edge and indent every row below it."""
+    return pane_composer.unstyled(capture.splitlines()[row])[:1].isspace()
+
+
 def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", width: int = 0, limit: bool = False,
             or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None,
             below_was: str = "") -> tuple:
@@ -981,6 +987,8 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
     if cursor is not None and row < cursor[1] <= row + rows:
         cursor = (cursor[0], row)
     text = line.text
+    if _in_a_draft(capture, row):
+        return "other", "the input box holds other text above this row", row, text
     if not text and pane_composer.typed_below(capture, adapter):
         return "other", "the input box holds other text below an empty row", row, text
     if text != holds:

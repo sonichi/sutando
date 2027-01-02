@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import process_incarnation  # noqa: E402
 from delivery import codex_pickup, task_dispatch  # noqa: E402
 
 TASK, CORE, LINE = "task-a.txt", "41:Tue Aug 5 10:00:00 2026", "Sutando task ready: task-a.txt."
@@ -41,10 +42,62 @@ class UnsentLine(unittest.TestCase):
         self.ask("staged-mark", CORE, "a mark")
         self.assertEqual(self.ask("staged-match", CORE), (0, "a mark"))
 
+    def test_the_last_typed_line_comes_back_with_its_text_for_the_same_core_only(self):
+        line = LINE + " Read C:\\T\u00e4sks\\task-a.txt."
+        self.assertEqual(self.ask("unsent-line", "one too many")[0], 2)
+        asked = lambda core: task_dispatch.unsent_line(self.top / "inflight", core)
+        self.assertIsNone(asked(CORE))
+        self.ask("staged-mark", CORE, "a mark", stdin=line)
+        self.assertEqual(asked(CORE), (TASK, "a mark", line))
+        self.ask("begin-enter", CORE, stdin=line)
+        self.assertIsNone(asked(CORE))
+        self.ask("withheld", CORE, stdin=line)
+        self.assertEqual(asked(CORE), (TASK, "", line))
+        self.assertEqual((asked("42:another"), asked("")), (None, None))
+        # A record of an older version has no text to send again.
+        task_dispatch.mark_inflight(self.staged.parent, TASK, CORE, hashlib.sha256(line.encode()).hexdigest(), "a mark")
+        self.assertIsNone(asked(CORE))
+        self.assertEqual(self.ask("staged-match", CORE, stdin=line), (0, "a mark"))
+
+    def test_a_voice_question_and_a_path_outside_the_old_windows_letters(self):
+        line, read = "Sutando task ready: ask-1.txt. Read C:\\\u0141ukasz\\ask-1.txt.", Path.read_text
+        ask = lambda action: task_dispatch.prompt_marker(action, self.top / "inflight", "ask-1.txt", CORE, line)
+        # A Windows computer without PYTHONUTF8: what is read without naming its encoding is cp1252.
+        with mock.patch.object(Path, "read_text", lambda path, encoding="cp1252", **more: read(path, encoding=encoding, **more)):
+            for action in ("staged-mark", "begin-enter", "withheld"):
+                self.assertTrue(ask(action), action)
+            self.assertEqual(task_dispatch.unsent_line(self.top / "inflight", CORE), ("ask-1.txt", "", line))
+        self.ask("staged-mark", CORE)
+        self.assertEqual([p.name for p in self.staged.parent.iterdir()], [TASK])
+
+    def test_a_newly_typed_line_leaves_no_older_record(self):
+        self.ask("staged-mark", CORE)
+        task_dispatch.prompt_marker("staged-mark", self.top / "inflight", "task-c.txt", "42:another", "its line")
+        task_dispatch.prompt_marker("staged-mark", self.top / "inflight", "task-b.txt", CORE, "another line")
+        self.assertEqual(sorted(p.name for p in self.staged.parent.iterdir()), ["task-b.txt", "task-c.txt"])
+        out = StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(task_dispatch._main(["unsent-line", str(self.top / "inflight"), CORE]), 0)
+            self.assertEqual(task_dispatch._main(["unsent-line", str(self.top / "inflight"), "43:none"]), 3)
+            for owner, name in ((Path, "read_text"), (task_dispatch.os, "listdir")):
+                with mock.patch.object(owner, name, side_effect=PermissionError):
+                    self.assertEqual(task_dispatch._main(["unsent-line", str(self.top / "inflight"), "43:none"]), 2, name)
+        self.assertEqual(out.getvalue(), "task-b.txt\t\tanother line\n")
+        # Another program's record goes after a day if that program is gone, and one that is held open doesn't matter.
+        folder = self.staged.parent
+        os.utime(folder / "task-c.txt", (0, 0))
+        with mock.patch.object(process_incarnation, "incarnation", return_value="42:another"):
+            self.assertIsNone(task_dispatch.unsent_line(self.top / "inflight", "43:none"))
+        self.assertTrue((folder / "task-c.txt").exists())
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+            self.assertIsNone(task_dispatch.unsent_line(self.top / "inflight", "43:none"))
+        self.assertIsNone(task_dispatch.unsent_line(self.top / "inflight", "43:none"))
+        self.assertEqual([p.name for p in folder.iterdir()], ["task-b.txt"])
+
     def test_before_the_enter_the_line_counts_as_sent(self):
         self.ask("staged-mark", CORE)
         self.assertEqual(self.ask("begin-enter", CORE)[0], 0)
-        self.assertEqual(self.sent.read_text().splitlines(), [CORE, hashlib.sha256(LINE.encode()).hexdigest()])
+        self.assertEqual(self.sent.read_text().splitlines(), [CORE, hashlib.sha256(LINE.encode()).hexdigest(), "", LINE])
         self.assertFalse(self.staged.exists())
 
     def test_a_withheld_enter_makes_it_unsent_again_but_only_for_its_own_line(self):

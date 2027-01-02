@@ -73,9 +73,13 @@ class ReceiptTests(unittest.TestCase):
 
     def test_a_marker_that_also_names_the_rows_below_the_box_yields(self):
         marker = paths(self.ws)[0] / "task-a.txt"
-        marker.write_text(marker.read_text().rstrip("\n") + "\n0123456789abcdef\n")
-        observation(self.ws, "task-a.txt")
-        self.assertTrue(yielded(self.ws, "task-a.txt", "7:start", "core"))
+        plain = marker.read_text().rstrip("\n")
+        for more in ("0123456789abcdef\n", "0123456789abcdef\nthe line \u00e9 itself", "\n" + "a long line " * 200):
+            with self.subTest(more=more[:30]):
+                paths(self.ws)[1].joinpath("task-a.txt").unlink(missing_ok=True)
+                marker.write_text(f"{plain}\n{more}", encoding="utf-8")
+                observation(self.ws, "task-a.txt")
+                self.assertTrue(yielded(self.ws, "task-a.txt", "7:start", "core"))
 
     def test_wrong_prompt_stale_observer_and_wrong_incarnation_do_not_yield(self):
         observation(self.ws, "task-a.txt", digest="0" * 64)

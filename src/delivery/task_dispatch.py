@@ -56,6 +56,7 @@ answering about an archived body while reading an untouched live placeholder ins
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -412,7 +413,7 @@ def _inflight_path(inflight_dir: "Path | str", filename: str) -> Path:
 
 
 def mark_inflight(inflight_dir: "Path | str", filename: str, incarnation: str, prompt_digest: str = "",
-                  below: str = "") -> None:
+                  below: str = "", text: str = "") -> None:
     """Record that `filename`'s prompt was submitted to the core incarnation `incarnation`.
 
     Terminal history is a lossy record of what was submitted: the prompt scrolls
@@ -431,12 +432,13 @@ def mark_inflight(inflight_dir: "Path | str", filename: str, incarnation: str, p
     # race on one shared temp path.
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(incarnation + "\n")
             if prompt_digest:
                 fh.write(prompt_digest + "\n")
-            if below:
+            if below or text:
                 fh.write(below + "\n")
+            fh.write(text)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -482,24 +484,64 @@ def prompt_marker(action: str, directory: "Path | str", filename: str, incarnati
     staged = _inflight_path(str(directory) + "-staged", filename)
     digest = hashlib.sha256(prompt.encode()).hexdigest()
     if action == "staged-match":
-        proof = staged.read_text().splitlines() if staged.is_file() and staged.stat().st_size <= 1024 else []
+        proof = _staged_proof(staged)
         if not incarnation or proof[:2] != [incarnation, digest]:
             return False
-        return proof[2] if len(proof) > 2 else True
+        return proof[2] or True
     if action == "staged-mark":
-        mark_inflight(staged.parent, filename, incarnation, digest, below)
+        mark_inflight(staged.parent, filename, incarnation, digest, below, prompt)
+        # This program's box was empty before the line was typed, so no older one stands in it.
+        for other in _staged_files(staged.parent):
+            if other.name != staged.name and _staged_proof(other)[0] == incarnation:
+                other.unlink(missing_ok=True)
     elif action == "begin-enter":
         # A crash between these writes must leave the replay fence in force.
-        mark_inflight(directory, filename, incarnation, digest, below)
+        mark_inflight(directory, filename, incarnation, digest, below, prompt)
         staged.unlink(missing_ok=True)
     elif action == "withheld":
-        if marker.read_text().splitlines()[:2] != [incarnation, digest]:
+        if marker.read_text(encoding="utf-8").splitlines()[:2] != [incarnation, digest]:
             return False
         staged.parent.mkdir(parents=True, exist_ok=True)
         os.replace(marker, staged)
     else:
         raise ValueError("unknown prompt marker action")
     return True
+
+
+def _staged_files(folder: Path) -> list:
+    """The records of unsent lines, whatever their tasks are called; OSError when the folder can't be read, as glob hides it."""
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    return [folder / name for name in names if name.endswith(".txt") and not name.startswith(".")]
+
+
+def _staged_proof(staged: Path, strict: bool = False) -> list:
+    """[incarnation, digest, mark of what stood below, the line itself] of an unsent line; empty strings for what it lacks."""
+    try:
+        proof = staged.read_text(encoding="utf-8").split("\n", 3)
+    except (OSError, ValueError) as exc:
+        if strict and isinstance(exc, OSError):        # can't be read now: no word on whose it is
+            raise
+        return [""] * 4
+    return (proof + [""] * 4)[:4]
+
+
+def unsent_line(directory: "Path | str", incarnation: str) -> "tuple | None":
+    """(task file, mark of what stood below, text) of the line last typed but not sent into this core."""
+    staged = sorted(_staged_files(Path(str(directory) + "-staged")), key=lambda p: p.stat().st_mtime_ns)
+    for path in reversed(staged):
+        core, digest, below, text = _staged_proof(path, strict=True)
+        if incarnation and core == incarnation and hashlib.sha256(text.encode()).hexdigest() == digest:
+            return path.name, below, text
+        if core != incarnation and time.time() - path.stat().st_mtime > 86400:
+            from process_incarnation import incarnation as running
+            # Its program may only be in another pane; and somebody can hold the file open.
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                if running(core.split(":")[0]) != core:
+                    path.unlink()
+    return None
 
 
 def overdue_marker(directory: "Path | str", filename: str, timeout: str) -> "str | None":
@@ -724,6 +766,15 @@ def _main(argv: list[str]) -> int:
         if found is None:
             return 1
         print(found)
+        return 0
+    if cmd == "unsent-line":
+        try:
+            found = unsent_line(first, second)
+        except OSError:
+            return 2
+        if rest or not found:
+            return 2 if rest else 3
+        print("\t".join(found))
         return 0
     if cmd == "delivery-finished":
         if len(rest) > 1:

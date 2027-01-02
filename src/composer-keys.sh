@@ -122,6 +122,11 @@ codex_below_mark() {
 notifier_finished() {
   local partial=()
   [ "$CORE_RUNTIME" != claude ] || partial=("$PARTIAL_DIR")
+  # The record of an unsent line stays until line_without_task has seen the line gone from Codex's box.
+  if [ "$CORE_RUNTIME" = codex ]; then
+    "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$1"
+    return
+  fi
   "$NOTIFIER_PY" "$DISPATCH_PY" delivery-finished "$INFLIGHT_DIR" "$1" ${partial[@]+"${partial[@]}"}
 }
 
@@ -222,6 +227,60 @@ line_answered() {
 # Asked again at each task while another sender holds the keyboard.
 line_settle() { [ -z "${UNWANTED:-}" ] || [ -n "${STOP_TRAPS:-}" ] || line_cleanup; }
 
+# Takes up the unsent line of the record again: an earlier notifier may have typed it, and other keys use the same settings.
+line_recall() {
+  local found incarnation rc=0
+  [ -d "$INFLIGHT_DIR-staged" ] || return 0
+  # A folder that can't be listed is not an empty one.
+  ! found="$(ls "$INFLIGHT_DIR-staged" 2>/dev/null)" || [ -n "$found" ] || return 0
+  TARGET="$(core_target)" && incarnation="$(pane_incarnation "$TARGET")" && notifier_pane "$TARGET" "$incarnation" || return 0
+  found="$("$NOTIFIER_PY" "$DISPATCH_PY" unsent-line "$INFLIGHT_DIR" "$incarnation")" || rc=$?
+  # 3: every record names another program. It may be in the window again later, so its record stays.
+  [ "$rc" != 3 ] || IN_BOX=""
+  case "$rc" in
+    0|3) LINE_UNREAD="" ;;
+    *) [ -n "${LINE_UNREAD:-}" ] || log_notifier "the record of a typed line can't be read; if the line is still in the input box, nothing else is typed"
+       LINE_UNREAD=1 ;;
+  esac
+  [ "$rc" = 0 ] || return 0
+  found="${found%$'\r'}"
+  LINE_FILE="${found%%$'\t'*}"; found="${found#*$'\t'}"
+  BELOW_WAS="${found%%$'\t'*}"; IN_BOX="${found#*$'\t'}"
+}
+
+# Whether our unsent line may stand in the box: only an empty one says no, a low window shows just a part of it.
+line_stands() { [ -n "${IN_BOX:-}" ] && { look "$IN_BOX" dialog || [ "$SEEN" != empty ]; }; }
+line_first() { [ -n "${IN_BOX:-}" ] && [ -e "$queue_dir/$LINE_FILE" ] && line_stands; }
+
+# Before each look at the queue: a line whose task is not in it would stand in the way of all others.
+line_without_task() {
+  line_recall
+  [ -n "${IN_BOX:-}" ] && [ -n "$LINE_FILE" ] && [ ! -e "$queue_dir/$LINE_FILE" ] || return 0
+  # A failed try can hold the keyboard for some seconds, so there is one only every half minute.
+  [ -z "${LINE_TRIED:-}" ] || [ $((SECONDS - LINE_TRIED)) -ge 30 ] || return 0
+  if line_stands; then
+    UNWANTED="its task does not wait any more"
+    LINE_TRIED=$SECONDS
+    line_settle
+    [ -n "$IN_BOX" ] || LINE_TRIED=""
+  elif core_is_idle; then
+    IN_BOX=""
+    rm -f "$INFLIGHT_DIR-staged/$LINE_FILE" || true
+  fi
+}
+
+# line_resume <submit_task's mode>: the line of line_first goes before any other task. 1 while it is still unsent.
+line_resume() {
+  local filename="$LINE_FILE" why
+  WHY="nothing was tried"
+  submit_task "$filename" "$1"
+  [ -n "${IN_BOX:-}" ] && [ "$LINE_FILE" = "$filename" ] || { LINE_SAID=""; return 0; }
+  why="the typed line of $filename was not sent, and nothing else is typed until the input box is empty: $WHY"
+  [ "$why" = "${LINE_SAID:-}" ] || log_notifier "$why"
+  LINE_SAID="$why"
+  return 1
+}
+
 # An unwanted unsent line goes out again, while this notifier still holds the keyboard.
 line_take_back() {
   local was="${BELOW_WAS:-}" BELOW_WAS="" DRAW_S="${DRAW_S:-0}"
@@ -233,7 +292,7 @@ line_take_back() {
   look "$IN_BOX" clear || BELOW_WAS="$was"
   if erase_text "$IN_BOX"; then
     IN_BOX=""
-    [ -z "$LINE_FILE" ] || rm -f "$INFLIGHT_DIR-staged/$LINE_FILE" ${PARTIAL_DIR:+"$PARTIAL_DIR/$LINE_FILE"}
+    [ -z "$LINE_FILE" ] || rm -f "$INFLIGHT_DIR-staged/$LINE_FILE" ${PARTIAL_DIR:+"$PARTIAL_DIR/$LINE_FILE"} || true
     log_notifier "took $LINE_FILE out of the input box again: $UNWANTED"
     UNWANTED=""
   else

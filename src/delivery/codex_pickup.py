@@ -74,14 +74,14 @@ def yielded(workspace, filename, incarnation, session, timeout=3600, now=None):
     if inflight_is_live(acknowledged, filename, incarnation):
         return True
     marker = inflight / filename
-    if marker.stat().st_size > 1024:
+    if marker.stat().st_size > 1024 * 1024:
         return False
-    lines = marker.read_text().splitlines()
+    lines = marker.read_text(encoding="utf-8", errors="replace").split("\n", 2)
     current_time = time.time() if now is None else now
     if current_time - marker.stat().st_mtime >= float(timeout):
         record_event(workspace, "held", filename)
     record, _ = load(workspace, "core", current_time)
-    if len(lines) not in (2, 3) or not record:        # a third says what stood below the box
+    if len(lines) < 3 or not record:        # the rest says what stood below the box, and the line itself
         return False
     receipt = record.get("completed_task")
     if (record["observer"] != "codex-observer" or record["session"] != session
