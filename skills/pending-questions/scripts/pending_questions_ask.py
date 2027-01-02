@@ -54,6 +54,7 @@ HERE = Path(__file__).resolve().parent
 for _p in (REPO / "src", HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+import pending_questions_pr as pull
 from local_record import new_name, write_text_whole
 from sutando_config import resolve_macos_notifications
 from pending_questions_outbox import Outbox, RoomAsks, one_line_title
@@ -415,6 +416,19 @@ def destination_from_task(text: str, workspace: Optional[Path] = None) -> Destin
     return Destination(bridge=source)
 
 
+def asking_task(text: str, workspace: Optional[Path] = None) -> dict:
+    """The task a question comes from, as its card keeps it: `task` (this host's id) and, when the server
+    serves the task, `platform_task` and the `task_room` it is in. Attested headers only, so no line of
+    the body can name another task; an id of any other shape is left out."""
+    from task_envelope import attested_task_headers  # noqa: PLC0415
+    h = attested_task_headers(text, workspace).headers
+    own, tid, room = ((h.get(k) or "").strip() for k in ("id", "task_id", "channel_id"))
+    out = {"task": own} if _TASK_ID_RE.match(own) else {}
+    if out and (h.get("source") or "").strip() == CARD_BRIDGE and room and _TASK_ID_RE.match(tid):
+        out.update(platform_task=tid, task_room=room)
+    return out
+
+
 def room_question_facts(h: dict, text: str) -> Optional[dict]:
     """What a room question on this task needs, or None: the broker task and generation, the owner
     who sent it, and where it was asked. Only a task served with turn context carries the rule
@@ -598,16 +612,20 @@ def note_has_lane(worker: str, room: str, ws: Path) -> bool:
 def build_card(ask_id: str, question: str, context: Optional[str], host: str,
                default_action: Optional[str], reason: Optional[str], options,
                link: Optional[str] = None, intro: Optional[str] = None, room: str = "",
-               who: str = "", by_worker: str = "", asker: str = ""):
+               who: str = "", by_worker: str = "", asker: str = "", task: Optional[dict] = None,
+               about: Optional[dict] = None):
     """The question's card, built but not stored, with its id already allocated. `by_worker` names the
     pool worker whose own agent asks it; only that worker's lane posts it. `asker` is the session that
-    sends it (`session_asker`), the one `clicks` hands the answer to."""
+    sends it (`session_asker`), the one `clicks` hands the answer to. `task` is
+    `asking_task`'s record; without it the card names no task, as every card made before it was kept.
+    `about` is the pull request it asks about (`pending_questions_pr.about`), if any."""
     from hitl.cards import choice_request, new_id  # noqa: PLC0415
     subject = {"ask_id": ask_id, "choices": card_consequences(default_action, options)}
     if by_worker:
         subject["by_worker"] = by_worker
     if asker:
         subject["asker"] = asker
+    subject.update(task or {}, **({"about": about} if about else {}))
     return choice_request(
         card_message(question, context, default_action, reason, options, link, intro),
         card_actions(default_action, options), ask_id, subject,
@@ -651,7 +669,8 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
                    workspace: Optional[Path] = None, host: Optional[str] = None, now: Optional[float] = None,
                    link: Optional[str] = None, intro: Optional[str] = None,
                    default_action: Optional[str] = None, reason: Optional[str] = None,
-                   options=(), priority: str = "Medium", manager=None) -> dict:
+                   options=(), priority: str = "Medium", manager=None, kind: Optional[str] = None,
+                   pr: Optional[str] = None) -> dict:
     """Hold the question in the outbox, naming how it is asked: by a card built here (a default or
     options, bound for AG2 Space) but NOT yet stored — the caller writes its row, then calls
     `create_card` — or by the proactive file, queued here. Nothing raises past here: `card_error`
@@ -668,10 +687,14 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
            "card": None, "card_error": None, "room_question": None, "question_error": None,
            "sent_line": None, "undeliverable": None, "outbox": None, "outbox_error": None,
            "question": question_dict(ask_id, question, context, now, default_action, reason, options, priority)}
-    dest = Destination()
+    dest, task, about = Destination(), {}, pull.about(
+        question, kind, pr, [f"{label}: {what}" for label, what in card_choices(default_action, options)]
+        if wants_card(default_action, options) else [], context)
+    out.update(about=about, asker=session_asker())
     if task_file:
         try:
-            dest = destination_from_task(Path(task_file).read_text(encoding="utf-8"), ws)
+            text = Path(task_file).read_text(encoding="utf-8")
+            dest, task = destination_from_task(text, ws), asking_task(text, ws)
         except (OSError, UnicodeDecodeError) as e:
             out["send_error"] = f"task file unreadable ({e}); queued for the owner's DM instead"
     if wants_card(default_action, options) and dest.question:
@@ -687,7 +710,8 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
             if by_worker:
                 out["question"]["asked_by"] = agent
             card = build_card(ask_id, question, context, host, default_action, reason, options, link, intro,
-                              card_room(dest), who=who, by_worker=by_worker, asker=session_asker())
+                              card_room(dest), who=who, by_worker=by_worker, asker=out["asker"],
+                              task=task, about=about)
         except Exception as e:  # noqa: BLE001 — asked as text below
             out["card_error"] = f"{type(e).__name__}: {e}"
     if card is not None:
@@ -725,7 +749,8 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
         RoomAsks(ws).save(out["question"], dest.channel, call["operation_id"], link, now,
                           owner=dest.question["owner"], task_id=call["task_id"],
                           prompt=call["arguments"]["prompt"], options=call["arguments"]["options"],
-                          mark=mark, choices=marked_ids(default_action, options, mark))
+                          mark=mark, choices=marked_ids(default_action, options, mark),
+                          about=out["about"] or None, asker=out["asker"])
     except Exception as e:  # noqa: BLE001 — asked as a card or text instead
         out["question_error"] = f"{type(e).__name__}: {e}"
         return False
@@ -896,10 +921,10 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
-              options=(), priority: str = "Medium") -> dict:
+              options=(), priority: str = "Medium", kind: Optional[str] = None, pr: Optional[str] = None) -> dict:
     """The whole ask with no room store: queue, hold in the outbox, notify."""
     out = queue_question(question, context, task_file, workspace, host, now, None, None,
-                         default_action, reason, options, priority)
+                         default_action, reason, options, priority, kind=kind, pr=pr)
     create_card(out)
     out.update({"record": f"outbox {out['outbox']}" if out["outbox"] else None,
                 "db_error": out["outbox_error"] or "no room database store", "link": None,

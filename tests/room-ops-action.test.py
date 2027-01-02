@@ -579,6 +579,8 @@ class NamedActions(Base):
         for verb, name, tool in (("execute", "room.question.ask", "room.action.execute"),
                                  ("execute", "room.question.answer", "room.action.execute"),
                                  ("read", "room.question.inspect", "room.action.read"),
+                                 ("execute", "room.question.close", "room.action.execute"),
+                                 ("read", "room.task.list", "room.action.read"),
                                  ("execute", "room.message.redact", "room.action.execute")):
             self.server.calls.clear()
             res = self.named(verb, name, {"x": 1})
@@ -596,6 +598,7 @@ class NamedActions(Base):
 
     def test_a_named_action_sent_with_the_wrong_verb_is_refused(self):
         for verb, name in (("execute", "room.question.inspect"), ("read", "room.question.ask"),
+                           ("read", "room.question.close"), ("execute", "room.task.list"),
                            ("read", "room.question.answer"),
                            ("read", "room.message.redact")):
             res = self.named(verb, name)
@@ -662,6 +665,7 @@ class NamedActions(Base):
                          {"room.media.upload": "execute",
                           "room.message.redact": "execute", "room.question.answer": "execute",
                           "room.question.ask": "execute", "room.question.inspect": "read",
+                          "room.question.close": "execute", "room.task.list": "read",
                           "room.skills.shared.list": "read", "room.skills.shared.fetch": "read",
                           "room.skills.package.stage": "execute", "room.skills.publish": "execute",
                           "room.skills.install": "execute", "room.skills.install.confirm": "execute",
