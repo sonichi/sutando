@@ -67,6 +67,8 @@ WORKER_DM = "!worker-dm:alpha-fixture.test"
 MSG = "$asking-message"
 TID = "task-abc123"
 AGENT = "@core:alpha-fixture.test"
+FAKE_VALUE = "not-a-real-value-123"
+FAKE_WORDS = f"go ahead, vault set FAKE_KEY {FAKE_VALUE}"
 WAKE = {"task_id": TID, "room": DM, "owner": OWNER}
 
 
@@ -99,11 +101,11 @@ class Platform:
         q.update(status="cancelled", cancel_reason=reason)
         return {"closed": True, "status": "cancelled"}
 
-    def answer(self, qid, option="approve", by=OWNER, status="answered", when=None):
+    def answer(self, qid, option="approve", by=OWNER, status="answered", when=None, text=None):
         q = self.questions[qid]["question"]
         q["status"] = status
-        q["accepted_answer"] = {"kind": "choice", "option_id": option, "respondent": by,
-                                "accepted_at": when or ANSWERED_AT} if by else None
+        said = {"kind": "choice", "option_id": option} if text is None else {"kind": "text", "text": text}
+        q["accepted_answer"] = {**said, "respondent": by, "accepted_at": when or ANSWERED_AT} if by else None
 
     def __call__(self, workspace, verb, room, name, arguments=None, **_):
         self.calls.append((verb, room, name))
@@ -908,6 +910,32 @@ class Interrupted(_Ws):
         self.assertEqual(self.store.status_of(self.ask_id), "Answered", "applied without asking the platform again")
         self.assertIn(self.ask_id, done["room_questions"][0])
         self.assertEqual(room_db.RoomAnswers(self.ws).entries(), [])
+
+    def test_typed_answer_is_filtered_in_the_answer_cell(self):
+        self.platform.post(self.call, "rq_6")
+        room_db.room_question_linked(self.ws, self.ask_id, "rq_6")
+        self.platform.answer("rq_6", text=FAKE_WORDS)
+        with mock.patch.object(room_db, "room_store", return_value=(self.store, DM)):
+            [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertTrue(got["closed"], got)
+        written = self.row()["cells"]["answer"]
+        self.assertIn("vault set FAKE_KEY", written)
+        self.assertNotIn(FAKE_VALUE, written)
+
+    def test_held_answer_and_local_close_record_are_filtered(self):
+        self.platform.post(self.call, "rq_6")
+        room_db.room_question_linked(self.ws, self.ask_id, "rq_6")
+        self.platform.answer("rq_6", text=FAKE_WORDS)
+        with mock.patch.object(room_db, "resolve", side_effect=OSError("disk full")):
+            room_db.room_question_answered(self.ws, WAKE)
+        [(_, rec)] = room_db.RoomAnswers(self.ws).entries()
+        self.assertIn("vault set FAKE_KEY", rec["receipt"]["text"])
+        self.assertNotIn(FAKE_VALUE, rec["receipt"]["text"])
+        with mock.patch.object(room_db, "room_store", return_value=(None, "offline")):
+            room_db.apply_room_answers(self.ws)
+        kept = "".join(p.read_text() for p in (self.ws / "state").rglob("*.json")
+                       if "hitl" not in p.parts)
+        self.assertNotIn(FAKE_VALUE, kept)
 
     def test_the_pass_runs_without_a_store_and_reports_its_own_failure(self):
         with mock.patch.object(room_db, "room_store", return_value=(None, "offline")):
