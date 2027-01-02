@@ -1,9 +1,9 @@
 """Questions that no longer need an answer are withdrawn. A question stays open unless
 
-- the owner stopped its task, by the server's own record (`NO_ANSWER_NEEDED`). Any other end of a task says
-  nothing: an agent asks, ends its task with a reply, and carries on when the answer comes;
-- the same session asked the same thing with the same choices again about the same pull request, and that one is
-  posted; or
+- the owner stopped its task after it was asked, by the server's own record (`NO_ANSWER_NEEDED`). Any other end of
+  a task says nothing: an agent asks, ends its task with a reply, and carries on when the answer comes;
+- the same session asked the same thing for the same task, or for none, with the same choices again about the same
+  pull request, and that one is posted; or
 - it asks to merge a pull request that was merged after it was asked, or closed then and over an hour ago.
 
 A press wins. A card is cancelled first, under the store lock a press takes, and its row is closed only after
@@ -21,6 +21,7 @@ import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import pending_questions_clicks as cards
 import pending_questions_pr as pull
@@ -44,8 +45,8 @@ MAX_TRIES, FIRST_WAIT_SEC = 5, 600.0
 
 
 def tasks_needing_no_answer(ws: Path, room: str, wanted: set) -> dict:
-    """{task id: the words} for each of `wanted` the server lists in `room` with an end in `NO_ANSWER_NEEDED`. One
-    that is not found, or in a list that cannot be read, is not known to have such an end."""
+    """{task id: (when, the words)} for each of `wanted` the server lists in `room` with an end in `NO_ANSWER_NEEDED`.
+    One that is not found, or listed without a time, or in a list that cannot be read, is not known to have one."""
     found, cursor = {}, None
     for _ in range(MAX_PAGES):
         args = {"status": "all", "phases": list(ENDED_PHASES), "limit": PAGE, **({"cursor": cursor} if cursor else {})}
@@ -55,11 +56,12 @@ def tasks_needing_no_answer(ws: Path, room: str, wanted: set) -> dict:
         for t in tasks if isinstance(tasks, list) else []:
             if (isinstance(t, dict) and t.get("task_id") in wanted and t.get("terminal") is True
                     and t.get("execution_phase") in ENDED_PHASES):
-                found[t["task_id"]] = t.get("terminal_reason")
+                found[t["task_id"]] = (t.get("completed_at"), t.get("terminal_reason"))
         cursor = result.get("next_cursor") if isinstance(result, dict) else None
         if not cursor or wanted <= set(found):
             break
-    return {t: NO_ANSWER_NEEDED[why] for t, why in found.items() if why in NO_ANSWER_NEEDED}
+    return {t: (at, NO_ANSWER_NEEDED[why]) for t, (at, why) in found.items()
+            if why in NO_ANSWER_NEEDED and isinstance(at, (int, float))}
 
 
 def _waiting_asks(ws: Path) -> list:
@@ -117,24 +119,64 @@ def _mine(ws: Path, rec: dict) -> bool:
         return False
 
 
-def _replaced(items: list) -> set:
-    """The ask ids that a newer waiting question of the same session repeats: the same about the same pull
-    request with the same choices. Only one the owner can see takes an older one's place."""
-    def key(who, on):
-        return who, on["pr"], on["asks"], tuple(on["choices"])
+class _Question(NamedTuple):
+    """A waiting question, checked. `same` is equal for two that ask the same, `pr` is what it asks to merge, and
+    `task` is the server's task behind it with its room."""
+    id: str
+    asked: float
+    same: Optional[tuple]
+    pr: Optional[str]
+    posted: bool
+    task: Optional[tuple]
 
+
+def _question(ask_id: str, asked, who: str, about: Optional[dict], posted: bool, room, task, own_task=None) -> _Question:
+    """Raises when a part of the record has not the form it is written in."""
+    same = (who, task or own_task, about["pr"], about["asks"], tuple(about["choices"])) if about else None
+    hash((same, room, task))
+    return _Question(ask_id, float(asked), same, about["pr"] if about and about["asks"] == "merge" else None, posted,
+                     (room, task) if room and task else None)
+
+
+def _apart(errors: list, ask_id: str, step):
+    """What `step` returns. A question it fails on skips only itself, and is reported."""
+    try:
+        return step()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"question {ask_id}: skipped, {type(e).__name__}: {e}")
+        return None
+
+
+def _questions(ws: Path, manager, asks: list, live: list, errors: list) -> list:
+    def of_ask(ask_id, r):
+        return _question(ask_id, r["question"]["asked_at"], r.get("asker") or cards.CORE, r.get("about"), True,
+                         r["room"], r["task_id"]) if _mine(ws, r) else None
+
+    def of_card(r):
+        s = r.subject
+        return _question(s["ask_id"], r.created_at, cards.asker_of(s), s.get("about"),
+                         bool(manager.projection_target(r.id)), s.get("task_room"), s.get("platform_task"), s.get("task"))
+
+    found = [_apart(errors, a, lambda a=a, r=r: of_ask(a, r)) for a, r in asks]
+    found += [_apart(errors, r.subject["ask_id"], lambda r=r: of_card(r)) for r in live]
+    return [q for q in found if q]
+
+
+def _replaced(questions: list) -> dict:
+    """{ask id: the reason} for each that a newer one asks again: the same session, for the same task or for none,
+    the same about the same pull request with the same choices. Another task's question is not the same: its
+    answer goes to that task, and it ends with that task. Only one the owner can see takes an older one's place."""
     newest: dict = {}
-    for ask_id, at, who, on, posted in items:
-        if on and posted:
-            newest[key(who, on)] = max(newest.get(key(who, on), (0.0, "")), (at, ask_id))
-    return {a for a, at, who, on, _ in items if on and newest.get(key(who, on), (0.0, "")) > (at, a)}
+    for q in questions:
+        if q.same and q.posted:
+            newest[q.same] = max(newest.get(q.same, (0.0, "")), (q.asked, q.id))
+    return {q.id: REPLACED for q in questions if q.same and newest.get(q.same, (0.0, "")) > (q.asked, q.id)}
 
 
-def _ended_prs(items: list, now: float) -> dict:
+def _ended_prs(questions: list, now: float) -> dict:
     """{ask id: the reason} for each that asks to merge a pull request merged or closed after it was asked.
     `PR_READS` are looked up at a time, the next ones on a later pass; GitHub not answering at all ends the look-up."""
-    items = [i for i in items if i[3] and i[3]["asks"] == "merge"]
-    prs = sorted({i[3]["pr"] for i in items})
+    prs = sorted({q.pr for q in questions if q.pr})
     at = int(now // PR_TURN_SEC) * PR_READS % len(prs) if len(prs) > PR_READS else 0
     ended = {}
     for pr in (prs[at:] + prs[:at])[:PR_READS]:
@@ -142,7 +184,18 @@ def _ended_prs(items: list, now: float) -> dict:
             ended[pr] = pull.ended(pr, now)
         except (OSError, subprocess.TimeoutExpired):
             break
-    return {a: ended[on["pr"]][1] for a, asked, _, on, _ in items if ended.get(on["pr"]) and ended[on["pr"]][0] > asked}
+    return {q.id: ended[q.pr][1] for q in questions if ended.get(q.pr) and ended[q.pr][0] > q.asked}
+
+
+def _stopped_tasks(ws: Path, questions: list) -> dict:
+    """{ask id: the reason} for each whose task the owner stopped after it was asked. One asked later, for example
+    about what to do now, stays."""
+    wanted: dict = {}
+    for q in questions:
+        if q.task:
+            wanted.setdefault(q.task[0], set()).add(q.task[1])
+    ended = {(room, t): end for room, tasks in wanted.items() for t, end in tasks_needing_no_answer(ws, room, tasks).items()}
+    return {q.id: ended[q.task][1] for q in questions if q.task in ended and ended[q.task][0] > q.asked}
 
 
 def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: bool = False) -> tuple:
@@ -162,19 +215,16 @@ def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: b
 
 def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> tuple:
     notes, asks, live = Withdrawals(ws), _waiting_asks(ws), _waiting_cards(manager)
-    items = [(a, float(r["question"].get("asked_at") or 0), r.get("asker") or cards.CORE, r.get("about"), True)
-             for a, r in asks if _mine(ws, r)]
-    items += [(r.subject["ask_id"], r.created_at, cards.asker_of(r.subject), r.subject.get("about"),
-               bool(manager.projection_target(r.id))) for r in live]
-    over = dict.fromkeys(_replaced(items), REPLACED)
-    if not only_replaced:
-        over.update(_ended_prs([i for i in items if i[0] not in over], now))
-        _add_ended_tasks(ws, asks, live, over)
     done, errors = [], []
+    questions = _questions(ws, manager, asks, live, errors)
+    over = _replaced(questions)
+    if not only_replaced:
+        over.update(_ended_prs([q for q in questions if q.id not in over], now))
+        over.update(_stopped_tasks(ws, [q for q in questions if q.id not in over]))
     for ask_id, rec in asks:
         if ask_id not in over:
             continue
-        closed, why = _close_question(ws, ask_id, rec, now)
+        closed, why = _apart(errors, ask_id, lambda a=ask_id, r=rec: _close_question(ws, a, r, now)) or (False, "")
         if why:
             errors.append(f"question {ask_id}: {over[ask_id]}, but it is {why}")
         if closed:
@@ -189,7 +239,7 @@ def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> 
         if ask_id in over:
             notes.save(ask_id, {"card": req.id, "reason": over[ask_id]})
     for ask_id, note in notes.entries():
-        if _finish(ws, close_row, manager, ask_id, note, errors):
+        if _apart(errors, ask_id, lambda a=ask_id, n=note: _finish(ws, close_row, manager, a, n, errors)):
             done.append(f"{ask_id}: withdrawn, {note['reason']}")
     return done, errors
 
@@ -211,16 +261,3 @@ def _finish(ws: Path, close_row, manager, ask_id: str, note: dict, errors: list)
             return False
     Withdrawals(ws).delete(ask_id)
     return withdrawn
-
-
-def _add_ended_tasks(ws: Path, asks: list, live: list, over: dict) -> None:
-    of = [(a, r["room"], r["task_id"]) for a, r in asks]
-    of += [(r.subject["ask_id"], r.subject["task_room"], r.subject["platform_task"]) for r in live
-           if r.subject.get("platform_task") and r.subject.get("task_room")]
-    wanted: dict = {}
-    for _, room, task in of:
-        wanted.setdefault(room, set()).add(task)
-    ended = {room: tasks_needing_no_answer(ws, room, tasks) for room, tasks in wanted.items()}
-    for ask_id, room, task in of:
-        if task in ended[room]:
-            over.setdefault(ask_id, ended[room][task])

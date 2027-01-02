@@ -285,7 +285,8 @@ def main(argv=None) -> int:
                          "has been closed for an hour")
     ap.add_argument("--pr", type=_pr, default=None, metavar="LINK",
                     help="the pull request this question is about, as its link or owner/repo#N. The same question with "
-                         "the same choices asked again about it closes the older one")
+                         "the same choices asked again about it for the same task closes the older one. With "
+                         "--work-together it withdraws nothing: the other pull requests may still be open")
     ap.add_argument("--users-get-it", default=None,
                     help="when users get the change, e.g. 'live on merge', 'next release'")
     ap.add_argument("--work-together", metavar="WHY", default=None,
@@ -356,7 +357,8 @@ def main(argv=None) -> int:
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
     if args.kind and "kind" in inspect.signature(mod.ask_owner).parameters:
         kw["kind"] = args.kind
-    if args.pr and "pr" in inspect.signature(mod.ask_owner).parameters:
+    # One about several pull requests isn't over when this one is.
+    if args.pr and args.work_together is None and "pr" in inspect.signature(mod.ask_owner).parameters:
         kw["pr"] = args.pr
     store, where = mod.room_store(ws)
     if store is None:

@@ -183,16 +183,21 @@ is a room question, for the core and every pool worker alike:
   beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
 - **The owner stopped its task.** Every reconcile pass asks the server which of the tasks that asked were
   stopped by the owner (`room.task.list`, this agent's own tasks). An open question of such a task is closed
-  with the reason `no_longer_needed`, and its row as Resolved; its decision card is cancelled. A task that
+  with the reason `no_longer_needed`, and its row as Resolved; its decision card is cancelled. One asked after
+  the stop stays, and so does one whose task is listed without the time it ended. A task that
   ended in any other way keeps its question: you may ask, end the task with a reply and carry on when the
   answer comes. A close that fails is tried five times over about 14 hours; after that every pass reports it.
   Questions asked before this was recorded are left as they are, and so are those of another agent (a pool
   worker's), whose tasks this session cannot read.
 - **It is asked again, or its pull request is merged.** Name the pull request a question is about with `--pr`;
   none is ever read from its words or its links. When the same session asks the same about it again with the same
-  choices, the older question is closed once the new one has been posted. One sent with `--kind merge` is closed
+  choices, for the same task or both for none, the older question is closed once the new one has been posted.
+  Two merge questions about one pull request count as the same whatever their words; for any other kind the
+  words must match. The context is never compared. Two tasks that ask the same keep a question each, since each
+  waits for its own answer. One sent with `--kind merge` is closed
   too once GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a
-  merge over an hour ago.
+  merge over an hour ago. A question sent with `--work-together` is about more than that one pull request, so
+  neither rule applies to it.
 - **What a withdrawn question shows.** The card's last line and the row's Answer say why ("No longer needed:
   #12 is merged."); the server words the last line of a room question itself. A press wins: the card is
   cancelled first, only while nobody has pressed it, and its row is closed after that, by a later pass if this
