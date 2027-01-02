@@ -318,6 +318,10 @@ export function securityLine(service: string, account: string, secret: string): 
 	return Buffer.byteLength(line, 'utf-8') > SECURITY_LINE_MAX ? { why: TOO_LARGE } : { line };
 }
 
+function refreshTokenIn(record: string): string | null {
+	try { return JSON.parse(record)?.claudeAiOauth?.refreshToken ?? null; } catch { return null; }
+}
+
 function lineFor(service: string, oauth: ClaudeOAuth, spent: ClaudeOAuth): { line: string; record: string } | { why: string } {
 	const account = keychainAccount(service);
 	if (!account) return { why: 'account not found' };
@@ -325,7 +329,7 @@ function lineFor(service: string, oauth: ClaudeOAuth, spent: ClaudeOAuth): { lin
 	const current = readKeychainSecret(service);
 	const record = recordWithCred(current, oauth);
 	if (record === null) return { why: "the current record can't be read" };
-	if (JSON.parse(current).claudeAiOauth?.refreshToken !== spent.refreshToken) return { why: CHANGED };
+	if (refreshTokenIn(current) !== (spent.refreshToken ?? null)) return { why: CHANGED };
 	const made = securityLine(service, account, record);
 	return 'why' in made ? made : { ...made, record };
 }
@@ -347,7 +351,11 @@ export function writeCred(service: string, oauth: ClaudeOAuth, spent: ClaudeOAut
 		if ('why' in made && made.why === CHANGED) return CHANGED;
 		if ('why' in made) { console.error(`${ts()} [Proxy] keychain write: ${made.why}, so the record was left as it is`); return false; }
 		execFileSync('security', ['-i'], { input: made.line, timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] });
-		return readKeychainSecret(service).trim() === made.record; // rotation-lockout read-back guard
+		const back = readKeychainSecret(service).trim(); // rotation-lockout read-back guard
+		if (back === made.record) return true;
+		// Neither the old sign-in nor the one written: another took its place after the write.
+		const there = refreshTokenIn(back);
+		return there !== null && there !== spent.refreshToken && there !== oauth.refreshToken ? CHANGED : false;
 	} catch (e) {
 		const { status, code } = e as { status?: number | null; code?: string };
 		console.error(`${ts()} [Proxy] keychain write FAILED: ${status ?? code ?? 'unknown'}`);
@@ -818,7 +826,7 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 				const fresh = why ? null : await deps.refreshAccessToken(cred);
 				const saved = fresh ? deps.writeCred(service, fresh, cred) : false;
 				if (saved === CHANGED) {
-					console.log(`${ts()} [Proxy] ${CHANGED}, so it was left as it is`);
+					console.log(`${ts()} [Proxy] ${CHANGED}, so it was left as it is; the account used before may need a new sign-in`);
 					return;
 				}
 				if (fresh && saved) {

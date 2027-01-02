@@ -30,6 +30,7 @@ def main(argv=None) -> int:
         if cfg.enabled():  # turning it back on is route-proxy.py's, before routing is decided
             said = proxy_retire.retire(ws)
             print(f"quota-tracker: credential proxy launch agent: {said}", file=sys.stderr)
+            proxy_retire.clean_old_logs(ws)
     except Exception as exc:  # noqa: BLE001
         print(f"quota-tracker: credential proxy check skipped ({type(exc).__name__})", file=sys.stderr)
     return 0

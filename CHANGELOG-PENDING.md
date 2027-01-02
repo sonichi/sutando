@@ -100,7 +100,8 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
-- quota-tracker: when the credential proxy saves a refreshed Claude sign-in, the sign-ins of connected tools in the same record are kept; they used to be dropped. An account switched while the proxy renews the previous one is no longer overwritten. A record it can't read is left as it is, and one too large to write (about 4 KB) is no longer renewed by the proxy; Claude Code renews it itself.
+- quota-tracker: old credential-proxy logs are cleaned up once, in the background.
+- quota-tracker: when the credential proxy saves a refreshed Claude sign-in, the sign-ins of connected tools in the same record are kept; they used to be dropped. An account switched while the proxy renews the previous one is kept, unless the switch falls in the instant of the write. A record it can't read is left as it is, and one too large to write (about 4 KB) is no longer renewed by the proxy; Claude Code renews it itself.
 - account-switch: after an automatic switch at a usage limit, the owner is told when another account's renewed sign-in could not be saved.
 - account-switch: a Claude sign-in record too large for macOS's `security` to write safely is refused at the tap, before any confirmation, and the card says what to do in the agent's own terminal (`/login`, or `/mcp` to clear a tool's sign-in). About 4.0 KB now fits instead of about 3.5 KB, and other failed switches say what to do next too.
 - task-watch Mod: when Claude Code ends a turn by itself with an error, the next waiting message is typed once instead of waiting until someone types in the terminal, and the owner's notice no longer says that Esc or Stop was pressed. ([#7882])

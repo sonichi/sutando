@@ -252,6 +252,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`progress_route.py`** — Where a task-progress update may be delivered: one provider-neutral verdict.
 - **`progress_stream.py`** — Progress-streaming helpers for the messaging bridges (issue: Hermes-style streaming tool output, 2026-06-05).
 - **`prompt_excerpt.py`** — What the owner must read from a blocked terminal pane: the prompt minus the chrome around it.
+- **`proxy_log_cleanup.py`** — Clean up old credential-proxy logs, once per file: entries in the form of an earlier version are blanked.
 - **`python-binary.ts`** — Resolve a python3 interpreter that will actually run.
 - **`quiet_args.py`** — argparse without the words that were typed: a line it refuses can hold a login or a message, and its output can end in a start log.
 - **`quota_availability.py`** — Shared authority for whether Claude quota telemetry is usable.

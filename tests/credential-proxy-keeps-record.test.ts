@@ -37,7 +37,7 @@ if (a[0] === '-i') {
 }
 if (a[0] === 'add-generic-password') {
 	if (fs.existsSync(at('fail-add'))) process.exit(51);
-	fs.writeFileSync(at('item'), arg('-w'));
+	fs.writeFileSync(at('item'), fs.existsSync(at('after')) ? fs.readFileSync(at('after'), 'utf-8') : arg('-w'));
 	fs.appendFileSync(at('writes'), arg('-s') + '/' + arg('-a') + '\\n');
 } else if (!fs.existsSync(at('item'))) process.exit(44);
 else if (a.includes('-w')) {
@@ -182,6 +182,16 @@ test('a renewal is written only over the sign-in it renews', () => {
 	assert.strictEqual(existsSync(join(box, 'writes')), false);
 });
 
+test('a sign-in that takes its place between the write and the read-back is a change; a write that did not land is a failure', () => {
+	const old = JSON.stringify({ ...REST, claudeAiOauth: OLD });
+	for (const [after, want] of [[JSON.stringify({ ...REST, claudeAiOauth: OTHER }), CHANGED], [old, false],
+		[JSON.stringify({ claudeAiOauth: FRESH }), false], ['cut o', false], ['{}', false]] as const) {
+		put(old);
+		writeFileSync(join(box, 'after'), after);
+		assert.strictEqual(writeCred(SERVICE, FRESH, OLD), want, after);
+	}
+});
+
 /** One request through a proxy whose stored sign-in is near expiry, the account switched at `at`; what was seen. */
 async function switchedDuring(at: 'check' | 'renewal'): Promise<{ sent: string[]; renewals: number; exits: number; said: string[] }> {
 	const sent: string[] = [], said: string[] = [];
@@ -216,6 +226,7 @@ test('an account switched while the old one is renewed stays, is used at once, a
 		const got = await switchedDuring(at);
 		assert.deepStrictEqual({ ...got, said: got.said.length }, { sent: [`Bearer ${OTHER.accessToken}`], renewals, exits: 0, said: 1 }, at);
 		assert.doesNotMatch(got.said.join(), /made-up/);
+		assert.strictEqual(/the account used before may need a new sign-in/.test(got.said.join()), renewals === 1, 'told only when a renewal was spent');
 	}
 	assert.deepStrictEqual(logged.filter((l) => l.includes('[Proxy]')), [], 'nothing is told as an error');
 });
