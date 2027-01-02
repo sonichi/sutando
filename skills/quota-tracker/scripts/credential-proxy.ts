@@ -301,6 +301,8 @@ export function recordWithCred(current: string, oauth: ClaudeOAuth): string | nu
 // tests/fixtures/security-line.parity.json holds both to the same lines.
 export const SECURITY_LINE_MAX = 4095;
 const TOO_LARGE = 'too large';
+// The item holds another sign-in than the one renewed: switched, or renewed by someone else, meanwhile.
+export const CHANGED = 'the stored sign-in changed meanwhile';
 // A renewed token may be longer than the one it replaces; the size is checked before it is known.
 const RENEWAL_SPARE = 100;
 
@@ -316,12 +318,14 @@ export function securityLine(service: string, account: string, secret: string): 
 	return Buffer.byteLength(line, 'utf-8') > SECURITY_LINE_MAX ? { why: TOO_LARGE } : { line };
 }
 
-function lineFor(service: string, oauth: ClaudeOAuth): { line: string; record: string } | { why: string } {
+function lineFor(service: string, oauth: ClaudeOAuth, spent: ClaudeOAuth): { line: string; record: string } | { why: string } {
 	const account = keychainAccount(service);
 	if (!account) return { why: 'account not found' };
 	// Read again each time: another program may have changed the rest of the record.
-	const record = recordWithCred(readKeychainSecret(service), oauth);
+	const current = readKeychainSecret(service);
+	const record = recordWithCred(current, oauth);
 	if (record === null) return { why: "the current record can't be read" };
+	if (JSON.parse(current).claudeAiOauth?.refreshToken !== spent.refreshToken) return { why: CHANGED };
 	const made = securityLine(service, account, record);
 	return 'why' in made ? made : { ...made, record };
 }
@@ -329,16 +333,18 @@ function lineFor(service: string, oauth: ClaudeOAuth): { line: string; record: s
 /** Why a renewed `oauth` could not be saved in the item now, '' when it can. Asked before the renewal. */
 export function whyNotSavable(service: string, oauth: ClaudeOAuth): string {
 	try {
-		const made = lineFor(service, { ...oauth, accessToken: oauth.accessToken + 'x'.repeat(RENEWAL_SPARE) });
+		const made = lineFor(service, { ...oauth, accessToken: oauth.accessToken + 'x'.repeat(RENEWAL_SPARE) }, oauth);
 		return 'why' in made ? made.why : '';
 	} catch {
 		return "the current record can't be read";
 	}
 }
 
-export function writeCred(service: string, oauth: ClaudeOAuth): boolean {
+/** Whether `oauth`, the renewal of `spent`, is saved; CHANGED when the item no longer holds `spent`, and is left alone. */
+export function writeCred(service: string, oauth: ClaudeOAuth, spent: ClaudeOAuth): boolean | typeof CHANGED {
 	try {
-		const made = lineFor(service, oauth);
+		const made = lineFor(service, oauth, spent);
+		if ('why' in made && made.why === CHANGED) return CHANGED;
 		if ('why' in made) { console.error(`${ts()} [Proxy] keychain write: ${made.why}, so the record was left as it is`); return false; }
 		execFileSync('security', ['-i'], { input: made.line, timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] });
 		return readKeychainSecret(service).trim() === made.record; // rotation-lockout read-back guard
@@ -704,7 +710,7 @@ export function shouldBind(hasLogin: boolean, hasSetupToken: boolean): boolean {
 
 export interface ProxyDeps {
 	readCredCandidates: () => StoredClaudeOAuth[];
-	writeCred: (service: string, oauth: ClaudeOAuth) => boolean;
+	writeCred: (service: string, oauth: ClaudeOAuth, spent: ClaudeOAuth) => boolean | typeof CHANGED;
 	// Why writeCred could not save a renewed sign-in now ('' when it can); asked before one is made.
 	whyNotSavable: (service: string, oauth: ClaudeOAuth) => string;
 	refreshAccessToken: (oauth: ClaudeOAuth) => Promise<ClaudeOAuth | null>;
@@ -804,9 +810,18 @@ export function createProxyServer(overrides: Partial<ProxyDeps> = {}) {
 					return;
 				}
 				tooLarge = false;
+				if (why === CHANGED) {
+					console.log(`${ts()} [Proxy] ${CHANGED}, so it was left as it is`);
+					return;
+				}
 				if (why) console.error(`${ts()} [Proxy] OAuth token not refreshed: ${why}`);
 				const fresh = why ? null : await deps.refreshAccessToken(cred);
-				if (fresh && deps.writeCred(service, fresh)) {
+				const saved = fresh ? deps.writeCred(service, fresh, cred) : false;
+				if (saved === CHANGED) {
+					console.log(`${ts()} [Proxy] ${CHANGED}, so it was left as it is`);
+					return;
+				}
+				if (fresh && saved) {
 					refreshFailCount = 0;
 					nextRefreshAllowedAt = 0;
 					rejectedToken = null;

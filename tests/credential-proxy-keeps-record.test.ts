@@ -1,7 +1,8 @@
 /**
  * When the proxy saves a refreshed Claude sign-in, the rest of Claude Code's record (the sign-ins of
  * connected tools) stays as it is. A record that can't be read or parsed is not written over, and a
- * sign-in that could not be saved (the record is too large for one `security -i` line) is not renewed.
+ * renewal is not written over a sign-in that took its place meanwhile. A sign-in that could not be
+ * saved (the record is too large for one `security -i` line) is not renewed.
  *
  * `security` is a stand-in, the only program on PATH while a test runs: no real keychain is reached.
  */
@@ -12,7 +13,7 @@ import { createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createProxyServer, recordWithCred, securityLine, SECURITY_LINE_MAX, whyNotSavable, writeCred, type ProxyDeps } from '../skills/quota-tracker/scripts/credential-proxy.ts';
+import { CHANGED, createProxyServer, recordWithCred, securityLine, SECURITY_LINE_MAX, whyNotSavable, writeCred, type ProxyDeps } from '../skills/quota-tracker/scripts/credential-proxy.ts';
 
 const SERVICE = 'Claude Code-credentials-01234567';
 const OLD = { accessToken: 'made-up-old-access-token', refreshToken: 'made-up-old-refresh', expiresAt: 1, scopes: ['a'] };
@@ -67,7 +68,7 @@ afterEach(() => {
 
 test('a refreshed sign-in replaces only the Claude sign-in; every other part of the record stays', () => {
 	put(JSON.stringify({ ...REST, claudeAiOauth: OLD }));
-	assert.strictEqual(writeCred(SERVICE, FRESH), true);
+	assert.strictEqual(writeCred(SERVICE, FRESH, OLD), true);
 	assert.deepStrictEqual(JSON.parse(item()), { ...REST, claudeAiOauth: FRESH });
 	assert.strictEqual(readFileSync(join(box, 'writes'), 'utf-8'), `${SERVICE}/someone\n`);
 	assert.match(item(), /^[\x20-\x7e]+$/, 'printable ASCII, so that it is read back as text');
@@ -76,14 +77,14 @@ test('a refreshed sign-in replaces only the Claude sign-in; every other part of 
 
 test('a record with nothing but the Claude sign-in is written as before', () => {
 	put(JSON.stringify({ claudeAiOauth: OLD }));
-	assert.strictEqual(writeCred(SERVICE, FRESH), true);
+	assert.strictEqual(writeCred(SERVICE, FRESH, OLD), true);
 	assert.strictEqual(item(), JSON.stringify({ claudeAiOauth: FRESH }));
 });
 
 test('a record that cannot be parsed, or holds no Claude sign-in, is left as it is', () => {
 	for (const text of ['{"claudeAiOauth":{"accessToken":"cut o', '[]', 'null', '"text"', '{}', JSON.stringify(REST), '7b22617d']) {
 		put(text);
-		assert.strictEqual(writeCred(SERVICE, FRESH), false, text);
+		assert.strictEqual(writeCred(SERVICE, FRESH, OLD), false, text);
 		assert.strictEqual(item(), text);
 	}
 	assert.strictEqual(existsSync(join(box, 'writes')), false, 'nothing was written');
@@ -95,7 +96,7 @@ test('a record that cannot be read is left as it is, and so is one whose write f
 	put(text);
 	for (const fault of ['fail-read', 'fail-add']) {
 		writeFileSync(join(box, fault), '');
-		assert.strictEqual(writeCred(SERVICE, FRESH), false, fault);
+		assert.strictEqual(writeCred(SERVICE, FRESH, OLD), false, fault);
 		assert.strictEqual(item(), text, fault);
 		rmSync(join(box, fault));
 	}
@@ -105,7 +106,7 @@ test('a record that cannot be read is left as it is, and so is one whose write f
 });
 
 test('a missing item is not created', () => {
-	assert.strictEqual(writeCred(SERVICE, FRESH), false);
+	assert.strictEqual(writeCred(SERVICE, FRESH, OLD), false);
 	assert.strictEqual(existsSync(join(box, 'item')), false);
 });
 
@@ -152,7 +153,7 @@ test('whether a renewed sign-in could be saved is known before one is made, with
 test('a token that comes back too long to save leaves the record as it is', () => {
 	const text = sized(SECURITY_LINE_MAX - 100);
 	put(text);
-	assert.strictEqual(writeCred(SERVICE, { ...OLD, accessToken: 'y'.repeat(400) }), false);
+	assert.strictEqual(writeCred(SERVICE, { ...OLD, accessToken: 'y'.repeat(400) }, OLD), false);
 	assert.strictEqual(item(), text);
 	assert.match(logged.join('\n'), /too large/);
 });
@@ -166,6 +167,57 @@ const ask = (port: number): Promise<void> => new Promise((done, fail) => {
 		(res) => { res.resume(); res.on('end', done); });
 	req.on('error', fail);
 	req.end('{}');
+});
+
+const OTHER = { accessToken: 'made-up-other-account', refreshToken: 'made-up-other-refresh', expiresAt: 9e12 };
+
+test('a renewal is written only over the sign-in it renews', () => {
+	for (const there of [OTHER, { ...OLD, refreshToken: 'made-up-renewed-elsewhere' }, { accessToken: 'made-up' }, null]) {
+		const text = JSON.stringify({ ...REST, claudeAiOauth: there });
+		put(text);
+		assert.strictEqual(writeCred(SERVICE, FRESH, OLD), CHANGED);
+		assert.strictEqual(whyNotSavable(SERVICE, OLD), CHANGED);
+		assert.strictEqual(item(), text);
+	}
+	assert.strictEqual(existsSync(join(box, 'writes')), false);
+});
+
+/** One request through a proxy whose stored sign-in is near expiry, the account switched at `at`; what was seen. */
+async function switchedDuring(at: 'check' | 'renewal'): Promise<{ sent: string[]; renewals: number; exits: number; said: string[] }> {
+	const sent: string[] = [], said: string[] = [];
+	let renewals = 0, exits = 0;
+	const switched = JSON.stringify({ ...REST, claudeAiOauth: OTHER });
+	put(JSON.stringify({ ...REST, claudeAiOauth: { ...OLD, expiresAt: 200_000 } }));
+	const upstream = createServer((req, res) => { sent.push(String(req.headers.authorization)); res.end('{}'); });
+	const proxy = createProxyServer({
+		scopedItem: null, configDir: '', request: httpRequest as unknown as ProxyDeps['request'],
+		upstreamUrl: new URL(`http://127.0.0.1:${await listen(upstream)}`),
+		readCredCandidates: () => [{ service: SERVICE, oauth: JSON.parse(item()).claudeAiOauth }],
+		whyNotSavable: (service, oauth) => { if (at === 'check') put(switched); return whyNotSavable(service, oauth); },
+		refreshAccessToken: async () => { renewals += 1; put(switched); return FRESH; },
+		updateQuotaState: () => {}, recordCredentialState: () => {}, readAccount: () => null,
+		now: () => 0, giveUpAfter: 1, exitProcess: () => { exits += 1; },
+	});
+	const say = console.log;
+	console.log = (...parts: unknown[]) => { said.push(parts.join(' ')); };
+	try {
+		await ask(await listen(proxy));
+	} finally {
+		console.log = say;
+		proxy.close();
+		upstream.close();
+	}
+	assert.strictEqual(item(), switched, 'the sign-in switched to is left alone');
+	return { sent, renewals, exits, said: said.filter((l) => l.includes(CHANGED)) };
+}
+
+test('an account switched while the old one is renewed stays, is used at once, and is no failure', async () => {
+	for (const [at, renewals] of [['renewal', 1], ['check', 0]] as const) {
+		const got = await switchedDuring(at);
+		assert.deepStrictEqual({ ...got, said: got.said.length }, { sent: [`Bearer ${OTHER.accessToken}`], renewals, exits: 0, said: 1 }, at);
+		assert.doesNotMatch(got.said.join(), /made-up/);
+	}
+	assert.deepStrictEqual(logged.filter((l) => l.includes('[Proxy]')), [], 'nothing is told as an error');
 });
 
 test('a record too large is not renewed: the old sign-in is used while it lasts, and it is said once', async () => {
