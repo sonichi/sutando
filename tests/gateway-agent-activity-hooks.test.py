@@ -4101,6 +4101,10 @@ class Hooks(unittest.TestCase):
             second.start()
             second.join(20)
             self.assertFalse(second.is_alive(), "a pass never waits on A's send")
+            # A slow send outlasts the pass too: B has settled once it leaves _DELIVERING.
+            deadline = time.monotonic() + 30
+            while gw._delivering(b) and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(gw._ATTEMPTS.get(b), {}, "B's result settled its Stop")
             self.assertNotIn(b, inflight)
             self.assertIn(a, inflight)
