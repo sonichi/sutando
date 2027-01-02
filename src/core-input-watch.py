@@ -522,7 +522,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     back until CARD_AFTER_S after the screen was first seen. An unreadable capture changes nothing."""
     now = time.time() if now is None else now
     if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
-        kept = {"why": memo["why"]} if memo.get("why") else {}  # the next card says why, not "no record"
+        kept = {"whys": memo["whys"]} if memo.get("whys") else {}  # the next card says why, not "no record"
         return False, (memo if not readable else {"tried": list(memo.get("tried", ())), **kept}), None
     retry = memo.get("retry") or {}
     due = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("at", 0) >= RETRY_S
@@ -551,7 +551,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     def pane_now():
         return cli_wedge.pane_identity(socket, cli_wedge.core_target(socket, session) or session) or ""
 
-    card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
+    card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("whys", {}).get(key, ""),
             "account": account.__dict__ if account else None, "shown": d.shown if d else "",
             "dont_ask": bool(d and sag.picks_dont_ask(d))}
     if d is not None and not second and ref:
@@ -584,16 +584,18 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     label = str(info.get("label") or "")
     sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why
+    whys = {**memo.get("whys", {}), key: why}
     if why in _RETRYABLE and enabled:
         since = retry.get("since", now) if memo.get("prompt") == prompt or retry else now
         tries = retry.get("n", 0) + 1
         card["retrying"] = tries < MAX_TRIES and now - since < CARD_AFTER_S
-        memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card,
+        tried = [*memo.get("tried", ()), key][-4:]
+        memo = {"tried": tried, "whys": {k: v for k, v in whys.items() if k in tried}, "prompt": prompt, "card": card,
                 "retry": {"at": now, "n": tries, "since": since}}
     else:
         done = why == sag.ANSWERED  # an answered screen is over: the same kind of screen later is another session's
         tried = [*memo.get("tried", ()), *([] if done else [key])][-4:]
-        memo = {"tried": tried, "why": why, "prompt": prompt, "card": card}
+        memo = {"tried": tried, "whys": {k: v for k, v in whys.items() if k in tried}, "prompt": prompt, "card": card}
     return why == sag.ANSWERED, memo, card
 
 
@@ -1723,6 +1725,7 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd, read_pane=lambda: capture_styled(socket, session),
                                          answer_account=lambda acct, dont_ask: answer_account(socket, session, acct, dont_ask),
+                                         answer_trace=lambda: list(LAST_TRACE),
                                          approve_pair=lambda acct: approve_account_pair(script, workspace, acct))
         owed = []
         # A tap can run a script that types (a model switch): the hold is read as it is claimed.

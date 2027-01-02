@@ -305,7 +305,8 @@ class Target:
                  send_key: Optional[Callable[[object], bool]] = None, brain: Optional[str] = None,
                  retry_cmd: Optional[List[str]] = None, read_pane: Optional[Callable[[], Optional[str]]] = None,
                  answer_account: Optional[Callable[[object, bool], str]] = None,
-                 approve_pair: Optional[Callable[[object], bool]] = None):
+                 approve_pair: Optional[Callable[[object], bool]] = None,
+                 answer_trace: Optional[Callable[[], list]] = None):
         self.workspace, self.socket, self.session, self.seat = Path(workspace), socket, session, seat
         self.send_key = send_key or (lambda k: False)
         self.brain = brain
@@ -313,6 +314,7 @@ class Target:
         self.read_pane = read_pane
         self.answer_account = answer_account
         self.approve_pair = approve_pair
+        self.answer_trace = answer_trace or (lambda: [])
 
     def escape_refusal(self) -> Optional[str]:
         """Why no Escape may be sent now: the session-account screen shows (Escape exits the CLI
@@ -579,7 +581,7 @@ ACCOUNT_LINES = {
     sag.NOT_SHOWN: "The account question is no longer on its screen; nothing was sent.",
     sag.MISMATCH: "Its screen now names another account or organisation than this card; nothing was sent.",
     sag.UNVERIFIED: "The selection could not be confirmed on its screen, so Enter was not pressed.",
-    sag.UNCONFIRMED: "Enter was pressed, but its screen did not move on as expected. Open its terminal to check.",
+    sag.UNCONFIRMED: "The answer could not be confirmed: its screen did not move on as expected. Open its terminal to check.",
 }
 
 
@@ -587,6 +589,13 @@ ACCOUNT_LINES = {
 NOT_DONE = " Your answer was NOT carried out and the session is still stopped on that question: answer it in its terminal."
 ACCOUNT_AFTER = {sag.UNVERIFIED: NOT_DONE, sag.MISMATCH: NOT_DONE,
                  sag.UNCONFIRMED: " The session may still be stopped."}
+#: The same, when the first question was answered and the one after it was not.
+_PARTLY = " Your answer was only partly carried out and the session may still be stopped: open its terminal to check."
+SECOND_LINES = {
+    sag.UNVERIFIED: "The first question was answered. The one after it could not be confirmed, so it was left as it was." + _PARTLY,
+    sag.MISMATCH: ("The first question was answered. The one after it names another account or organisation than "
+                   "this card, so it was left as it was." + _PARTLY),
+}
 
 
 LEFT = "Left as it is: nothing was pressed. The session waits on this question until it is answered in its terminal."
@@ -624,6 +633,9 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
     sag.note(target.workspace, ref, target.seat or sag.CORE, got, email, by="owner", now=now)
     if got == sag.ANSWERED:
         return "done", None, f"Continued the session on {dest}.{kept}", {}
+    if got in SECOND_LINES and sag.FIRST_ANSWERED in target.answer_trace():
+        why = SECOND_LINES[got] + kept
+        return "failed", why, why, {}
     why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + ACCOUNT_AFTER.get(got, "") + kept
     return ("refused" if got in (sag.NOT_SHOWN, sag.MISMATCH) else "failed"), why, why, {}
 
