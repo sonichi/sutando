@@ -166,7 +166,9 @@ def codex_read_from(home_holder):
 
 # A stand-in for macOS `security` on PATH: items in a JSON file, every argv logged; never the real Keychain.
 FAKE_SECURITY = r'''#!/usr/bin/env python3
-import json, shlex, sys
+import json, sys
+sys.path.insert(0, "@HELPERS@")
+from fake_security import split_line
 STORE, LOG = %r, %r
 def load():
     try:
@@ -225,10 +227,10 @@ def main(argv, stdin):
     items, rc = load(), 0
     if argv == ["-i"]:
         for line in stdin:
-            if len(line.encode()) > 4096:
+            if len(line.encode()) >= 4096:
                 rc = 1
                 continue
-            rc = run(shlex.split(line), items)
+            rc = run(split_line(line), items)
     else:
         rc = run(argv, items)
     with open(STORE, "w") as f:
@@ -236,7 +238,7 @@ def main(argv, stdin):
     return rc
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:], sys.stdin))
-'''
+'''.replace("@HELPERS@", str(Path(__file__).resolve().parent / "_helpers"))
 
 REAL_RUN = subprocess.run
 
@@ -1382,8 +1384,8 @@ class Edges(Base):
         body, card = acc.notice_card("info", "x", "words")
         self.assertEqual(acc._post(self.ws, ROOM, body, card, "op", core=CORE, execute=self.fake.execute)["status"],
                          "failed")
-        self.assertIn("RuntimeError", acc._post(self.ws, DM, body, card, "op", core=CORE,
-                                                 execute=mock.Mock(side_effect=RuntimeError("down")))["why"])
+        self.assertEqual(acc._post(self.ws, DM, body, card, "op", core=CORE,
+                                   execute=mock.Mock(side_effect=RuntimeError("the card's text")))["why"], "RuntimeError")
         with mock.patch.object(acc.issued_cards, "record", side_effect=OSError("ro")):
             out = acc._post(self.ws, DM, body, card, "op", core=CORE, execute=self.fake.execute)
         self.assertEqual(out["status"], "posted")
@@ -2210,9 +2212,76 @@ class SelfRunClaude(SelfRunBase):
         calls = len(self.security_log.read_text().splitlines())
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertRegex(out["say"], r"^Couldn't switch to alice@example\.com · Acme: the sign-in is too large to "
-                                     r"write safely \(it is 4\.\d KB; about 3\.\d KB fits\)\. Nothing changed\.$")
+                                     r"write safely \(it is 4\.\d KB, 4\.5 KB of it sign-ins made with /mcp; about "
+                                     r"[34]\.\d KB fits\)\. Nothing changed\. Trying again won't help\. To use it, sign in "
+                                     r"to alice@example\.com · Acme on the computer itself: type /login in the terminal "
+                                     r"this agent runs in\. In any other Claude Code, it changes nothing here\. Or use /mcp "
+                                     r"in that terminal to clear the sign-in of a tool you no longer use, then pick alice@example\.com · Acme here again\.$")
         self.assertEqual(rc, 1)
         self.assertNotIn('["-i"]', self.security_log.read_text().splitlines()[calls:])
+        self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
+
+    def test_a_switch_that_cannot_be_written_is_refused_without_asking_to_confirm(self):
+        self.both_saved()
+        for size, asks in ((3000, True), (4500, False)):
+            with self.subTest(size=size):
+                self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * size}})
+                rc, out = self.tap("Use alice@example.com · Acme", event="$card2", confirm=False,
+                                   source_message_id=f"$size{size}")
+                self.assertEqual(out["status"] == "asked", asks, out)
+                self.assertEqual("type /login in the terminal" in out["say"], not asks)
+
+    def test_a_record_that_shrinks_after_the_first_look_is_still_not_switched_unasked(self):
+        self.both_saved()
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * 4500}})
+        look = acc.signins.no_room
+
+        def then_it_shrinks(*a):
+            told = look(*a)
+            self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x"}})
+            return told
+        with mock.patch.object(acc.signins, "no_room", then_it_shrinks):
+            rc, out = self.tap("Use alice@example.com · Acme", event="$card2", confirm=False)
+        self.assertEqual((rc, out["status"], self.identity()), (1, "refused", ACCT_B), out)
+        self.assertIn("too large to write safely", out["say"])
+        self.assertEqual(json.loads(self.item(self.service))["claudeAiOauth"], OAUTH_B, "nobody was asked")
+
+    def test_the_refusal_names_the_largest_apps_on_the_card_and_nowhere_else(self):
+        self.both_saved()
+        at = "|" + "0123456789abcdef"
+        apps = {"Tiny" + at: 10, "Linear" + at: 900, "plugin:tools:Notion" + at: 700, "My_Drive" + at: 1200, "Small" + at: 300}
+        record = {k: {"serverName": "n", "serverUrl": "https://secret.example/x", "accessToken": "t" * n, "scope": "scopeword"}
+                  for k, n in apps.items()}
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {**record, "Rest" + at: {"accessToken": "t" * 650}}})
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual(rc, 1, out)
+        card = self.fake.cards()[-1]
+        self.assertIn("a tool you no longer use (the largest: My_Drive, Linear, Notion), then pick", card["text"])
+        for other in ("secret.example", "scopeword", "0123456789abcdef", "plugin", "Tiny", "Small"):
+            self.assertNotIn(other, card["text"])
+        self.assertIn("a tool you no longer use, then pick", out["say"])
+        kept = json.dumps(out) + "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
+        self.assertFalse([n for n in ("My_Drive", "Linear", "Notion") if n in kept], "only the card names them")
+
+    def test_an_unreadable_keychain_names_no_app_and_leaves_the_refusal_to_the_switch(self):
+        self.both_saved()
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"Slack|0123456789abcdef": {"accessToken": "x" * 4500}}})
+        sg, key = acc.signins, acc.signins.account_digest(ACCT_A)
+        full = sg.no_room(self.ws, self.cdir, key)
+        self.assertIn("(the largest: Slack)", sg.on_card(full, self.cdir))
+        with mock.patch.object(sg, "_live_blob", side_effect=sg.KeychainError("security exited 51")):
+            self.assertEqual(sg.on_card(full, self.cdir), full, "the same words, without names")
+            self.assertEqual(sg.no_room(self.ws, self.cdir, key), "", "not known here: the switch itself tells")
+
+    def test_a_record_that_could_not_be_put_back_is_not_replaced(self):
+        self.both_saved()
+        # The sign-in in use is longer than the one picked: the new record fits one line, the old one does not.
+        long_b = dict(OAUTH_B, accessToken=OAUTH_B["accessToken"] + "z" * 1500)
+        self.sign_in(ACCT_B, long_b, other={"mcpOAuth": {"s": "x" * 2500}})
+        before = self.item(self.service)
+        ok, words = acc.signins.switch(self.ws, self.cdir, acc.signins.account_digest(ACCT_A))
+        self.assertFalse(ok)
+        self.assertIn("too large to write safely", words)
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
 
     def test_a_write_that_does_not_read_back_is_reported_and_changes_nothing(self):
@@ -2222,7 +2291,9 @@ class SelfRunClaude(SelfRunBase):
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertEqual(rc, 1)
         self.assertEqual(out["say"], "Couldn't switch to alice@example.com · Acme: the sign-in could not be written "
-                                     "(it did not read back). Nothing changed.")
+                                     "(it did not read back). Nothing changed. Try again. If it fails again, sign in "
+                                     "to alice@example.com · Acme on the computer itself: type /login in the "
+                                     "terminal this agent runs in. In any other Claude Code, it changes nothing here.")
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
 
     def test_a_key_forgotten_since_the_card_changes_nothing(self):
@@ -2340,7 +2411,7 @@ class SelfRunClaudeEdges(SelfRunBase):
         ka = self.sg.account_digest(ACCT_A)
         before = (self.item(self.service), self.identity())
         self.assertEqual(self.sg.switch(self.ws, self.cdir, "0" * 16),
-                         (False, "That account is no longer saved here. Nothing changed."))
+                         (False, "That account is no longer saved here. Nothing changed. Tap \"Add account\" to sign in to it."))
         real = self.sg._read
 
         def unreadable_saved(service, account=""):
@@ -2360,12 +2431,14 @@ class SelfRunClaudeEdges(SelfRunBase):
         self.assertIn("the current sign-in could not be kept (security exited 51). Nothing changed.", words)
         with mock.patch.object(self.sg, "_locked", side_effect=PermissionError("lock")):
             self.assertEqual(self.sg.switch(self.ws, self.cdir, ka),
-                             (False, "Couldn't switch: PermissionError. Nothing changed."))
+                             (False, "Couldn't switch: PermissionError. Nothing changed. Try again in a moment."))
         self.put_raw("[]")                                 # a record that is not an object
         ok, words = self.sg.switch(self.ws, self.cdir, ka)
         self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: the folder's current "
                                               "sign-in record is not one I can read, so I left it in place. "
-                                              "Nothing changed."))
+                                              "Nothing changed. To use it, sign in to alice@example.com · Acme on the "
+                                              "computer itself: type /login in the terminal this agent runs in. In any "
+                                              "other Claude Code, it changes nothing here."))
         self.sign_in(ACCT_B, OAUTH_B)
         self.assertEqual((self.item(self.service), self.identity()), before)
 
@@ -2415,17 +2488,17 @@ class SelfRunClaudeEdges(SelfRunBase):
 
     def test_the_size_limit_is_checked_before_security_is_asked(self):
         with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
-            self.sg._write(self.service, "me", "x" * 3950)
+            self.sg._write(self.service, "me", "x" * 4050)
         with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
-            self.sg._write(self.service, "me", "é" * 1000)   # not printable ASCII: hex, twice the room
+            self.sg._write(self.service, "me", "é" * 1010)   # not printable ASCII: hex, twice the room
         log = self.security_log.read_text() if self.security_log.exists() else ""
         self.assertNotIn('"-i"', log)
-        self.sg._write(self.service, "me", "x" * 3900)   # printable ASCII just under the line: written whole
-        self.assertEqual(self.item(self.service, "me"), "x" * 3900)
+        self.sg._write(self.service, "me", "x" * 3980)   # printable ASCII just under the line: written whole
+        self.assertEqual(self.item(self.service, "me"), "x" * 3980)
         with self.assertRaises(self.sg.Unwritable) as raised:
             self.sg._write(self.service, "me", "x" * 4600)
         # Sizes only: the refusal says how big and how much fits, never any of the secret.
-        self.assertEqual(str(raised.exception), "too large to write safely (it is 4.6 KB; about 3.9 KB fits)")
+        self.assertEqual(str(raised.exception), "too large to write safely (it is 4.6 KB; about 4.0 KB fits)")
         # Escape-heavy: each quote and backslash takes two bytes on the line, so what fits is only an
         # estimate, never more than the record, and still names no part of it.
         with self.assertRaises(self.sg.Unwritable) as heavy:
@@ -3337,6 +3410,17 @@ class WorkerSwitchConfirmation(WorkerBase):
                          {"worker": WID, "room": WDM, "owner": OWNER, "key": acc.signins.account_digest(ACCT_A),
                           "card": eid, "event": out["event_id"]})
 
+    def test_a_use_that_cannot_be_written_is_refused_without_a_confirmation(self):
+        _, eid = self.card()
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * 4500}})
+        before = len(self.fake.calls)
+        rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out["status"], len(self.fake.calls), self.on()), (2, "refused", before + 1, "bob@work.io"), out)
+        card = self.fake.cards()[-1]
+        self.assertEqual((card["state"], card.get("buttons") or [], self.fake.calls[-1][3]), ("error", [], WDM))
+        self.assertIn("type /login in the terminal this agent runs in", card["text"])
+        self.assertIn("type /login in the terminal this agent runs in", out["say"])
+
     def test_a_use_tap_the_client_marked_confirmed_still_only_asks(self):
         _, eid = self.card()
         entry = acc.issued_cards.live(self.ws, eid)
@@ -3710,6 +3794,139 @@ class SelfRunClaudeHealth(SelfRunBase):
         self.assertEqual([p["refresh_token"] for p in self.token_posts], [SECRET_A + "-r"])
         self.unchanged()
 
+    def test_a_sign_in_that_comes_back_too_large_from_its_refresh_is_refused_and_changes_nothing(self):
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * 3000}})
+        self.before = (self.item(self.service), self.identity())
+        grown = {"access_token": "g" * 1500, "refresh_token": SECRET_A + "-2r", "expires_in": 28800}
+        with self.answer(200, grown):
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertEqual(len(self.token_posts), 1, "the saved sign-in fitted before its refresh")
+        self.assertIs(ok, False)
+        self.assertRegex(words, r"too large to write safely .*Nothing changed\. Trying again won't help\.")
+        self.assertNotIn("ggg", words)
+        self.unchanged()
+        saved = json.loads(self.item(self.sg.SAVED_SERVICE, self.ka))
+        self.assertEqual({k: saved[k] for k in ("accessToken", "refreshToken")},
+                         {"accessToken": grown["access_token"], "refreshToken": grown["refresh_token"]},
+                         "the renewed sign-in is in the saved copy")
+
+    LABEL = "alice@example.com · Acme"
+
+    def refusals(self):
+        """{name: (patches, size of the record's rest, words)}: every way a switch is refused after the renewal."""
+        sg, live, held = self.sg, self.sg._live_blob, self.sg.held_by
+        reads, asks = [], []
+
+        def second(then):
+            def blob(cdir):
+                reads.append(1)
+                return live(cdir) if len(reads) % 2 else then(cdir)
+            return mock.patch.object(sg, "_live_blob", blob)
+
+        def locked(_cdir):
+            raise sg.Unanswered("no answer in time")
+
+        def held_later(*a):
+            asks.append(1)
+            return "core" if len(asks) % 2 == 0 else held(*a)
+        return {"too large": ([], 3000, "too large to write safely"),
+                "unwritten": ([], 10, "could not be written"),
+                "locked": ([second(locked)], 10, sg.MAY_BE_LOCKED),
+                "moved": ([second(lambda cdir: live(cdir) + " ")], 10, "changed while I was checking"),
+                "held": ([mock.patch.object(sg, "held_by", held_later)], 10, "is in use by the core"),
+                "settings": ([mock.patch.object(sg, "_put_identity", side_effect=OSError("disk"))], 10, "settings could not be updated")}
+
+    def refused_after_a_renewal(self, save, name):
+        """The words of the refusal `name` after a renewal whose save does `save(real write, service, account, secret)`."""
+        from contextlib import ExitStack
+        real = self.sg._write
+
+        def write(service, account, secret, **kw):
+            if service == self.sg.SAVED_SERVICE:
+                return save(real, service, account, secret)
+            if name == "unwritten":
+                raise self.sg.KeychainError("it did not read back")
+            return real(service, account, secret, **kw)
+        patches, rest, said = self.refusals()[name]
+        self.keychain.write_text(self.start)
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * rest}})
+        self.before = (self.item(self.service), self.identity())
+        answer = {"access_token": "g" * (1500 if rest > 1000 else 50), "refresh_token": SECRET_A + "-2r", "expires_in": 28800}
+        with ExitStack() as all_, self.answer(200, answer), mock.patch.object(self.sg, "_write", write):
+            for p in patches:
+                all_.enter_context(p)
+            ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
+        self.assertIs(ok, False)
+        self.assertIn(said, words)
+        self.assertTrue(self.sg.left_unchanged(ok, words), words)
+        self.unchanged()
+        return words
+
+    def each_refusal(self):
+        self.start = self.keychain.read_text()
+        for name in self.refusals():
+            with self.subTest(refusal=name):
+                yield name
+
+    def test_every_refusal_after_a_lost_renewal_says_so(self):
+        def fails(_real, *_a):
+            raise self.sg.KeychainError("it did not read back")
+        for name in self.each_refusal():
+            words = self.refused_after_a_renewal(fails, name)
+            self.assertTrue(words.endswith(self.sg.RENEWAL_LOST.format(label=self.LABEL)), words)
+            self.assertNotIn("Nothing changed", words)
+            self.assertNotIn("Tap it again", words)
+
+    def test_a_renewal_that_was_saved_is_never_called_lost_even_when_the_keychain_then_locks(self):
+        def saved(real, *a):
+            real(*a)
+            self.lock_saved = True
+        real_read, self.lock_saved = self.sg._read, False
+
+        def read(service, account=""):
+            if self.lock_saved and service == self.sg.SAVED_SERVICE:
+                raise self.sg.Unanswered("no answer in time")
+            return real_read(service, account)
+        for name in self.each_refusal():
+            self.lock_saved = False
+            with mock.patch.object(self.sg, "_read", read):
+                words = self.refused_after_a_renewal(saved, name)
+            self.assertFalse(self.sg.said_renewal(words), words)
+            self.assertIn("Nothing changed.", words)
+
+    def test_a_save_that_landed_though_it_was_reported_failed_is_not_called_lost(self):
+        def lands(real, *a):
+            real(*a)
+            raise self.sg.Unanswered("no answer in time")
+        for name in self.each_refusal():
+            self.assertFalse(self.sg.said_renewal(self.refused_after_a_renewal(lands, name)), name)
+
+    def test_a_save_that_cannot_be_looked_up_is_told_as_not_confirmed(self):
+        def hangs(_real, *_a):
+            self.lock_saved = True
+            raise self.sg.Unanswered("no answer in time")
+        real_read, self.lock_saved = self.sg._read, False
+
+        def read(service, account=""):
+            if self.lock_saved and service == self.sg.SAVED_SERVICE:
+                raise self.sg.Unanswered("no answer in time")
+            return real_read(service, account)
+        for name in self.each_refusal():
+            self.lock_saved = False
+            with mock.patch.object(self.sg, "_read", read):
+                words = self.refused_after_a_renewal(hangs, name)
+            self.assertTrue(words.endswith(self.sg.RENEWAL_UNSURE.format(label=self.LABEL)), words)
+            self.assertNotIn("Nothing changed", words)
+            self.assertNotIn("couldn't save", words)
+
+    def test_a_confirmed_switch_that_lost_a_renewal_shows_that_and_does_not_just_ask_again(self):
+        self.post()
+        words = self.sg._renewal_told(self.sg.MOVED.format(label=self.LABEL), self.ka, self.LABEL, dict(OAUTH_A, refreshToken="other"))
+        self.assertTrue(self.sg.said_reworded(words))
+        with mock.patch.object(self.sg, "switch", return_value=(False, words)):
+            rc, out = self.tap("Use alice@example.com · Acme", event=f"$card{len(self.fake.calls)}")
+        self.assertEqual((rc, out["status"], out["say"]), (1, "refused", words), out)
+
     def test_a_refusal_that_is_not_the_endpoints_verdict_on_the_token_is_not_called_expired(self):
         for name, kw in (("waf 403", {"status": 403}), ("bare 400", {"status": 400}),
                          ("other error", {"status": 401, "body": {"error": "invalid_client"}})):
@@ -3794,7 +4011,8 @@ class SelfRunClaudeHealth(SelfRunBase):
             with self.subTest(case=name), patch:
                 ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
                 self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: its saved "
-                                                      "sign-in could not be read. Nothing changed."))
+                                                      "sign-in could not be read. Nothing changed. Tap \"Add account\" "
+                                                      "to sign alice@example.com · Acme in again."))
                 self.unchanged()
         self.sign_in(ACCT_A, OAUTH_A)
 
@@ -3811,7 +4029,8 @@ class SelfRunClaudeHealth(SelfRunBase):
             with self.subTest(case=name), patch, mock.patch.object(self.sg, "_write") as write:
                 ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
                 self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: its saved "
-                                                      "sign-in could not be read. Nothing changed."))
+                                                      "sign-in could not be read. Nothing changed. Tap \"Add account\" "
+                                                      "to sign alice@example.com · Acme in again."))
                 self.unchanged()
                 self.assertEqual(write.call_count, 0)
 
