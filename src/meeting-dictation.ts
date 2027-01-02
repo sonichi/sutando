@@ -93,6 +93,31 @@ export function isMeetingExitPhrase(text: string): boolean {
 	return findExitCommand(text) !== null;
 }
 
+/** From the note's start: echoed speech plus the time its transcript takes to arrive. */
+const ECHO_WINDOW_MS = 7000;
+/** Fewer words in common with the confirmation than this are taken as meeting speech. */
+const MIN_ECHO_WORDS = 3;
+const wordsOf = (text: string) => text.toLowerCase().replace(/['’]ll\b/g, ' will').replace(/['’]/g, '').match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/** Drops a line of only the confirmation's words, or a start up to its end if a sentence ends there or an exit command is in it or next.
+ * An exit phrase on its own is never taken as an echo: a person ending the meeting sounds the same. */
+export function withoutConfirmationEcho(line: string, confirmation: string): string {
+	const said = wordsOf(confirmation);
+	const isRun = (heard: string, toEnd: boolean) => said.some((_, from) => said.some((_, to) =>
+		to - from >= MIN_ECHO_WORDS - 1 && (!toEnd || to === said.length - 1) && said.slice(from, to + 1).join('') === heard));
+	const ends = [...line.matchAll(/[\p{L}\p{N}'’]+/gu)].map((m) => m.index + m[0].length).reverse();
+	for (const end of ends) {
+		const start = line.slice(0, end);
+		if (!isRun(wordsOf(start).join(''), end !== ends[0])) continue;
+		const command = findExitCommand(start);
+		if (command && !command.before && !command.after && !command.following) continue;
+		const after = line.slice(end);
+		const rest = after.replace(/^[\s,.!?。，！？"”]+/, '');
+		if (!rest || command || /^["”]?[.!?。！？]/.test(after) || findExitCommand(rest)?.before === '') return rest;
+	}
+	return line;
+}
+
 function hhmmss(d: Date): string {
 	return d.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
@@ -127,10 +152,10 @@ const MIN_CONFIRMATION_MS = 1000;
  * Defers entering dictation until the spoken confirmation has been played: it comes in the turn carrying
  * switch_mode or the next, depending on the model. A fallback covers models that never confirm.
  */
-export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () => void; tailMs?: number; minMs?: number }) {
+export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: (confirmation: string) => void; tailMs?: number; minMs?: number }) {
 	const { tailMs = PLAYBACK_TAIL_MS, minMs = MIN_CONFIRMATION_MS } = opts;
 	type Timer = ReturnType<typeof setTimeout>;
-	let pending: { turns: number; spokenMs: number; timer: Timer; playing?: Timer } | null = null;
+	let pending: { turns: number; spokenMs: number; said: string; timer: Timer; playing?: Timer } | null = null;
 	let playedAt = 0;
 	const cancel = () => {
 		clearTimeout(pending?.timer);
@@ -139,13 +164,14 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	};
 	const fire = () => {
 		if (!pending) return;
+		const { said } = pending;
 		cancel();
-		opts.onFire();
+		opts.onFire(said);
 	};
 	return {
 		schedule() {
 			cancel();
-			pending = { turns: 0, spokenMs: 0, timer: setTimeout(fire, opts.fallbackMs) };
+			pending = { turns: 0, spokenMs: 0, said: '', timer: setTimeout(fire, opts.fallbackMs) };
 		},
 		cancel,
 		/** The model speaks for `ms`, sent faster than it plays; after the switch, that is the confirmation. */
@@ -160,6 +186,10 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 		noteInterrupted() {
 			playedAt = 0;
 			if (pending?.playing) fire();
+		},
+		/** The words of the model's speech; those after the switch are the confirmation's. */
+		noteModelText(text: string) {
+			if (pending) pending.said += text;
 		},
 		noteTurnCompleted() {
 			if (!pending || pending.playing || (++pending.turns < 2 && pending.spokenMs < minMs)) return;
@@ -176,16 +206,22 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 /** What the gate needs of a voice session. */
 export interface MeetingEntrySession {
 	handleAudioOutput: (data: string) => void;
-	transport: { audioFormat: { outputSampleRate: number } };
+	transport: { audioFormat: { outputSampleRate: number }; onOutputTranscription?: (text: string) => void };
 	eventBus: { subscribe(event: 'turn.interrupted', handler: () => void): unknown };
 }
 
-/** Tells the gate about every chunk of 16-bit model speech; bodhi's first-audio event would miss speech after a word before the switch. */
-export function noteAudioForEntry(session: MeetingEntrySession, gate: { noteModelAudio(ms: number): void; noteInterrupted(): void }): void {
+/** Tells the gate about every chunk of 16-bit model speech and its words; bodhi's first-audio event would miss speech after a word before the switch. */
+export function noteAudioForEntry(session: MeetingEntrySession, gate: { noteModelAudio(ms: number): void; noteModelText(text: string): void; noteInterrupted(): void }): void {
 	const play = session.handleAudioOutput.bind(session);
 	session.handleAudioOutput = (data) => {
 		gate.noteModelAudio(Buffer.byteLength(data, 'base64') / 2 / session.transport.audioFormat.outputSampleRate * 1000);
 		play(data);
+	};
+	const { transport } = session;
+	const transcribed = transport.onOutputTranscription?.bind(transport);
+	transport.onOutputTranscription = (text) => {
+		gate.noteModelText(text);
+		transcribed?.(text);
 	};
 	session.eventBus.subscribe('turn.interrupted', () => gate.noteInterrupted());
 }
@@ -230,6 +266,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	// The sentence about a meeting that ended by itself, until the user can have heard it.
 	let notice: { text: string; sent: boolean; said?: () => void } | null = null;
 	let entries = 0;
+	let confirmation = { text: '', until: 0 };
 	// The note and its header are written with the first line or once transcription is on,
 	// so an entry that fails leaves no empty heading behind.
 	let headerAt: Date | null = null;
@@ -241,8 +278,11 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		return run;
 	};
 
-	deps.session.onDictationTranscript(({ text, partial }) => {
-		if (partial || !text) return;
+	deps.session.onDictationTranscript(({ text: heard, partial }) => {
+		if (partial || !heard) return;
+		const text = now().getTime() < confirmation.until ? withoutConfirmationEcho(heard, confirmation.text) : heard;
+		if (text !== heard) deps.log(`[MeetingDictation] echo of the confirmation ignored (${textSize(heard)})`);
+		if (!text) return;
 		const command = findExitCommand(text);
 		if (command) {
 			deps.log(`[MeetingDictation] exit phrase heard (${textSize(text)})`);
@@ -274,7 +314,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		appendTranscriptHeader(notePath, at);
 	}
 
-	async function enter(): Promise<void> {
+	async function enter(said: string): Promise<void> {
 		if (deps.session.getTranscriptionMode() === 'transcription') return;
 		notice = null;
 		headerAt = now();
@@ -290,6 +330,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 			lines = [];
 			throw err;
 		}
+		confirmation = { text: said, until: now().getTime() + ECHO_WINDOW_MS };
 		try {
 			writeHeader();
 		} catch (err) {
@@ -377,9 +418,10 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	}
 
 	return {
-		enter: () => {
+		/** `said` is the confirmation the model spoke, if any: its echo stays out of the note. */
+		enter: (said = '') => {
 			entries++;
-			return serial(enter);
+			return serial(() => enter(said));
 		},
 		exit: () => serial(() => exit({ byVoice: false })),
 		/** The transcriber gave up during the meeting: leave meeting mode and say so. */

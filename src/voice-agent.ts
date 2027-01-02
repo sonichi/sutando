@@ -388,16 +388,16 @@ let meetingActive = false;
 // Meeting mode is bodhi dictation; set once the session exists.
 let meetingDictation: ReturnType<typeof attachMeetingDictation> | null = null;
 // Entering quiesces audio output, so it waits for the spoken confirmation's turn to complete.
-const meetingEntry = createMeetingEntryGate({ fallbackMs: 15_000, onFire: () => enterMeetingDictation() });
+const meetingEntry = createMeetingEntryGate({ fallbackMs: 15_000, onFire: (confirmation) => enterMeetingDictation(confirmation) });
 function noteMeetingState(on: boolean) {
 	if (!on) meetingEntry.cancel();
 	meetingActive = on;
 }
 // Only the latest entry's failure may turn meeting mode off; an older one can fail while a newer one is transcribing.
 let meetingEntrySeq = 0;
-function enterMeetingDictation() {
+function enterMeetingDictation(confirmation?: string) {
 	const seq = ++meetingEntrySeq;
-	meetingDictation?.enter().catch((err) => {
+	meetingDictation?.enter(confirmation).catch((err) => {
 		console.error(`${ts()} [MeetingDictation] enter failed: ${err?.message ?? err}`);
 		if (seq !== meetingEntrySeq || !meetingActive) return;
 		noteMeetingState(false);

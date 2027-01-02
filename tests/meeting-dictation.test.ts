@@ -74,7 +74,7 @@ describe('meeting dictation', () => {
 		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] Do not stop dictation until we finish the budget review\.\n$/);
 	});
 
-	function setup(opts: { switching?: () => Promise<void>; notePathFor?: (d: string) => string; inject?: boolean; log?: (m: string) => void } = {}) {
+	function setup(opts: { switching?: () => Promise<void>; notePathFor?: (d: string) => string; inject?: boolean; log?: (m: string) => void; now?: () => Date } = {}) {
 		const dir = mkdtempSync(join(tmpdir(), 'meet-'));
 		let mode: 'agent' | 'transcription' = 'agent';
 		const buffer: string[] = [];
@@ -102,7 +102,7 @@ describe('meeting dictation', () => {
 		};
 		const md = attachMeetingDictation({ lastWordsMs: 0, 
 			session, notePathFor: opts.notePathFor ?? ((d) => join(dir, `notes/meeting-${d}.md`)),
-			onExitByVoice: () => { exitedByVoice++; }, log: opts.log ?? (() => {}),
+			onExitByVoice: () => { exitedByVoice++; }, log: opts.log ?? (() => {}), now: opts.now,
 		});
 		return { md, provider, buffer, injected, injectModes, get mode() { return mode; }, get exitedByVoice() { return exitedByVoice; } };
 	}
@@ -134,6 +134,109 @@ describe('meeting dictation', () => {
 		assert.equal(t.mode, 'transcription');
 		t.provider.say('Sutando, come back');
 		for (let i = 0; i < 1000 && t.mode !== 'agent'; i++) await tick(5);
+		assert.equal(t.mode, 'agent');
+	});
+
+	const ECHOES = ['Sutando, come back. Until then I\'ll stay silent and take notes.', 'Sutando comeback. Until then I’ll stay silent and take notes.', 'Sutando comeback', 'Sutando, come back. Until then I will stay silent and take notes.', 'Until then I\'ll stay silent and take notes.'];
+	for (const echo of ECHOES) it(`an echo of the confirmation is neither noted nor a command: ${echo}`, async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say(echo);
+		await tick();
+		assert.equal(t.mode, 'transcription', 'the echo does not end the meeting');
+		t.provider.say('We ship on Friday.');
+		const note = readFileSync(t.md.notePath!, 'utf-8');
+		assert.match(note, /We ship on Friday\./);
+		assert.doesNotMatch(note, /come ?back|silent/i);
+	});
+
+	it('speech in the same line as the end of an echo is kept, and can end the meeting', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say(`${ECHOES[0]} We ship on Friday.`);
+		await tick();
+		assert.equal(t.mode, 'transcription', 'the echo does not end the meeting');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] We ship on Friday\.\n$/);
+		t.provider.say(`${ECHOES[0]} Sutando, come back.`);
+		await tick();
+		assert.equal(t.mode, 'agent');
+	});
+
+	for (const line of ['and take notes on the budget please', 'I will stay silent and take notes today']) it(`a sentence that goes on past the confirmation's words is kept whole: ${line}`, async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say(line);
+		assert.ok(readFileSync(t.md.notePath!, 'utf-8').endsWith(`] ${line}\n`));
+	});
+
+	for (const [line, noted] of [
+		['and take notes on the budget. Sutando, come back.', 'and take notes on the budget.'],
+		['silent and take notes for Anna. Sutando come back', 'silent and take notes for Anna.'],
+	]) it(`an exit phrase later in the line cuts nothing before it: ${line}`, async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		const note = t.md.notePath!;
+		t.provider.say(line);
+		await tick();
+		assert.equal(t.mode, 'agent');
+		assert.ok(readFileSync(note, 'utf-8').endsWith(`] ${noted}\n`));
+	});
+
+	it('a sentence with words from before the end of the confirmation is kept, also when more speech follows', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say('Meeting mode on. Let us begin.');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] Meeting mode on\. Let us begin\.\n$/);
+	});
+
+	it('the end of an echo with a full stop is cut from the speech after it', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say('and take notes. First item is the budget.');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] First item is the budget\.\n$/);
+	});
+
+	for (const join of [' We', ', we']) it(`an echoed exit phrase does not end the meeting when speech follows without a full stop: "${join}"`, async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say(`Sutando, come back. Until then I'll stay silent and take notes${join} ship on Friday.`);
+		await tick();
+		assert.equal(t.mode, 'transcription', 'the echo does not end the meeting');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] we ship on Friday\.\n$/i);
+	});
+
+	it('a person can end the meeting in the same line as an echo without a full stop', async () => {
+		const t = setup();
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say('Until then I\'ll stay silent and take notes Sutando, come back.');
+		await tick();
+		assert.equal(t.mode, 'agent');
+	});
+
+	it('a person can end the meeting at once, also when the confirmation ends with the exit phrase', async () => {
+		for (const said of [MEETING_ENTRY_SAY, `Meeting mode on. To bring me back, say ${MEETING_EXIT_PHRASE}.`]) {
+			for (const line of ['Sutando, come back.', 'Okay, Sutando, come back please.', 'Sutando, come back and summarize.', 'We are done. Sutando, come back.', 'Sutando, come back. What did we decide?']) {
+				const t = setup();
+				await t.md.enter(said);
+				t.provider.say(line);
+				await tick();
+				assert.equal(t.mode, 'agent', line);
+			}
+		}
+	});
+
+	it('the confirmation\'s words are ordinary speech after the first seconds, and few of them always are', async () => {
+		let at = Date.now();
+		const t = setup({ now: () => new Date(at) });
+		await t.md.enter(MEETING_ENTRY_SAY);
+		t.provider.say('Take notes.');
+		t.provider.say('I\'ll stay silent until the demo.');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] I'll stay silent until the demo\.\n$/);
+		at += 7_000;
+		t.provider.say('I\'ll stay silent and take notes.');
+		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /Take notes\.\n.*\n.*stay silent and take notes\.\n$/);
+		t.provider.say(ECHOES[0]);
+		await tick();
 		assert.equal(t.mode, 'agent');
 	});
 
@@ -687,8 +790,8 @@ describe('meeting entry on a real voice session', () => {
 	const toolCall = { toolCall: { functionCalls: [{ id: 'c1', name: 'switch_mode', args: {} }] } };
 
 	function voice(fallbackMs = 10_000, tailMs = 0, minMs = 1) {
-		const t = { fired: 0, firedAt: 0, send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
-		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, minMs, onFire: () => { t.fired++; t.firedAt = Date.now(); } });
+		const t = { fired: 0, firedAt: 0, said: '', transcript: () => '', send: (_m: unknown) => {}, gate: null as unknown as ReturnType<typeof createMeetingEntryGate> };
+		t.gate = createMeetingEntryGate({ fallbackMs, tailMs, minMs, onFire: (said) => { t.said = said ?? ''; t.fired++; t.firedAt = Date.now(); } });
 		const switchMode = {
 			name: 'switch_mode', description: 'switch', parameters: z.object({}), execution: 'inline',
 			execute: async () => { t.gate.schedule(); return { status: 'meeting_mode' }; },
@@ -702,6 +805,7 @@ describe('meeting entry on a real voice session', () => {
 		session.sessionManager.transitionTo('ACTIVE');
 		const { transport } = session as unknown as { transport: { handleMessage(m: unknown): void } };
 		t.send = (m) => transport.handleMessage(m);
+		t.transcript = () => session.conversationContext.items.filter((i) => i.role === 'assistant').map((i) => i.content).join('|');
 		return t;
 	}
 	async function switched(t: ReturnType<typeof voice>) {
@@ -723,6 +827,21 @@ describe('meeting entry on a real voice session', () => {
 		assert.equal(t.fired, 0);
 		t.send(turnComplete);
 		await entered(t);
+	});
+
+	it('hands over the words the model spoke after the switch, and they still reach the transcript', async () => {
+		const t = voice();
+		const words = (text: string) => t.send({ serverContent: { outputTranscription: { text } } });
+		t.send(audio);
+		words('The budget is approved. ');
+		await switched(t);
+		t.send(audio);
+		words('Meeting mode on. Say Sutando, ');
+		words('come back when you need me.');
+		t.send(turnComplete);
+		await entered(t);
+		assert.equal(t.said, 'Meeting mode on. Say Sutando, come back when you need me.');
+		assert.equal(t.transcript(), 'The budget is approved. Meeting mode on. Say Sutando, come back when you need me.');
 	});
 
 	it('switch in one turn, confirmation in the next: enters as the second ends', async () => {
@@ -811,7 +930,7 @@ describe('meeting entry on a real voice session', () => {
 			eventBus: { subscribe: () => {} },
 		};
 		const heard: number[] = [];
-		noteAudioForEntry(session, { noteModelAudio: (ms) => heard.push(ms), noteInterrupted: () => {} });
+		noteAudioForEntry(session, { noteModelAudio: (ms) => heard.push(ms), noteModelText: () => {}, noteInterrupted: () => {} });
 		const chunks = [10, 20, 30].map((ms) => Buffer.alloc(48 * ms, ms).toString('base64'));
 		for (const c of chunks) session.handleAudioOutput(c);
 		assert.deepEqual(played, chunks);
@@ -840,6 +959,8 @@ describe('meeting entry on a real voice session', () => {
 	it('voice-agent feeds the gate', () => {
 		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src/voice-agent.ts'), 'utf-8');
 		assert.match(src, /noteAudioForEntry\(session as any, meetingEntry\);/);
+		assert.match(src, /onFire: \(confirmation\) => enterMeetingDictation\(confirmation\)/);
+		assert.match(src, /meetingDictation\?\.enter\(confirmation\)/);
 	});
 });
 
