@@ -103,7 +103,7 @@ def connector_argv(cfg: dict, root: str, root_fd: int) -> list:
         argv += ["--session-store", cfg["SESSION_STORE"]]
     if cfg.get("ALLOW_NON_OWNER") == "1":
         argv.append("--allow-non-owner")
-    return argv
+    return argv + cb.turn_timeout_argv(cfg)
 
 
 def probe(cfg: dict, factory=AcpClient, timeout: float = PROBE_TIMEOUT_S) -> "tuple[str, str]":

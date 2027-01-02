@@ -17,7 +17,9 @@ exited, a request timed out, a turn hit a sign-in or quota error, or the app's G
 removed; a turn whose prompt was not sent yet is tried once more on the fresh process. A saved Session
 opened under the other auth mode, or one agy refuses to load, is replaced by a new one, and the log says so.
 `--shared-session-turns N` starts a new shared Session after N turns (default 0: never); agy reports no
-context compaction over ACP that the connector could act on. Each turn's attachments are copied into a
+context compaction over ACP that the connector could act on. One turn may run for 30 minutes
+(`--turn-timeout 1800`); a job's `TURN_TIMEOUT=<seconds>` (60 to 21600) in its config changes that, and
+the same setting is read by the Codex (default 600) and OpenClaw (default 900) connectors. Each turn's attachments are copied into a
 folder of its own under `state/acp-media`, which the Session gets as its additional directory. The per-room
 Sessions of earlier releases (`state/sessions.json`) are no longer used, and left in place. Stdlib only;
 opt-in; the core never imports it.
