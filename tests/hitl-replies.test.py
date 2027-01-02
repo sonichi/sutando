@@ -1234,6 +1234,59 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self._tap("continue", eid="$t2")
         self.assertEqual(self._pressed(), ["Enter"])
 
+    def _choice(self, *options):
+        from hitl import tui_gate
+        rows = "\n".join(f"{'❯' if i == 0 else ' '} {i + 1}. {o}" for i, o in enumerate(options))
+        self.PROMPT = f"Use check {len(self.mgr.store.all())} in this session?\n{rows}"
+        self.req = self.mgr.create(tui_gate.requirement_for(
+            "blocked-human", "selection", self.PROMPT, "s", "awaiting user: selection", "blocked"))
+        self.mgr.record_projection(self.req.id, self.req.revision, "$list")
+        self.assertEqual([a.kind for a in self.req.actions], ["select"] * len(options) + ["open_terminal"])
+
+    def test_a_list_that_offers_a_no_holds_its_other_rows(self):
+        lists = (("Enable for this session", "Turn them on", "Not now"), ("Approve", "Reject"),
+                 ("Proceed", "Cancel"), ("Run it", "Skip"), ("Continue", "No, go back"))
+        for options in lists:
+            for n, label in enumerate(options[:-1], 1):
+                with self.subTest(label=label, no=options[-1]):
+                    self._choice(*options)
+                    self.assertEqual(self._tap(f"opt{n}", answer="if safe", eid=f"$h{label}"), "held")
+                    self.assertEqual(self._pressed(), [])
+                    self.assertEqual(self._shown().count(f"“{options[-1]}” is open."), 2)
+                    self.assertEqual(self._tap(f"opt{n}", eid=f"$soon{label}"), "rejected")
+                    self.assertEqual(self._tap(f"opt{len(options)}", answer="too risky", eid=f"$no{label}"), "applied")
+                    self.assertEqual(self._pressed(), ["Down"] * (len(options) - 1) + ["Enter"])
+
+    def test_a_held_row_goes_ahead_after_the_finding(self):
+        self._choice("Enable for this session", "Turn them on", "Not now")
+        self._tap("opt2", answer="if safe")
+        self._finding("It changes this session only.")
+        self.assertIn("press “Turn them on” without typing anything", self._shown())
+        self.assertEqual(self._tap("opt2", eid="$again"), "applied")
+        self.assertEqual(self._pressed(), ["Down", "Enter"])
+
+    def test_a_list_without_a_check_names_each_row_it_would_run(self):
+        self._choice("Enable for this session", "Turn them on", "How does this work?", "Not now")
+        self._tap("opt1", answer="if safe")
+        self.mgr.note_held(self.req.id, late=True)
+        self.assertEqual([a.label for a in self.mgr.get(self.req.id).actions],
+                         ["Run it without the check: Enable for this session", "Run it without the check: Turn them on",
+                          "How does this work?", "Not now", "Open terminal"])
+
+    def test_a_row_that_runs_nothing_and_a_list_without_a_no_take_words_as_before(self):
+        for options, n in ((("How does this work?", "Turn them on", "Not now"), 1),
+                           (("Turn them on", "Type something.", "Not now"), 2),
+                           (("Opus 5.5", "Haiku 4.5"), 1), (("Skip the checks and run", "Run with checks"), 1)):
+            with self.subTest(options=options):
+                self._choice(*options)
+                self.assertEqual(self._tap(f"opt{n}", answer="please", eid=f"$w{options}"), "applied")
+                self.assertEqual(self._pressed(), ["Down"] * (n - 1) + ["Enter"])
+
+    def test_a_row_that_only_begins_like_a_no_is_held(self):
+        self._choice("Skip the checks and run", "Cancel")
+        self.assertEqual(self._tap("opt1", answer="if safe"), "held")
+        self.assertEqual(self._pressed(), [])
+
 
 def connected_to_desktop_events(root):
     """Shipped Python files, other than the two modules themselves, that reach the runtime-event cards."""
