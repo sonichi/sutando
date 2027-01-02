@@ -1,0 +1,19 @@
+{
+  "name": "agent-glance",
+  "access_tier": "owner",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "Turns Claude Code's own hooks into one small event per running agent: what it is working on in its own words, the last lines of its terminal, and the question it is asking, which the owner can answer from another program on this computer. Off unless AGENT_GLANCE_ENABLED is true; look-only unless AGENT_GLANCE_ANSWERS is true too. Contract: docs/agent-glance.md.",
+  "permissions": {
+    "network": false,
+    "filesystem": "read-write",
+    "secrets": "none"
+  },
+  "config": {
+    "AGENT_GLANCE_ENABLED": "0",
+    "AGENT_GLANCE_ANSWERS": "0"
+  },
+  "on_session_config": "scripts/install_hooks.py"
+}
