@@ -94,6 +94,25 @@ def kill_group(pgid: int, wait_s: float = 2.0) -> None:
             time.sleep(0.02)
 
 
+def term_until_exited(p: subprocess.Popen, wait_s: float = 10.0, every: float = 2.0) -> int:
+    """Stop a group-leading child that traps TERM: bash can drop one, so ask again every `every` s.
+    After `wait_s` the group is killed and TimeoutExpired raised. The child ignores TERM in cleanup."""
+    deadline = time.monotonic() + wait_s
+    while p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            return p.wait(timeout=every)
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                kill_group(p.pid)
+                p.wait(timeout=5)
+                raise
+    return p.returncode
+
+
 def spawn_detached(script: str, inbox: str) -> int:
     """Start `bash script inbox` reparented away from the caller, in its own
     process group (pgid == pid), so teardown can take shell and child together."""
