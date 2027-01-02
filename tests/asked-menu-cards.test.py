@@ -218,6 +218,60 @@ class Asked:
         self.assertEqual(len(self.fake.calls), sent)
         self.assertIsNone(issued_cards.live(self.ws, event))
 
+    def sending(self, until, *flags):
+        """Post a menu whose send takes until that hour: (its event, its card, what was said, its record)."""
+        import issued_cards
+        send = self.fake.execute
+
+        def slow(*a, **kw):
+            self.at(until)
+            return send(*a, **kw)
+        with mock.patch.object(self.fake, "execute", slow):
+            _, out = self.run_(["post", "--room", model.DM, "--asks", *flags])
+        return out["event_id"], self.fake.cards()[-1], out, issued_cards.live(self.ws, out["event_id"])
+
+    def test_a_slow_send_does_not_move_the_end(self):
+        self.at(0)
+        event, card, _, kept = self.sending(1)
+        self.assertEqual(kept["expires_at"], card["expires_at"] / 1000)
+        self.assertEqual(self.press_on(24.5, (event, card))[1:], ([], 0))
+
+    def test_a_send_that_returns_after_the_end_has_no_buttons(self):
+        self.at(0)
+        event, card, out, kept = self.sending(25)
+        self.assertEqual((out["status"], out.get("why"), kept), ("posted", asked_menu.ENDED, None))
+        self.assertEqual(self.press_on(25.1, (event, card))[1:], ([], 0))
+
+    def test_a_repeat_that_returns_after_the_end_does_not_revive_it(self):
+        self.fake.replay = True
+        event, card = self.ask(0, "--asks", "--reply-to", "$question")
+        self.at(23.9)
+        again, _, out, kept = self.sending(24.1, "--reply-to", "$question")
+        self.assertEqual((again, out.get("why"), kept), (event, asked_menu.ENDED, None))
+        self.assertEqual(self.press_on(24.2, (event, card))[1:], ([], 0))
+
+    def test_two_asks_in_one_millisecond_keep_their_order(self):
+        self.at(0)
+        self.zero = int(self.zero) + 0.0001
+        first, second = (self.ask(0, "--asks", "--reply-to", to) for to in ("$one", "$two"))
+        self.assertEqual(first[1]["expires_at"], second[1]["expires_at"])
+        self.assertEqual(self.press_on(1, first)[1:], ([first[1]["id"]], 1))
+        self.assertEqual(self.press_on(4, second)[1:], ([second[1]["id"]], 1))
+
+    def test_the_wait_for_the_ledger_counts_too(self):
+        import file_lock
+        import issued_cards
+        self.at(0)
+        card, lock = self.menu("--asks"), file_lock.locked_file
+
+        def waited(*a, **kw):
+            self.at(25)
+            return lock(*a, **kw)
+        with mock.patch.object(file_lock, "locked_file", waited):
+            self.assertFalse(issued_cards.record(self.ws, "$late", card, room=model.DM,
+                                                 ends_at=card["expires_at"] / 1000))
+        self.assertIsNone(issued_cards.live(self.ws, "$late", now=0))
+
     def test_an_older_ask_stops_acting_when_a_newer_answer_closes_it(self):
         old, new = self.ask(0, "--asks"), self.ask(1, "--asks")
         self.assertEqual(self.press_on(2, new)[1:], ([old[1]["id"], new[1]["id"]], 1))
@@ -361,9 +415,9 @@ class WhoseMenuItIs(unittest.TestCase):
     def test_a_press_leaves_the_same_menu_waiting_in_another_room(self):
         for room in ("!one", "!two"):
             asked_menu.posted(self.ws, {"id": f"a-menu.{room[1:]}", "expires_at": 5000}, room,
-                              {"status": "posted", "event_id": "$menu"}, True)
+                              {"status": "posted", "event_id": "$menu"}, asked_menu.Ask(1, 5))
         sent = []
-        asked_menu.pressed(self.ws, "a-menu", "Model", "!one", ("$menu", 5000),
+        asked_menu.pressed(self.ws, "a-menu", "Model", "!one", ("$menu", 1),
                            lambda body, card, op: sent.append(card["id"]) or {"status": "posted"}, 1)
         self.assertEqual(sent, ["a-menu.one"])
 
@@ -377,8 +431,8 @@ class WhoseMenuItIs(unittest.TestCase):
 
     def test_a_ledger_that_cannot_be_written_leaves_the_refusal_to_the_send(self):
         with mock.patch.object(asked_menu.issued_cards, "intend", side_effect=PermissionError):
-            _, ttl_s = asked_menu.own(self.ws, {"id": "a-menu"}, "op", True, 1000.0)
-        self.assertEqual(ttl_s, asked_menu.ASK_TTL_S)
+            _, ask = asked_menu.own(self.ws, {"id": "a-menu"}, "op", True, 1000.0)
+        self.assertEqual(ask, (1000.0, 1000.0 + asked_menu.ASK_TTL_S))
 
 
 class WhatAnswersTheAsk(unittest.TestCase):
@@ -413,7 +467,7 @@ class FailedWrites(unittest.TestCase):
 
     def posted(self, event="$menu"):
         out = {"status": "posted", "event_id": event}
-        asked_menu.posted(self.ws, self.card, "!r", out, True)
+        asked_menu.posted(self.ws, self.card, "!r", out, asked_menu.Ask(1, 5))
         return out
 
     def test_a_record_that_cannot_be_written_is_said(self):
@@ -427,7 +481,7 @@ class FailedWrites(unittest.TestCase):
         sent, answers = [], iter(["failed", "posted"])
         post = lambda body, card, op: sent.append(op) or {"status": next(answers)}
         for _ in range(3):
-            asked_menu.pressed(self.ws, "a-menu", "Model", "!r", ("$menu", 5000), post, 1)
+            asked_menu.pressed(self.ws, "a-menu", "Model", "!r", ("$menu", 1), post, 1)
         self.assertEqual((len(sent), len(set(sent))), (2, 1))
 
     def test_a_record_that_cannot_be_removed_repeats_the_same_send(self):
@@ -436,7 +490,7 @@ class FailedWrites(unittest.TestCase):
         post = lambda body, card, op: sent.append(op) or {"status": "posted"}
         with mock.patch.object(Path, "unlink", side_effect=PermissionError):
             for _ in range(2):
-                asked_menu.pressed(self.ws, "a-menu", "Model", "!r", ("$menu", 5000), post, 1)
+                asked_menu.pressed(self.ws, "a-menu", "Model", "!r", ("$menu", 1), post, 1)
         self.assertEqual(len(set(sent)), 1)
         self.assertEqual(len(sent), 2)
 

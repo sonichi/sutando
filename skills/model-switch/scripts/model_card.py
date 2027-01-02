@@ -498,10 +498,10 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None, record: bool = True, ttl_s: float = issued_cards.TTL_S) -> dict:
+          execute=None, record: bool = True, ends_at: Optional[float] = None) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps; a newer
     menu retires the older one there, and a card with no buttons retires none."""
-    if ttl_s <= 0:
+    if asked_menu.over(ends_at):
         return {"status": "failed", "why": asked_menu.ENDED}
     try:
         core = core if core is not None else _core(ws)
@@ -518,11 +518,12 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
         return {"status": "posted", "event_id": eid}
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued,
-                                   ttl_s=ttl_s)
+                                   ends_at=ends_at)
     except OSError as e:
         return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})"}
     if not kept and (issued_cards.offered(card) or issued_cards.has_picker(card)):
-        return {"status": "posted", "event_id": eid, "why": "a newer card is the one that acts"}
+        return {"status": "posted", "event_id": eid, "why": asked_menu.ENDED if asked_menu.over(ends_at)
+                else "a newer card is the one that acts"}
     return {"status": "posted", "event_id": eid}
 
 
@@ -725,14 +726,15 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
     shown = offered(picks)
     reply_to = args.reply_to or ""
     op = f"model-card:menu:{ac.send_key(room, reply_to, now)}:{issuance(shown)}"
-    card, ttl_s = asked_menu.own(ws, card, op, asks, now())
-    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute, ttl_s=ttl_s)
+    card, ask = asked_menu.own(ws, card, op, asks, now())
+    out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
+                ends_at=ask.ends_at if ask else None)
     if out.get("event_id"):
         try:
             remember_choices(ws, out["event_id"], shown, now())
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
-    asked_menu.posted(ws, card, room, out, asks)
+    asked_menu.posted(ws, card, room, out, ask)
     return _emit({**out, **({"delivered": delivered} if delivered else {})}, 0 if out["status"] == "posted" else 1)
 
 
