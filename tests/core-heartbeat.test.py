@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from unittest.mock import patch
 from pathlib import Path
 
@@ -210,18 +211,57 @@ class TestHeartbeatWrite(unittest.TestCase):
         import subprocess as _sp
         _orig = core_heartbeat._tmux
         core_heartbeat._tmux = lambda sock, *a: _sp.CompletedProcess(
-            a, 0, stdout="sutando-core\n", stderr="")
-        os.environ["TMUX"] = "/tmp/sutando-tmux.sock,1,0"
-        os.environ["SUTANDO_TMUX_SESSION"] = "custom-core-does-not-exist"
+            a, 0, stdout="1 sutando-core\n", stderr="")
+        env = {"TMUX": "/tmp/sutando-tmux.sock,1,0", "TMUX_PANE": "%0",
+               "SUTANDO_TMUX_SESSION": "custom-core-does-not-exist"}
         try:
-            self.assertEqual(core_heartbeat.core_session(),
-                             "custom-core-does-not-exist")   # the env still lies
-            self.assertEqual(core_heartbeat._observed_session("/tmp/s.sock"),
-                             "sutando-core")                 # tmux wins
+            with unittest.mock.patch.dict(os.environ, env):
+                self.assertEqual(core_heartbeat.core_session(),
+                                 "custom-core-does-not-exist")   # the env still lies
+                self.assertEqual(core_heartbeat._observed_session("/tmp/s.sock"),
+                                 "sutando-core")                 # tmux wins
         finally:
             core_heartbeat._tmux = _orig
+
+    def _session_seen_from(self, pane, answers, server="1"):
+        """What a heartbeat in `pane` records; `answers` maps a pane to its session, and an
+        untargeted question gets the newest session, as tmux does when the pane is gone."""
+        import core_heartbeat
+        import subprocess as _sp
+
+        def _fake(sock, *a):
+            if a[0] != "display-message":
+                return _sp.CompletedProcess(a, 1, "", "")
+            at = a[a.index("-t") + 1] if "-t" in a else None
+            name = answers.get(at) if at else "some-worker-input"
+            return _sp.CompletedProcess(a, 0, f"{server} {name}\n" if name else "\n", "")
+
+        env = {"TMUX": "/tmp/s.sock,1,0"}
+        if pane:
+            env["TMUX_PANE"] = pane
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch.object(core_heartbeat, "_tmux", _fake), \
+                unittest.mock.patch.object(core_heartbeat, "core_pid",
+                                           lambda sock=None, sess=None: 7 if sess == "sutando-core" else None):
             os.environ.pop("SUTANDO_TMUX_SESSION", None)
-            os.environ.pop("TMUX", None)
+            if not pane:
+                os.environ.pop("TMUX_PANE", None)
+            return core_heartbeat._observed_session("/tmp/s.sock")
+
+    def test_a_heartbeat_whose_pane_is_gone_records_the_live_core(self):
+        self.assertEqual(self._session_seen_from("%188", {}), "sutando-core")
+
+    def test_a_heartbeat_with_no_pane_id_records_the_live_core(self):
+        self.assertEqual(self._session_seen_from(None, {}), "sutando-core")
+
+    def test_a_heartbeat_started_in_the_standby_pane_records_the_core(self):
+        self.assertEqual(self._session_seen_from("%2", {"%2": "sutando-core-watcher"}), "sutando-core")
+
+    def test_a_pane_id_reused_by_a_restarted_server_is_not_our_pane(self):
+        self.assertEqual(self._session_seen_from("%0", {"%0": "some-worker"}, server="2"), "sutando-core")
+
+    def test_a_live_pane_still_names_its_own_session(self):
+        self.assertEqual(self._session_seen_from("%3", {"%3": "my-core"}), "my-core")
 
     def test_observed_session_never_uses_bare_display_message_outside_tmux(self):
         """Outside tmux a bare display-message resolves an arbitrary session on a

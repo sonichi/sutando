@@ -213,13 +213,16 @@ def core_session() -> str:
 
 
 def _observed_session(sock: str) -> str:
-    """Inside tmux display-message is authoritative; outside, the contract name is only
-    a claim — validated against a live pid and real sessions, else returned unverified."""
-    if os.environ.get("TMUX"):
-        r = _tmux(sock, "display-message", "-p", "#{session_name}")
+    """This process's own pane names the session; without a live one the contract name is only
+    a claim, validated against a live pid and real sessions, else returned unverified."""
+    # Untargeted, tmux answers for the newest session once our pane is gone, and a restarted server
+    # reuses pane ids, so its pid must be the one in $TMUX. A standby's session is never the core's.
+    pane, server = os.environ.get("TMUX_PANE"), (os.environ.get("TMUX") or "").split(",")[1:2]
+    if pane and server:
+        r = _tmux(sock, "display-message", "-p", "-t", pane, "#{pid} #{session_name}")
         if r is not None and r.returncode == 0:
-            name = (r.stdout or "").strip()
-            if name:
+            pid, _, name = (r.stdout or "").strip().partition(" ")
+            if name and pid == server[0] and not name.endswith("-watcher"):
                 return name
     # $TMUX is inherited when startup.sh runs inside the pane, but absent when it
     # runs outside one — there the env value is a claim, so verify it.
