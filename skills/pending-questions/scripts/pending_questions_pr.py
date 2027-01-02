@@ -19,17 +19,30 @@ def about(kind: Optional[str] = None, pr: Optional[str] = None) -> dict:
     return {"pr": pr.casefold(), "merge": kind == "merge"} if pr else {}
 
 
-def ended(pr: str, now: float, runner=subprocess.run) -> Optional[tuple]:
-    """(when, what) the pull request was merged, or closed over `REOPEN_SEC` ago: epoch seconds and words for the
-    owner. None otherwise, or when GitHub does not say. Raises OSError or TimeoutExpired when it cannot be asked."""
+def _view(pr: str, runner) -> str:
     repo, _, number = pr.partition("#")
-    done = runner(["gh", "pr", "view", number, "--repo", repo, "--json", "state,closedAt"],
-                  capture_output=True, text=True, timeout=READ_TIMEOUT_SEC)
+    return runner(["gh", "pr", "view", number, "--repo", repo, "--json", "state,closedAt"],
+                  capture_output=True, text=True, timeout=READ_TIMEOUT_SEC).stdout
+
+
+def ended(pr: str, now: float, runner=subprocess.run) -> Optional[tuple]:
+    """(when, what, whether that is final) the pull request was merged, or closed over `REOPEN_SEC` ago: epoch
+    seconds and words for the owner. None otherwise, or when GitHub does not say. Raises OSError or TimeoutExpired
+    when it cannot be asked."""
+    out, number = _view(pr, runner), pr.partition("#")[2]
     try:
-        got = json.loads(done.stdout)
+        got = json.loads(out)
         at = datetime.fromisoformat(got["closedAt"].replace("Z", "+00:00")).timestamp()
         if got["state"] == "MERGED":
-            return at, f"#{number} is merged"
-        return (at, f"#{number} was closed without a merge") if now - at > REOPEN_SEC else None
+            return at, f"#{number} is merged", True
+        return (at, f"#{number} was closed without a merge", False) if now - at > REOPEN_SEC else None
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def is_open(pr: str, runner=subprocess.run) -> bool:
+    """Whether GitHub says that the pull request is open. Raises as `ended` does."""
+    try:
+        return json.loads(_view(pr, runner))["state"] == "OPEN"
+    except (ValueError, KeyError, TypeError):
+        return False

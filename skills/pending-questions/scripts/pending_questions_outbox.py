@@ -168,7 +168,8 @@ class RoomAsks:
     "created_by"}; `mark` is this ask's own, in the ids of its options, and `choices` turns each id back;
     `question_id` is None until linked, and then `linked_operation` is the operation the server
     says posted it. `withdraw` counts the closes sent once it is not needed, and numbers the operation they go out
-    under; a record from before it was kept has none and is never withdrawn. `about` is the pull request it asks
+    under; its `over` is why it is not needed, once confirmed (`Withdrawals`). A record from before it was kept has
+    none and is never withdrawn. `about` is the pull request it asks
     about, if any, `replaces` the ask id of the question it takes the place of, and `asker` the session that asks. The file stem is the ask id. Not a held question: nothing counts it."""
 
     def __init__(self, workspace):
@@ -211,12 +212,13 @@ class RoomAsks:
             rec["checked_at"] = _iso(now)
             self._recs.write(safe_ask_id(ask_id), rec)
 
-    def withdrawing(self, ask_id: str, tries: int, now: float, op: int, why: str = "") -> None:
-        """Count a close before it is sent, so one that never returns still counts; `why` it failed, and
-        `op` the number of the operation the next one goes out under."""
+    def withdrawing(self, ask_id: str, **part) -> None:
+        """Change these parts of `withdraw`. A close is counted (`tries`, `last`) before it is sent, so one that never
+        returns still counts; `why` it failed, `op` the number of the operation the next one goes out under, `lands`
+        whether the last one may still close the question."""
         rec = self.get(ask_id)
         if rec is not None:
-            rec["withdraw"] = {"tries": tries, "last": now, "op": op, "why": why}
+            rec["withdraw"] = {**(rec.get("withdraw") or {}), **part}
             self._recs.write(safe_ask_id(ask_id), rec)
 
     def texted(self, ask_id: str, now: float) -> None:
@@ -260,7 +262,10 @@ class RoomAnswers:
 
 
 class Withdrawals:
-    """The decision cards being withdrawn, by ask id: {"card", "reason"}, kept until the row is closed."""
+    """The decision cards being withdrawn, by ask id: {"card", "reason", "reopens"}, kept until the row is closed.
+    `reason` is the confirmed one. `reopens` is the pull request that makes the question valid again if it is opened
+    again, None for a reason that is final; a note from before it was kept has none. The record of a room question
+    holds the same two (`RoomAsks`, `over`)."""
 
     def __init__(self, workspace):
         self.dir = status_path(OUTBOX_DIR, Path(workspace)) / WITHDRAWN_DIR
