@@ -338,10 +338,16 @@ class Triggers(unittest.TestCase):
             return self.fired("pr:acme/widget#42:ready", run=run)
         self.assertTrue(ready())
         self.assertTrue(ready(state="MERGED", mergedAt="2026-12-02T00:00:00Z", reviewDecision=""))
-        for over in ({"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"}, {"state": "CLOSED"},
+        for over in ({"isDraft": True}, {"reviewDecision": "REVIEW_REQUIRED"},
                      {"mergeable": "CONFLICTING"}, {"mergeable": "UNKNOWN"},
                      {"checks": 1}, {"checks": 8}):  # red or none reported; still running
             self.assertFalse(ready(**over), over)
+
+    def test_a_pull_request_closed_without_a_merge_says_so_for_every_event_of_it(self):
+        for event in ("ready", "merged", "deployed"):
+            got = self.fired(f"pr:acme/widget#42:{event}", run=self.gh({"mergedAt": None, "state": "CLOSED"}))
+            self.assertEqual(got, triggers.CLOSED, event)
+        self.assertIs(self.fired("pr:acme/widget#42:merged", run=self.gh({"mergedAt": None, "state": "OPEN"})), False)
 
     def test_pr_merged_and_deployed(self):
         merged = {"mergedAt": "2026-12-02T00:00:00Z", "mergeCommit": {"oid": "abc123"}}
@@ -405,6 +411,15 @@ class Due(_Ws):
         self.assertEqual([r["id"] for r in out["due"]], [a])
         self.assertEqual((self.rec(a)["status"], self.rec(b)["status"]), ("due", "open"))
         self.assertTrue(self.rec(a)["fired_at"])
+
+    def test_the_holder_of_a_closed_pull_requests_row_is_told_once_what_to_do(self):
+        a = self.add("pr:acme/widget#42:merged")
+        env = triggers.Env(now=lambda: T0, run=lambda *_a, **_k: (0, '{"mergedAt": null, "state": "CLOSED"}'))
+        notified = []
+        for _ in range(2):
+            commitments.due(self.ws, hooks(env=env, notified=notified))
+        self.assertEqual((notified, self.rec(a)["status"]), ([a], "due"))
+        self.assertIn("closed without a merge", commitments._plain(self.rec(a)))
 
     def test_a_not_sent_message_is_retried(self):
         a = self.add(FIRE)
