@@ -255,8 +255,9 @@ class ClaudeCoreOnWindows(unittest.TestCase):
         self.tmux("set-environment", *here, "ANTHROPIC_BASE_URL", address)
         self.assertIn(address, self.tmux("show-environment", *here, "ANTHROPIC_BASE_URL").stdout)
         self.assertNotIn(address, self.tmux("show-environment", "-g", "ANTHROPIC_BASE_URL").stdout)
+        start = self.pids[pid]  # Windows soon gives the number of a process that ended to another one
         run(["taskkill", "/PID", str(pid), "/T", "/F"])
-        self.wait_for("the core's end", lambda: not self.alive(pid), 20)
+        self.wait_for("the core's end", lambda: self.alive(pid) != start, 20)
 
     def wait_for(self, what, check, seconds):
         deadline = time.monotonic() + seconds
@@ -316,11 +317,13 @@ class ClaudeCoreOnWindows(unittest.TestCase):
         time.sleep(5)       # a second delivery would show up here
         self.assertEqual(Path(f"{self.argv_file}.tasks").read_text(encoding="utf-8").split(), [result.name])
 
+        old = (pid, self.pids[pid])
         restarted = self.launch("--restart")
         self.assertEqual(restarted.returncode, 0, restarted.stdout + restarted.stderr + self.diagnostics())
         [(new_pid, _, _)] = self.core_panes()
-        self.assertNotEqual(new_pid, pid)
-        self.assertFalse(self.alive(pid), "the old core outlived the restart")
+        # By number and start time: Windows soon gives the number of a process that ended to another one.
+        self.assertNotEqual((new_pid, self.pids[new_pid]), old)
+        self.assertNotEqual((pid, self.alive(pid)), old, "the old core outlived the restart")
         self.assertEqual(self.started_with()[-1], "/startup")
         self.assertEqual(self.api_address(), "")
 

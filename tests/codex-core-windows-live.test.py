@@ -274,11 +274,13 @@ class CodexCoreOnWindows(unittest.TestCase):
         self.wait_for("the task's result", result.exists, 150)
         self.assertEqual(result.read_text(encoding="utf-8"), "done by the stand-in\n")
 
+        old = (pid, self.pids[pid])
         restarted = self.launch("--restart")
         self.assertEqual(restarted.returncode, 0, restarted.stdout + restarted.stderr)
         new_pid, _ = self.core_pane()
-        self.assertTrue(new_pid and new_pid != pid, (pid, new_pid))
-        self.assertFalse(self.alive(pid), "the old core outlived the restart")
+        # By number and start time: Windows soon gives the number of a process that ended to another one.
+        self.assertTrue(new_pid and (new_pid, self.pids[new_pid]) != old, (old, new_pid))
+        self.assertNotEqual((pid, self.alive(pid)), old, "the old core outlived the restart")
         self.assertTrue(self.alive(new_pid))
 
 
