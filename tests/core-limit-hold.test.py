@@ -343,11 +343,13 @@ class Decide(unittest.TestCase):
 
     def test_cli_transcript_evidence(self):
         now = time.time()
+        # A fixed hour reads as just past for part of each day, and then no reset time is given.
+        soon = time.strftime("%I%p", time.gmtime(now + 3 * 3600)).lstrip("0").lower()
         proj = self.ws / "projects"
         proj.mkdir()
         entry = {"isApiErrorMessage": True, "timestamp": iso(now - 20), "type": "assistant",
                  "message": {"model": "<synthetic>", "content": [
-                     {"type": "text", "text": "Claude usage limit reached. Your limit will reset at 3pm (UTC)."}]}}
+                     {"type": "text", "text": f"Claude usage limit reached. Your limit will reset at {soon} (UTC)."}]}}
         (proj / "s.jsonl").write_text(json.dumps({"type": "user"}) + "\n" + json.dumps(entry) + "\n")
         d = clh.decide(self.ws, now, quota=None, projects_dir=proj)
         self.assertFalse(d.launch)

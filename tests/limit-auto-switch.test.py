@@ -187,6 +187,8 @@ class Policy(Base):
         self.assertIn("Worker one hit its Fable limit, so I switched it to Opus 5.5 automatically; "
                       "the core's model is unchanged.", said)
         self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0), "the window is per session")
+        self.assertEqual((len(runtime_models.read(self.ws, "claude", "sutando-worker-x")["entries"]), runtime_models.read(self.ws, "claude")), (5, None),
+                         "what its menu showed is kept for its own cards")
 
     ACCOUNT_WIDE = ("You've hit your session limit · resets 4pm", "5-hour limit reached ∙ resets 4pm", "You've hit your weekly limit · resets 9pm",
                     "You've reached your usage limit · resets 3am", "Usage limit reached · resets 3am", MENU,
@@ -291,17 +293,28 @@ class Free(Base):
     def without(self, *names):
         return "\n".join(ln for ln in PICKER.splitlines() if not any(n in ln for n in names)) + "\n"
 
+    def unread(self, memo, run, picker, start=1000.0):
+        """Ticks through every try to read a menu that cannot be read; how often it was opened."""
+        asked = len(run.asked)
+        for i in range(las.TRIES + 1):
+            at = start + i * (las.RETRY_S + las.READ_S)
+            for later in (0, 1, las.READ_S):
+                self.one(memo, run, pane=picker if memo.get("asked_at") else "", now=at + later)
+        return len(run.asked) - asked
+
     def nothing(self, picker, note, words=None):
         self.picker, self.keys, run, memo = picker, [], Runner(), {}
-        self.assertEqual(self.step(memo, run), None if note == las.UNREAD else las.NONE)
-        if note == las.UNREAD and not runtime_models.menu_open(picker):
-            self.assertEqual(self.one(memo, run, pane=picker, now=1000.0 + las.READ_S), las.READ)
+        if note == las.UNREAD:
+            self.assertEqual(self.unread(memo, run, picker), las.TRIES)
+            self.keys = self.keys[:len(self.keys) // las.TRIES]     # every try presses the same
+        else:
+            self.assertEqual(self.step(memo, run), las.NONE)
         said = memo["note"]
         if words:
             self.assertEqual(said, f'{note} It has words I do not know: "{words}".')
         self.assertEqual((run.switches, said[:len(note)]), ([], note))
         self.assertEqual(self.lines()[-1].read_text(), f"I hit my Fable limit. {said} The session waits for you.\n")
-        self.assertEqual(self.step({}, run, now=1100.0), las.SPENT, "one try in the window")
+        self.assertEqual(self.step({}, run, now=1100.0), las.SPENT, "no more tries for this limit")
         self.assertFalse(las.cut_short(self.ws, "sutando-core", None, "❯ /model\n", 1100.0), "the owner was told already")
         las._write(self.ws, "sutando-core", None, 1000.0)
 
@@ -475,7 +488,7 @@ class Free(Base):
         run, memo = Runner(ask=5), {}
         self.assertEqual(self.step(memo, run), las.HELD)
         self.assertEqual(memo["note"], "I could not look which models are free by myself yet: its input box held unsent text.")
-        self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0))
+        self.assertEqual(las.spent(self.ws, "sutando-core", 1000.0)["result"], las.HELD, "the window is not spent")
         run.ask = 0
         self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
         las._write(self.ws, "sutando-core", None, 1000.0)
@@ -484,6 +497,7 @@ class Free(Base):
         self.assertEqual(self.one(memo, run, pane=PICKER, ready=False, look=lambda: marked(PICKER, self.steps)), las.READ)
         self.assertEqual((self.keys, run.switches), (["Down"] * 6 + ["Escape"] * model_menu.CLOSES, []), "its Escape does not land: bounded, no switch")
         self.assertIn("the menu did not close", memo["note"])
+        self.assertEqual((memo["settled"], any("the menu did not close" in p.read_text() for p in self.lines())), (True, True), "said at once: it is never idle again")
 
     def test_with_the_ledger_unwritable_no_menu_is_opened(self):
         with mock.patch.object(las, "_write", side_effect=OSError("read-only")):
@@ -580,7 +594,8 @@ class Free(Base):
         for i in range(las.TRIES + 3):
             self.step(memo, run, now=1000.0 + i * las.RETRY_S)
         self.assertEqual(len(run.switches), las.TRIES, "bounded")
-        self.assertIn(las.spent(self.ws, "sutando-core", 1200.0)["result"], las.OPEN, "the next limit may try again")
+        self.assertEqual(self.step({}, run, now=1300.0), las.SPENT, "nor by another episode of the same limit")
+        self.assertEqual(self.step({}, Runner(), prompt=REFUSED.replace("Fable", "Sonnet"), now=1301.0), las.SWITCHED, "another limit may switch")
 
     def test_when_every_try_was_refused_the_owner_is_told_once_per_limit(self):
         def episode(start, prompt=REFUSED, seat=None, tries=las.TRIES):
@@ -591,6 +606,7 @@ class Free(Base):
         for i in range(1, las.TRIES):
             episode(1000.0, tries=i)
             self.assertEqual(self.lines(), [], "not before the last try")
+            las._write(self.ws, "sutando-core", None, 1000.0)
         self.assertEqual(episode(1000.0), las.TRIES)
         line, = self.lines()
         self.assertEqual(line.read_text(), "I hit my Fable limit, and the automatic switch to another model did not work: I tried 5 times to switch to "
@@ -598,7 +614,7 @@ class Free(Base):
                          "in the input box, type /model to pick another model, then type continue.\n")
         idle = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n" + BOX
         self.assertFalse(las.cut_short(self.ws, "sutando-core", None, idle, 1200.0), "nor by the monitor that starts next")
-        self.assertEqual(episode(2000.0), las.TRIES, "the same limit again: tried again, and not told again")
+        self.assertEqual(self.step({}, Runner(rc=5), now=2000.0), las.SPENT, "the same limit again: neither tried nor told again")
         self.assertEqual(self.lines(), [line])
         episode(3000.0, prompt=REFUSED.replace("Fable", "Sonnet"))
         self.assertEqual(len(self.lines()), 2, "another limit is another message")
@@ -607,6 +623,15 @@ class Free(Base):
         self.assertTrue(any(p.read_text().startswith("Worker one hit its Fable limit, and the automatic switch") and
                             "In Worker one's terminal, " in p.read_text() for p in self.lines()))
         self.assertEqual(len(self.lines()), 4)
+
+    def test_a_monitor_that_never_typed_anything_leaves_no_word_about_it(self):
+        idle = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n" + BOX     # the owner's own, from earlier
+        for tries in (1, 2):
+            run, memo = Runner(ask=5), {}
+            for i in range(tries):
+                self.assertEqual(self.step(memo, run, now=1000.0 + i * las.RETRY_S), las.HELD)
+            self.assertFalse(las.cut_short(self.ws, "sutando-core", None, idle, 1100.0))
+        self.assertEqual(self.lines(), [])
 
     def test_a_monitor_that_stops_between_two_tries_leaves_word_for_the_next(self):
         run, memo = Runner(rc=5), {}
@@ -619,7 +644,7 @@ class Free(Base):
         run, memo = Runner(ask=5), {}
         for i in range(las.TRIES):
             self.assertEqual(self.step(memo, run, now=1000.0 + i * las.RETRY_S), las.HELD)
-        self.assertEqual((self.lines(), las.spent(self.ws, "sutando-core", 1200.0)), ([], None), "the menu was never opened")
+        self.assertEqual((self.lines(), las.spent(self.ws, "sutando-core", 1200.0)["result"]), ([], las.HELD), "the menu was never opened")
         self.assertIn("its input box held unsent text", memo["note"], "which the card says")
 
     def test_a_look_that_is_too_old_is_not_acted_on(self):
@@ -727,6 +752,10 @@ class Free(Base):
             self.assertIn("(by the menu last read: claude-opus-5-5)", las.status(self.ws, both))
             las._write(self.ws, "sutando-worker-a", {"at": M.time.time(), "result": "switched"}, M.time.time())
             self.assertIn("nothing until", las.status(self.ws, both))
+            with mock.patch.object(las, "account_change", return_value={"since": M.time.time() + 1}):
+                self.assertNotIn("nothing until", las.status(self.ws, both), "the old account's switch")
+            las._write(self.ws, "sutando-worker-a", {"at": M.time.time(), "result": las.HELD, "tries": las.TRIES}, M.time.time())
+            self.assertIn("nothing for this limit", las.status(self.ws, both))
             models["sutando-worker-a"] = None
             self.assertIn("its model is not known", las.status(self.ws, both))
         self.assertIn("NO MONITOR RUNS", las.status(self.ws, mock.Mock(side_effect=OSError())))
@@ -974,9 +1003,8 @@ class Scrolled(Base):
                 run, memo = Runner(), {}
                 for _ in range(4):
                     did = self.one(memo, run, pane=self.look() if memo.get("asked_at") else "", press=press)
-                self.assertEqual((run.switches, memo["settled"], self.open), ([], True, False), did)
+                self.assertEqual((run.switches, memo["settled"], self.open), ([], False, False), did)
                 self.assertTrue(memo["note"].startswith(las.UNREAD), memo["note"])
-                self.assertIn("The session waits for you.", self.lines()[-1].read_text())
                 las._write(self.ws, "sutando-core", None, 1000.0)
 
     def test_a_choice_made_by_the_person_meanwhile_stands(self):
@@ -1204,6 +1232,83 @@ class Answer(unittest.TestCase):
         self.assertEqual(model_menu.answer(new + BOX, self.old + "❯ go on\n⏺ Done.\n" + BOX), "", "or none is any more")
         said = model_menu.answer("❯ x\n\n❯ /model\n  ⎿ \u00a0Set model to Opus 5.5 and saved as your default for\n     new sessions\n" + BOX, "❯ x\n\n\n" + BOX)
         self.assertEqual(said, "Set model to Opus 5.5 and saved as your default for new sessions")
+
+    LIVE = (REPO / "tests/fixtures/pane-claude-titled-box-at-limit.txt").read_text()
+
+    def live(self, said="", top=None):
+        """The captured screen with `said` at the end of its transcript, over a box whose top rule is its title."""
+        title = next(ln for ln in self.LIVE.splitlines() if ln.startswith(" Prompt"))
+        note = next(ln for ln in self.LIVE.splitlines() if "Update installed" in ln)
+        return full(self.LIVE.replace(note, "\n" + said + note).replace(title, top or title))
+
+    ANSWER = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n\n"
+    QUEUED = "› Prompt from the task-watch plugin\n❯ TASK_FILE: task-d4.txt\n"
+
+    def test_the_answer_is_found_over_a_box_whose_top_rule_is_the_sessions_title(self):
+        for top in (None, "─" * 80, "── a title ─"):
+            self.assertEqual(model_menu.answer(self.live(self.ANSWER, top), self.live(top=top)), "Kept model as Fable 5.2", top)
+            self.assertEqual(model_menu.answer(self.live(top=top), self.live(top=top)), "", top)
+        self.assertEqual(las._last_typed(self.live(self.ANSWER)), ("/model", False), "not what stands in the box")
+
+    def test_a_queued_turn_that_starts_under_the_answer_does_not_hide_it(self):
+        for command in ("❯ /fast\n  ⎿  Fast mode ON\n", "❯ /fast\n  ⎿  Fast mode ON\n\n" + self.QUEUED):
+            self.assertEqual(model_menu.answer(self.live(self.ANSWER + command), self.live()), "", "the list was read before that command")
+        for rest in ("", "  ⎿  You've hit your Fable limit\n\n", "\n✻ Pondering… (0s)\n", "⏺ Hi.\n❯ more\n"):
+            got, keys = self.read(self.live(), self.live(self.ANSWER + self.QUEUED + rest))
+            self.assertEqual((len(got["rows"]), got["kept"], keys), (5, True, ROUND), rest)
+        # The same words above an old /model and at the end: what was typed since was there before, so nothing is new.
+        old = "⏺ Done.\n" + self.ANSWER + "❯ go on\n⏺ Done.\n"
+        self.assertEqual(model_menu.answer(old + BOX, old + BOX), "")
+        self.assertEqual(model_menu.answer(old + "❯ and on\n" + BOX, old + BOX), "")
+
+    def test_a_session_that_works_again_is_left_on_its_model(self):
+        """Answered since, however it came about: no second look, no switch, no word, and nothing counted against the next limit."""
+        odd, worked = PICKER.replace("Fastest for", "Swiftest for"), self.QUEUED + "⏺ Done, all of it.\n\n✻ Worked for 5s\n\n"
+        refused = self.QUEUED + "  ⎿  You've hit your Fable limit · resets Jan 3 at 1am\n\n"
+        for menu, later, newer, stops in ((odd, 40, worked, True), (odd, 600, worked, True), (PICKER, 1, worked, True),
+                                          (odd, 40, worked + "❯ /cost\n  ⎿  $1\n\n", True), (odd, 40, worked + refused, False),
+                                          (PICKER, 1, refused, False), (odd, 40, "", False)):
+            with self.subTest(read=menu is PICKER, later=later, newer=newer[-60:]):
+                base, run, memo = Base(), Runner(), {}
+                base.setUp()
+                self.addCleanup(base.doCleanups)
+                after = self.live(self.ANSWER + newer)
+                self.assertEqual(base.one(memo, run, look=lambda: self.live()), las.ASKED)
+                look = lambda: after if base.shut else marked(menu, base.steps)  # noqa: E731
+                self.assertEqual(base.one(memo, run, pane=menu, look=look), las.READ)
+                did = base.one(memo, run, prompt=None, pane=after, now=1000.0 + later, look=lambda: after)
+                if stops:
+                    self.assertEqual((did, memo["settled"], len(run.asked), run.switches, base.lines()), (las.NONE, True, 1, [], []))
+                    self.assertIsNone(las.spent(base.ws, "sutando-core", 1000.0 + later))
+                else:
+                    self.assertIn(did, (las.ASKED, las.SWITCHED))
+        # A turn that was on the screen from the start, its limit told only under the box, is not work done since.
+        base, run, memo = Base(), Runner(), {}
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        stood = full("❯ go on\n⏺ I stop here.\n\n" + BOX)
+        self.assertEqual([base.one(memo, run, look=lambda: stood), base.one(memo, run, pane=odd, look=lambda: KEPT if base.shut else marked(odd, base.steps)),
+                          base.one(memo, run, pane=stood, now=1040.0)], [las.ASKED, las.READ, las.ASKED])
+
+    def test_an_unread_menu_is_read_again_later_and_the_switch_still_happens(self):
+        base = Base()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        run, memo = Runner(), {}
+        odd = PICKER.replace("Fastest for", "Swiftest for")
+        self.assertEqual([base.one(memo, run), base.one(memo, run, pane=odd)], [las.ASKED, las.READ])
+        self.assertEqual((las.spent(base.ws, "sutando-core", 1001.0)["result"], base.lines()), (las.HELD, []), "nothing was switched: not spent, not told")
+        self.assertEqual(base.one(memo, run, now=1001.0), las.WAITS, "no card while it is still trying")
+        self.assertEqual(base.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
+        # A monitor that starts anew goes on counting; an account change starts the count over.
+        las._write(base.ws, "sutando-core", {"at": 1000.0, "from": "Fable", "result": las.HELD, "tries": las.TRIES - 1}, 1000.0)
+        run, memo = Runner(), {}
+        self.assertEqual([base.one(memo, run), base.one(memo, run, pane=odd)], [las.ASKED, las.READ])
+        self.assertTrue(memo["settled"])
+        self.assertEqual(sum("The session waits for you." in p.read_text() for p in base.lines()), 1)
+        self.assertEqual(base.one({}, run, now=1100.0), las.SPENT)
+        with mock.patch.object(las, "account_change", return_value={"since": 1050.0}):
+            self.assertEqual(base.one({}, run, now=1100.0), las.ASKED)
 
     def test_an_old_menu_and_answer_never_switch_a_session(self):
         """The whole step, in a session that went on working instead of opening the menu."""
@@ -1872,8 +1977,9 @@ class CutShort(Base):
         for stop in ("asked", "unavailable", "held"):
             with self.subTest(stop):
                 self.ws = Path(tempfile.mkdtemp(dir=self.ws))
-                tries({}, las.TRIES, 1000.0)
-                self.assertEqual(len(self.said()), 1, "after the last try")
+                tries({}, 1, 1000.0)
+                self.start(self.screen("/model"), now=1010.0)
+                self.assertEqual(len(self.said()), 1, "stopped between two tries")
                 memo, run = {}, Runner(rc=16 if stop == "unavailable" else 5)
                 if stop == "asked":
                     self.assertEqual(self.one(memo, run, now=2000.0), las.ASKED)

@@ -13,6 +13,8 @@ reads the picker on the next tick and dismisses it with Escape. Nothing is chose
 changes.
 
 Record: state/runtime-models.<runtime>.json  {"v": 1, "runtime", "at", "entries": [entry...]}
+A worker's own menu goes to runtime-models.<runtime>.<its session>.json, with the "account" it was read on; its cards
+use that list while it is fresh and of that account, else the core's.
   entry: {"key", "label", "model", "arg", "current"}
     key    a slug of the runtime's own label, the click id's argument
     label  the runtime's wording, with the model it runs when the row names none ("Haiku 4.5")
@@ -304,7 +306,20 @@ def _plain(label: str) -> bool:
     return 0 < len(label) <= 40 and label.isprintable() and not _PURCHASE.search(label)
 
 
-def record(workspace: Path, runtime: str, entries: List[Dict], now: Optional[float] = None) -> None:
+#: How long a worker's own list stands before its cards go back to the core's.
+SEAT_LIST_S = 24 * 3600.0
+
+
+def _list_name(runtime: str, seat: Optional[str]) -> str:
+    return f"runtime-models.{runtime}{'.' + re.sub(r'[^A-Za-z0-9_-]', '_', seat) if seat else ''}.json"
+
+
+def _account(workspace: Path, seat: Optional[str]) -> str:
+    import core_limit_hold
+    return core_limit_hold.signed_in(workspace, seat)
+
+
+def record(workspace: Path, runtime: str, entries: List[Dict], now: Optional[float] = None, seat: Optional[str] = None) -> None:
     """The one writer of a runtime's list. Each row's `key` (the id a card's button carries) is an
     opaque token bound to this read of the list: a later read, even of the same list, issues new
     ones, so a tap made against an older list finds no row and runs nothing. Labels are display only."""
@@ -315,8 +330,8 @@ def record(workspace: Path, runtime: str, entries: List[Dict], now: Optional[flo
     secret = _secret(Path(workspace))
     for i, e in enumerate(rows):
         e["key"] = "o" + hmac.new(secret, f"{read_id}\n{i}".encode(), hashlib.sha256).hexdigest()[:TOKEN_HEX]
-    write_status(f"runtime-models.{runtime}.json",
-                 {"v": VERSION, "runtime": runtime, "at": at, "entries": rows}, workspace=Path(workspace))
+    write_status(_list_name(runtime, seat), {"v": VERSION, "runtime": runtime, "at": at, "entries": rows,
+                                             **({"account": _account(workspace, seat)} if seat else {})}, workspace=Path(workspace))
 
 
 #: Hex digits of a row's token after its "o": enough that a guess never names a live row.
@@ -346,11 +361,12 @@ def _secret(workspace: Path) -> bytes:
     return path.read_bytes()
 
 
-def read(workspace: Path, runtime: Optional[str]) -> Optional[Dict]:
+def read(workspace: Path, runtime: Optional[str], seat: Optional[str] = None) -> Optional[Dict]:
+    """The list of the core, or with `seat` (a worker's tmux session) that worker's own."""
     if runtime not in _PICKER_HEAD:
         return None
     try:
-        data = json.loads(status_read_path(f"runtime-models.{runtime}.json", Path(workspace)).read_text())
+        data = json.loads(status_read_path(_list_name(runtime, seat), Path(workspace)).read_text())
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("v") != VERSION or not isinstance(data.get("entries"), list):
@@ -358,13 +374,29 @@ def read(workspace: Path, runtime: Optional[str]) -> Optional[Dict]:
     return data
 
 
-def entries(workspace: Path, runtime: Optional[str]) -> List[Dict]:
-    data = read(workspace, runtime)
-    return [e for e in (data or {}).get("entries") or [] if isinstance(e, dict) and e.get("key")]
+def entries(workspace: Path, runtime: Optional[str], seat: Optional[str] = None) -> List[Dict]:
+    data = read(workspace, runtime, seat) if seat else None
+    if not data or not 0 <= time.time() - float(data.get("at") or 0) <= SEAT_LIST_S or data.get("account") != _account(workspace, seat):
+        data = read(workspace, runtime)
+    rows = [e for e in (data or {}).get("entries") or [] if isinstance(e, dict) and e.get("key")]
+    return _with_cores_model(workspace, rows) if seat and runtime == "claude" else rows
 
 
-def entry(workspace: Path, runtime: Optional[str], key: str) -> Optional[Dict]:
-    return next((e for e in entries(workspace, runtime) if e["key"] == key), None)
+def _with_cores_model(workspace: Path, rows: List[Dict]) -> List[Dict]:
+    """`rows` with the model the core's session reports it runs, first when they lack it: a menu opened before a model
+    came out does not list it. Its cost is never known: a list also lacks a row that its menu said is billed extra."""
+    import core_session_model
+    arg = core_session_model.observed(Path(workspace)) or ""
+    m = re.fullmatch(r"claude-([a-z]+)-(\d+(?:-\d+)*)", arg)
+    if not m or any(e.get("arg") == arg for e in rows):
+        return rows
+    name = f"{m.group(1).capitalize()} {m.group(2).replace('-', '.')}"
+    key = "o" + hmac.new(_secret(Path(workspace)), f"core\n{arg}".encode(), hashlib.sha256).hexdigest()[:TOKEN_HEX]
+    return [{"key": key, "label": name, "model": name, "arg": arg, "current": False, "unclear": True}, *rows]
+
+
+def entry(workspace: Path, runtime: Optional[str], key: str, seat: Optional[str] = None) -> Optional[Dict]:
+    return next((e for e in entries(workspace, runtime, seat) if e["key"] == key), None)
 
 
 def _same(row: Dict, model: Optional[str]) -> bool:
@@ -387,10 +419,11 @@ def lists(workspace: Path, runtime: Optional[str], model: Optional[str]) -> bool
     return any(_same(e, model) for e in entries(workspace, runtime))
 
 
-def offer(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str]) -> List[Dict]:
+def offer(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str],
+          seat: Optional[str] = None) -> List[Dict]:
     """The rows a card may offer as switches: every row the runtime showed that names a model it
     can be switched to, but the one in use and the one that hit its limit."""
-    return [e for e in entries(workspace, runtime)
+    return [e for e in entries(workspace, runtime, seat)
             if e.get("arg") and e.get("arg") != "default" and not _same(e, current) and not _same(e, limited)]
 
 

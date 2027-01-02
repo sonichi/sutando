@@ -323,7 +323,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
     at = answer.get("at")
     when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
         if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
-    words = " ".join(str(answer.get("words") or "").split())
+    from chat_redaction import redact_chat_body  # noqa: PLC0415
+    words = " ".join(redact_chat_body(str(answer.get("words") or "")).split())
     note = ""
     if words:
         note = f' — "{words}"' if store_room and answer.get("room") == store_room else f" — {NOTE_IN_DM}"
@@ -583,6 +584,10 @@ def held_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     return cards.held_clicks(Path(workspace), manager, now, caller)
 
 
+def open_cards(workspace: Path, manager=None, caller=None) -> list:
+    return cards.open_cards(Path(workspace), manager, caller)
+
+
 def unhanded_clicks(workspace: Path, manager=None, caller=None) -> list:
     return cards.unhanded_clicks(Path(workspace), manager, caller)
 
@@ -593,6 +598,10 @@ def stuck_clicks(workspace: Path, manager=None) -> Optional[str]:
 
 def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     return cards.ack_click(Path(workspace), ask_id, token, manager)
+
+
+def ack_event(workspace: Path, event_id: str, manager=None, caller=None) -> tuple:
+    return cards.ack_event(Path(workspace), event_id, manager, caller)
 
 
 def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:

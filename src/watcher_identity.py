@@ -35,6 +35,33 @@ WATCHER_SCRIPT_NAME = "watch-tasks-stream.sh"
 WATCHER_SCRIPT = re.compile(r"(?:^|[\s/])watch-tasks-stream\.sh(?=\s|$)")
 
 
+WINDOWS = sys.platform == "win32"
+_HOST_PS = Path(__file__).resolve().parent / "agent" / "host-ps.sh"
+# Seconds a full listing may take; the Windows one starts a Git Bash and is slow on a busy computer.
+PS_LIST_TIMEOUT = 20 if WINDOWS else 5
+
+
+def _ps(*args) -> List[str]:
+    """`ps <args>`. Windows watchers are MSYS processes recorded by MSYS pid, which only a
+    Git Bash helper can list; a native ps there answers for other pids or not at all."""
+    if not WINDOWS:
+        return ["ps", *args]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from host_bash import bash_exe
+    return [bash_exe(), str(_HOST_PS), *args]
+
+
+def _own_pid() -> str:
+    """This process as a listing from `_ps` names it; no MSYS listing shows a native one."""
+    return "" if WINDOWS else str(os.getpid())
+
+
+def _shell_name(argv0: str) -> str:
+    if WINDOWS:
+        return re.sub(r"\.exe$", "", re.split(r"[\\/]", argv0)[-1].lower())
+    return argv0.rsplit("/", 1)[-1]
+
+
 def as_pid(tok) -> Optional[int]:
     try:
         return int(tok)
@@ -48,6 +75,12 @@ def proc_argv_vector(pid) -> Optional[List[str]]:
     A flattened argv cannot separate an operand containing a space from two
     operands, so the executed script is not recoverable from it by any rule.
     """
+    if WINDOWS:  # the same NUL-delimited record, read through Git Bash
+        try:
+            raw = subprocess.run(_ps("--argv", str(int(pid))), capture_output=True, timeout=10).stdout
+        except Exception:  # noqa: BLE001 -- no shell, or gone
+            return None
+        return [a for a in raw.decode("utf8", "replace").split("\0") if a] or None
     try:  # linux: NUL-delimited, authoritative
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
         if raw:
@@ -92,9 +125,12 @@ def classify_argv(argv: str, pid=None, argv_vector: Optional[Callable] = None) -
     """Decide from the EXECUTED script; the flattened `argv` only when no
     authoritative vector for `pid` exists, and only where it cannot mislead."""
     read = argv_vector if argv_vector is not None else proc_argv_vector
+    if WINDOWS and argv_vector in (None, proc_argv_vector) and WATCHER_SCRIPT_NAME not in argv:
+        # Reading a vector there costs a process; an argv that never names the script has none to find.
+        return Verdict(False, None)
     vec = read(pid) if pid is not None else None
     if vec is not None and len(vec) >= 2:
-        if vec[0].rsplit("/", 1)[-1] not in WATCHER_SHELLS:
+        if _shell_name(vec[0]) not in WATCHER_SHELLS:
             return Verdict(False, None)
         if vec[1].startswith("-"):
             return Verdict(False, None)
@@ -104,7 +140,7 @@ def classify_argv(argv: str, pid=None, argv_vector: Optional[Callable] = None) -
     parts = argv.split()
     if len(parts) < 2:
         return Verdict(False, None)
-    if parts[0].rsplit("/", 1)[-1] not in WATCHER_SHELLS:
+    if _shell_name(parts[0]) not in WATCHER_SHELLS:
         return Verdict(False, None)
     if parts[1].startswith("-"):
         return Verdict(False, None)
@@ -139,7 +175,7 @@ def inspect_pid(pid, run: Callable = subprocess.run, argv_vector: Optional[Calla
     """Classify one live pid. The command column only: `ps eww` would print the
     process's environment, which carries credentials on a Sutando host."""
     try:
-        out = run(["ps", "-o", "command=", "-p", str(pid)],
+        out = run(_ps("-o", "command=", "-p", str(pid)),
                   capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return Inspection(False, None, None, "", f"ps timed out after {timeout}s for pid {pid}")
@@ -160,7 +196,7 @@ def ps_watcher_index(ps_output: str, is_watcher: Optional[Callable] = None) -> t
     parse. Both the tree walk and an ownership split need this; two parses could
     disagree about a process that exited between them."""
     decide = is_watcher if is_watcher is not None else is_watcher_argv
-    me = str(os.getpid())
+    me = _own_pid()
     parent: dict = {}
     live: set = set()
     for line in ps_output.splitlines():
@@ -192,9 +228,9 @@ def watcher_trees(ps_output: Optional[str] = None, is_watcher: Optional[Callable
     """
     if ps_output is None:
         try:
-            ps_output = subprocess.run(["ps", "-Ao", "pid,ppid,args"],
+            ps_output = subprocess.run(_ps("-Ao", "pid,ppid,args"),
                                        capture_output=True, text=True,
-                                       timeout=5).stdout
+                                       timeout=PS_LIST_TIMEOUT).stdout
         except Exception:  # noqa: BLE001
             return {}
     parent, _live = ps_watcher_index(ps_output, is_watcher)
@@ -282,7 +318,12 @@ def canonical_inbox(path: Optional[str]) -> Optional[str]:
     /private symlink prefix cannot make one directory look like two."""
     if not path:
         return None
-    return os.path.realpath(os.path.expanduser(path.strip()))
+    path = path.strip()
+    if WINDOWS:
+        # Git Bash names a drive /f/...; one case and one separator, as the filesystem compares.
+        path = re.sub(r"^/([A-Za-z])(?=/|$)", lambda m: m.group(1) + ":", path)
+        return os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+    return os.path.realpath(os.path.expanduser(path))
 
 
 def flat_inbox(argv: str) -> Optional[str]:
@@ -323,8 +364,8 @@ def role_present(role: str, inbox: Optional[str] = None, ps_output: Optional[str
     """
     if ps_output is None:
         try:
-            result = run(["ps", "-Ao", "pid,ppid,args"],
-                         capture_output=True, text=True, timeout=5)
+            result = run(_ps("-Ao", "pid,ppid,args"),
+                         capture_output=True, text=True, timeout=PS_LIST_TIMEOUT)
         except Exception:  # noqa: BLE001
             return None
         # run() doesn't raise on a non-zero exit -- checked explicitly, or a
@@ -333,7 +374,7 @@ def role_present(role: str, inbox: Optional[str] = None, ps_output: Optional[str
             return None
         ps_output = result.stdout
     want = canonical_inbox(inbox)
-    me = str(os.getpid())
+    me = _own_pid()
     saw_undecidable = False
     for line in ps_output.splitlines():
         parts = line.split(None, 2)
@@ -385,15 +426,15 @@ def inbox_holders(inbox: str, exclude_pid=None, ps_output: Optional[str] = None,
     announcer at all, which is worse than the duplicate the check prevents."""
     if ps_output is None:
         try:
-            result = run(["ps", "-Ao", "pid,ppid,args"],
-                         capture_output=True, text=True, timeout=5)
+            result = run(_ps("-Ao", "pid,ppid,args"),
+                         capture_output=True, text=True, timeout=PS_LIST_TIMEOUT)
         except Exception:  # noqa: BLE001
             return InboxHolders(False, [], 0)
         if getattr(result, "returncode", None) != 0:
             return InboxHolders(False, [], 0)
         ps_output = result.stdout
     want = canonical_inbox(inbox)
-    skip = {str(os.getpid()), str(exclude_pid) if exclude_pid else ""}
+    skip = {_own_pid(), str(exclude_pid) if exclude_pid else ""}
     holders: List[tuple] = []
     undecided = 0
     for line in ps_output.splitlines():
@@ -431,15 +472,15 @@ def standby_present(inbox: str, ps_output: Optional[str] = None,
     cannot find it. None when the snapshot is unobservable or undecidable."""
     if ps_output is None:
         try:
-            result = run(["ps", "-Ao", "pid,ppid,args"],
-                         capture_output=True, text=True, timeout=5)
+            result = run(_ps("-Ao", "pid,ppid,args"),
+                         capture_output=True, text=True, timeout=PS_LIST_TIMEOUT)
         except Exception:  # noqa: BLE001
             return None
         if getattr(result, "returncode", None) != 0:
             return None
         ps_output = result.stdout
     want = canonical_inbox(inbox)
-    me = str(os.getpid())
+    me = _own_pid()
     saw_undecidable = False
     for line in ps_output.splitlines():
         parts = line.split(None, 2)

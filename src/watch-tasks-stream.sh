@@ -59,6 +59,19 @@ source "$__SCRIPT_DIR/inbox-resolve.sh"
 source "$__SCRIPT_DIR/agent/task-event-handler-lookup.sh"
 # shellcheck source=tasks-dir-resolve.sh
 source "$__SCRIPT_DIR/tasks-dir-resolve.sh"
+# Windows-only helpers. A tree without the file (macOS, Linux) launches as it always did.
+if [ -r "$__SCRIPT_DIR/agent/host-proc.sh" ]; then
+  # shellcheck source=agent/host-proc.sh
+  . "$__SCRIPT_DIR/agent/host-proc.sh"
+else
+  sutando_host_windows() { return 1; }
+  sutando_native_path() { printf '%s\n' "$1"; }
+fi
+if sutando_host_windows; then
+  # ps, pgrep, pkill and fswatch for Git Bash; it defines nothing on any other host.
+  # shellcheck source=agent/host-posix-tools.sh
+  source "$__SCRIPT_DIR/agent/host-posix-tools.sh"
+fi
 __REPO_ROOT="$(cd "$__SCRIPT_DIR/.." && pwd)"
 
 # --role/--inbox are stripped before the positional TASKS_DIR check below so a
@@ -100,7 +113,17 @@ WATCHER_PID=$$
 # chain is intact: a Monitor's shell wrapper outlives a SIGKILLed core. None found: never self-exit.
 WATCHER_OWNER_PID=""
 WATCHER_OWNER_START=""
-if [ "$WATCHER_ROLE" = "session" ]; then
+# Windows only: the shell of the tool call that runs this watcher. Ending that call ends this one shell and
+# not its process group, so the watcher would live on unread and hold the inbox: it ends with the shell.
+WATCHER_TASK_SHELL=""
+if [ "$WATCHER_ROLE" = "session" ] && sutando_host_windows; then
+  # The CLI is a native process above this shell's MSYS tree; it has no start time ps can read.
+  read -r WATCHER_OWNER_PID WATCHER_TASK_SHELL <<< "$(sutando_native_owner_and_task_shell claude codex)"
+  WATCHER_OWNER_START="${WATCHER_OWNER_PID:+native}"
+  WATCHER_WINPID="$(cat "/proc/$$/winpid" 2>/dev/null)"
+  # Without this watcher's own Windows pid a listing cannot be told from a failed one.
+  [ -n "$WATCHER_WINPID" ] || { WATCHER_OWNER_PID=""; WATCHER_TASK_SHELL=""; }
+elif [ "$WATCHER_ROLE" = "session" ]; then
   __p="$PPID"
   for _ in $(seq 1 32); do
     case "$__p" in ''|0|1|*[!0-9]*) break ;; esac
@@ -236,6 +259,7 @@ trap release_start_lock EXIT
 # announcer at all, which is worse than the duplicate this check prevents.
 __my_kind="$WATCHER_ROLE"
 __holders="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/watcher_identity.py" inbox-holders --inbox "$TASKS_DIR_ABS" --exclude "$$" 2>/dev/null)" || __holders="unobserved"
+__holders="${__holders//$'\r'/}"  # a native Python ends its lines with CRLF
 case "$__holders" in
   none) ;;
   unobserved|"")
@@ -243,7 +267,44 @@ case "$__holders" in
   *)
     while IFS=' ' read -r __hpid __hrole; do
       [ -n "$__hpid" ] || continue
-      if [ -z "$FORCE_RESTART" ]; then
+      # Windows: nobody reads a session watcher whose tool call has ended. It should leave by itself; one that
+      # does not is replaced. One whose call is alive, or cannot be judged, keeps the inbox.
+      __htakeover=""
+      __hstate=""
+      if [ -z "$FORCE_RESTART" ] && sutando_host_windows \
+         && [ "$__my_kind" = "session" ] && [ "$__hrole" = "session" ]; then
+        # A holder whose tool call has only just ended is still listed, and may read as
+        # whole, for the few seconds it takes to notice: look again before calling it a holder.
+        for _ in $(seq 1 10); do
+          kill -0 "$__hpid" 2>/dev/null || { __hstate="left"; break; }
+          __hstate="$(sutando_msys_launcher_state "$__hpid" claude codex)"
+          [ "$__hstate" = "gone" ] && break
+          sleep 1
+        done
+        kill -0 "$__hpid" 2>/dev/null || __hstate="left"
+      fi
+      if [ "$__hstate" = "left" ]; then
+        echo "watch-tasks-stream: session watcher pid $__hpid on $TASKS_DIR_ABS left while this one was starting; taking the inbox" >&2
+        continue
+      fi
+      if [ "$__hstate" = "gone" ]; then
+        echo "watch-tasks-stream: session watcher pid $__hpid on $TASKS_DIR_ABS outlived the tool call that started it; waiting for it to leave" >&2
+        __hgone=""
+        for _ in $(seq 1 45); do
+          kill -0 "$__hpid" 2>/dev/null || { __hgone=1; break; }
+          sleep 1
+        done
+        if [ -n "$__hgone" ]; then
+          echo "watch-tasks-stream: it has left; taking the inbox" >&2
+          continue
+        fi
+        # Asked again: one failed look at its parents also reads as gone, and its reader may be alive.
+        if [ "$(sutando_msys_launcher_state "$__hpid" claude codex)" = "gone" ]; then
+          echo "watch-tasks-stream: it is still there after 45s; replacing it" >&2
+          __htakeover=1
+        fi
+      fi
+      if [ -z "$FORCE_RESTART" ] && [ -z "$__htakeover" ]; then
         if [ "$__my_kind" = "session" ] && [ "$__hrole" = "standby" ]; then
           continue   # the designed handoff: the standby leaves once this watcher is ready
         fi
@@ -278,7 +339,7 @@ case "$__holders" in
         echo "watch-tasks-stream: $TASKS_DIR_ABS is already watched by pid $__hpid ($__hrole); exiting 0. Use --force-restart to replace it." >&2
         exit 0
       fi
-      echo "watch-tasks-stream: --force-restart: stopping watcher pid $__hpid ($__hrole) on $TASKS_DIR_ABS" >&2
+      echo "watch-tasks-stream: $([ -n "$__htakeover" ] && echo "orphaned holder" || echo "--force-restart"): stopping watcher pid $__hpid ($__hrole) on $TASKS_DIR_ABS" >&2
       # A parent that has not reaped the holder leaves a zombie that kill -0
       # still sees; its fswatch child is collected first so it cannot linger.
       # Each child is captured with its start time: a recycled pid has another.
@@ -357,7 +418,7 @@ case "$__holders" in
     done <<< "$__holders"
     ;;
 esac
-unset __try __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
+unset __try __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled __htakeover __hgone
 unset -f __holder_live __still_holder __abort_blind 2>/dev/null || true
 # Optional task handlers run synchronously, inline -- see run_handler_now().
 HANDLER_STATE_READY=""
@@ -386,6 +447,7 @@ if [ -z "${SUTANDO_INSTANCE_ID:-}" ]; then
     echo "watch-tasks-stream: could not resolve the task-event-handler config path" >&2
     exit 1
   }
+  HANDLER_CONFIG_PATH="$(sutando_native_path "$HANDLER_CONFIG_PATH")"  # no backslashes: dirname reads only /
   HANDLER_CONFIG_DIR="$(dirname "$HANDLER_CONFIG_PATH")"
   # fswatch names this directory by its physical path; handle_event compares to it.
   if [ -n "$HANDLER_CONFIG_PATH" ]; then
@@ -1310,21 +1372,28 @@ fi
 # is kept, so fswatch's death still reads as EOF. 0: still up half a second later; 1: it was not.
 FSWATCH_READER_OPEN=""
 FSWATCH_STARTED_AT=0
+open_event_reader() { exec 3< "$WATCH_RUNTIME_DIR/events"; }
 launch_fswatch() {
+  local args=(--event Created --event Renamed --event Updated "${fswatch_paths[@]}")
   if [ -z "$FSWATCH_READER_OPEN" ]; then
     exec 4<> "$WATCH_RUNTIME_DIR/events"  # read-write never waits, and lets the next open through
-    exec 3< "$WATCH_RUNTIME_DIR/events"
-    FSWATCH_READER_OPEN=1
+    if { open_event_reader; } 2>/dev/null; then
+      FSWATCH_READER_OPEN=1
+    else
+      # Older Git for Windows: its FIFOs refuse this second open, and lose events after a writer has left.
+      exec 4>&-
+      FSWATCH_READER_OPEN=unnamed
+    fi
   fi
-  exec 4> "$WATCH_RUNTIME_DIR/events"
-  fswatch \
-    -l 0.5 \
-    --event Created \
-    --event Renamed \
-    --event Updated \
-    "${fswatch_paths[@]}" >&4 2>/dev/null 3<&- 4>&- &
-  FSWATCH_PID=$!
-  exec 4>&-
+  if [ "$FSWATCH_READER_OPEN" = unnamed ]; then
+    exec 3< <(fswatch -l 0.5 "${args[@]}" 2>/dev/null 3<&-)  # an unnamed pipe, a new one per launch
+    FSWATCH_PID=$!
+  else
+    exec 4> "$WATCH_RUNTIME_DIR/events"
+    fswatch -l 0.5 "${args[@]}" >&4 2>/dev/null 3<&- 4>&- &
+    FSWATCH_PID=$!
+    exec 4>&-
+  fi
   FSWATCH_STARTED_AT="$(date +%s)"
   local _
   for _ in 1 2 3 4 5; do
@@ -1437,7 +1506,7 @@ elif ! inbox_in_workspace "$TASKS_DIR_ABS" "$WORKSPACE_DIR" \
   # A foreign inbox resolved to this workspace (an inherited SUTANDO_WORKSPACE_DIR): never unready its own watcher.
   echo "watch-tasks-stream: not stamping $PID_FILE: inbox $TASKS_DIR_ABS is outside $WORKSPACE_DIR and the sentinel names live watcher pid $(cat "$PID_FILE" 2>/dev/null)" >&2
 else
-  echo "$$" > "$PID_FILE"
+  echo "$$" > "$PID_FILE" && sentinel_record_native "$PID_FILE" "$SUTANDO_PY_BIN"
 fi
 # The sentinel is what a waiting starter's scan will see: the lock's job is done.
 release_start_lock
@@ -1446,8 +1515,15 @@ release_start_lock
 # INJECTED, never located: a core helper may run a path it is handed but must not
 # find an optional skill itself (docs/architecture-boundaries.md). Unset = no beat.
 if [ -n "${SUTANDO_WATCHER_BEAT:-}" ] && [ -f "${SUTANDO_WATCHER_BEAT}" ]; then
+  WATCHER_BEAT_WATCH=(--parent-pid "$$")
+  if sutando_host_windows; then
+    # The interpreter there is native: $$ is an MSYS pid it cannot ask about, and its OS
+    # parent is a forked stub, never this shell. It watches this shell's Windows pid instead.
+    __beat_winpid="$(cat "/proc/$$/winpid" 2>/dev/null)"
+    [ -n "$__beat_winpid" ] && WATCHER_BEAT_WATCH=(--watch-pid "$__beat_winpid")
+  fi
   "$SUTANDO_PY_BIN" "$SUTANDO_WATCHER_BEAT" --workspace "$WORKSPACE_DIR" \
-      --kind watcher --id "${SUTANDO_INSTANCE_ID:-core}" --parent-pid "$$" >/dev/null 2>&1 &
+      --kind watcher --id "${SUTANDO_INSTANCE_ID:-core}" "${WATCHER_BEAT_WATCH[@]}" >/dev/null 2>&1 &
   WATCHER_BEAT_PID=$!
 fi
 # A session watcher lives only as long as the core that owns it: a SIGKILLed core
@@ -1470,8 +1546,26 @@ if [ -n "$WATCHER_OWNER_PID" ] && [ -n "$WATCHER_MARK" ]; then
         [ -z "$now" ] && kill -0 "$WATCHER_PID" 2>/dev/null && continue
         exit 0
       fi
+      if sutando_host_windows; then
+        # One listing answers for the owner and for the tool call's shell. Either counts as gone only on two looks
+        # in a row, each on a listing that still shows this watcher: a cut-short list proves nothing.
+        rows="$(sutando_proc_rows)" || { last_look=""; continue; }
+        read -r look owner_began shell_began <<< "$(printf '%s\n' "$rows" | sutando_owner_look_in \
+          "$WATCHER_WINPID" "$WATCHER_OWNER_PID" "$WATCHER_TASK_SHELL" "${owner_began:-}" "${shell_began:-}")"
+        case "$look" in
+          owner|task) [ "$look" = "${last_look:-}" ] || { last_look="$look"; continue; } ;;
+          *) last_look=""; continue ;;
+        esac
+        if [ "$look" = "task" ]; then
+          say "the tool call that started this watcher (shell pid $WATCHER_TASK_SHELL) has ended; exiting so the next watcher can take the inbox"
+          term_until_gone "$WATCHER_PID" "$WATCHER_MARK" 20 3 || say "the watcher did not exit after 20 TERMs; NOT stopped"
+          exit 0
+        fi
+        stat=gone
+      else
       read -r stat start <<< "$(ps -o stat=,lstart= -p "$WATCHER_OWNER_PID" 2>/dev/null)"
       [ "${stat#Z}" = "$stat" ] && [ "$start" = "$WATCHER_OWNER_START" ] && continue
+      fi
       # An empty answer about a pid that still exists is ps failing, not the owner gone.
       [ -z "$stat" ] && kill -0 "$WATCHER_OWNER_PID" 2>/dev/null && continue
       say "the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
@@ -1485,15 +1579,19 @@ fi
 # The standby is the supervisor's to stop (its session also hosts the supervisor,
 # the only re-arm); sweep once it is gone, but never wait on it forever.
 if [ "$WATCHER_ROLE" = "session" ]; then
-  STANDBY_DEADLINE=$(( $(date +%s) + ${SUTANDO_STANDBY_STOP_TIMEOUT:-15} ))
+  # Windows: noticing this watcher and stopping the notifier takes the supervisor up to about 20 s on a busy PC.
+  STANDBY_WAIT=15; sutando_host_windows && STANDBY_WAIT=45
+  STANDBY_WAIT="${SUTANDO_STANDBY_STOP_TIMEOUT:-$STANDBY_WAIT}"
+  STANDBY_DEADLINE=$(( $(date +%s) + STANDBY_WAIT ))
   standby="unknown"
   while [ "$(date +%s)" -lt "$STANDBY_DEADLINE" ]; do
     standby="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/watcher_identity.py" standby-present --inbox "$TASKS_DIR_ABS" 2>/dev/null)" || standby="unknown"
+    standby="${standby%$'\r'}"
     [ "$standby" = "no" ] && break
     sleep 0.5
   done
   if [ "$standby" != "no" ]; then
-    echo "watch-tasks-stream: standby watcher still present after ${SUTANDO_STANDBY_STOP_TIMEOUT:-15}s; sweeping anyway" >&2
+    echo "watch-tasks-stream: standby watcher still present after ${STANDBY_WAIT}s; sweeping anyway" >&2
   fi
   # Buffered task events belong to the sorted backlog, not arrival-order replay.
   # Preserve config events; dispatch still reads the config at each decision.

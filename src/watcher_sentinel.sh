@@ -44,7 +44,18 @@ sentinel_path_for() {
     echo "watcher_sentinel: could not resolve the sentinel path" >&2
     return 1
   fi
+  case "${OSTYPE:-}" in msys*|cygwin*) out="${out%$'\r'}" ;; esac
   printf '%s' "$out"
+}
+
+sentinel_record_native() {
+  local path="$1" py="$2" here
+  case "${OSTYPE:-}" in
+    msys*|cygwin*)
+      here="$(dirname "${BASH_SOURCE[0]}")"
+      "$py" "$here/watcher_native_pid.py" "$path" "$$" "$(cat "/proc/$$/winpid" 2>/dev/null)" || :
+      ;;
+  esac
 }
 
 # Every sentinel present, historic name first, one per line. A caller that asks
@@ -168,6 +179,13 @@ sentinel_release_if_owner() {
   content="$(cat "$claim" 2>/dev/null || true)"
 
   if [ "$content" = "$expected_pid" ]; then
+    case "${OSTYPE:-}" in
+      msys*|cygwin*)
+        if [ -n "${SUTANDO_PY_BIN:-}" ]; then
+          "$SUTANDO_PY_BIN" "$(dirname "${BASH_SOURCE[0]}")/watcher_native_pid.py" --retire "$pid_file" "$claim" || :
+        fi
+        ;;
+    esac
     rm -f "$claim"
     return 0
   fi

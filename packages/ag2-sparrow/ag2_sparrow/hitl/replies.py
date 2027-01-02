@@ -80,17 +80,30 @@ def is_room_question_reply(event: Dict[str, Any]) -> bool:
     )
 
 
+def parts_with(req: HumanRequirement, action_id: str, answer: Any) -> List[str]:
+    """The words in a tap's answer (a string, or an object's `text` and `note`), each once: the
+    button's own id or label is not words."""
+    said = (answer.get("text"), answer.get("note")) if isinstance(answer, dict) else (answer,)
+    pressed = {t.casefold() for a in req.actions if a.id == action_id for t in (a.id, a.label)}
+    words = (s.strip() for s in said if isinstance(s, str))
+    return list(dict.fromkeys(w for w in words if w.casefold() not in pressed and w))
+
+
+def words_with(req: HumanRequirement, action_id: str, answer: Any) -> str:
+    return "\n".join(parts_with(req, action_id, answer))
+
+
 def typed_words(req: HumanRequirement, reply: ActionReply) -> str:
-    """What the owner typed with a tap, else "": the button's own id or label is not words."""
-    words = reply.answer.strip() if isinstance(reply.answer, str) else ""
-    pressed = {t.casefold() for a in req.actions if a.id == reply.action_id for t in (a.id, a.label)}
-    return "" if words.casefold() in pressed else words
+    """What the owner typed with a tap, else ""."""
+    return words_with(req, reply.action_id, reply.answer)
 
 
 def _as_text(reply: ActionReply) -> ActionReply:
     """The reply with an answer that is not text (a list, an object) written out, so that a Yes waits for
-    it too. An empty one says nothing."""
-    if reply.answer is None or isinstance(reply.answer, str) or reply.answer in ([], {}):
+    it too. An object of `text` and `note` strings is read as it is. An empty one says nothing."""
+    plain = isinstance(reply.answer, dict) and set(reply.answer) <= {"text", "note"} and all(
+        v is None or isinstance(v, str) for v in reply.answer.values())
+    if plain or reply.answer is None or isinstance(reply.answer, str) or reply.answer == []:
         return reply
     return dataclasses.replace(reply, answer=json.dumps(reply.answer, ensure_ascii=False, default=str))
 
@@ -189,7 +202,7 @@ class HitlReplyHandler:
         # whom that turn is for.
         self.last_asker = ""
         # What the owner typed with that click, for `turn_text`.
-        self.last_typed = ""
+        self.last_typed = []
         # The message owed to an agent for words typed with a tap (owed_words); the caller keeps
         # the tap on the task path with it, whether or not the button still applied.
         self.last_words = ""
@@ -212,7 +225,7 @@ class HitlReplyHandler:
         self.last_reason = ""
         self.last_turn = False
         self.last_asker = ""
-        self.last_typed = ""
+        self.last_typed = []
         self.last_words = ""
         # AUTHORIZATION — the whole point: only the owner resolves.
         if not self._owner or actor != self._owner:
@@ -366,16 +379,31 @@ class HitlReplyHandler:
     def _owe_turn(self, req: HumanRequirement, reply: ActionReply) -> None:
         self.last_turn = True
         self.last_asker = asker_of(req)
-        self.last_typed = typed_words(req, reply)
+        self.last_typed = parts_with(req, reply.action_id, reply.answer)
         self._turn_card = req
 
     def turn_text(self, text: str) -> str:
         """The body of the turn a click causes: the task's own text, with the words typed with the tap
         added after it unless it already carries them (a client may send them only as `answer`)."""
-        words, said = self.last_typed, _reply_text(text)
-        if not words or said.strip() == words or match_action(self._turn_card, said)[1] == words:
+        parts, said = self.last_typed, _reply_text(text)
+        if not parts or self._carries(said, "\n".join(parts)):
+            return text
+        words = "\n".join(w for w in parts if not self._carries(said, w))
+        if not words:
             return text
         return f"{text}: {words}" if text.strip() else words
+
+    def _carries(self, said: str, words: str) -> bool:
+        """Whether the message is these words, alone or after the tapped button's name."""
+        flat, tail = " ".join(said.split()), " ".join(words.split())
+        if flat == tail or match_action(self._turn_card, said)[1] == words:
+            return True
+        head = flat[:-len(tail)] if flat.endswith(tail) else ""
+        name = head.rstrip(" ,")
+        if name == head:
+            return False
+        action, note = match_action(self._turn_card, name)
+        return action is not None and note is None
 
     def _resume_hand_off(self, card: HumanRequirement, reply: ActionReply, actor: str, event: Dict[str, Any]) -> None:
         """A stop between accepting a tap and handing its button over leaves the card in progress with no
@@ -447,9 +475,9 @@ class HitlReplyHandler:
     def _taken_words(card: HumanRequirement, eid: str) -> str:
         """The words typed with the tap this card took, when `eid` is another tap; "" when there were none, or
         when which tap it took was not kept."""
-        if not card.accepted_event or card.accepted_event == eid or not isinstance(card.answer, str):
+        if not card.accepted_event or card.accepted_event == eid:
             return ""
-        return card.answer.strip()
+        return words_with(card, card.chosen_action, card.answer)
 
     def _same_click_redelivered(self, reply: ActionReply):
         """The Action when `reply` is the very tap already applied to a turn-requesting requirement (in

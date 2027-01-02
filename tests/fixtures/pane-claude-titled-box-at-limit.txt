@@ -1,0 +1,23 @@
+› Prompt from the task-watch plugin
+❯ TASK_FILE: task-0000000000000000a1.txt
+  ⎿  You've hit your Fable limit · resets Jan 3 at 1am (America/Los_Angeles)
+     Use your limit reset to reset it now: clau.de/reset
+     /usage-credits to finish what you’re working on.
+
+› Prompt from the task-watch plugin
+❯ TASK_FILE: task-0000000000000000b2.txt
+  ⎿  You've hit your Fable limit · resets Jan 3 at 1am (America/Los_Angeles)
+     Use your limit reset to reset it now: clau.de/reset
+     /usage-credits to finish what you’re working on.
+                                        ✔ Update installed · Restart to update
+ Prompt from the task-watch plugin: TASK_FILE: task-0000000000000000c3000000… ─
+❯ continue
+────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 2:20pm · clau.de/wrap-up ·
+  /usage-credits to keep using Claude Code
+  Fable 5.2 · 7d 99% · Fable 100% · me@example.com · Example Org…
+  ⏵⏵ bypass permissions on · 17 shells · ↓ to manage
+
+  ⏺ main
+  ◯ general-purpose  waiting on 1 shell · Fix the first example…
+  ◯ general-purpose  waiting on 1 shell · Draft the second example…

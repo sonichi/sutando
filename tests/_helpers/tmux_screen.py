@@ -10,7 +10,7 @@ from pathlib import Path
 HAS_TMUX = bool(shutil.which("tmux"))
 
 
-def shown(screens: "dict[str, str]", columns: int = 80, rows: int = 24) -> "dict[str, str]":
+def shown(screens: "dict[str, str]", columns: int = 80, rows: int = 25) -> "dict[str, str]":
     """Each of `screens` drawn in a pane of a throwaway server and read with `capture-pane -e -J`, without the empty rows
     below it. Without tmux they come back as they are."""
     if not HAS_TMUX:

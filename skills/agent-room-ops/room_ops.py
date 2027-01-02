@@ -31,7 +31,8 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
 
 Every subcommand prints a structured JSON result and **exits 0** for any
 structured result (a graceful `ok:false` "no context / no-op" is not a failed
-task); usage errors exit 2. `--strict`, placed BEFORE the subcommand, is the
+task); usage errors exit 2. `say` and `mention` into the owner's DM exit 4, with nothing sent, when an
+installed `message_gate` has a question; the same command again goes out. `--strict`, placed BEFORE the subcommand, is the
 opt-in exception: it exits 1 on `ok:false`, for shell callers that gate on the
 exit code. The default is unchanged. See SKILL.md for the boundary + the parity epic.
 `events stream` is the one JSONL surface: one compact JSON line per delivered
@@ -87,6 +88,50 @@ def _record_say(res):
         turn_ledger.record_send("room", res.get("room_id") or "")
     except Exception:
         pass
+
+
+def _message_question(room_id, thread_root, text):
+    """What an installed skill's `message_gate` (skills/MANIFEST.md) asks before `text` goes to the owner's
+    DM, or "". Any fault, in a gate or in finding one, lets the message go."""
+    if not _gateway._core_src_on_path():
+        return ""
+    import importlib.util
+    try:
+        import connections
+        import skill_roots
+        from workspace_default import resolve_workspace
+        workspace = resolve_workspace(migrate=False)
+        if not connections.is_owner_dm(room_id, workspace):
+            return ""
+        roots = skill_roots.skill_roots(workspace)
+        gates = skill_roots.declared_scripts("message_gate", roots, (".py",))
+        broken = {n for n, _ in skill_roots.declared_values("message_gate", roots)} - {n for n, _ in gates}
+    except Exception as e:  # noqa: BLE001 - a message never waits on a gate
+        print(f"message gates not run ({type(e).__name__})", file=sys.stderr)
+        return ""
+    for name in sorted(broken):
+        print(f"message gate of {name} not run (its script is missing or outside the skill)", file=sys.stderr)
+    for name, script in gates:
+        try:
+            spec = importlib.util.spec_from_file_location("message_gate", script)
+            gate = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(gate)
+            question = gate.check_message(room_id, thread_root, text, workspace)
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            print(f"message gate of {name} not run ({type(e).__name__})", file=sys.stderr)
+            continue
+        if question:
+            return str(question)
+    return ""
+
+
+def _held(a):
+    """True when a gate asks about this `say` or `mention`: the question is printed and nothing is sent."""
+    question = "" if a.machine_notice else _message_question(a.room_id, a.thread_root, a.message)
+    if question:
+        print(json.dumps({"ok": False, "room_id": a.room_id, "state": "not_sent", "posted": False,
+                          "reason": question}, indent=2, ensure_ascii=False))
+    return bool(question)
 
 
 def _strict_rc(res, strict):
@@ -334,6 +379,10 @@ def _run(argv):
             "--task-file", dest="task_file", default=None,
             help="the task this post answers: in a pool worker's session it posts as the agent "
                  "the task was addressed to (its own, or the core's)")
+    for name in ("say", "mention"):
+        sub.choices[name].add_argument(
+            "--machine-notice", action="store_true",
+            help="a script writes this text and can't answer a question: skip the installed message gates")
 
     ap.add_argument("--strict", action="store_true",
                     help="exit 1 on ok:false; must precede the subcommand (default: always 0)")
@@ -377,6 +426,8 @@ def _run(argv):
     elif a.cmd == "resolve":
         res = _resolve.resolve_user(a.handle)
     elif a.cmd == "mention":
+        if _held(a):
+            return 4
         res = _mention.mention(a.handle, a.message, a.room_id, a.agent_mxid, reply_to=a.reply_to,
                                **({"thread_root": a.thread_root} if a.thread_root else {}))
     elif a.cmd == "history":
@@ -415,6 +466,8 @@ def _run(argv):
             _kw["extra_content"] = _extra
         if a.thread_root:
             _kw["thread_root"] = a.thread_root
+        if _held(a):
+            return 4
         res = _say.say(a.message, a.room_id, a.agent_mxid, **_kw)
         _record_say(res)
     elif a.cmd == "skills":

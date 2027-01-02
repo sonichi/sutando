@@ -37,7 +37,7 @@ class HumanShapeTests(unittest.TestCase):
     def _body(cmd):
         """The message argument. Asserting over the joined argv puts the repo path
         in the subject, so a checkout under /tmp/tmp.jrjxccG0z6 fails on "cc"."""
-        return cmd[-2]
+        return cmd[4]
 
     def test_dict_human_does_not_raise(self):
         """The defect: a structured human record crashed the send."""

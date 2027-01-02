@@ -13,15 +13,22 @@ is a commitment. Record it in the same turn, from the task that carried it:
 python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
   --quote "<his exact words>" --link <message permalink> --holder <agent id that will do it> \
   --trigger <spec> --do "<the action>" --from <task id> [--deadline <ISO with offset>] \
-  --summary "<one line the agents room and the owner may read>" [--waits-on "<what the date waits for>"]
+  --summary "<one line the agents room and the owner may read>" [--time-is owner|person|outside [--waits-on "<who or what>"]]
 ```
 
-Time what only agents do (a read, a review, a small fix) in minutes from now. A time more than two hours
-away names what it waits for: `add` refuses a `--deadline` (or a `time:` trigger without one) past
-`COMMITMENTS_FAR_DEADLINE_MIN` (120; 0 turns the check off) unless `--waits-on` says what it waits for
-(a person, a version cut-off, a freeze, a running check); reminders show it. One date per chain, set from
-the outcome backward. The reason is shown in `list` on this computer, and in a reminder or notice only for a row that has a `--summary`; a row without one shows none of it. The tool does not check the reason's words, so with a `--summary` they reach the room: keep private words out of it. A time the owner named ("on Thursday at 9")
-is a valid reason and is never moved: pass `--waits-on "the owner's own time"`. Only the recording
+**Work that waits for an agent takes an event as its trigger, never a clock:** the agent's reply, or a pull
+request that is ready, merged or deployed. The row fires when it happens. What you can start yourself takes a
+time in minutes from now. An event may never come: for a reminder, add a `--deadline` in minutes to its trigger.
+
+`add` refuses a `--deadline` (or a `time:` trigger without one) more than `COMMITMENTS_FAR_DEADLINE_MIN` (120; 0
+turns the check off) away unless `--time-is` says whose time it is:
+
+- `owner`: the owner named it ("on Thursday at 9"). It is never moved.
+- `person`: another person's own time. `--waits-on` says whose.
+- `outside`: an event no agent decides, such as a version cut-off or a freeze. `--waits-on` says which.
+
+An agent's draft, review or answer is none of these. One date per chain, set from the outcome backward. The reason is shown in `list` on this computer, and in a reminder or notice only for a row that has a `--summary`; a row without one shows none of it. The tool does not check the reason's words, so with a `--summary` they reach the room: keep private words out of it.
+Only the recording
 computer keeps the reason; the shared table has no column for it, so another agent's view of a row shows
 the date without it.
 
@@ -35,7 +42,9 @@ It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to 
 | spec | fires when |
 | --- | --- |
 | `pr:OWNER/REPO#N:merged` | the PR is merged (`gh pr view`) |
+| `pr:OWNER/REPO#N:ready` | approved, not a draft, and no check red or still running (or already merged) |
 | `pr:OWNER/REPO#N:deployed[:WORKFLOW]` | merged, and a run of WORKFLOW (default: a workflow whose name has "deploy") on the merge commit concluded success |
+| any `pr:` event, the pull request closed without a merge | the row turns due once and says so: give it a new event or drop it |
 | `time:<ISO with offset>` | that time has passed |
 | `reply:<room>/<@person>` | that person posted in the room after the row was made |
 | `reply:<room>/<$event>` | a message replying in or threaded on that event came after it |
@@ -64,7 +73,9 @@ python3 skills/commitments/scripts/commitments.py due
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
 commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
 `config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
-and prints each due row. That mention is one plain sentence with what was promised and by when; the text
+and prints each due row. That mention is one plain sentence with what was promised and by when. When one
+pass reminds a holder of several rows recorded on this computer, they go as one message: a line for each
+summary (10 at most, then how many more), and only a count of the rows without one. The text
 with the id and commands is for agents and is never posted. A holder on this computer finds the row's id with
 `commitments.py list --holder <its id>`, to close it. When the commitments room is the owner's own DM
 nothing is posted there at all: `due` prints the whole reminder once, as a line starting `PASS ON to <holder>`,
