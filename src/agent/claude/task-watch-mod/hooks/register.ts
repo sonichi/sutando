@@ -2,7 +2,7 @@
 // tasks that arrive mid-turn after the next tool result.
 
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { MIN_CLAUDE_VERSION } from './version'
+import { MIN_CLAUDE_VERSION, STOP_EVENT_VERSION } from './version'
 
 const PLUGIN = 'task-watch'
 const MOD_DIR = '/src/agent/claude/task-watch-mod'
@@ -235,6 +235,16 @@ export function ownStopNotice(n: number, worker: string): string {
   ].join(' ')
 }
 
+/** The same after a turn that was cut off with no Stop heard: Claude Code takes nothing new, and nobody is said to have pressed anything. */
+export function cutOffHoldNotice(n: number, worker: string): string {
+  const terminal = worker ? "that worker's terminal" : 'my core terminal'
+  return [
+    `${n} new message${n === 1 ? ' is' : 's are'} waiting for me: the last turn of ${sessionName(worker)} was cut off and Claude Code takes nothing new since.`,
+    'I saw nobody press Esc or Stop; a full context can be the cause.',
+    `To fix it, type "go on" into ${terminal}; the waiting messages then go out in order.`,
+  ].join(' ')
+}
+
 /** "1:08 AM", on this computer's clock. */
 function clockTime(ms: number): string {
   const d = new Date(ms)
@@ -448,6 +458,17 @@ export class TaskWatch {
   private stillNoted = false
   // The turn that ended last was stopped by our own Escape (noteOwnStop), not by the person.
   private ownStop = false
+  // Whether this engine tells of a person's Stop (session.stop), and whether one stands.
+  // `undefined`: not known, one from before this module loaded may still stand.
+  hearsStops = false
+  private stopHeard: boolean | undefined = undefined
+  // That Stop came after the person's last prompt: the turn this prompt starts does not clear it.
+  private stopAfterPrompt = false
+  // How the last main turn ended, in the engine's word.
+  private lastEnd: unknown = undefined
+  // Typed after a turn that ended by itself: each task once, and nothing more until a turn has answered again.
+  private typedAlone = new Set<string>()
+  private aloneSpent = false
   private stuck: Stuck | null = null
   // The owner was told that the session is stuck, and has not heard since that it works again.
   private toldStuck = false
@@ -484,8 +505,20 @@ export class TaskWatch {
     this.origin = origin
     if (!this.turnRunning) this.queuedAtStop = false
     if (origin === undefined || !PERSON_ORIGINS.has(origin)) return
+    this.stopAfterPrompt = false
     if (this.turnRunning) this.askedMidTurn ||= this.paused || this.stopSeen
     else if (this.paused) this.personSpoke = true
+  }
+
+  /** The engine's `session.stop`: somebody, or an app, pressed Stop. */
+  stopPressed(from = ''): void {
+    this.stopHeard = this.stopAfterPrompt = true
+    this.note(`a Stop was pressed${from && ` (${from})`}`)
+  }
+
+  /** The last turn died of an error and no Stop was heard. False where the engine can't tell: then the hold stays a person's. */
+  private endedByItself(): boolean {
+    return this.hearsStops && this.stopHeard === false && this.lastEnd === 'error'
   }
 
   // turn.start and turn.complete also fire for each subagent's loop, with its `agentId`; only the main
@@ -497,6 +530,7 @@ export class TaskWatch {
     if (this.origin !== undefined && PERSON_ORIGINS.has(this.origin)) {
       this.askedMidTurn = this.queuedAtStop
       this.stopSeen = this.queuedAtStop
+      if (!this.queuedAtStop && !this.stopAfterPrompt) this.stopHeard = false
     }
     this.queuedAtStop = false
     this.ownStop = false
@@ -542,6 +576,8 @@ export class TaskWatch {
     }
     if (ours.length && died && !this.turnTools) this.failedStart('a turn without a tool call', ours)
     this.turnBy = undefined
+    this.lastEnd = how.reason
+    if (answered) this.aloneSpent = false
     if (how.reason === 'aborted') {
       this.stopSeen = true
       this.askedMidTurn = false         // stopped again, after what they typed
@@ -713,8 +749,10 @@ export class TaskWatch {
     this.personSpoke = false
     this.stillNoted = false
     this.note(`a Stop stands (${why}): holding announcements, no submit until the person sends input`)
+    this.note(`the last turn ended as ${String(this.lastEnd)}; a Stop pressed since: ${!this.hearsStops || this.stopHeard === undefined ? 'not known' : this.stopHeard ? 'yes' : 'no'}`)
     this.showWaiting()
     if (this.askedMidTurn && !this.turnRunning) detach(this.goOnForPerson())
+    else if (this.endedByItself() && !this.turnRunning) detach(this.goOnForPerson(true))
     if (this.holdOn) return
     this.holdOn = true
     detach(this.watchHold(++this.holdId))
@@ -750,10 +788,11 @@ export class TaskWatch {
    * The person typed during a turn while a Stop stood, and the turn took the line in: for the engine nobody has sent
    * input, so it goes on refusing. They asked to go on, so the next held announcement is typed for them through the
    * shared sender, never over text that stands there; as input of its own it ends the Stop, and lift does the rest.
+   * `alone`: nobody asked, but nobody pressed Stop either (endedByItself). The same way, once: the turn may die again.
    */
-  private async goOnForPerson(): Promise<void> {
+  private async goOnForPerson(alone = false): Promise<void> {
     const turns = this.mainTurns
-    const over = () => this.stopped || !this.paused || this.turnRunning || this.mainTurns !== turns || !this.askedMidTurn
+    const over = () => this.stopped || !this.paused || this.turnRunning || this.mainTurns !== turns || (alone ? !this.endedByItself() : !this.askedMidTurn)
     await this.host.sleep(QUEUED_LINE_MS)
     if (over()) return                  // it started a turn of its own
     this.origin = undefined
@@ -776,20 +815,29 @@ export class TaskWatch {
         // Nothing to type: they asked to go on, so no hold is left; the next task that is refused comes back here.
         this.paused = false
         this.started()
-        this.stopSeen = this.askedMidTurn = true
+        if (!alone) this.stopSeen = this.askedMidTurn = true
         return
       }
       const name = taskNames(left)[0]
+      if (alone && (this.aloneSpent || this.typedAlone.has(name))) return
       await this.recall([name])         // the typed line has no room for the warning; its first tool result brings it
       if (over()) return
+      if (alone) {
+        this.aloneSpent = true
+        this.typedAlone.add(name)
+      }
       const out = socket && pane
         ? await this.host.run(['bash', '-c', GO_ON_SH, 'bash', `${this.repo}/scripts/tmux-send-line.sh`, socket, pane, `TASK_FILE: ${name}`], 60_000) : null
       const rc = out === null ? null : /rc=(\d+)\s*$/.exec(out)?.[1] ?? null
-      if (rc !== last || rc === null) this.note(`the person typed during a turn, which the engine does not count: typing ${name} for them (${rc === null ? 'not possible here' : `exit ${rc}`})`)
+      if (rc !== last || rc === null) this.note(`${alone ? `the last turn ended by itself and nobody pressed Stop: typing ${name} once` : `the person typed during a turn, which the engine does not count: typing ${name} for them`} (${rc === null ? 'not possible here' : `exit ${rc}`})`)
       last = rc
       if (rc === '0') return
-      if (!over()) this.host.status(`${this.ann.count()} waiting — type once more to resume`)
+      if (!over()) this.host.status(alone ? `${this.ann.count()} waiting — type anything to resume` : `${this.ann.count()} waiting — type once more to resume`)
       if (rc === null || GO_ON_UNSURE.has(rc)) return
+      if (alone) {          // a definite "not typed"
+        this.aloneSpent = false
+        this.typedAlone.delete(name)
+      }
       await this.host.sleep(GO_ON_AGAIN_MS)
     }
   }
@@ -892,6 +940,12 @@ export class TaskWatch {
     return { end: rc === null || !DEFINITE_NON_PUBLISH.has(rc) ? 'unknown' : 'failed', rc }
   }
 
+  private holdWords(n: number, worker: string): string {
+    if (this.ownStop) return ownStopNotice(n, worker)
+    const cut = this.lastEnd === 'error' || this.lastEnd === 'aborted'
+    return this.hearsStops && this.stopHeard === false && cut ? cutOffHoldNotice(n, worker) : holdNotice(n)
+  }
+
   /**
    * One owner notice per hold. True when it is out, its outcome is unknown, or the hold ended; false (a definite
    * non-publish) to try again.
@@ -900,7 +954,7 @@ export class TaskWatch {
     let n = 0
     const worker = await this.workerId()
     // Input that ended the hold meanwhile means no notice, and the count is current.
-    const { end, rc } = await this.publish(notice, () => (this.holding(hold) && (n = this.ann.count()) ? (this.ownStop ? ownStopNotice(n, worker) : holdNotice(n)) : null))
+    const { end, rc } = await this.publish(notice, () => (this.holding(hold) && (n = this.ann.count()) ? this.holdWords(n, worker) : null))
     if (end === 'skipped') return !this.holding(hold)
     if (end === 'sent') {
       this.note(`told the owner: ${n} task(s) held behind a Stop${rc === '0' ? '' : ' (published, its directory sync unconfirmed)'}`)
@@ -1461,6 +1515,7 @@ export class TaskWatch {
             if (this.stopped) return
             if (seen === 'ours' || (seen === 'other' && this.doubted === text)) {
               this.started()
+              if (seen === 'ours') this.stopHeard ??= false     // taken under no Stop from before this module loaded
               this.doubted = null
               this.note(seen === 'ours' ? `submit #${id} confirmed: a main turn started with it` : `submit #${id} taken as delivered: a second main turn started with other text`)
               continue
@@ -1711,6 +1766,7 @@ export const register: Register = (on) => {
     const noticeS = Number(await $.env.get('SUTANDO_TASK_WATCH_HOLD_NOTICE_S'))
     const w = new TaskWatch(host, repo, SUBMIT_TIMEOUT_MS, TURN_START_WAIT_MS, noticeS > 0 ? noticeS * 1000 : HOLD_NOTICE_MS)
     watch = w
+    w.hearsStops = versionAtLeast(have, STOP_EVENT_VERSION)
     detach(w.run().finally(() => { w.stopped = true }))
     return started
   })
@@ -1750,8 +1806,14 @@ export const register: Register = (on) => {
     return withTaskContext(result, () => w.midTurn(e.agentId, next.signal))
   }).catch(($, e, next) => next(e)) // A hook that fails or overruns: next replays the tool's own result, untouched.
 
-  // session.stop is not hooked here: on an engine without that event (2.1.322 has none) naming it stops this
-  // whole module loading. The hold starts from the `{ drop }` a refused submit answers with; see stopStands.
+  // By the group, never by name: an engine that does not know session.stop (2.1.322) would refuse the whole module.
+  on('session.*', async (_$, e, next) => {
+    if (String(next.event) === 'session.stop') {
+      const by = e as { source?: unknown; via?: unknown }
+      watch?.stopPressed([by.source, by.via].filter((x) => typeof x === 'string').join(', '))
+    }
+    return next(e as never) as never
+  })
 
   on('session.end', async ($, e, next) => {
     watch?.end(String(e.reason))
