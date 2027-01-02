@@ -22,6 +22,7 @@ import runtime_observation
 import tmux_pane_keys
 from delivery import task_dispatch
 from _helpers.codex_rows import IMPORT
+from _helpers.hermetic_env import hermetic_env
 
 TMUX = shutil.which("tmux") if os.name != "nt" else None
 TASK = "task-a.txt"
@@ -216,7 +217,8 @@ exec bash "{REPO}/src/tmux-pane-keys.sh" "$@"
                 motion="idle", condition="healthy", reason=None, core_incarnation=process_incarnation.incarnation(pid)), self.ws)
 
     def tmux(self, *args):
-        r = subprocess.run([TMUX, "-S", self.sock, *args], env=self.env, capture_output=True, text=True, timeout=10)
+        r = subprocess.run([TMUX, "-S", self.sock, *args], env=hermetic_env(self.top, **self.env),
+                           capture_output=True, text=True, timeout=10)
         self.assertEqual(r.returncode, 0, r.stderr)
         if "new-session" in args:
             self.assertNotIn("error creating", r.stderr)
@@ -234,7 +236,8 @@ exec bash "{REPO}/src/tmux-pane-keys.sh" "$@"
 
     def deliver(self, *args):
         done = subprocess.run(["bash", str(self.notifier), *(args or ("--event", TASK))],
-                              env=self.env, capture_output=True, text=True, timeout=45, start_new_session=True)
+                              env=hermetic_env(self.top, **self.env), capture_output=True, text=True, timeout=45,
+                              start_new_session=True)
         self.assertIn(done.returncode, (0, 1), done.stderr)
         self.said = done.stderr
         return done.returncode
