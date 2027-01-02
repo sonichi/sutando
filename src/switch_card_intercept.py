@@ -281,20 +281,21 @@ def say_in_room(results_dir: Path, filename: str, line: str) -> bool:
     return True
 
 
-_LONG_TOKEN = re.compile(r"[A-Za-z0-9_+=-]{24,}")
+# An email address, or anything long enough to be a credential.
+_PRIVATE = re.compile(r"[^\s@\"'<>()]+@[^\s@\"'<>()]+|[A-Za-z0-9_+=-]{24,}")
 
 
 def last_error(done) -> str:
-    """What a card script that failed said last, for the log: the `why` or `say` it printed, else its last
-    stderr line. One line, cut short, with anything long enough to be a credential left out."""
+    """What a card script that failed said last, for the log: the `why` it printed, else its last stderr
+    line; never its `say`, which can name an account. One line, cut short, with _PRIVATE left out."""
     said = ""
     try:
         out = json.loads((done.stdout or "").strip().splitlines()[-1])
-        said = str(out.get("why") or out.get("say") or "") if isinstance(out, dict) else ""
+        said = str(out.get("why") or "") if isinstance(out, dict) else ""
     except (ValueError, IndexError):
         pass
-    said = said or (str(done.stderr or "").strip().splitlines() or ["no output"])[-1]
-    return _LONG_TOKEN.sub("…", " ".join(said.split()))[:200]
+    said = said or (str(done.stderr or "").strip().splitlines() or ["no reason given"])[-1]
+    return _PRIVATE.sub("…", " ".join(said.split()))[:200]
 
 
 def start_error(exc: BaseException) -> str:

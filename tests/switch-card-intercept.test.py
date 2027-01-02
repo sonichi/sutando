@@ -255,7 +255,12 @@ class Intercept(unittest.TestCase):
                 ("json", json.dumps({"status": "failed", "why": f"HTTP 401 for {secret}"}), "", 1, "exit 1: HTTP 401 for …"),
                 ("stderr", "", f"Traceback\nModuleNotFoundError: No module named 'x' {secret}\n", 1,
                  "exit 1: ModuleNotFoundError: No module named 'x' …"),
-                ("silent", "", "", 2, "exit 2: no output")):
+                ("address", json.dumps({"status": "failed", "why": "no sign-in for <jo.doe+x@example.com>, sorry"}), "", 1,
+                 "exit 1: no sign-in for <…>, sorry"),
+                ("stderr address", "", "KeyError: 'jo.doe@example.com'\n", 1, "exit 1: KeyError: '…'"),
+                ("say only", json.dumps({"status": "failed", "say": "jo.doe@example.com is signed out"}), "", 1,
+                 "exit 1: no reason given"),
+                ("silent", "", "", 2, "exit 2: no reason given")):
             said = []
             self.assertFalse(sci.post({"kind": "model", "room": "!dm:s.space"}, self.ws, REPO, log=said.append,
                                       run=lambda argv, **kw: subprocess.CompletedProcess(argv, rc, stdout=out, stderr=err)))
