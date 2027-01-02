@@ -112,6 +112,13 @@ class InProgress(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(ab.main(["in-progress"]), 2)
 
+    def test_handed_over_is_the_running_phase(self):
+        self.assertFalse(ab.handed_over(self.ws, "task-a"))
+        for phase in ab.PHASES:
+            with self.subTest(phase):
+                self.snap(phase=phase)
+                self.assertEqual(ab.handed_over(self.ws, "task-a"), phase == "RUNNING")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,6 +82,15 @@ the same supervisor pid; the second handoff took 12 s.
 
 ## The session watcher hosted by the task-watch Mod (Claude seats)
 
+A task can be announced twice: the standby has typed it into the session, and the session's own
+watcher, which starts a moment later, finds no result yet. So when a session was already told about a
+task and it is still open (its phase in the activity record is `RUNNING`), the watcher prints
+one more line below `TASK_FILE:`, in either hosting mode: `NOTE: you may already be working on this
+task. If you are, go on and do not start it a second time. If not, do it now.` The same line comes
+when a watcher is started again, or after a restart of the core, and it is just as true there. A pool
+worker's tasks don't get it: the router marks them before the worker hears of them. The Mod keeps the
+line with its task when it names the task in the middle of a turn.
+
 A `Monitor` ends at its 30-minute timeout and the session has to re-arm it. On a Claude seat the
 same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/task-watch-mod/`:
 
@@ -90,7 +99,7 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   --inbox <inbox>`, and spawns the unchanged `watch-tasks-stream.sh <inbox> --role session --inbox
   <inbox>` only on `no` or `unknown`. The script keeps priority order, the queue count, the standby
   hand-off and its own holder check.
-- Each `TASK_FILE: <name>` line, with the `QUEUE:` line that follows it, is submitted with
+- Each `TASK_FILE: <name>` line, with the `NOTE:` line (below) and the `QUEUE:` line that follow it, is submitted with
   `$.prompt.submit`, so the session gets the text a `Monitor` notification carries. Nothing else is
   ever submitted: only a plain file name (or an absolute path ending in one) passes, the Mod never
   reads a task file's body, and the session still reads the task's headers (`access_tier`, sender,

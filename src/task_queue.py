@@ -21,7 +21,9 @@ folder, and the count is then what waits THERE, never the core's queue):
   task_queue.py pending [--inbox D]              the list, JSON
   task_queue.py position --task-file P [--inbox D]  {depth, position}, JSON
   task_queue.py waiting --task-file P [--inbox D]   how many OTHER tasks are pending, a bare integer,
-                                                 and (without --inbox) the snapshot is refreshed
+                                                 and (without --inbox) the snapshot is refreshed;
+                                                 with --again, ` again` follows it when a session was
+                                                 told about the task before
   task_queue.py snapshot                         write state/task-queue.json
 """
 from __future__ import annotations
@@ -135,6 +137,15 @@ def write_snapshot(workspace: Path | None = None) -> Path | None:
     return write_status(SNAPSHOT_NAME, {"ts": int(time.time()), "depth": len(queue), "pending": queue}, workspace=ws)
 
 
+def _handed_over(workspace: Path | None, task_id: str) -> bool:
+    """activity_bus.handed_over; the count is printed even when that module or a sound record is missing."""
+    try:
+        from activity_bus import handed_over
+        return handed_over(workspace or resolve_workspace(), task_id)
+    except Exception:  # noqa: BLE001 - only the note depends on it
+        return False
+
+
 def _workspace_of(task_file: str | None, workspace: str | None) -> Path | None:
     if workspace:
         return Path(workspace)
@@ -150,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="the pending task queue")
     ap.add_argument("cmd", choices=("pending", "position", "waiting", "snapshot"))
     ap.add_argument("--task-file"); ap.add_argument("--task-id"); ap.add_argument("--workspace")
+    ap.add_argument("--again", action="store_true")
     ap.add_argument("--inbox", help="the announcing watcher's directory when it is not <workspace>/tasks")
     try:
         a = ap.parse_args(argv)
@@ -175,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             # The snapshot is the core's queue; a worker inbox's count never overwrites it.
             if not inbox:
                 write_snapshot(ws)
-            print(n)
+            print(f"{n} again" if a.again and _handed_over(ws, tid) else n)
     except SystemExit:
         return 0
     except Exception as exc:  # noqa: BLE001 - never fail the dispatch path
