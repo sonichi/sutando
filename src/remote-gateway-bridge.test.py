@@ -2797,8 +2797,8 @@ def main() -> int:
         try:
             _cut_by = "returned %d bytes" % len(rtc._download_bytes(_base + "/short", {"User-Agent": "t"}, 100000))
         except Exception as e:
-            _cut_by = "raised: %s" % type(e).__name__
-        check(_cut_by == "raised: IncompleteRead",
+            _cut_by = "raised: %s" % e
+        check("raised" in _cut_by and "8192 of 18000" in _cut_by,
               f"under a pass deadline a body shorter than its Content-Length raises ({_cut_by})")
         check(_fetch_outcome("/full", 100000) == "returned 18000 bytes",
               "under a pass deadline a body as long as its Content-Length is returned whole")

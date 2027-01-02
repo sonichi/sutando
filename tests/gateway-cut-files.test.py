@@ -23,19 +23,27 @@ FILE = b"0123456789" * 10
 class Media(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     case = "whole"
+    asked, cuts = [], 0     # the Range header of each request; how many cut answers before a whole one
 
     def log_message(self, *a):
         pass
 
     def do_GET(self):
         self.close_connection = True
+        Media.asked.append(self.headers.get("Range"))
+        if self.case == "cut, then whole" and len(Media.asked) > self.cuts:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(FILE)))
+            self.end_headers()
+            self.wfile.write(FILE)
+            return
         body = b"" if self.case == "empty" else FILE if self.case in ("whole", "chunked", "whole, no length") else FILE[:40]
         self.send_response(200)
         if self.case.startswith("chunked"):
             self.send_header("Transfer-Encoding", "chunked")
             body = b"%x\r\n%s\r\n" % (len(FILE), body) + (b"0\r\n\r\n" if self.case == "chunked" else b"")
         elif "no length" not in self.case:
-            self.send_header("Content-Length", str(len(FILE) if self.case == "cut" else len(body)))
+            self.send_header("Content-Length", str(len(FILE) if self.case.startswith("cut") else len(body)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -54,7 +62,9 @@ class CutFiles(unittest.TestCase):
         for name, value in (("URL", base), ("TOKEN", "t"), ("MEDIA_DIR", out)):
             self.enterContext(mock.patch.object(gw, name, value))
         n, shown = len(FILE), "My report size=5.pdf"
+        self.enterContext(mock.patch.object(gw, "MEDIA_RETRY_WAIT_S", 0.0))
         lost = "couldn't be downloaded completely"
+        short, empty = (f"{lost} ({x})" for x in (f"40 of {n} bytes arrived", "empty answer"))
         unsure = "may be incomplete (nothing says how many bytes it has)"
 
         def differs(said, came):
@@ -62,7 +72,7 @@ class CutFiles(unittest.TestCase):
         for within in (None, 5):        # the long-running bridge, and the hook's one bounded pass
             for case, said, kept, note in (
                     # The connection shows it: fewer bytes than announced, a broken chunk, no body at all.
-                    ("cut", 0, 0, lost), ("cut", n, 0, lost), ("chunked cut", n, 0, lost), ("empty", 0, 0, lost), ("empty", n, 0, lost),
+                    ("cut", 0, 0, short), ("cut", n, 0, short), ("chunked cut", n, 0, lost), ("empty", 0, 0, empty), ("empty", n, 0, empty),
                     # The answer looks whole: the message's size may only raise a doubt, since the sender's app wrote it.
                     ("whole", 0, n, ""), ("whole", n, n, ""), ("chunked", 0, n, ""), ("chunked", n, n, ""),
                     ("length corrected", n, 40, differs(n, 40)), ("whole", n + 20000, n, differs(n + 20000, n)),
@@ -82,6 +92,31 @@ class CutFiles(unittest.TestCase):
                                      if note else "")
                     self.assertEqual([len(Path(r.locator).read_bytes()) for r in refs], [kept] if kept else [])
                     self.assertEqual(text == sent, not kept)
+
+    def test_a_cut_file_is_asked_for_again_whole(self):
+        base = self.serve()
+        self.enterContext(mock.patch.object(gw, "MEDIA_RETRY_WAIT_S", 0.0))
+        for within in (None, 5):
+            end = None if within is None else time.monotonic() + within
+            for cuts, got in ((1, FILE), (gw.MEDIA_TRIES - 1, FILE), (gw.MEDIA_TRIES, None)):
+                with self.subTest(cuts=cuts, within=within), mock.patch.object(gw, "_log"), \
+                        mock.patch.dict(gw._PASS, {"media_deadline": end}):
+                    Media.case, Media.cuts, Media.asked = "cut, then whole", cuts, []
+                    if got is None:
+                        with self.assertRaises(gw._MediaCut):
+                            gw._download_bytes(f"{base}/m", {}, 1000)
+                    else:
+                        self.assertEqual(gw._download_bytes(f"{base}/m", {}, 1000), got)
+                    self.assertEqual(Media.asked, [None] * min(cuts + 1, gw.MEDIA_TRIES))
+
+    def test_no_second_try_starts_past_the_deadline(self):
+        base = self.serve()
+        Media.case, Media.asked = "cut", []
+        with mock.patch.object(gw, "MEDIA_RETRY_WAIT_S", 60.0), mock.patch.object(gw, "_log"), \
+                mock.patch.dict(gw._PASS, {"media_deadline": time.monotonic() + 30}), \
+                self.assertRaises(gw._MediaCut):
+            gw._download_bytes(f"{base}/m", {}, 1000)
+        self.assertEqual(len(Media.asked), 1)
 
     def test_a_file_that_could_not_be_loaded_or_saved_is_named(self):
         sent = f"[{gw.MEDIA_MARKER_TAG}: http://relay/v1/media/hs/id name=a.txt] hi"
