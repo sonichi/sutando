@@ -78,7 +78,6 @@ class Routing(unittest.TestCase):
             "my thread, upper case": {"you_in_thread": "TRUE"},
             "replied to me": {"replied_to_you": "true"},
             "my thread": {"you_in_thread": "true"},
-            "owner mention": {"owner_mentioned": "true"},
             "owner addressed": {"addressed_via": "owner"},
             "dm": {"channel_kind": "dm"},
             "unknown event": {"event_type": "room.renamed"},
@@ -86,6 +85,8 @@ class Routing(unittest.TestCase):
         for mod in (at, VENDORED):
             for name, h in cases.items():
                 self.assertEqual(self.resolve(mod, task_text(**h)), "none", f"{mod.__name__}: {name}")
+            self.assertTrue(self.resolve(mod, task_text(owner_mentioned="true")).endswith(
+                "owner-mention/SKILL.md"), mod.__name__)
             # Another event keeps its own playbook.
             self.assertTrue(self.resolve(mod, task_text(event_type="room.joined")).endswith(
                 "room-onboard/SKILL.md"))
