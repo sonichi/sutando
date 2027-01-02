@@ -54,6 +54,7 @@ unit() {  # unit <verdict per poll...>; prints the alerts and log lines it saw
       SUTANDO_NOTIFIER_ALERT_GRACE SUTANDO_NOTIFIER_ALERT_REPEAT SUTANDO_NOTIFIER_SCRIPT
     # shellcheck source=/dev/null
     source "$SUPERVISOR"
+    ROLE_STATE_DIR=""      # each poll takes one verdict: Windows would keep an answer on the real clock
     target_alive() { [ -s "$verdicts" ]; }
     session_role_verdict() { head -n 1 "$verdicts"; tail -n +2 "$verdicts" > "$verdicts.n"; mv "$verdicts.n" "$verdicts"; }
     now_s() { cat "$clock"; }
@@ -275,6 +276,7 @@ e2e() {
       SUTANDO_NOTIFIER_ALERT_GRACE SUTANDO_NOTIFIER_SCRIPT SUTANDO_NOTIFIER_PY PUB_RC_FILE
     # shellcheck source=/dev/null
     source "$SUPERVISOR"
+    ROLE_STATE_DIR=""
     target_alive() { [ -s "$verdicts" ]; }
     session_role_verdict() { head -n 1 "$verdicts"; tail -n +2 "$verdicts" > "$verdicts.n"; mv "$verdicts.n" "$verdicts"; }
     now_s() { cat "$clock"; }
@@ -359,6 +361,7 @@ retry_unit() {  # retry_unit <verdict per poll...>; prints each unwatched_alert 
       SUTANDO_NOTIFIER_ALERT_GRACE SUTANDO_NOTIFIER_SCRIPT
     # shellcheck source=/dev/null
     source "$SUPERVISOR"
+    ROLE_STATE_DIR=""
     target_alive() { [ -s "$verdicts" ]; }
     session_role_verdict() { head -n 1 "$verdicts"; tail -n +2 "$verdicts" > "$verdicts.n"; mv "$verdicts.n" "$verdicts"; }
     now_s() { cat "$clock"; }
@@ -391,6 +394,7 @@ fail_unit() {  # fail_unit <verdict per poll...>
       SUTANDO_NOTIFIER_ALERT_GRACE SUTANDO_NOTIFIER_ALERT_REPEAT SUTANDO_NOTIFIER_SCRIPT
     # shellcheck source=/dev/null
     source "$SUPERVISOR"
+    ROLE_STATE_DIR=""
     target_alive() { [ -s "$verdicts" ]; }
     session_role_verdict() { head -n 1 "$verdicts"; tail -n +2 "$verdicts" > "$verdicts.n"; mv "$verdicts.n" "$verdicts"; }
     now_s() { cat "$clock"; }
