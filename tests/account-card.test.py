@@ -166,7 +166,9 @@ def codex_read_from(home_holder):
 
 # A stand-in for macOS `security` on PATH: items in a JSON file, every argv logged; never the real Keychain.
 FAKE_SECURITY = r'''#!/usr/bin/env python3
-import json, shlex, sys
+import json, sys
+sys.path.insert(0, "@HELPERS@")
+from fake_security import split_line
 STORE, LOG = %r, %r
 def load():
     try:
@@ -225,10 +227,10 @@ def main(argv, stdin):
     items, rc = load(), 0
     if argv == ["-i"]:
         for line in stdin:
-            if len(line.encode()) > 4096:
+            if len(line.encode()) >= 4096:
                 rc = 1
                 continue
-            rc = run(shlex.split(line), items)
+            rc = run(split_line(line), items)
     else:
         rc = run(argv, items)
     with open(STORE, "w") as f:
@@ -236,7 +238,7 @@ def main(argv, stdin):
     return rc
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:], sys.stdin))
-'''
+'''.replace("@HELPERS@", str(Path(__file__).resolve().parent / "_helpers"))
 
 REAL_RUN = subprocess.run
 
@@ -2210,9 +2212,34 @@ class SelfRunClaude(SelfRunBase):
         calls = len(self.security_log.read_text().splitlines())
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertRegex(out["say"], r"^Couldn't switch to alice@example\.com · Acme: the sign-in is too large to "
-                                     r"write safely \(it is 4\.\d KB; about 3\.\d KB fits\)\. Nothing changed\.$")
+                                     r"write safely \(it is 4\.\d KB, 4\.5 KB of it sign-ins of connected apps; about "
+                                     r"[34]\.\d KB fits\)\. Nothing changed\. Trying again won't help\. To use it, sign in "
+                                     r"to alice@example\.com · Acme on the computer itself: type /login in Claude Code where "
+                                     r"this sign-in is used\. Or use /mcp there to clear the sign-in of a connected app you "
+                                     r"no longer use, then pick alice@example\.com · Acme on the account card again\.$")
         self.assertEqual(rc, 1)
         self.assertNotIn('["-i"]', self.security_log.read_text().splitlines()[calls:])
+        self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
+
+    def test_a_switch_that_cannot_be_written_is_refused_without_asking_to_confirm(self):
+        self.both_saved()
+        for size, asks in ((3000, True), (4500, False)):
+            with self.subTest(size=size):
+                self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * size}})
+                rc, out = self.tap("Use alice@example.com · Acme", event="$card2", confirm=False,
+                                   source_message_id=f"$size{size}")
+                self.assertEqual(out["status"] == "asked", asks, out)
+                self.assertEqual("type /login in Claude Code" in out["say"], not asks)
+
+    def test_a_record_that_could_not_be_put_back_is_not_replaced(self):
+        self.both_saved()
+        # The sign-in in use is longer than the one picked: the new record fits one line, the old one does not.
+        long_b = dict(OAUTH_B, accessToken=OAUTH_B["accessToken"] + "z" * 1500)
+        self.sign_in(ACCT_B, long_b, other={"mcpOAuth": {"s": "x" * 2500}})
+        before = self.item(self.service)
+        ok, words = acc.signins.switch(self.ws, self.cdir, acc.signins.account_digest(ACCT_A))
+        self.assertFalse(ok)
+        self.assertIn("too large to write safely", words)
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
 
     def test_a_write_that_does_not_read_back_is_reported_and_changes_nothing(self):
@@ -2222,7 +2249,9 @@ class SelfRunClaude(SelfRunBase):
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertEqual(rc, 1)
         self.assertEqual(out["say"], "Couldn't switch to alice@example.com · Acme: the sign-in could not be written "
-                                     "(it did not read back). Nothing changed.")
+                                     "(it did not read back). Nothing changed. Try again. If it fails again, sign in "
+                                     "to alice@example.com · Acme on the computer itself: type /login in Claude Code "
+                                     "where this sign-in is used.")
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
 
     def test_a_key_forgotten_since_the_card_changes_nothing(self):
@@ -2340,7 +2369,7 @@ class SelfRunClaudeEdges(SelfRunBase):
         ka = self.sg.account_digest(ACCT_A)
         before = (self.item(self.service), self.identity())
         self.assertEqual(self.sg.switch(self.ws, self.cdir, "0" * 16),
-                         (False, "That account is no longer saved here. Nothing changed."))
+                         (False, "That account is no longer saved here. Nothing changed. Tap \"Add account\" to sign in to it."))
         real = self.sg._read
 
         def unreadable_saved(service, account=""):
@@ -2360,12 +2389,13 @@ class SelfRunClaudeEdges(SelfRunBase):
         self.assertIn("the current sign-in could not be kept (security exited 51). Nothing changed.", words)
         with mock.patch.object(self.sg, "_locked", side_effect=PermissionError("lock")):
             self.assertEqual(self.sg.switch(self.ws, self.cdir, ka),
-                             (False, "Couldn't switch: PermissionError. Nothing changed."))
+                             (False, "Couldn't switch: PermissionError. Nothing changed. Try again in a moment."))
         self.put_raw("[]")                                 # a record that is not an object
         ok, words = self.sg.switch(self.ws, self.cdir, ka)
         self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: the folder's current "
                                               "sign-in record is not one I can read, so I left it in place. "
-                                              "Nothing changed."))
+                                              "Nothing changed. To use it, sign in to alice@example.com · Acme on the "
+                                              "computer itself: type /login in Claude Code where this sign-in is used."))
         self.sign_in(ACCT_B, OAUTH_B)
         self.assertEqual((self.item(self.service), self.identity()), before)
 
@@ -2415,17 +2445,17 @@ class SelfRunClaudeEdges(SelfRunBase):
 
     def test_the_size_limit_is_checked_before_security_is_asked(self):
         with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
-            self.sg._write(self.service, "me", "x" * 3950)
+            self.sg._write(self.service, "me", "x" * 4050)
         with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
-            self.sg._write(self.service, "me", "é" * 1000)   # not printable ASCII: hex, twice the room
+            self.sg._write(self.service, "me", "é" * 1010)   # not printable ASCII: hex, twice the room
         log = self.security_log.read_text() if self.security_log.exists() else ""
         self.assertNotIn('"-i"', log)
-        self.sg._write(self.service, "me", "x" * 3900)   # printable ASCII just under the line: written whole
-        self.assertEqual(self.item(self.service, "me"), "x" * 3900)
+        self.sg._write(self.service, "me", "x" * 3980)   # printable ASCII just under the line: written whole
+        self.assertEqual(self.item(self.service, "me"), "x" * 3980)
         with self.assertRaises(self.sg.Unwritable) as raised:
             self.sg._write(self.service, "me", "x" * 4600)
         # Sizes only: the refusal says how big and how much fits, never any of the secret.
-        self.assertEqual(str(raised.exception), "too large to write safely (it is 4.6 KB; about 3.9 KB fits)")
+        self.assertEqual(str(raised.exception), "too large to write safely (it is 4.6 KB; about 4.0 KB fits)")
         # Escape-heavy: each quote and backslash takes two bytes on the line, so what fits is only an
         # estimate, never more than the record, and still names no part of it.
         with self.assertRaises(self.sg.Unwritable) as heavy:
@@ -3337,6 +3367,14 @@ class WorkerSwitchConfirmation(WorkerBase):
                          {"worker": WID, "room": WDM, "owner": OWNER, "key": acc.signins.account_digest(ACCT_A),
                           "card": eid, "event": out["event_id"]})
 
+    def test_a_use_that_cannot_be_written_is_refused_without_a_confirmation(self):
+        _, eid = self.card()
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * 4500}})
+        before = len(self.fake.calls)
+        rc, out = self.tap(self.USE, eid)
+        self.assertEqual((rc, out["status"], len(self.fake.calls), self.on()), (2, "refused", before, "bob@work.io"), out)
+        self.assertIn("type /login in Claude Code", out["say"])
+
     def test_a_use_tap_the_client_marked_confirmed_still_only_asks(self):
         _, eid = self.card()
         entry = acc.issued_cards.live(self.ws, eid)
@@ -3794,7 +3832,8 @@ class SelfRunClaudeHealth(SelfRunBase):
             with self.subTest(case=name), patch:
                 ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
                 self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: its saved "
-                                                      "sign-in could not be read. Nothing changed."))
+                                                      "sign-in could not be read. Nothing changed. Tap \"Add account\" "
+                                                      "to sign alice@example.com · Acme in again."))
                 self.unchanged()
         self.sign_in(ACCT_A, OAUTH_A)
 
@@ -3811,7 +3850,8 @@ class SelfRunClaudeHealth(SelfRunBase):
             with self.subTest(case=name), patch, mock.patch.object(self.sg, "_write") as write:
                 ok, words = self.sg.switch(self.ws, self.cdir, self.ka)
                 self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: its saved "
-                                                      "sign-in could not be read. Nothing changed."))
+                                                      "sign-in could not be read. Nothing changed. Tap \"Add account\" "
+                                                      "to sign alice@example.com · Acme in again."))
                 self.unchanged()
                 self.assertEqual(write.call_count, 0)
 

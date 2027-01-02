@@ -1032,6 +1032,11 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
     try:
         if tap and not take_tap(ws, tap, t):
             return _emit({"status": "say", "say": WORKER_ASKED}), "", {}
+        full = signins.no_room(ws, claude_core_dir(), verb)
+        if full:
+            release_tap(ws, tap)
+            audit(ws, headers, verb, "refused:no_room", t)
+            return _emit({"status": "refused", "say": full}, 2), "", {}
         asked = ask_confirm(ws, headers, verb, names[verb], t, core=core, execute=execute)
     except OSError as e:
         asked = {"why": type(e).__name__}
@@ -1598,7 +1603,8 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         ok, words, outcome, state, status = False, POOL_RESTARTS, "refused:pool_restarts", "error", "Not switched"
     else:
         read = read or {}
-        if not read and not WORKER and consent(ws, cdir, key)[1]:
+        # A switch that can't be written is refused by `switch` at once, never after a confirmation.
+        if not read and not WORKER and consent(ws, cdir, key)[1] and not signins.no_room(ws, cdir, key):
             asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute)
             if asked.get("event_id"):
                 audit(ws, headers, audit_key, "asked", t)
