@@ -8,7 +8,7 @@ Usage:
       [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA" \
        --acts-on-answer self] \
       [--kind merge|other --pr <link or owner/repo#N> --users-get-it "next release" --work-together "<why>"] \
-      [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
+      [--replaces <ask-id>] [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
   python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
   python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
 
@@ -267,8 +267,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Send a pending question to the owner and record it.")
     ap.add_argument("question", nargs="?", default="")
     ap.add_argument("--context", default=None,
-                    help="one or two lines of why; choices go in --option. Another context makes it another question: "
-                         "see --pr")
+                    help="one or two lines of why; choices go in --option")
     ap.add_argument("--urgency", choices=("live", "durable"), default="live",
                     help="live also fires the macOS notification; durable sends and records only")
     ap.add_argument("--task-file", default=None,
@@ -286,9 +285,11 @@ def main(argv=None) -> int:
                          "other: it does not. With --pr, a merge card is withdrawn once that pull request is merged or "
                          "has been closed for an hour")
     ap.add_argument("--pr", type=_pr, default=None, metavar="LINK",
-                    help="the pull request this question is about, as its link or owner/repo#N. The same question with "
-                         "the same context and choices asked again about it for the same task closes the older one. With "
-                         "--work-together it withdraws nothing: the other pull requests may still be open")
+                    help="the pull request this question is about, as its link or owner/repo#N. With --work-together it "
+                         "withdraws nothing: the other pull requests may still be open")
+    ap.add_argument("--replaces", metavar="ASK_ID", default=None,
+                    help="an open question you asked yourself that this one takes the place of: it is withdrawn once "
+                         "this one is posted. Without it both stay open, even when they read the same")
     ap.add_argument("--users-get-it", default=None,
                     help="when users get the change, e.g. 'live on merge', 'next release'")
     ap.add_argument("--work-together", metavar="WHY", default=None,
@@ -351,6 +352,13 @@ def main(argv=None) -> int:
         print("\n".join(ask_without_store(args.question, args.context, ws, why, args.default,
                                            args.reason, args.option)))
         return 0
+    replaces = None
+    if args.replaces:
+        replaces, why = (mod.question_to_replace(ws, args.replaces) if hasattr(mod, "question_to_replace")
+                         else (None, "this store cannot withdraw a question"))
+        if replaces is None:
+            print(f"ask-owner: --replaces: {why}. Nothing was sent.", file=sys.stderr)
+            return 2
     dup = reader.open_duplicate(ws, args.question, mod) if args.unless_open else None
     if dup is not None:
         print(f"already open: [{dup.get('ask_id')}] {dup.get('title')} — not filed again")
@@ -362,11 +370,16 @@ def main(argv=None) -> int:
     # One about several pull requests isn't over when this one is.
     if args.pr and args.work_together is None and "pr" in inspect.signature(mod.ask_owner).parameters:
         kw["pr"] = args.pr
+    if replaces:
+        kw["replaces"] = replaces
     store, where = mod.room_store(ws)
     if store is None:
         print(f"room database: not used ({where}); the question is held in the outbox")
     out = mod.ask_owner(args.question, store=store, **kw)
     lines = mod.report_lines(out)
+    if replaces:
+        lines.append(f"replaces: [{replaces}] is withdrawn once this one is posted" if out.get("card") or out.get("room_question")
+                     else f"replaces: nothing. This went out as text, so [{replaces}] stays open")
     if out.get("outbox") and out.get("db_error"):
         print(f"ask-owner: ROOM DATABASE WRITE FAILED ({out['db_error']}); the question is held in "
               f"{out['outbox']} until the next reconcile", file=sys.stderr)

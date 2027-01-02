@@ -613,19 +613,20 @@ def build_card(ask_id: str, question: str, context: Optional[str], host: str,
                default_action: Optional[str], reason: Optional[str], options,
                link: Optional[str] = None, intro: Optional[str] = None, room: str = "",
                who: str = "", by_worker: str = "", asker: str = "", task: Optional[dict] = None,
-               about: Optional[dict] = None):
+               about: Optional[dict] = None, replaces: Optional[str] = None):
     """The question's card, built but not stored, with its id already allocated. `by_worker` names the
     pool worker whose own agent asks it; only that worker's lane posts it. `asker` is the session that
     sends it (`session_asker`), the one `clicks` hands the answer to. `task` is
     `asking_task`'s record; without it the card names no task, as every card made before it was kept.
-    `about` is the pull request it asks about (`pending_questions_pr.about`), if any."""
+    `about` is the pull request it asks about (`pending_questions_pr.about`), if any, and `replaces`
+    the ask id of the question it takes the place of."""
     from hitl.cards import choice_request, new_id  # noqa: PLC0415
     subject = {"ask_id": ask_id, "choices": card_consequences(default_action, options)}
     if by_worker:
         subject["by_worker"] = by_worker
     if asker:
         subject["asker"] = asker
-    subject.update(task or {}, **({"about": about} if about else {}))
+    subject.update(task or {}, **({"about": about} if about else {}), **({"replaces": replaces} if replaces else {}))
     return choice_request(
         card_message(question, context, default_action, reason, options, link, intro),
         card_actions(default_action, options), ask_id, subject,
@@ -670,7 +671,7 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
                    link: Optional[str] = None, intro: Optional[str] = None,
                    default_action: Optional[str] = None, reason: Optional[str] = None,
                    options=(), priority: str = "Medium", manager=None, kind: Optional[str] = None,
-                   pr: Optional[str] = None) -> dict:
+                   pr: Optional[str] = None, replaces: Optional[str] = None) -> dict:
     """Hold the question in the outbox, naming how it is asked: by a card built here (a default or
     options, bound for AG2 Space) but NOT yet stored — the caller writes its row, then calls
     `create_card` — or by the proactive file, queued here. Nothing raises past here: `card_error`
@@ -687,10 +688,8 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
            "card": None, "card_error": None, "room_question": None, "question_error": None,
            "sent_line": None, "undeliverable": None, "outbox": None, "outbox_error": None,
            "question": question_dict(ask_id, question, context, now, default_action, reason, options, priority)}
-    dest, task, about = Destination(), {}, pull.about(
-        question, kind, pr, [f"{label}: {what}" for label, what in card_choices(default_action, options)]
-        if wants_card(default_action, options) else [], context)
-    out.update(about=about, asker=session_asker())
+    dest, task, about = Destination(), {}, pull.about(kind, pr)
+    out.update(about=about, asker=session_asker(), replaces=replaces)
     if task_file:
         try:
             text = Path(task_file).read_text(encoding="utf-8")
@@ -711,7 +710,7 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
                 out["question"]["asked_by"] = agent
             card = build_card(ask_id, question, context, host, default_action, reason, options, link, intro,
                               card_room(dest), who=who, by_worker=by_worker, asker=out["asker"],
-                              task=task, about=about)
+                              task=task, about=about, replaces=replaces)
         except Exception as e:  # noqa: BLE001 — asked as text below
             out["card_error"] = f"{type(e).__name__}: {e}"
     if card is not None:
@@ -750,7 +749,7 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
                           owner=dest.question["owner"], task_id=call["task_id"],
                           prompt=call["arguments"]["prompt"], options=call["arguments"]["options"],
                           mark=mark, choices=marked_ids(default_action, options, mark),
-                          about=out["about"] or None, asker=out["asker"])
+                          about=out["about"] or None, asker=out["asker"], replaces=out["replaces"])
     except Exception as e:  # noqa: BLE001 — asked as a card or text instead
         out["question_error"] = f"{type(e).__name__}: {e}"
         return False

@@ -191,18 +191,16 @@ is a room question, for the core and every pool worker alike:
   answer comes. A close that fails is tried five times over about 14 hours; after that every pass reports it.
   Questions asked before this was recorded are left as they are, and so are those of another agent (a pool
   worker's), whose tasks this session cannot read.
-- **It is asked again, or its pull request is merged.** Name the pull request a question is about with `--pr`;
-  none is ever read from its words or its links. When the same session asks the same about it again in the same
-  room, with the same words, context and choices, for the same task, the older question is closed once the new one
-  has been posted. Case, spacing, backticks and a question mark or full stop at the end don't count as other
-  words. `--users-get-it` is part of the context; `--reason` isn't compared. So keep whatever changes by itself, such as a commit, a time or a
-  count, out of the question and the context; otherwise the repeat isn't recognised and both stay open. Two cards
-  with neither a task nor a room both stay open too. A question in other words is another one, a merge question too:
-  both stay open until each is answered or, for a merge, the pull request is over. Two tasks that ask the same
-  keep a question each, since each waits for its own answer. One sent with `--kind merge` is closed too once
+- **A newer question names it, or its pull request is merged.** Ask with `--replaces <ask id>` when a question
+  takes the place of one this session asked before: the older one is closed once the new one has been posted. The
+  id of its card or row will do; one that isn't a waiting card or room question of this session is refused, and
+  nothing is sent. Nothing else makes a newer question replace an older one. Two that read the same, for the same
+  task and about the same pull request, both stay open, since somebody may be waiting for each answer. So when you
+  ask the same thing twice, name the first one. Name the pull request a question is about with `--pr`; none is ever
+  read from its words or its links. One sent with `--kind merge` is closed too once
   GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a merge over an
-  hour ago. A question sent with `--work-together` is about more than that one pull request, so
-  neither rule applies to it.
+  hour ago. That doesn't apply to a question sent with `--work-together`, which is about more than that one pull
+  request.
 - **What a withdrawn question shows.** The card's last line and the row's Answer say why ("No longer needed:
   #12 is merged."); the server words the last line of a room question itself. A press wins: the card is
   cancelled first, only while nobody has pressed it, and its row is closed after that, by a later pass if this

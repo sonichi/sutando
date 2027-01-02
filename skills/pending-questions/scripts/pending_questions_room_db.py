@@ -57,7 +57,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
-from pending_questions_ended import withdraw_ended
+from pending_questions_ended import replaceable, withdraw_ended
 from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices, RoomClosers
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
@@ -664,12 +664,23 @@ def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:
 
 # ---- the ask ----------------------------------------------------------------------
 
+def question_to_replace(workspace: Path, given: str, manager=None) -> tuple:
+    """(ask id, '') of the waiting question a new one is to take the place of, or (None, why not). It has to be one
+    this session asked; the id of its card or row will do."""
+    ws = Path(workspace)
+    manager = manager or cards.manager_for(ws)
+    ask_id, why = _question_named(manager, given)
+    if ask_id is not None and not replaceable(ws, ask_id, manager):
+        ask_id, why = None, f"{given!r} is no card or room question of this session that still waits for an answer"
+    return ask_id, why and f"{why}; {LIST_PRINTS_IT}"
+
+
 def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live",
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None, store=None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
               options=(), priority: str = "Medium", kind: Optional[str] = None,
-              pr: Optional[str] = None) -> dict:
+              pr: Optional[str] = None, replaces: Optional[str] = None) -> dict:
     """Hold (core), row, card or text, bounded reconcile, notify — each step reported, none raising.
     `store` is this adapter's store; None leaves the question in the outbox. No outbox record,
     no row: the question is still queued to the owner, and the report says it was not held. A
@@ -687,7 +698,7 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
                  "open it any time from that room. Questions are sent to you as they come up, not on a schedule.")
     link = getattr(store, "link", None) if store is not None else None
     out = core_ask.queue_question(question, context, task_file, ws, host, now, link, intro,
-                                  default_action, reason, options, priority, kind=kind, pr=pr)
+                                  default_action, reason, options, priority, kind=kind, pr=pr, replaces=replaces)
     out.update({"reconcile": rec, "record": None, "db_error": out["outbox_error"], "link": link,
                 "macos": None, "macos_fix": None, "history_error": None})
     if (out["proactive_file"] or out["card"]) and intro:
@@ -921,7 +932,7 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
 
 
 def _withdraw_replaced(ws: Path) -> None:
-    """A room question that has just been posted takes the place of an older one like it. What fails here is
+    """A room question that has just been posted takes the place of the one it names. What fails here is
     done, or reported, by the next pass, which also does this for a card once it is posted."""
     with suppress(Exception):
         withdraw_ended(ws, _close_for_good, only_replaced=True)
