@@ -522,7 +522,8 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     back until CARD_AFTER_S after the screen was first seen. An unreadable capture changes nothing."""
     now = time.time() if now is None else now
     if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
-        return False, (memo if not readable else {"tried": list(memo.get("tried", ()))}), None
+        kept = {"why": memo["why"]} if memo.get("why") else {}  # the next card says why, not "no record"
+        return False, (memo if not readable else {"tried": list(memo.get("tried", ())), **kept}), None
     retry = memo.get("retry") or {}
     due = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("at", 0) >= RETRY_S
     waiting = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("since", now) < CARD_AFTER_S

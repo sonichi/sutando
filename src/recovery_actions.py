@@ -583,6 +583,12 @@ ACCOUNT_LINES = {
 }
 
 
+#: Added after a failure line: whether the owner's tap took effect, and what is left to do.
+NOT_DONE = " Your answer was NOT carried out and the session is still stopped on that question: answer it in its terminal."
+ACCOUNT_AFTER = {sag.UNVERIFIED: NOT_DONE, sag.MISMATCH: NOT_DONE,
+                 sag.UNCONFIRMED: " The session may still be stopped."}
+
+
 LEFT = "Left as it is: nothing was pressed. The session waits on this question until it is answered in its terminal."
 REMEMBERED = " From now on a session started on {start} continues on {dest} without asking."
 NOT_REMEMBERED = " This pair could not be remembered, so the next session that asks will ask you again."
@@ -618,7 +624,7 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
     sag.note(target.workspace, ref, target.seat or sag.CORE, got, email, by="owner", now=now)
     if got == sag.ANSWERED:
         return "done", None, f"Continued the session on {dest}.{kept}", {}
-    why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + kept
+    why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + ACCOUNT_AFTER.get(got, "") + kept
     return ("refused" if got in (sag.NOT_SHOWN, sag.MISMATCH) else "failed"), why, why, {}
 
 
