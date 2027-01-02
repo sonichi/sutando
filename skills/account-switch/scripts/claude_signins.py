@@ -1697,8 +1697,11 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             # Unconfirmed now, but an earlier run knew it: a removed account with no parts on record, or one held.
             known = proven is None and (owner in (removed or ()) or (cached.get("fp") == fp and cached.get("held")))
             what = "" if entry is not None or not removed else forgotten_signins.HELD if key in removed or known \
-                else forgotten_signins.could_be(who, removed, acct, _part_keys(acct), proven is not None) \
-                or _under_kept_email(meta, proven, removed)
+                else forgotten_signins.could_be(who, removed, acct, _part_keys(acct), proven is not None)
+            moved_from = ""
+            if entry is None and removed and not what:
+                what = _under_kept_email(meta, proven, removed)
+                moved_from = (meta or {}).get("emailAddress") or ""
             # The removed account under another spelling of its email: so only when the profile says so.
             if what and proven is not None:
                 seen[dkey] = {"fp": fp, "key": key, "held": True}
@@ -1708,7 +1711,8 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             if what:
                 left.append({"key": dkey, "why": UNRESOLVED, "retry": True} if proven is None and not refused else
                             {"key": dkey, "why": UNPLACED, "retry": False, "held": True, "fp": fp,
-                             "name": acct.get("emailAddress") or ""})
+                             "name": acct.get("emailAddress") or "",
+                             **({"kept": moved_from} if moved_from else {})})
                 continue
             try:
                 _keep(ws, accounts, key, acct, oauth)
