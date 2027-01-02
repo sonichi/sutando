@@ -2,8 +2,9 @@
 
 - the owner stopped its task after it was asked, by the server's own record (`NO_ANSWER_NEEDED`). Any other end of
   a task says nothing: an agent asks, ends its task with a reply, and carries on when the answer comes;
-- the same session asked the same again in the same room, for the same task or for none: the same words and choices
-  about the same pull request, and that one is posted. With neither a task nor a room on record it never counts; or
+- the same session asked the same again in the same room, for the same task or for none: the same words, context
+  and choices about the same pull request, and that one is posted. With neither a task nor a room on record, or
+  saved before its context was kept, it never counts; or
 - it asks to merge a pull request that was merged after it was asked, or closed then and over an hour ago.
 
 A press wins. A card is cancelled first, under the store lock a press takes, and its row is closed only after
@@ -134,11 +135,10 @@ class _Question(NamedTuple):
 def _question(ask_id: str, asked, who: str, about: Optional[dict], posted: bool, room, task, own_task=None,
               task_room=None) -> _Question:
     """`room` is where it is asked. Raises when a part of the record has not the form it is written in."""
-    # A merge question saved before its words were kept ends with its pull request, and is the same as no other.
-    wordless = bool(about) and "merge" not in about and about["asks"] == "merge"
-    merge = wordless or bool(about and about.get("merge"))
-    same = (who, room, task or own_task, about["pr"], merge, about["asks"],
-            tuple(about["choices"])) if about and not wordless and (room or task or own_task) else None
+    # One saved before its context was kept is the same as no other. "merge" was the word then for one that asks that.
+    merge = bool(about) and about.get("merge", about["asks"] == "merge")
+    same = (who, room, task or own_task, about["pr"], merge, about["asks"], about["context"],
+            tuple(about["choices"])) if about and "context" in about and (room or task or own_task) else None
     hash((same, room, task))
     return _Question(ask_id, float(asked), same, about["pr"] if merge else None, posted,
                      (task_room or room, task) if (task_room or room) and task else None)
@@ -171,8 +171,8 @@ def _questions(ws: Path, manager, asks: list, live: list, errors: list) -> list:
 
 def _replaced(questions: list) -> dict:
     """{ask id: the reason} for each that a newer one asks again: the same session, in the same room, for the same
-    task (or for none, when the room is known), the same words and choices about the same pull request. Another task's
-    question is not the same: its answer goes to that task, and it ends with that task. Only one the owner can see takes an older one's place."""
+    task (or for none, when the room is known), the same words, context and choices about the same pull request.
+    Another task's question is not the same: its answer goes to that task, and it ends with that task. Only one the owner can see takes an older one's place."""
     newest: dict = {}
     for q in questions:
         if q.same and q.posted:

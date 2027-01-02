@@ -184,21 +184,23 @@ is a room question, for the core and every pool worker alike:
 - **The owner stopped its task.** Every reconcile pass asks the server which of the tasks that asked were
   stopped by the owner (`room.task.list`, this agent's own tasks). An open question of such a task is closed
   with the reason `no_longer_needed`, and its row as Resolved; its decision card is cancelled. One asked after
-  the stop stays, and so does one whose task is listed without the time of its last change. A task that
-  ended in any other way keeps its question: you may ask, end the task with a reply and carry on when the
+  the stop stays, and so does one whose task is listed without the time of its last change. The exception: one
+  asked after the stop but before the server confirmed it is closed too, as the list has no time for the stop
+  itself. A task that ended in any other way keeps its question: you may ask, end the task with a reply and carry on when the
   answer comes. A close that fails is tried five times over about 14 hours; after that every pass reports it.
   Questions asked before this was recorded are left as they are, and so are those of another agent (a pool
   worker's), whose tasks this session cannot read.
 - **It is asked again, or its pull request is merged.** Name the pull request a question is about with `--pr`;
   none is ever read from its words or its links. When the same session asks the same about it again in the same
-  room, with the same words and choices, for the same task, the older question is closed once the new one has been
-  posted. Case, spacing, backticks and a question mark or full stop at the end don't count as other words. Put a
-  commit, a time or a count that changes into `--context`, not into the question, or both stay open. Two cards
-  with neither a task nor a room both stay open too. In other words it is another question, a merge question too:
-  both stay open until each is answered or, for a merge, the pull request is over. The context is never compared.
-  Two tasks that ask the same keep a question each, since each waits for its own answer. One sent with
-  `--kind merge` is closed too once GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a
-  merge over an hour ago. A question sent with `--work-together` is about more than that one pull request, so
+  room, with the same words, context and choices, for the same task, the older question is closed once the new one
+  has been posted. Case, spacing, backticks and a question mark or full stop at the end don't count as other
+  words. `--users-get-it` is part of the context. So keep whatever changes by itself, such as a commit, a time or a
+  count, out of the question and the context; otherwise the repeat isn't recognised and both stay open. Two cards
+  with neither a task nor a room both stay open too. A question in other words is another one, a merge question too:
+  both stay open until each is answered or, for a merge, the pull request is over. Two tasks that ask the same
+  keep a question each, since each waits for its own answer. One sent with `--kind merge` is closed too once
+  GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a merge over an
+  hour ago. A question sent with `--work-together` is about more than that one pull request, so
   neither rule applies to it.
 - **What a withdrawn question shows.** The card's last line and the row's Answer say why ("No longer needed:
   #12 is merged."); the server words the last line of a room question itself. A press wins: the card is

@@ -2323,11 +2323,11 @@ class AboutAPullRequest(_Ws):
 
     def test_only_the_declared_pull_request_and_kind_say_what_a_question_is_about(self):
         self.assertEqual(pull.about("Ship it, then tell them?", "merge", "Acme/App#12", ["Approve:  merge it"]),
-                         {"pr": "acme/app#12", "asks": "ship it, then tell them",
+                         {"pr": "acme/app#12", "asks": "ship it, then tell them", "context": "",
                           "choices": ["approve: merge it"], "merge": True})
         self.assertEqual(pull.about(f"Merge {LINK}?", "merge", None), {})
         for kind in (None, "other"):
-            self.assertEqual(pull.about("Merge  #12?", kind, PR), {"pr": PR, "asks": "merge #12", "choices": [], "merge": False})
+            self.assertEqual(pull.about("Merge  #12?", kind, PR), {"pr": PR, "asks": "merge #12", "context": "", "choices": [], "merge": False})
         for said, same in (("merge `#12`.", True), ("Merge #12", True), ("Merge #12!", False), ("Merge, #12?", False),
                            ("Merge #12??", False)):
             self.assertEqual(pull.about(said, None, PR) == pull.about("Merge #12?", None, PR), same, said)
@@ -2392,12 +2392,41 @@ class AboutAPullRequest(_Ws):
         self.assertEqual([a["pr"] for a in self.cards_about()], ["acme/app#12"])
 
     def test_the_same_question_asked_again_closes_the_older_one(self):
-        old = self.out(qid="rq_1", now=NOW - 9000 + 1000, kind="merge")
-        self.out("merge  #12 now?", kind="merge", qid="rq_2", now=NOW - 9000 + 2000, context="The check passed.")
+        old = self.out(qid="rq_1", now=NOW - 9000 + 1000, kind="merge", context="The check passed.")
+        self.out("merge  #12 now?", kind="merge", qid="rq_2", now=NOW - 9000 + 2000, context="the  check passed")
         self.assertEqual((self.pending("rq_1"), self.pending("rq_2")), (False, True))
         self.assertEqual(self.platform.sent[0][2], {"question_id": "rq_1", "reason": "no_longer_needed"})
         self.assertIn("superseded", self.cells(old)["answer"])
         self.assertEqual(self.platform.pr_reads, [], "a new question waits for no look-up")
+
+    def test_the_same_words_about_another_decision_are_another_question(self):
+        """"Proceed?" with Yes and No twice, and only the context says with what. As room questions and as cards."""
+        ask = dict(default_action=None, reason=None, options=[("Yes", "go on"), ("No", "stop")])
+        for card in (False, True):
+            for contexts, live in ((("Drop the old table.", "Mail every user."), [True, True]), ((None, "Mail every user."), [True, True]),
+                                   (("Mail every user.", None), [True, True]), (("Mail every user.", "mail  every `user`"), [False, True]),
+                                   ((None, " "), [False, True])):
+                with self.subTest(card=card, contexts=contexts):
+                    self.setUp()
+                    asks = [self.card_out("Proceed?", context=c, **ask) if card else
+                            self.out("Proceed?", context=c, qid=f"rq_{n}", now=NOW - 9000 + n, **ask)["ask_id"]
+                            for n, c in enumerate(contexts)]
+                    self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                    self.assertEqual([self.waits(a) for a in asks], live)
+
+    def test_one_saved_before_its_context_was_kept_is_the_same_as_no_other(self):
+        """Saved with its words but no context: also not the same as another saved like it."""
+        kept = pull.about("Merge #12 now?", "merge", PR, ["approve: merge it", "hold: wait"])
+        before = {k: v for k, v in kept.items() if k != "context"}
+        with mock.patch.object(pull, "about", return_value=before):
+            asks = [self.out(kind="merge", qid=f"rq_{n}", now=NOW - 9000 + n)["ask_id"] for n in (1, 2)]
+        asks.append(self.out(kind="merge", qid="rq_3", now=NOW - 9000 + 3)["ask_id"])
+        cards = [self.saved_before(before), self.saved_before(before)]
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual(([self.waits(a) for a in asks], sorted(self.live())), ([True] * 3, sorted(cards)))
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual(([self.waits(a) for a in asks], self.live()), ([False] * 3, []), "its pull request still ends it")
 
     def test_a_merge_asked_in_other_words_is_another_question(self):
         """"Before the release?" still needs its answer when "after the release?" is asked. As room questions and as
@@ -2443,7 +2472,7 @@ class AboutAPullRequest(_Ws):
             self.card_out("Which way for #12?", default_action=None, options=options)
         room_db.reconcile_pass(self.ws)
         self.assertEqual(len(self.live()), 4)
-        last = self.card_out("Which way  for #12?", default_action=None, options=[("A", "one"), ("B", "two")], context="More")
+        last = self.card_out("Which way  for #12?", default_action=None, options=[("A", "one"), ("B", "two")])
         room_db.reconcile_pass(self.ws)
         self.assertEqual((len(self.live()), last in self.live()), (4, True))
 
@@ -2460,6 +2489,25 @@ class AboutAPullRequest(_Ws):
         self.out(now=NOW - 9000 + 2000)
         room_db.reconcile_pass(self.ws)
         self.assertTrue(self.pending("rq_1"))
+
+    def test_two_tasks_known_only_here_keep_a_card_each(self):
+        """The server has no id for these tasks: this computer's own tells them apart, in one room."""
+        mine, theirs = ("".join(line for line in task_text(rule=False).replace("task-local-1", t).splitlines(True)
+                                if not line.startswith("task_id:")) for t in ("task-local-1", "task-local-2"))
+        older, newer = self.card_out_of(mine), self.card_out_of(theirs)
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual(sorted(self.live()), sorted([older, newer]))
+        again = self.card_out_of(mine)
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual(sorted(self.live()), sorted([newer, again]))
+
+    def test_when_users_get_it_counts_as_context(self):
+        for when, cards in (("next release", 1), ("live on merge", 2), ("Next  release.", 2), ("live on merge", 2)):
+            self.command("Merge #12?", "merge", "--pr", PR, "--users-get-it", when, "--context", "The check passed.")
+            for r in room_db.cards.manager_for(self.ws).active():
+                self.posted_card({"card": r.id, "ask_id": r.subject["ask_id"]})
+            self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+            self.assertEqual(len(self.cards_about()), cards, when)
 
     def test_two_tasks_that_ask_the_same_keep_a_question_each(self):
         """The owner stops the newer task: the older one still waits for its answer. In one pass and over two, as
@@ -2496,7 +2544,7 @@ class AboutAPullRequest(_Ws):
         self.assertEqual(sorted(self.live()), sorted(both))
 
     def saved_before(self, about, text=None):
-        """A card stored before a merge question kept its words."""
+        """A card whose facts were kept in an earlier shape."""
         with mock.patch.object(pull, "about", return_value=about):
             return self.posted_card(self.out(text=text or task_text(rule=False), kind="merge"))
 

@@ -285,7 +285,7 @@ def main(argv=None) -> int:
                          "has been closed for an hour")
     ap.add_argument("--pr", type=_pr, default=None, metavar="LINK",
                     help="the pull request this question is about, as its link or owner/repo#N. The same question with "
-                         "the same choices asked again about it for the same task closes the older one. With "
+                         "the same context and choices asked again about it for the same task closes the older one. With "
                          "--work-together it withdraws nothing: the other pull requests may still be open")
     ap.add_argument("--users-get-it", default=None,
                     help="when users get the change, e.g. 'live on merge', 'next release'")

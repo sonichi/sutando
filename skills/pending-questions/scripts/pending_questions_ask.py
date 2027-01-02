@@ -689,7 +689,7 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
            "question": question_dict(ask_id, question, context, now, default_action, reason, options, priority)}
     dest, task, about = Destination(), {}, pull.about(
         question, kind, pr, [f"{label}: {what}" for label, what in card_choices(default_action, options)]
-        if wants_card(default_action, options) else [])
+        if wants_card(default_action, options) else [], context)
     out.update(about=about, asker=session_asker())
     if task_file:
         try:
