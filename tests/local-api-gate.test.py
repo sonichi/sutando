@@ -104,6 +104,21 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.allowed(origin="https://evil.example", auth=""), (403, "cross-origin request refused"),
                          "the origin refusal comes before the bearer, so an attacker learns nothing about it")
 
+    def test_the_install_token_beside_a_configured_one_counts_only_from_this_computer(self):
+        def allowed(auth, ip="127.0.0.1", local="install", origin=None, host="127.0.0.1:7843"):
+            return G.bearer_request_allowed(origin, host, auth, expected_token="configured", bound_port=7843,
+                                            local_token=local, client_ip=ip)
+        self.assertEqual(allowed("Bearer install"), (200, None))
+        self.assertEqual(allowed("Bearer install", ip="::1"), (200, None))
+        self.assertEqual(allowed("Bearer configured", ip="192.168.1.20"), (200, None), "unchanged for the configured one")
+        for ip in ("192.168.1.20", "10.0.0.5", "", "not-an-ip"):
+            self.assertEqual(allowed("Bearer install", ip=ip), (401, "unauthorized"), ip)
+        self.assertEqual(allowed("Bearer wrong"), (401, "unauthorized"))
+        self.assertEqual(allowed("", local=""), (401, "unauthorized"), "no second token, no header")
+        self.assertEqual(allowed("Bearer install", origin="https://evil.example"), (403, "cross-origin request refused"))
+        self.assertEqual(allowed("Bearer install", host="evil.example:7843"), (403, "host not allowed"))
+        self.assertEqual(self.allowed(auth="Bearer install"), (401, "unauthorized"), "a route that names none takes none")
+
     def test_helpers(self):
         self.assertEqual(G._authority_host("[::1]:80"), "::1")
         self.assertEqual(G._authority_host("Localhost:1"), "localhost")
