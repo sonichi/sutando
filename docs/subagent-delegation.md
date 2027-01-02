@@ -19,6 +19,9 @@ Extends the CLAUDE.md rule that "at background" / "in parallel" means SPAWN A SU
   quota tier into account: for example, delegate freely at FULL; when the budget is tight, run it inline and say so (see below).
   The loop's quota tiers (`docs/proactive-loop-rationale.md`) gate the autonomous loop; for work the owner
   asked for, the tier is guidance to weigh here, not a gate.
+  On a host with a container memory limit (a cloud Sutando), subagents share that limit with
+  this session: run heavy local commands through the `memory-guard` skill, one at a time
+  (`docs/memory-guard.md`).
 - An independent second pass materially improves correctness: adversarial review, reproduction,
   cross-checking evidence.
 - Access-control policy requires sandboxed handling of a non-owner task.
