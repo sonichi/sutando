@@ -2106,14 +2106,39 @@ class MayKey(unittest.TestCase):
         text, _ = self.screen()
         self.assertEqual(pg.may_key(text, pg.CLAUDE, cursor=None)[0], "may", "not asked for")
 
+    def test_the_same_question_is_asked_again_of_a_newer_screen(self):
+        foot, hint = "\n\n  gpt-5 · ~/x\n", "  ← for agents · ? for shortcuts\n"
+        empty = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m" + foot + hint
+        with mock.patch.object(pg, "_read_stdin", return_value=empty), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pg.main(["below-mark", "--runtime", "codex"]), 0)
+        was = out.getvalue().strip()
+        self.assertRegex(was, r"^[0-9a-f]{16}$")
+        flags = ["may-key", "--runtime", "codex", "--holds=/clear it", "--below", "dialog", "--below-was", was]
+        typed = "› /clear it" + foot
+        with mock.patch.object(pg, "_read_stdin", return_value="%1 42 11 0 0\n" + typed), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pg.main(flags), 0)
+        bare = pg.below_mark(CODEX_DIM_IDLE, pg.CODEX)
+        self.assertEqual(pg.may_key(CODEX_DIM_IDLE, pg.CODEX, below="dialog", cursor=(2, 0), below_was=bare)[0], "may", "no footer at all")
+        self.assertEqual(pg.may_key(CODEX_DIM_IDLE, pg.CODEX, below="dialog", cursor=(2, 0))[0], "below")
+        token = out.getvalue().split()[2]
+        self.assertTrue(pg.asked_again(token, typed, (11, 0)))
+        for name, newer, cursor in (("another text", "› /clear" + foot, (8, 0)), ("emptied", empty, (2, 0)),
+                                    ("a person's second row", "› /clear it\n  and more" + foot, (11, 0)),
+                                    ("a notice that waits", typed + "  Login successful. Press Enter to continue…\n", (11, 0)),
+                                    ("the cursor elsewhere", typed, (11, 2)), ("a list", "  Select\n› 1. Yes\n  2. No\n", (3, 1))):
+            self.assertFalse(pg.asked_again(token, newer, cursor), name)
+
     def test_the_command_reads_the_cursor_off_its_first_line(self):
         text, row = self.screen(box="continue")
         flags = ["may-key", "--runtime", "claude", "--width", "60", "--holds", "continue", "--limit", "--or-sign-in-stop"]
-        for first, code, said in ((f"%1 42 10 {row} 0", 0, "may 8"), ("%1 42 10 0 0", pg.EXIT_UNSAFE, "away 8 the cursor is not in the input box"),
-                                  ("%1 42 x y 0", pg.EXIT_UNSAFE, "unread 0 the pane did not answer"), ("%1", pg.EXIT_UNSAFE, "unread 0 the pane did not answer")):
+        for first, code, said in ((f"%1 42 10 {row} 0", 0, "may 8 ?"), ("%1 42 10 999 0", pg.EXIT_UNSAFE, "away 8 ? the cursor is not in the input box"),
+                                  ("%1 42 10 0 0", pg.EXIT_UNSAFE, "away 8 ? the cursor is not in the input box"),
+                                  ("%1 42 x y 0", pg.EXIT_UNSAFE, "unread 0 ? the pane did not answer"), ("%1", pg.EXIT_UNSAFE, "unread 0 ? the pane did not answer")):
             with mock.patch.object(pg, "_read_stdin", return_value=first + "\n" + text), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(pg.main(flags), code)
-            self.assertEqual(out.getvalue().strip(), said)
+            word, held, _asked, *why = out.getvalue().split(" ", 3)
+            self.assertEqual(" ".join([word, held, "?", *why]).strip(), said)
 
 
 class CodexBelow(unittest.TestCase):
@@ -2201,6 +2226,14 @@ class DialogBelow(unittest.TestCase):
         for head in ("↑ 3 more", "⏺ main", "⏺ main menu"):
             for below in (f"  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"{bypass}\n\n  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"  {head}\n  ◯ Delete\n{bypass}\n"):
                 self.assertIn("'◯ Delete", pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), "choices, not helpers: no two spaces before a description")
+
+    def test_the_limit_row_wrapped_by_a_narrow_window_is_known_as_a_whole(self):
+        pane = (REPO / "tests/fixtures/pane-claude-titled-box-at-limit.txt").read_text()
+        self.assertIsNone(pg.unknown_below(pane, pg.CLAUDE, 80))
+        end = "  /usage-credits to keep using Claude Code\n"
+        bypass = "  ⏵⏵ bypass permissions on\n"
+        for below in (end, bypass + end, "  ⚠ Usage limit reached · resets 2pm ·\n  Delete it all\n", "  ⚠ Usage limit reached · resets 2pm ·\n" + end.rstrip() + " now? \n"):
+            self.assertIsNotNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), below)
 
     def test_the_task_watch_mods_own_waiting_row_does_not_hold_up_its_line(self):
         source = (REPO / "src/agent/claude/task-watch-mod/hooks/register.ts").read_text()

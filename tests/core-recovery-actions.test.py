@@ -55,6 +55,8 @@ SOCK = "/tmp/x.sock"
 CONTRACTS = REPO / "contracts" / "core_recovery.v1"
 FIXTURES = REPO / "tests" / "fixtures" / "core_recovery"
 FABLE_REFUSED = (FIXTURES / "seat-fable-refused.txt").read_text().strip()
+#: The same refusal for a limit on every model: its card still offers Retry now.
+WEEK_REFUSED = FABLE_REFUSED.replace("Fable", "weekly")
 LIMIT_MENU = (FIXTURES / "seat-rate-limit-options.txt").read_text().rstrip("\n")
 LIMIT = "  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s"
 UNKNOWN = "  Something unexpected\n  ❯ do the thing?\n  Esc to cancel"
@@ -293,7 +295,7 @@ class CardButtons(Base):
         self.assertFalse([a for a in self.card().actions if a.id.startswith("switch_model:")])
 
     def test_a_card_speaks_of_models_below_exactly_when_it_has_their_buttons(self):
-        asks = re.compile(r"tap a model below|Tap one below", re.I)
+        asks = re.compile(r"tap a model (?:below|and it goes on)|Tap one below", re.I)
         listed = [None, [], runtime_models.parse_picker(PICKER, "claude")]
         for rows in listed:
             for kind, prompt in (("usage-limit", LIMIT), ("turn-rejected", FABLE_REFUSED), ("selection", LIMIT_MENU)):
@@ -321,11 +323,120 @@ class CardButtons(Base):
         req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
         ids = [a.id for a in req.actions]
         self.assertEqual(ids, [sw(self.ws, "opus-5-5"), sw(self.ws, "sonnet-5-1m-context"), sw(self.ws, "haiku"),
-                               "retry_now", "refresh_options", "open_terminal"],
-                         "the models but the capped one; no core action, no purchase")
-        self.assertIn(SEAT, req.title)
-        self.assertIn("tap a model below", req.message)
+                               "retry_now", "refresh_options"],
+                         "the models but the capped one, then going on with the same; no core action, no purchase")
+        self.assertEqual(req.title, "Mira has used up its Fable limit")
+        self.assertIn("Tap a model and it goes on at once", req.message)
         self.assertNotIn(recovery.SEAT_MODEL_SWITCH, req.message, "the card's own buttons are the way")
+
+    PANE = (FIXTURES.parent / "pane-claude-titled-box-at-limit.txt").read_text()
+    RESET = "You've hit your Fable limit · resets Jan 3 at 1am (America/Los_Angeles)"
+
+    def at_eleven(self):
+        """Jan 1, 2027, 11:34 in Los Angeles, on a Mac set to that zone."""
+        zone = mock.patch.dict("os.environ", {"TZ": "America/Los_Angeles"})
+        zone.start()
+        time.tzset()
+        self.addCleanup(time.tzset)
+        self.addCleanup(zone.stop)
+        now = time.mktime((2027, 1, 1, 11, 34, 0, 0, 0, -1))
+        clock = mock.patch.object(time, "time", lambda: now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_a_workers_card_for_one_models_limit_in_plain_words(self):
+        self.at_eleven()
+        req = self.card(kind="turn-rejected", prompt=self.RESET, seat=SEAT)
+        words = ("**Mira has used up its Fable limit** until Sunday, January 3, 1 AM PT.\n"
+                 "Tap a model and it goes on at once, or let it wait.")
+        self.assertEqual(req.message, words)
+        self.assertEqual([a.label for a in req.actions], ["Opus 5.5 (may cost extra)", "Sonnet 5 (1M context) (may cost extra)",
+                                                          "Haiku 4.5 (may cost extra)", "Retry now", "Refresh options"])
+        from hitl.projector import fallback_body
+        self.assertEqual(fallback_body(req), words, "no alarm and no machine name around it")
+        self.assertEqual((req.title, req.device["name"]), ("Mira has used up its Fable limit", "Mira"))
+        self.assertEqual(RA.until_words(time.time() + 3 * 3600 - 14 * 60, time.time()), "2:20 PM PT")
+
+    def test_with_no_model_to_offer_the_card_keeps_the_other_ways(self):
+        self.at_eleven()
+        (self.ws / "state" / "runtime-models.claude.json").unlink()
+        req = self.card(kind="turn-rejected", prompt=self.RESET, seat=SEAT)
+        self.assertEqual(req.message, "**Mira has used up its Fable limit** until Sunday, January 3, 1 AM PT.\n"
+                                      "It goes on after that. " + recovery.SEAT_MODEL_SWITCH)
+        self.assertEqual([a.label for a in req.actions], ["Retry now", "Refresh options", "Open terminal"])
+
+    def test_a_worker_is_named_as_its_owner_knows_it_and_never_by_an_id(self):
+        import connections
+        rows = [{"worker": "other", "agent_display_name": "Nora"}, {"worker": "b35461a4", "agent_display_name": " Mira  Dev "}]
+        for got, want in ((rows, "Mira Dev"), (rows[:1], "Mira"), ([{"worker": "b35461a4"}], "Mira")):
+            with mock.patch.object(connections, "read_rows", return_value=got):
+                self.assertEqual(RA.seat_name(self.ws, SEAT_SESSION, SEAT), want)
+        with mock.patch.object(connections, "read_rows", side_effect=OSError("unread")):
+            self.assertEqual(RA.seat_name(self.ws, SEAT_SESSION, "worker b35461a4 (b35461a4)"), "A worker")
+
+        odd = [{"worker": "b35461a4", "agent_display_name": "Mi*ra `x` [a]"}]
+        with mock.patch.object(connections, "read_rows", return_value=odd):
+            self.assertEqual(RA.seat_name(self.ws, SEAT_SESSION, SEAT), "Mira x a", "it stands in bold text")
+
+    def test_the_card_says_what_the_automatic_switch_tried_but_not_how_a_menu_read(self):
+        import limit_auto_switch
+        self.at_eleven()
+        tried = "I tried to switch to Opus 5.5 by myself, but this account cannot use it."
+        for note, want in ((tried, tried), (f"{tried} {limit_auto_switch.UNREAD} It has words", tried), (limit_auto_switch.UNREAD, "")):
+            for r in self.mgr.active():
+                self.mgr.resolve(r.id)
+            req = M.escalate(self.mgr, "blocked-human", "d", "turn-rejected", self.RESET, SEAT_SESSION, seat=SEAT, runtime="claude",
+                             workspace=self.ws, note=note)
+            self.assertTrue(req.message.endswith(f"or let it wait.\n\n{want}".rstrip()), req.message)
+
+    def test_a_list_read_again_meanwhile_costs_a_button_and_never_the_card(self):
+        real = RA.model_names(self.ws, "claude", SEAT_SESSION)
+        gone = next(iter(k for k in real if "Haiku" in real[k]))
+        with mock.patch.object(RA, "model_names", lambda *a: {k: v for k, v in real.items() if k != gone}):
+            req = self.card(kind="turn-rejected", prompt=self.RESET, seat=SEAT)
+        self.assertEqual([a.label.split(" (")[0] for a in req.actions], ["Opus 5.5", "Sonnet 5", "Retry now", "Refresh options"])
+
+    def refresh(self, got, pane=None):
+        """Tap Refresh options on the worker's card; `got` is what open_and_read answers."""
+        import limit_auto_switch
+        self.at_eleven()
+        req = self.card(kind="turn-rejected", prompt=self.RESET, seat=SEAT)
+        self.click(req, "refresh_options")
+        target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT, send_key=lambda k: self.keys.append(k) or True,
+                           read_pane=lambda: self.PANE if pane is None else pane)
+        with mock.patch.object(limit_auto_switch, "open_and_read", side_effect=got if isinstance(got, list) else [got]) as opened:
+            [receipt] = RA.run_pending(self.mgr, target, runner=Run(), follow_ups=[])
+        return self.mgr.get(req.id), receipt, opened
+
+    def test_refresh_reads_that_workers_own_menu_for_its_card_alone(self):
+        text = (FIXTURES.parent / "claude-model-menu" / "2.1.358-120-columns.txt").read_text()
+        core = runtime_models.entries(self.ws, "claude")
+        req, receipt, opened = self.refresh(({"rows": runtime_models.menu_frame(text)["rows"], "why": ""}, ""))
+        self.assertEqual((receipt["outcome"], opened.call_count, req.status), ("done", 1, "pending"))
+        labels = [a.label for a in req.actions]
+        self.assertEqual(labels, ["Sonnet 5.6", "Opus 5.6", "Haiku 5.5", "Retry now", "Refresh options"])
+        self.assertTrue(req.message.endswith("or let it wait.\n\nThese are the models its own menu offers now."), req.message)
+        self.assertEqual(runtime_models.entries(self.ws, "claude"), core, "the core's list is not touched")
+        pick = next(a.id for a in req.actions if a.label == "Opus 5.6")
+        self.click(req, pick)
+        run = Run()
+        target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT, read_pane=lambda: self.PANE)
+        [receipt] = RA.run_pending(self.mgr, target, runner=run, follow_ups=[])
+        self.assertEqual((receipt["outcome"], run.calls[0][0][2]), ("done", "claude-opus-5-6"))
+
+    def test_a_refresh_that_read_nothing_says_so_and_is_not_done(self):
+        for got in ((None, "nothing opened: pending text"), ({"rows": None, "why": "no menu"}, ""), [OSError("no bash")]):
+            req, receipt, _ = self.refresh(got)
+            self.assertEqual(receipt["outcome"], "failed")
+            self.assertIn("model menu not read", receipt["reason"])
+            self.assertTrue(req.message.endswith("or let it wait.\n\nI couldn't refresh the choices, so they may be out of date."), req.message)
+        self.assertEqual(self.audit()[-1]["outcome"], "failed")
+
+    def test_no_menu_is_opened_unless_the_worker_stands_idle_at_its_limit(self):
+        over = FABLE_REFUSED.join(("❯ go on\n  ⎿  ", "\n\n❯ and now\n⏺ Done.\n\n✻ Worked for 5s\n"))
+        for pane in ("", "❯ hello\n⏺ Hi.\n", over, LIMIT_MENU, self.PANE.replace(" " * 40 + "✔", "\n✳ Working… (3s · esc to interrupt)\n\n" + " " * 40 + "✔")):
+            req, receipt, opened = self.refresh(({"rows": {}, "why": ""}, ""), pane)
+            self.assertEqual((receipt["outcome"], opened.called, self.keys), ("failed", False, []), pane[-80:])
 
     def test_a_seat_card_offers_all_but_the_model_that_worker_runs(self):
         with mock.patch.object(core_limit_hold, "worker_model_in_use",
@@ -564,7 +675,7 @@ class Executor(Base):
                 self.mgr.resolve(req.id)
 
     def test_a_seat_switch_runs_only_a_row_still_offered(self):
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(req, sw(self.ws, "haiku"))
         (self.ws / "state" / "runtime-models.claude.json").unlink()
         run = Run()
@@ -572,21 +683,21 @@ class Executor(Base):
         self.assertEqual((receipt["outcome"], run.calls), ("refused", []))
 
     def test_seat_retry_resends_the_refused_turn(self):
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(req, "retry_now")
         owed = []
         [receipt] = self.run_pending(Run(), seat=SEAT, owed=owed)
         self.assertEqual((receipt["outcome"], owed), ("done", [RA.CONTINUE]))
 
     def test_each_monitor_runs_only_its_own_sessions_taps(self):
-        seat_req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        seat_req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(seat_req, "retry_now")
         self.assertEqual(self.run_pending(Run()), [], "the core's monitor leaves a seat's tap alone")
         self.assertTrue(list(recovery.actions_dir(self.ws).glob("*.json")))
         self.assertEqual(len(self.run_pending(Run(), seat=SEAT)), 1)
 
     def test_a_seat_card_never_runs_a_core_action(self):
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         with self.mgr.store.locked():
             cur = self.mgr.get(req.id)
             cur.actions = cur.actions + [tui_gate.recovery_action("restart_core")]
@@ -681,7 +792,7 @@ class Executor(Base):
 
     def test_a_seats_retry_hands_its_gate_claim_to_the_pool(self):
         now = self._hold(seat=SEAT_SESSION, source=core_limit_hold.PANE_SOURCE)
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(req, "retry_now")
         run = Run()
         target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT, retry_cmd=["python3", "pool_manage.py", "retry", "w1"])
@@ -772,7 +883,7 @@ class Executor(Base):
 
     def test_a_seats_retry_restarts_it_by_its_pools_command(self):
         now = self._hold(seat=SEAT_SESSION, source=core_limit_hold.PANE_SOURCE)
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(req, "retry_now")
         run = Run()
         target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT, retry_cmd=["python3", "pool_manage.py", "retry", "w1"])
@@ -807,7 +918,7 @@ class Executor(Base):
 
     def test_a_seats_failed_restart_keeps_it_paused(self):
         now = self._hold(seat=SEAT_SESSION, source=core_limit_hold.PANE_SOURCE)
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(req, "retry_now")
         target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT, retry_cmd=["python3", "pool_manage.py", "retry", "w1"])
         [receipt] = RA.run_pending(self.mgr, target, runner=Run(rc=1), now=now)
@@ -1279,7 +1390,7 @@ for i in range(int(n)):
 
 class SeatRetryCopy(Base):
     def test_a_held_workers_card_says_retry_restarts_it(self):
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.assertIn(tui_gate.RETRY_SEAT_LINE, req.message)
         self.assertNotIn(tui_gate.RETRY_LINE, req.message)
         self.assertIn(tui_gate.RETRY_LINE, self.card(kind="turn-rejected", prompt=FABLE_REFUSED).message)
@@ -1287,7 +1398,7 @@ class SeatRetryCopy(Base):
     def test_a_seat_retry_says_checking_until_the_seat_is_seen_working(self):
         core_limit_hold._write_hold(self.ws, {"status": "held", "until": time.time() + 600, "started_at": 1,
                                               "source": core_limit_hold.PANE_SOURCE}, SEAT_SESSION)
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(req, "retry_now")
         target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT, retry_cmd=["python3", "pool_manage.py", "retry", "w"])
         run = Run()
@@ -1329,7 +1440,7 @@ class SeatRetryEscFirst(Base):
         core_limit_hold._write_hold(self.ws, {"status": "held", "kind": "usage-limit", "until": now + 3600,
                                               "started_at": now - 60, "set_at": now - 60,
                                               "source": core_limit_hold.PANE_SOURCE}, SEAT_SESSION)
-        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
         self.click(req, "retry_now")
         target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT, retry_cmd=self.RETRY,
                            send_key=lambda k: self.keys.append(k) or True)
@@ -1624,7 +1735,7 @@ class NothingPrintedLeaks(Base):
                 if seat:
                     core_limit_hold._write_hold(self.ws, {"status": "held", "until": now + 600, "started_at": 1,
                                                           "source": core_limit_hold.PANE_SOURCE}, SEAT_SESSION)
-                    req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+                    req = self.card(kind="turn-rejected", prompt=WEEK_REFUSED, seat=SEAT)
                 else:
                     req = self.card(kind="unknown", prompt=UNKNOWN) if aid == "restart_core" else self.card()
                 self.assertIn(aid, [a.id for a in req.actions])

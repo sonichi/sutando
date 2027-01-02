@@ -44,6 +44,7 @@ It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to 
 | `pr:OWNER/REPO#N:merged` | the PR is merged (`gh pr view`) |
 | `pr:OWNER/REPO#N:ready` | approved, not a draft, and no check red or still running (or already merged) |
 | `pr:OWNER/REPO#N:deployed[:WORKFLOW]` | merged, and a run of WORKFLOW (default: a workflow whose name has "deploy") on the merge commit concluded success |
+| any `pr:` event, the pull request closed without a merge | the row turns due once and says so: give it a new event or drop it |
 | `time:<ISO with offset>` | that time has passed |
 | `reply:<room>/<@person>` | that person posted in the room after the row was made |
 | `reply:<room>/<$event>` | a message replying in or threaded on that event came after it |
@@ -72,7 +73,9 @@ python3 skills/commitments/scripts/commitments.py due
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
 commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
 `config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
-and prints each due row. That mention is one plain sentence with what was promised and by when; the text
+and prints each due row. That mention is one plain sentence with what was promised and by when. When one
+pass reminds a holder of several rows recorded on this computer, they go as one message: a line for each
+summary (10 at most, then how many more), and only a count of the rows without one. The text
 with the id and commands is for agents and is never posted. A holder on this computer finds the row's id with
 `commitments.py list --holder <its id>`, to close it. When the commitments room is the owner's own DM
 nothing is posted there at all: `due` prints the whole reminder once, as a line starting `PASS ON to <holder>`,

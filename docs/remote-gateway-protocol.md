@@ -182,7 +182,8 @@ allowed playbook (a skill whose `manifest.json` sets `"playbook": true`; a
 registry id needs the same opt-in), else the registry default for the event under
 that rule (`room.joined` → `room-onboard`; `commons.summon` → `summon`;
 `commons.app_request` → `app-request`; `email.received` → `email`; `onboarding.welcome` and
-`onboarding.step` → `guided-setup`; `room.mention` → `reply`, today's answer),
+`onboarding.step` → `guided-setup`; `owner.mentioned_by_human` and `owner.mentioned_by_agent`
+→ `owner-mention` (also a room message with `owner_mentioned: true` that is no reply to the agent); `room.mention` → `reply`, today's answer),
 else, for a room message whose mention facts say it addresses neither the agent nor its owner
 (`mentions_you: false`, as a watched room delivers), the `room-watch` playbook, or, for a room message
 marked `watch_mode: observe` (or with a `watch_mode` this engine does not know), `room-observe`, under the same

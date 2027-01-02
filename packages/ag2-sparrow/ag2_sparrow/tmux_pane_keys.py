@@ -33,11 +33,11 @@ SESSION_ID_RE = re.compile(r"^\$\d+$")
 TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 try:  # the package's layout, then src/ (or this file run as a script)
-    from .pane_composer import box_text
+    from .pane_composer import box_text, unstyled
     from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, refused_option, send_needs_guard
     from .tmux_probe import tty_unread
 except ImportError:
-    from pane_composer import box_text
+    from pane_composer import box_text, unstyled
     from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, refused_option, send_needs_guard  # noqa: F401
     from tmux_probe import tty_unread
 ACCOUNT_ANSWER = "--account-answer"
@@ -621,6 +621,7 @@ def _run_guarded(socket, args):
         if any(c in str(a) for a in args for c in "\r\n"):
             print("tmux-pane-keys: a line break would end the server's command; nothing sent", file=sys.stderr)
             return 2
+    args, token = _look_again(list(args))
     with prepare_guard(socket).open("ab") as mutex:
         rc = acquire_guard(socket, mutex.fileno())
         if rc:
@@ -638,7 +639,7 @@ def _run_guarded(socket, args):
                 return rc
             if WINDOWS:
                 # The native server cannot search a pane, so the screen is read here and the script told nothing.
-                allowed = windows_screen_check(socket, args, guard)
+                allowed = windows_screen_check(socket, args, guard, token)
                 if allowed is UNREAD:
                     print("tmux-pane-keys: the pane could not be read; nothing sent", file=sys.stderr)
                     return WITHHELD if _sends_keys(list(args)) else UNREADABLE
@@ -646,6 +647,8 @@ def _run_guarded(socket, args):
                     print("tmux-pane-keys: what the pane shows rules this send out; nothing sent", file=sys.stderr)
                     return WITHHELD
                 if allowed:
+                    # Starting the server's claim takes most of a second there, so the claim looks once more.
+                    (work / "look").write_text(json.dumps([str(socket), list(args), guard, token]), encoding="utf-8")
                     guard = ("", "")
             begin_guard(socket, work / "ticket")
             with (work / "stdout").open("wb") as out, (work / "stderr").open("wb") as err:
@@ -672,6 +675,8 @@ def _run_guarded(socket, args):
                 print("tmux-pane-keys: tmux did not send the keys (ticket unclaimed, or pane held in a mode);"
                       " delivery not confirmed",
                       file=sys.stderr)
+            if rc == 1 and (work / "unread").exists() and not _sends_keys(list(args)):
+                rc = UNREADABLE
             # Only a clean claimed send is proven; any other claimed outcome keeps the fence.
             completed = rc == 0 and claimed
             finish_rc = finish_guard(socket, completed=completed)
@@ -711,7 +716,16 @@ def windows_keys(args):
     return args if not literal or words == text else args[:at] + keys[:end] + ["--"] + words
 
 
-def windows_screen_check(socket, args, guard):
+def _look_again(args):
+    """(args without --look-again, its token or None): the question of a caller's last look at the composer."""
+    head = args.index("--") if "--" in args else len(args)
+    if "--look-again" not in args[:head]:
+        return args, None
+    at = args.index("--look-again")
+    return args[:at] + args[at + 2:], args[at + 1]
+
+
+def windows_screen_check(socket, args, guard, token=None):
     """screen_guard's two conditions and the rows a fence requires, decided from a capture of the target
     pane taken just before the send: psmux's #{C/r:} search cannot tell an absent row. True when the send
     may go, UNREAD when the pane could not be read, None when `--tmux` is not a native program (the script
@@ -720,22 +734,30 @@ def windows_screen_check(socket, args, guard):
     head = args[:args.index("--")] if "--" in args else args
     fence = _value_after(head, "--fence-keys") or _value_after(head, "--fence")
     rows = DRAWN_ROW_RE.findall(fence.replace(ACCOUNT_SCREEN_SHOWN, ""))
-    if not (guard[0] or guard[1] or rows):
+    if not (guard[0] or guard[1] or rows or token):
         return True
     def option(name, default=""):
         return head[head.index(name) + 1] if name in head[:-1] else default
     tmux_bin = shutil.which(option("--tmux", "tmux"))
     if not tmux_bin or not tmux_bin.lower().endswith(".exe"):
-        return None
+        return UNREAD if token else None        # only this check can answer a token
+    asks = ["capture-pane", "-p", "-t", option("-t")]
+    if token:       # the styles tell a hint from typed text, and the cursor belongs to the same screen
+        asks = ["display-message", "-p", "-t", option("-t"), "#{cursor_x} #{cursor_y}", ";", *asks, "-e"]
     try:
-        shot = subprocess.run([tmux_bin, "-u", "-S", str(socket), "capture-pane", "-p", "-t", option("-t")],
+        shot = subprocess.run([tmux_bin, "-u", "-S", str(socket), *asks],
                               capture_output=True, encoding="utf-8", errors="replace", timeout=5,
                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return UNREAD
     if shot.returncode != 0 or not shot.stdout.strip():
         return UNREAD
-    drawn = [row.rstrip() for row in shot.stdout.splitlines()]
+    screen = shot.stdout
+    if token:
+        at, _, screen = screen.partition("\n")
+        if not _still_may(token, screen, at):
+            return False
+    drawn = [unstyled(row).rstrip() for row in screen.splitlines()]
     if not all(any(re.search(want, row) for row in drawn) for want in rows):
         return False
     shown = any(re.search(title, row) for row in drawn for title in ACCOUNT_SCREEN_TITLES)
@@ -892,15 +914,43 @@ def windows_direct_send(work, args, guard_pid, started, out, err):
     return subprocess.CompletedProcess([plan["tmux"], *plan["argv"]], rc)
 
 
+def _still_may(token, screen, at):
+    """The sender's own check of the composer, on this screen. Only the sender in this repo asks for it."""
+    from delivery.pane_gate import asked_again
+    try:
+        x, y = map(int, at.split())
+        return asked_again(token, screen, (x, y))
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def _last_look(work):
+    """The screen check again, in the step right before the key. True when none was asked for."""
+    try:
+        asked = (work / "look").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        allowed = windows_screen_check(*json.loads(asked))
+        if allowed is UNREAD:
+            (work / "unread").touch()
+        return allowed is True
+    except (ValueError, TypeError, IndexError):
+        return False
+
+
 def windows_claim(work, pid, started):
     """The server-side claim where the server's shell is not POSIX: take the one-time ticket, then
-    orphan it unless the guard still runs as the same process. 0 only for a claim that may send."""
+    orphan it unless the screen still allows the send and the guard still runs as the same process. 0 only for a
+    claim that may send."""
     work = Path(work)
     try:
         os.rename(work / "ticket", work / "ticket.claimed")
     except OSError:
         return 1
-    if int(started) and _windows_started(pid) == int(started):
+    if _last_look(work) and int(started) and _windows_started(pid) == int(started):
         return 0
     windows_orphan(work)
     return 1

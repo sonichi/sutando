@@ -159,6 +159,14 @@ class ReadingAWrappedLine(unittest.TestCase):
                     self.assertEqual(pane_composer.pending_text(seen, pg.CODEX), line, (width, rows, last))
                     self.assertEqual(pg.after_prompt(seen, pg.CODEX), empty, (width, rows, last))
 
+    def test_a_row_of_claude_code_behind_an_exactly_full_one_is_a_column_shorter(self):
+        file = "task-s_dspace~task-4f9a1c2b3d4e5f6a73.txt"
+        line = f"TASK_FILE: {file} -- process 3 tasks now, oldest first, and write each result to workspace/results/{file}"
+        rows = [f"TASK_FILE: {file} --", "process 3 tasks now, oldest first, and write each result",        # drawn by 2.1.322
+                "to workspace/results/task-s_dspace~task-4f9a1c2b3d4e5f6", "a73.txt"]
+        for shown, want in ((rows, "may"), (rows[:2] + [rows[2][:-1], rows[2][-1:] + rows[3]], "part")):
+            self.assertEqual(self.ask(pg.CLAUDE, claude(shown).replace(RULE, "\u2500" * 60), line, width=60), want)
+
     def test_each_check_alone_keeps_rows_apart(self):
         rule, line, first = "\u2500" * 20, "abcdefghijklmnop qrst", "abcdefghijklmnop"
         box = f"{rule}\n\u276f {first}\n%s\n{rule}"

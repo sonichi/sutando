@@ -130,8 +130,11 @@ def _ready(pr: dict, env: Env, number: str, repo: str) -> bool:
             and env.run(["gh", "pr", "checks", number, "-R", repo])[0] == 0)
 
 
-def fired(spec: Spec, created_at: str, env: Env) -> bool:
-    """True when the trigger has fired; raises when its state cannot be read (the row stays open)."""
+CLOSED = "its pull request was closed without a merge, so this can't happen any more: give it a new event or drop it"
+
+
+def fired(spec: Spec, created_at: str, env: Env) -> "bool | str":
+    """True when the trigger has fired, CLOSED when it never can; raises when its state cannot be read (the row stays open)."""
     if spec.kind == "time":
         return env.now() >= spec.parts[0]
     if spec.kind == "check":
@@ -151,9 +154,11 @@ def fired(spec: Spec, created_at: str, env: Env) -> bool:
                 return True
         return False
     owner, repo, n, state, workflow = spec.parts
-    fields = "mergedAt,mergeCommit" + (",state,isDraft,reviewDecision,mergeable" if state == "ready" else "")
+    fields = "mergedAt,mergeCommit,state" + (",isDraft,reviewDecision,mergeable" if state == "ready" else "")
     pr = _gh_json(env, ["pr", "view", str(n), "-R", f"{owner}/{repo}", "--json", fields]) or {}
     if not pr.get("mergedAt"):
+        if pr.get("state") == "CLOSED":
+            return CLOSED
         return state == "ready" and _ready(pr, env, str(n), f"{owner}/{repo}")
     if state in ("merged", "ready"):
         return True

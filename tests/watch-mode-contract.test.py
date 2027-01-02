@@ -203,11 +203,11 @@ MEMBER = {"source": "ag2space", "channel_id": "!room:hs.example", "channel_kind"
 
 class WithoutTheMark(_Gateway):
     """The platform's switch is off: no task carries `watch_mode`, and every one is handled as before this
-    header existed. This class passes on the engine from before it, too."""
+    header existed; a mention of the owner alone runs the owner-mention playbook."""
     CASES = (("addressed", {"mentions_you": "true"}, "room", None),
              ("nobody addressed", {"mentions_you": "false"}, "room", "room-watch"),
              ("the owner, addressing nobody", {"mentions_you": "false", "access_tier": "owner"}, "room", "room-watch"),
-             ("only the owner mentioned", {"mentions_you": "false", "owner_mentioned": "true"}, "dm", None),
+             ("only the owner mentioned", {"mentions_you": "false", "owner_mentioned": "true"}, "dm", "owner-mention"),
              ("a reply to it", {"mentions_you": "false", "reply_to_me": "true"}, "room", None),
              ("no mention facts at all", {}, "room", None))
 

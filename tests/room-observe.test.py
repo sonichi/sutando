@@ -95,7 +95,7 @@ class Routing(unittest.TestCase):
     def test_without_the_mark_nothing_is_different(self):
         for mode in (None, "answer"):
             for h, playbook in (({}, "room-watch"), ({"access_tier": "owner"}, "room-watch"),
-                                ({"mentions_you": "true"}, None), ({"owner_mentioned": "true"}, None),
+                                ({"mentions_you": "true"}, None), ({"owner_mentioned": "true"}, "owner-mention"),
                                 ({"reply_to_me": "true"}, None), ({"channel_kind": "dm"}, None)):
                 got = self.resolve(at, task_text(watch_mode=mode, **h))
                 self.assertEqual(got, str(SKILLS / playbook / "SKILL.md") if playbook else "none", (mode, h))

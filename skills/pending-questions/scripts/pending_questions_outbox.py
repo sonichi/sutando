@@ -230,9 +230,12 @@ class RoomAnswers:
         self._recs = RecordDir(self.dir, lambda d: d.get("ask_id"))
 
     def save(self, ask_id: str, receipt: dict, now: Optional[float] = None) -> Path:
+        from chat_redaction import redact_chat_body  # noqa: PLC0415
         ask_id = safe_ask_id(ask_id)
+        kept = {k: redact_chat_body(v) if k in ("text", "note") and isinstance(v, str) else v
+                for k, v in receipt.items()}
         return self._recs.write(ask_id, {
-            "ask_id": ask_id, "receipt": dict(receipt),
+            "ask_id": ask_id, "receipt": kept,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
     def entries(self) -> list:

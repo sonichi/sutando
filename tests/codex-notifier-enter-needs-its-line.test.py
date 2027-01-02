@@ -113,7 +113,8 @@ class WhatTheBoxHolds(unittest.TestCase):
         for box, row in ((LINE, 0), (LINE[:30], 0), (LINE.replace("t", "", 1), 0), (LINE[:40] + LINE[90:], 0), (LINE[:50] + "\n  " + LINE[50:], 1)):
             self.assertTrue(ours(box, row), box)
         for box, row in (("", 0), ("my own draft", 0), (LINE + " and mine", 0), ("x" + LINE, 0), (LINE[:half] + " and mine" + LINE[half:], 0),
-                         (LINE[1:half - 10], 0), ("1. Yes, proceed\n  2. No", 0), (LINE, 3), (LINE + "\n\n  and mine", 2), (LINE + "\n\n  and mine", 0)):
+                         (LINE[1:half - 10], 0), ("1. Yes, proceed\n  2. No", 0), (LINE, 3), (LINE + "\n\n  and mine", 2), (LINE + "\n\n  and mine", 0),
+                         ("\n  " + LINE[:20], 1), ("\n\n  " + LINE, 2)):      # a draft below empty rows
             self.assertFalse(ours(box, row), (box, row))
         self.assertFalse(ours(LINE, foot=""))      # no whole box seen
         for row, want in ((0, 0), (5, 1)):

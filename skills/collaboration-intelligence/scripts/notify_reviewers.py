@@ -639,7 +639,7 @@ def command_for(target: dict, message: str) -> "list[str]":
     if isinstance(human, str) and human and human not in body:
         body = f"{body} (cc {human})"
     argv = [_PY, str(_REPO / "skills" / "agent-room-ops" / "room_ops.py"),
-            "mention", target["stand"], body, target["room"]]
+            "mention", target["stand"], body, target["room"], "--machine-notice"]
     # Appended, so argv[4] stays the body the interaction id is added to.
     return argv + ["--agent", target["agent"]] if target.get("agent") else argv
 

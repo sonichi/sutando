@@ -138,7 +138,7 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as h:
                 h.write(body)
-            ev = room_ops_call(runner, room_ops, "say", room, "--body-file", body_file,
+            ev = room_ops_call(runner, room_ops, "say", room, "--body-file", body_file, "--machine-notice",
                                timeout=end - clock()).get("event_id")
         except RuntimeError as exc:
             errors.append(f"{who}: {exc}")

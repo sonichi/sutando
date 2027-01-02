@@ -240,6 +240,9 @@ python3 skills/agent-room-ops/room_ops.py say    '!room:hs' 'deploy finished, 3 
 #   A refusal is {"ok":false,"state":"not_sent"} only when it came before any network call
 #   (nothing was posted); `failed` is a transport or HTTP error, after which it may have landed.
 #   Use `mention` instead when a specific agent must be triggered; `say` never pings.
+#   Into the owner's DM, `say` and `mention` first run the installed message gates (skills/MANIFEST.md). A
+#   question comes back as `not_sent` with exit 4: answer it in the text, or run the same command again.
+#   A script, which can't answer, passes --machine-notice.
 python3 skills/agent-room-ops/room_ops.py say    '!room:hs' $'> the quoted words\n\nis this final?' --extra-content '{"space.ag2.collab.doc.comment": {"anchor": {...}, "v": 1}}'
 #   --extra-content carries a protocol payload on the event beside the body, for a client
 #   that renders it (here: a document comment pinned to the quoted words — the room-collab
