@@ -76,6 +76,11 @@ LANE_GRACE_S = 120
 # Another install's upgrade of this Python environment is unsettled: nothing is restarted.
 UPGRADE_HELD = "upgrade-held"
 RESTART_PENDING, UNSUPPORTED_INSTALL = running_version.RESTART_PENDING, "unsupported-install"
+# Starts the one line of the scheduled run that asks the agent to do something itself.
+HOOK_MISSING = "WAKE-UP MISSING:"
+# The scheduler never reads the task file, so whoever registers the task has to be given this too.
+TASK_RULE = (f"If its output has a line starting with {HOOK_MISSING}, do what that line says, once. "
+             "Change nothing else, retry nothing, and post nothing anywhere.")
 REASON_HINTS = {
     UPGRADE_HELD: "another install's ag2-sparrow upgrade of this Python environment is not settled, "
                   "so its files are unverified and Sparrow is not restarted until it settles",
@@ -665,15 +670,15 @@ def register_step(cfg: dict) -> str:
     """What the agent must do: Hatch's scheduler does not run task files dropped on disk."""
     return (f"create a scheduled task through your scheduler (a file on disk is not enough): "
             f"name {task_name()}, every {INTERVAL_MIN} minutes, running exactly: "
-            f"{scheduled_command(cfg)} ; then confirm it appears in your scheduled "
-            "task list")
+            f"{scheduled_command(cfg)} ; with this instruction for the run: {TASK_RULE} "
+            "Then confirm it appears in your scheduled task list")
 
 
 def render_task(command: str, scheduled: str = "") -> str:
     return (f"{TASK_MARKER}\n# {task_name()} (every {INTERVAL_MIN} minutes)\n\n"
             "Run this command once, then stop. It keeps this agent awake, restarts the AG2 "
             "Space listener (Sparrow) only if it is down, and appends one line to the "
-            "keepalive log. Change nothing else, retry nothing, and post nothing anywhere.\n\n"
+            f"keepalive log. {TASK_RULE}\n\n"
             f"```sh\n{scheduled or keepawake_command(command)}\n```\n")
 
 
@@ -1568,6 +1573,7 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
     if free and not blocked and not fence:
         _end_lapsed_asks(cfg)
         _say_still_open(cfg, now)
+        _say_hook_missing(cfg, now)
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
         + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "") \
         + (f" install={inspected}" if upgrade and inspected else "")
@@ -1711,6 +1717,29 @@ def _say_still_open(cfg: dict, now: float) -> None:
                          Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg), now)
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE still open: {diagnostics.describe(e)}", file=sys.stderr)
+
+
+def _say_hook_missing(cfg: dict, now: float) -> None:
+    """Tell the agent, awake in this run, that its hook does not run and how to set it up again. Said once for each
+    time the hook stopped, so a host that refuses it is not asked every run; never fails the run."""
+    from . import runtime_text
+    try:
+        hook = hook_last_run(cfg)
+        tune = runtime_text.tunables(runtime_text.current_cache(_state_dir(cfg), _instance(cfg)))
+        if hook is None or _within(now, hook, tune["hook_silent_age_s"]):
+            return
+        ran = _cli.hook_last_run(_state_dir(cfg))
+        # A hook that never ran ages from install's script write, which running setup again may move.
+        said, since = _state_dir(cfg) / "hatch-hook-missing.said", f"{ran[0]:.0f}\n" if ran else "never\n"
+        if said.is_file() and said.read_text(encoding="utf-8") == since:
+            return
+        _cli._write(said, since, 0o600)
+        print(f"{HOOK_MISSING} the hook {_cli.hook_id()} that wakes you for messages has not run since {_utc(hook)}. "
+              "Look for it with your hooks tool. If it is there but switched off, switch it on. If it is not there, run "
+              f"`{_cli.command_line(_command(cfg), 'setup', '--mxid', cfg.get('AGENT_MXID') or '<your agent id>')}` once and register the hook "
+              "definition it prints, exactly as printed. If your host refuses, stop there. This is said once.")
+    except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
+        print(f"NOTE hook missing: {diagnostics.describe(e)}", file=sys.stderr)
 
 
 def last_keepawake(log: Path) -> float | None:

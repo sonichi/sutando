@@ -2237,9 +2237,9 @@ def _keepalive_facts(cfg: dict) -> None:
         return
     print(f"scheduled task {keepalive.task_name()}: no run is logged yet. It is a command every "
           f"{keepalive.INTERVAL_MIN} minutes that restarts the listener only if it is down and adds "
-          "one line to a log; it posts nothing. Name, interval and the exact command:")
+          "one line to a log; it posts nothing. Name, interval, the exact command and the run's instruction:")
     print(f"  name: {keepalive.task_name()}\n  every: {keepalive.INTERVAL_MIN} minutes\n"
-          f"  command: {keepalive.scheduled_command(cfg)}")
+          f"  command: {keepalive.scheduled_command(cfg)}\n  instruction: {keepalive.TASK_RULE}")
 
 
 def setup(args) -> int:
