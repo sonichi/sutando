@@ -74,7 +74,7 @@ push. Before each push, re-read the PR (`gh pr view`): another session may have 
 **What a merge card says.** The apps show a card's question and one line above its buttons, and fold the
 rest behind "Details". So `--kind merge` needs these, and the card is refused without them:
 
-- `--changes "so that <after>, instead of <before>"`: what he or a user NOTICES. It becomes the rest of the
+- `--changes "so that <after>, instead of <before>"`: what the owner or a user NOTICES. It becomes the rest of the
   question. Not how it is built, why it was made or whether tests pass. If nobody notices anything yet, say
   that: `"which nobody notices yet and which prepares <what>"`.
 - `--code "<part>: <before> -> <after>"`, once for each main file or part: what changes in the code, in

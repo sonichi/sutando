@@ -183,7 +183,7 @@ PULL = {"files": 16, "added": 1639, "removed": 45}
 
 
 class SeenOnTheCard(unittest.TestCase):
-    """What the owner sees of a merge card before he opens "Details"."""
+    """What the owner sees of a merge card before they open "Details"."""
 
     CARDS = (
         ("Merge the Windows change (#8066)?",
@@ -279,7 +279,7 @@ class SeenOnTheCard(unittest.TestCase):
             self.assertEqual(ask_owner.read_pulls(pulls[:1]), [{}])
         self.assertLessEqual(ask_owner.READ_LIMIT_S, 5)
 
-    def test_the_change_is_in_the_line_he_sees(self):
+    def test_the_change_is_in_the_line_the_owner_sees(self):
         from hitl.held import headline
         self.assertEqual(self.ask(self.CARDS[0][0], "--changes", "so that it is fast", "--context", "")[0], 0)
         for question, changes, seen in self.CARDS:

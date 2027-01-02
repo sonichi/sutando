@@ -80,7 +80,7 @@ override: fix the card.
 | No more buttons than can be shown | every ask | at most `OWNER_CARD_MAX_BUTTONS` choices, Approve included | refused |
 | The recommendation comes first, with the reason | a card that links a pull request, or a merge ask | `--default` and `--reason` are given; Approve is always shown first | refused |
 | It says what was changed, and in which files | a card that links a pull request | the first line of `--context` starts with `OWNER_CARD_CHANGED_PREFIX` (bold or plain, any case, a list marker allowed) and says something; that line and the lines under it, up to the first blank line, name at least one file | refused |
-| It says what changes, for him and in the code | a card read as a merge ask, without `--kind` | `--changes`, `--code` and `--code-short` are given. With `--kind merge`, `ask-owner.py` itself refuses a card without them, even while this gate is off. Only their form is checked | refused |
+| It says what changes, for the owner and in the code | a card read as a merge ask, without `--kind` | `--changes`, `--code` and `--code-short` are given. With `--kind merge`, `ask-owner.py` itself refuses a card without them, even while this gate is off. Only their form is checked | refused |
 | One decision per card | a merge ask | one pull request linked, unless `--work-together '<why, and the order>'` | refused |
 | Approve covers this version, or a newer one with the same changes | a merge ask | `--default` starts with `OWNER_CARD_MERGE_APPROVE`; then nothing, ", and …", or a further sentence. Case, spacing, the closing full stop, apostrophe style and "pull request's" for "PR's" do not matter | refused |
 | It says when users get the change | a merge ask | `--users-get-it` is given | refused |
