@@ -28,6 +28,19 @@ DELIVERIES_DIR="$WORKSPACE_DIR/deliveries"
 INFLIGHT_DIR="$WORKSPACE_DIR/state/task-notifier-inflight"
 # Same marker shape: which core incarnation this notifier left a cut-short paste in.
 PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
+# Windows-only helpers. A tree without the file (macOS, Linux) launches as it always did.
+if [ -r "$REPO/src/agent/host-proc.sh" ]; then
+  # shellcheck source=../../host-proc.sh
+  . "$REPO/src/agent/host-proc.sh"
+else
+  sutando_host_windows() { return 1; }
+fi
+WINDOWS=""
+if sutando_host_windows; then
+  WINDOWS=1
+  source "$REPO/src/composer-keys.sh"
+  TARGET="${SUTANDO_TMUX_PANE:-=$SESSION:$CORE_WINDOW}"
+fi
 # shellcheck source=../../../../scripts/python-binary.sh
 . "$REPO/scripts/python-binary.sh"
 # shellcheck source=../../../line-lock.sh
@@ -44,6 +57,13 @@ PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
 # leading marker into scrollback -- capture-pane -p alone never sees it.
 CAPTURE_SCROLLBACK_LINES="${SUTANDO_NOTIFIER_CAPTURE_SCROLLBACK_LINES:-2000}"
 POLL_INTERVAL="${SUTANDO_NOTIFIER_POLL_INTERVAL:-0.5}"
+# How often a submitted task is checked for its result. Each look starts three processes, which is
+# slow on Windows: there the default is 2 s, so the next queued task may wait that much longer.
+if sutando_host_windows; then
+  RESULT_POLL_INTERVAL="${SUTANDO_NOTIFIER_RESULT_POLL_INTERVAL:-${SUTANDO_NOTIFIER_POLL_INTERVAL:-2}}"
+else
+  RESULT_POLL_INTERVAL="$POLL_INTERVAL"   # every other host: the one interval, as before
+fi
 # How long to wait for another sender's line, or a person taking the keyboard, before leaving the task queued.
 LINE_WAIT="${SUTANDO_NOTIFIER_LINE_WAIT:-10}"
 # One tmux write past ~1 KB reaches the CLI as only its tail (measured: 1022 bytes),
@@ -51,6 +71,9 @@ LINE_WAIT="${SUTANDO_NOTIFIER_LINE_WAIT:-10}"
 PASTE_CHUNK=256
 COMPLETION_TIMEOUT="${SUTANDO_NOTIFIER_COMPLETION_TIMEOUT:-3600}"
 CORE_READY_TIMEOUT="${SUTANDO_NOTIFIER_CORE_READY_TIMEOUT:-300}"
+# Under the Windows multiplexer C-m arrives as a Ctrl+M key event, which a CLI may not take for Enter.
+SUBMIT_KEY=C-m
+if sutando_host_windows; then SUBMIT_KEY=Enter; fi
 # Submit verification: re-press C-m while the prompt is still staged in the
 # composer and no result has appeared. See deliver_prompt.
 SUBMIT_RETRIES="${SUTANDO_NOTIFIER_SUBMIT_RETRIES:-6}"
@@ -110,6 +133,7 @@ cleanup_notifier() {
   IFS= read -r -t 1 _ < /dev/null || true
   # The watcher goes FIRST: the ending is logged from here, and a probe that ran
   # before the watcher was stopped would delay its kill past a caller's patience.
+  [ -z "${WINDOWS:-}" ] || line_cleanup
   stop_watcher
   # Only the hand-off waits (the standby yields before the session watcher has
   # stamped); asking once elsewhere keeps this notifier's own exit prompt.
@@ -174,6 +198,7 @@ settle_owner_block_notice() {
 }
 
 alert_composer_block() {
+  if [ -n "${3:-}" ]; then notifier_delivery_notice "$3" "$4"; return; fi
   local what="Text in the Sutando ${SUTANDO_INSTANCE_ID:-core} composer is blocking task delivery. Look at it, and clear it to resume."
   if [ "$BLOCKED_BY" = text ]; then
     log_notifier "delivery blocked: text in the ${SUTANDO_INSTANCE_ID:-core} composer has held $1 for $2 consecutive attempts; clear the composer to resume (Enter would submit it as it is)"
@@ -245,7 +270,12 @@ lost_line_meets_draft() {
 has_result() {
   local filename="$1"
   "$NOTIFIER_PY" "$DISPATCH_PY" has-result "$RESULTS_DIR" "$filename" || return 1
-  "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$filename" || true
+  if [ -n "${WINDOWS:-}" ]; then
+    line_answered "$filename"
+    notifier_finished "$filename" || true
+  else
+    "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$filename" || true
+  fi
   return 0
 }
 
@@ -295,7 +325,7 @@ target_pane_is_live() {
   local id
   id="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$TARGET" '#{pane_id}' 2>/dev/null)" || return 1
   [ -n "$id" ] || return 1
-  [ -z "${SUTANDO_TMUX_PANE:-}" ] || [ "$id" = "$SUTANDO_TMUX_PANE" ]
+  [ -z "${SUTANDO_TMUX_PANE:-}" ] || [ "$id" = "${SUTANDO_TMUX_PANE##*.}" ]
 }
 
 wait_for_core_healthy() {
@@ -404,6 +434,14 @@ if cur:
 print(" ".join(map(str, out)))' "$PASTE_CHUNK"
 }
 
+# Our text as it stood before its last chunk: a chunk's last spaces are typed with the next one. Empty for a single chunk.
+text_before_last_chunk() {
+  local n last=0 text LC_ALL=C
+  for n in $(chunk_lengths "$1"); do last="$n"; done
+  text="${1:0:$((${#1} - last))}"
+  printf '%s' "${text%"${text##*[! ]}"}"
+}
+
 # The ONE test admitting a non-empty composer: exactly the prompt's first chunks (maybe all),
 # AND this notifier recorded a cut-short paste of $1 into this incarnation. Prints the offset.
 composer_resume_offset() {
@@ -450,10 +488,16 @@ for k in range(len(bounds) - 1):
         continue
     rest = leftover[len(exact_prefix):]
     if rest == "" or (len(rest) >= MIN_TAIL and squeeze(prompt_raw[a:b]).endswith(rest)):
+        if len(sys.argv) > 4:
+            tail = prompt_raw[a:b].rstrip(" ")
+            start = len(tail)
+            while start and len(squeeze(tail[start:])) < len(rest):
+                start -= 1
+            print((prompt_raw[:a] + tail[start:]).rstrip(" "), end="")
         ok = True
         break
 sys.exit(0 if ok else 1)
-' "$1" "$2" "$3"
+' "$1" "$2" "$3" ${WINDOWS:+"$WINDOWS"}
 }
 
 # $3 = composer text the caller already proved is ours (leftover_is_dropped_bytes);
@@ -480,7 +524,8 @@ composer_matches_own_leftover() {
   [ -n "$incarnation" ] || return 1
   recorded="$("$NOTIFIER_PY" "$DISPATCH_PY" partial-leftover "$PARTIAL_DIR" "$filename" "$incarnation")" || return 1
   [ -n "$recorded" ] || return 1
-  [ "$(printf '%s' "$c" | squeeze)" = "$(printf '%s' "$recorded" | squeeze)" ]
+  [ "$(printf '%s' "$c" | squeeze)" = "$(printf '%s' "$recorded" | squeeze)" ] || return 1
+  OWN_LEFTOVER="$recorded"
 }
 
 # Delete exactly the composer's own current content, one character at a time (never a
@@ -489,13 +534,23 @@ composer_matches_own_leftover() {
 # composer_matches_own_leftover that every one of these characters is this notifier's.
 clear_own_leftover() {
   local filename="$1" raw="$2" n text waited=0
-  text="$(composer_text "$raw")"
-  n="$(printf '%s' "$text" | "$NOTIFIER_PY" -c \
-    'import sys; sys.stdout.write(str(len(sys.stdin.buffer.read().decode("utf-8", "surrogateescape"))))')"
+  if [ -n "${WINDOWS:-}" ]; then
+    text="${OWN_LEFTOVER:-$(composer_text "$raw")}"
+    look "$text" clear || return 1
+    n="$COUNT"
+  else
+    text="$(composer_text "$raw")"
+    n="$(printf '%s' "$text" | "$NOTIFIER_PY" -c \
+      'import sys; sys.stdout.write(str(len(sys.stdin.buffer.read().decode("utf-8", "surrogateescape"))))')"
+  fi
   case "$n" in ''|*[!0-9]*) return 1 ;; esac
   [ "$n" -gt 0 ] || return 0
   log_notifier "erasing $n char(s) recorded as $filename's own leftover, about to clear: $text"
-  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- -N "$n" BSpace 2>/dev/null || { log_notifier "clearing $filename failed (rc $?)"; return 1; }
+  if [ -n "${WINDOWS:-}" ]; then
+    erase_text "$text" || return 1
+  else
+    bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- -N "$n" BSpace 2>/dev/null || { log_notifier "clearing $filename failed (rc $?)"; return 1; }
+  fi
   # A real CLI renders N backspaces over several redraws, not instantly (measured
   # live) -- polls instead of reading once; still fails closed past the budget.
   while [ -n "$(composer_text "$(capture_raw)")" ]; do
@@ -509,14 +564,63 @@ clear_own_leftover() {
 # EXACTLY before the next; the first chunk that does not read back ends it, and that is final.
 # $3 = byte offset already in the composer (a chunk boundary): typing resumes there.
 type_prompt() {
-  local prompt="$1" filename="$2" start="${3:-0}" i=0 n typed="" chunk arg cap LC_ALL=C
+  local prompt="$1" filename="$2" start="${3:-0}" i=0 n typed="" chunk arg cap noted="" t0 record="$PARTIAL_DIR/$2" before="$PARTIAL_DIR/.$2.before" LC_ALL=C
   typed="${prompt:0:$start}"
+  if [ -n "${WINDOWS:-}" ]; then typed="${typed%"${typed##*[! ]}"}"; fi
+  # Nothing new in the box yet: what an earlier try typed may still come.
+  if [ -n "${WINDOWS:-}" ] && [ -n "$typed" ]; then
+    IN_BOX="$typed"; LINE_FILE="$filename"
+    noted="$("$NOTIFIER_PY" "$DISPATCH_PY" partial-leftover "$PARTIAL_DIR" "$filename" "$incarnation")" || noted=""
+    case "$noted" in "$typed"*) ;; *) noted="" ;; esac
+    t0=$SECONDS
+    # The notifier before this one may have been killed right after its key: that chunk is not typed twice.
+    while [ "${#noted}" -gt "${#typed}" ] && [ $((SECONDS - t0)) -lt "$DRAW_S" ]; do
+      if look "$noted" dialog; then
+        IN_BOX="$noted"; WHY="its last chunk was only drawn now"
+        return 2
+      fi
+      sleep "$STEP"
+    done
+  fi
   for n in $(chunk_lengths "$prompt"); do
     if [ "$i" -lt "$start" ]; then i=$((i + n)); continue; fi
-    chunk="${prompt:$i:$n}"; i=$((i + n)); typed="$typed$chunk"
+    chunk="${prompt:$i:$n}"; i=$((i + n))
+    # Captures omit trailing spaces. Send them with the next chunk so the prefix can be proved exactly.
+    if [ -n "${WINDOWS:-}" ]; then
+      chunk="${prompt:${#typed}:$((i - ${#typed}))}"
+      chunk="${chunk%"${chunk##*[! ]}"}"
+      [ -n "$chunk" ] || continue
+      if stop_asked; then return 2; fi
+    fi
     # tmux reads a trailing ';' as its command separator; '\;' is how one sends it.
     arg="$chunk"; case "$arg" in *';') arg="${arg%;}\;" ;; esac
-    bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- -l -- "$arg" || log_notifier "typing $filename failed (rc $?)"
+    if [ -n "${WINDOWS:-}" ]; then
+      rm -f "$before" || true
+      if [ -z "$typed" ] && [ -f "$record" ]; then cp -p "$record" "$before" || true; fi
+      # Recorded before the key: a notifier that is killed right after it can note nothing.
+      note_partial_paste "$filename" "$incarnation" "$typed$chunk"
+      if ! key_when "$typed" dialog "" -l -- "$arg"; then
+        log_notifier "typing $filename withheld: $WHY"
+        # Only the prefix read back before the refusal is ours. Never claim a changed box as a dropped chunk.
+        # What an earlier try typed may still be on its way, so its record stays as it was.
+        if [ "${#noted}" -gt "${#typed}" ]; then
+          note_partial_paste "$filename" "$incarnation" "$noted"
+        elif [ -n "$typed" ]; then
+          note_partial_paste "$filename" "$incarnation" "$typed"
+        elif [ ! -f "$before" ] || ! mv -f "$before" "$record"; then
+          clear_partial_paste "$filename"
+        fi
+        return 2
+      fi
+      rm -f "$before" || true
+      IN_BOX="$typed$chunk"; LINE_FILE="$filename"; UNWANTED=""
+      if [ "$i" = "${#prompt}" ] && [ "$filename" != "nudge-$SESSION" ]; then
+        notifier_prompt_marker staged-mark "$filename" "$prompt" "$incarnation" || return 2
+      fi
+    else
+      bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- -l -- "$arg" || log_notifier "typing $filename failed (rc $?)"
+    fi
+    typed="$typed$chunk"
     sleep "$POLL_INTERVAL"
     cap="$(capture_raw)" || cap=""
     if pane_frame_is_cut "$cap"; then
@@ -561,7 +665,7 @@ deliver_prompt() {
   local rc=0
   grow_window "$(rows_for "$2")" || log_notifier "could not grow the window for $1; a prompt taller than the box will not verify"
   deliver_prompt_grown "$@" || rc=$?
-  drop_line
+  line_done
   restore_window
   return $rc
 }
@@ -569,12 +673,20 @@ deliver_prompt() {
 # Held from the first byte typed until the prompt has left the composer, so a person's own Enter never sends it.
 own_line() {
   local rc=0
+  [ -z "${WINDOWS:-}" ] || line_begin
   hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" "$LINE_WAIT" || rc=$?
   [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
   [ "$rc" -ne 0 ] || return 0
+  [ -z "${WINDOWS:-}" ] || line_end
   if [ "$rc" -eq 75 ]; then log_notifier "a person left unsent text in the composer; not typing $1 yet"
   else log_notifier "another sender has the composer, or a person is taking it; not typing $1"; fi
   return 1
+}
+
+line_done() {
+  [ -z "${WINDOWS:-}" ] || line_take_back
+  drop_line
+  [ -z "${WINDOWS:-}" ] || line_end
 }
 
 # Text left in shell mode reads as an unhealthy pane, so it is settled while waiting for a healthy one.
@@ -586,7 +698,7 @@ settle_left_text() {
 
 deliver_prompt_grown() {
   local filename="$1" prompt="$2" type_tries=0 staged=0 resume=0
-  local baseline_esc baseline_raw staged_raw="" incarnation="" leftover_now
+  local baseline_esc baseline_raw staged_raw="" incarnation="" leftover_now original OWN_LEFTOVER=""
   if ! wait_for_core_healthy; then
     log_notifier "core did not become healthy for $filename; leaving it queued"
     return 1
@@ -597,6 +709,10 @@ deliver_prompt_grown() {
     return 0
   fi
   own_line "$filename" || return 1
+  if [ -n "${WINDOWS:-}" ]; then
+    incarnation="$(core_incarnation)" || return 1
+    notifier_pane "$TARGET" "$incarnation" && notifier_may_submit "$filename" "$incarnation" || return 1
+  fi
   while :; do
     # ONE snapshot is the last read before the paste and is judged whole:
     # healthy (an abnormal banner or a gate fails it) and composer empty
@@ -605,7 +721,7 @@ deliver_prompt_grown() {
     baseline_raw="$(printf '%s\n' "$baseline_esc" | strip_sgr)"
     # The incarnation the prompt is typed INTO: sampled here, before the paste,
     # never after the Enter, when a restart could already have replaced the pane.
-    incarnation="$(core_incarnation)"
+    if [ -z "${WINDOWS:-}" ]; then incarnation="$(core_incarnation)"; fi
     if [ -z "$incarnation" ]; then
       log_notifier "core incarnation unreadable at the paste for $filename; leaving it queued (failing closed)"
       return 1
@@ -616,7 +732,9 @@ deliver_prompt_grown() {
     fi
     resume=0
     if ! pane_text_composer_is_empty "$baseline_esc"; then
-      if resume="$(composer_resume_offset "$filename" "$prompt" "$incarnation" "$baseline_raw")"; then
+      if [ -n "${WINDOWS:-}" ] && clear_nudge_leftover "$baseline_raw" "$incarnation"; then
+        continue
+      elif resume="$(composer_resume_offset "$filename" "$prompt" "$incarnation" "$baseline_raw")"; then
         log_notifier "composer holds the first $resume bytes of $filename's prompt, a paste this notifier cut short; resuming it there"
       elif composer_matches_own_leftover "$filename" "$incarnation" "$baseline_raw" \
            && clear_own_leftover "$filename" "$baseline_raw"; then
@@ -636,16 +754,17 @@ deliver_prompt_grown() {
       staged_raw="$(capture_raw)"
       if prompt_is_staged "$staged_raw" "$prompt"; then clear_partial_paste "$filename"; staged=1; break; fi
     else
+      [ "$?" != 2 ] || return 1
       staged_raw="$(capture_raw)"
       log_notifier "a chunk of $filename's prompt did not read back; what landed is not staged (failing closed)"
       # Record the leftover only when it's unreadable-whole (nothing to check) or every
       # character in it is provably ours; otherwise record nothing (fails closed as before).
       leftover_now="$(composer_text "$staged_raw")"
       if pane_frame_is_cut "$staged_raw" || [ -z "$leftover_now" ] \
-         || ! leftover_is_dropped_bytes "$leftover_now" "$prompt" "$PASTE_CHUNK"; then
+         || ! original="$(leftover_is_dropped_bytes "$leftover_now" "$prompt" "$PASTE_CHUNK")"; then
         note_partial_paste "$filename" "$incarnation"
       else
-        note_partial_paste "$filename" "$incarnation" "$leftover_now"
+        note_partial_paste "$filename" "$incarnation" "${original:-$leftover_now}"
       fi
     fi
     type_tries=$((type_tries + 1))
@@ -676,6 +795,11 @@ deliver_prompt_grown() {
 core_incarnation() {
   pane_history_field pane_pid
 }
+# What src/composer-keys.sh asks each notifier for its queue.
+core_target() { printf '%s' "$TARGET"; }
+pane_incarnation() { core_incarnation; }
+# Claude Code may be at work here: a box that is empty for one look may only be drawn anew.
+core_is_idle() { core_is_healthy && sleep "$POLL_INTERVAL" && ! line_stands && [ "$SEEN" = empty ]; }
 
 # Marker first, then C-m, then confirm the prompt LEFT the composer (submitted, or
 # queued behind a running turn); re-press while it is still exactly ours. The marker
@@ -684,11 +808,15 @@ core_incarnation() {
 press_enter_and_confirm() {
   local filename="$1" prompt="$2" incarnation="$3" attempt=0 waited cap
   has_result "$filename" && return 0
+  if [ -n "${WINDOWS:-}" ]; then
+    notifier_enter "$filename" "$prompt" "$incarnation"
+    return
+  fi
   if ! "$NOTIFIER_PY" "$DISPATCH_PY" inflight-mark "$INFLIGHT_DIR" "$filename" "$incarnation"; then
     log_notifier "could not record the in-flight marker for $filename; not pressing Enter (failing closed)"
     return 1
   fi
-  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- C-m || log_notifier "C-m failed (rc $?)"
+  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- "$SUBMIT_KEY" || log_notifier "C-m failed (rc $?)"
   while :; do
     waited=0
     while [ "$waited" -lt "$SUBMIT_CONFIRM_TIMEOUT" ]; do
@@ -718,7 +846,7 @@ press_enter_and_confirm() {
       return 1
     fi
     log_notifier "prompt still staged after C-m for $filename; re-pressing (attempt $((attempt + 1))/$SUBMIT_RETRIES)"
-    bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- C-m || log_notifier "C-m failed (rc $?)"
+    bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- "$SUBMIT_KEY" || log_notifier "C-m failed (rc $?)"
   done
 }
 
@@ -757,33 +885,51 @@ nudge_deliver() {
   local rc=0
   grow_window "$(rows_for "$(nudge_prompt)")" || log_notifier "nudge: could not grow the window"
   nudge_deliver_grown || rc=$?
-  drop_line
+  # Nobody would send it later, and it would stand in the way of the tasks.
+  [ "$rc" = 0 ] || [ -z "${WINDOWS:-}" ] || [ "${LINE_FILE:-}" != "nudge-$SESSION" ] || UNWANTED="the nudge was not sent"
+  line_done
   restore_window
   return $rc
 }
 
+clear_nudge_leftover() {
+  local marker="nudge-$SESSION" OWN_LEFTOVER=""
+  [ -f "$PARTIAL_DIR/$marker" ] || return 1
+  composer_matches_own_leftover "$marker" "$2" "$1" && clear_own_leftover "$marker" "$1" || return 1
+  clear_partial_paste "$marker"
+  IN_BOX=""
+}
+
 nudge_deliver_grown() {
-  local prompt type_tries=0 staged=0 baseline_esc baseline_raw staged_raw="" waited=0 cap
+  local label=nudge prompt incarnation nudge_marker="nudge-$SESSION" type_tries=0 staged=0 baseline_esc baseline_raw staged_raw="" waited=0 cap
   prompt="$(nudge_prompt)"
   if ! wait_for_core_healthy; then
     log_notifier "nudge: core did not become healthy; not nudging"
     return 1
   fi
   own_line nudge || return 1
+  if [ -n "${WINDOWS:-}" ]; then
+    incarnation="$(core_incarnation)" || return 1
+    label="$nudge_marker"
+    notifier_pane "$TARGET" "$incarnation" && notifier_may_submit "$nudge_marker" "$incarnation" || return 1
+  fi
   baseline_esc="$(capture_view_esc)"
   baseline_raw="$(printf '%s\n' "$baseline_esc" | strip_sgr)"
   if ! pane_text_is_healthy "$baseline_raw"; then
     log_notifier "nudge: core not healthy at the paste; not nudging (failing closed)"
     return 1
   fi
-  if ! pane_text_composer_is_empty "$baseline_esc"; then
+  if ! pane_text_composer_is_empty "$baseline_esc" && { [ -z "${WINDOWS:-}" ] || ! clear_nudge_leftover "$baseline_raw" "$incarnation"; }; then
     log_notifier "nudge: composer not empty; not nudging (the supervisor arms the standby instead)"
     return 1
   fi
   while :; do
-    if type_prompt "$prompt" nudge; then
+    if type_prompt "$prompt" "$label"; then
       staged_raw="$(capture_raw)"
       if prompt_is_staged "$staged_raw" "$prompt"; then staged=1; break; fi
+    elif [ -n "${WINDOWS:-}" ]; then
+      clear_nudge_leftover "$(capture_raw)" "$incarnation" || true
+      return 1
     fi
     type_tries=$((type_tries + 1))
     [ "$type_tries" -ge 2 ] && break
@@ -799,7 +945,14 @@ nudge_deliver_grown() {
     log_notifier "nudge: composer changed since staged; not pressing Enter (failing closed)"
     return 1
   fi
-  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- C-m || log_notifier "C-m failed (rc $?)"
+  if [ -n "${WINDOWS:-}" ]; then
+    clear_partial_paste "$nudge_marker"
+    notifier_enter nudge "$prompt" "$incarnation" "$nudge_marker" || return 1
+    "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$nudge_marker" || return 1
+    log_notifier "nudge submitted for $TASKS_DIR"
+    return 0
+  fi
+  bash "$REPO/src/tmux-pane-keys.sh" --python "$NOTIFIER_PY" -S "$TMUX_SOCKET" -t "$TARGET" -- "$SUBMIT_KEY" || log_notifier "C-m failed (rc $?)"
   while [ "$waited" -lt "$SUBMIT_CONFIRM_TIMEOUT" ]; do
     if cap="$(capture_raw)" && ! composer_holds_prompt "$cap" "$prompt"; then
       log_notifier "nudge submitted for $TASKS_DIR"
@@ -832,11 +985,17 @@ submit_task() {
 
 submit_task_grown() {
   local filename="$1" prompt started raw incarnation live_rc
+  [ -z "${WINDOWS:-}" ] || line_settle
   case "$filename" in
     ""|*/*|*..*) return 0 ;;
   esac
   has_result "$filename" && return 0
   prompt="$(task_prompt "$filename")"
+  # A whole line already typed is sent as it was typed: its file may have moved meanwhile.
+  if [ -n "${WINDOWS:-}" ] && [ -n "${IN_BOX:-}" ] && [ "$LINE_FILE" = "$filename" ] \
+     && notifier_prompt_marker staged-match "$filename" "$IN_BOX" "$(core_incarnation)" >/dev/null; then
+    prompt="$IN_BOX"
+  fi
   if ! tmux -S "$TMUX_SOCKET" has-session -t "=$SESSION" 2>/dev/null; then
     log_notifier "no session $SESSION — dropping $filename"
     return 0
@@ -854,7 +1013,11 @@ submit_task_grown() {
     log_notifier "cannot decide whether $filename is already in flight (marker read failed, rc $live_rc); leaving it queued (failing closed)"
     return 0
   fi
-  if prompt_is_staged "$raw" "$prompt"; then
+  if [ -n "${WINDOWS:-}" ] && [ "$live_rc" = 0 ]; then
+    log_notifier "$filename may already be in flight; awaiting its result without replay"
+    notifier_overdue "$filename"
+    return 0
+  elif prompt_is_staged "$raw" "$prompt"; then
     # Typed but never confirmed sent (a swallowed Enter, a crash or restart between
     # the paste and C-m): the composer is exactly ours, so resume at the Enter. This
     # precedes the marker: a marker beside a staged prompt records an Enter that never landed.
@@ -866,13 +1029,19 @@ submit_task_grown() {
       log_notifier "core incarnation unreadable while $filename is staged; not pressing Enter (failing closed)"
       return 0
     fi
-    log_notifier "prompt for $filename is staged but unsent; resuming its submission"
+    [ -n "${WINDOWS:-}" ] || log_notifier "prompt for $filename is staged but unsent; resuming its submission"
     own_line "$filename" || return 0
+    if [ -n "${WINDOWS:-}" ]; then
+      notifier_pane "$TARGET" "$incarnation" && notifier_may_submit "$filename" "$incarnation" || { line_done; return 0; }
+      notifier_staged "$filename" "$prompt" "$incarnation" || { line_done; return 0; }
+      log_notifier "prompt for $filename is staged but unsent; resuming its submission"
+      clear_partial_paste "$filename"
+    fi
     if ! press_enter_and_confirm "$filename" "$prompt" "$incarnation"; then
-      drop_line
+      line_done
       return 0
     fi
-    drop_line
+    line_done
   elif [ "$live_rc" -eq 0 ]; then
     log_notifier "prompt for $filename was already submitted to this core; awaiting its result, not re-typing"
   elif composer_is_cut_prompt "$raw" "$prompt"; then
@@ -890,13 +1059,19 @@ submit_task_grown() {
     tmux -S "$TMUX_SOCKET" has-session -t "=$SESSION" 2>/dev/null || return 0
     # A payload removed with no findable result can never be answered; the queue head drop releases it.
     if "$NOTIFIER_PY" "$DISPATCH_PY" head-abandoned "$RESULTS_DIR" "$filename" "$(task_payload "$filename")"; then
+      if [ -n "${WINDOWS:-}" ]; then
+        notifier_finished "$filename" || true
+      fi
       SUBMIT_ABANDONED=1
       return 0
     fi
     if [ $(( $(date +%s) - started )) -ge "$COMPLETION_TIMEOUT" ]; then
+      [ -z "${WINDOWS:-}" ] || notifier_overdue "$filename"
       log_notifier "timed out waiting for result: $filename"
       return 0
     fi
+    # Windows: the result look has its own interval; everywhere else it is the one below.
+    if [ "${RESULT_POLL_INTERVAL:-$POLL_INTERVAL}" != "$POLL_INTERVAL" ]; then sleep "$RESULT_POLL_INTERVAL"; continue; fi
     sleep "$POLL_INTERVAL"
   done
 }
@@ -924,9 +1099,14 @@ PAYLOAD_DIR="$event_dir/payload"
 mkdir -p "$queue_dir" "$PAYLOAD_DIR"
 ANNOUNCED_LOG="$event_dir/announced"
 : > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
+if sutando_host_windows; then
+  # No setsid or /bin/bash there: under job control a background job leads its own group.
+  set -m; SUTANDO_ANNOUNCED_LOG="$ANNOUNCED_LOG" "$BASH" "$REPO/src/watch-tasks-stream.sh" "$TASKS_DIR" --role standby --inbox "$TASKS_DIR" > "$event_dir/events" & set +m
+else
 SUTANDO_ANNOUNCED_LOG="$ANNOUNCED_LOG" "$NOTIFIER_PY" -c \
   'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' \
   "$REPO/src/watch-tasks-stream.sh" "$TASKS_DIR" --role standby --inbox "$TASKS_DIR" > "$event_dir/events" &
+fi
 watcher_pid=$!
 log_notifier "standby armed for $TASKS_DIR (standby watcher pid $watcher_pid)"
 
@@ -1001,6 +1181,7 @@ enqueue_announced_task() {
 # marker's tier is fixed at enqueue and the tier set is exactly three values.
 queue_head() {
   local ordered tier f
+  if [ -n "${WINDOWS:-}" ] && line_first; then printf '%s\n' "$LINE_FILE"; return 0; fi
   ordered="$(ls -1tr "$queue_dir" 2>/dev/null)"
   [ -n "$ordered" ] || return 0
   for tier in urgent normal low; do
@@ -1018,13 +1199,14 @@ queue_head() {
 process_announced_queue() {
   local filename
   while :; do
+    [ -z "${WINDOWS:-}" ] || line_without_task
     filename="$(queue_head)"
     [ -n "$filename" ] || return 0
     if has_result "$filename"; then
       rm -f "$queue_dir/$filename" "$PAYLOAD_DIR/$filename"
       continue
     fi
-    if ! wait_for_core_healthy; then
+    if { [ -z "${WINDOWS:-}" ] || [ ! -f "$INFLIGHT_DIR/$filename" ]; } && ! wait_for_core_healthy; then
       # A busy core is not a dead one: the task stays queued for the next poll.
       tmux -S "$TMUX_SOCKET" has-session -t "=$SESSION" 2>/dev/null || exit 1
       return 0
@@ -1032,12 +1214,20 @@ process_announced_queue() {
     # Checked after the healthy wait so a file archived during that wait is never typed.
     if "$NOTIFIER_PY" "$DISPATCH_PY" head-abandoned "$RESULTS_DIR" "$filename" "$(task_payload "$filename")"; then
       log_notifier "dropped $filename from the queue: its task file is gone and no result was found"
-      "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$filename" || true
+      if [ -n "${WINDOWS:-}" ]; then
+        notifier_finished "$filename" || true
+      else
+        "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$filename" || true
+      fi
       rm -f "$queue_dir/$filename" "$PAYLOAD_DIR/$filename"
       continue
     fi
     SUBMIT_ABANDONED=0
-    submit_task "$filename"
+    if [ -n "${WINDOWS:-}" ] && [ "${LINE_FILE:-}" = "$filename" ] && line_stands; then
+      line_resume || return 0
+    else
+      submit_task "$filename"
+    fi
     if has_result "$filename"; then
       rm -f "$queue_dir/$filename" "$PAYLOAD_DIR/$filename"
       continue
@@ -1046,6 +1236,8 @@ process_announced_queue() {
     return 0
   done
 }
+
+[ -z "${WINDOWS:-}" ] || line_recall
 
 # `read || rc=$?`, NOT `if read; then ...; fi; rc=$?` -- the latter's own
 # exit status is 0 whenever the then-branch never ran, erasing read's real one.

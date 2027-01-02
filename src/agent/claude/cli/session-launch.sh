@@ -14,6 +14,16 @@
 # poll live in launch_claude_session(), which reads TMUX_SOCKET, SESSION,
 # ENV_ARGS, CWD_ARGS, SURFACE_ARGS, SETTINGS_ARGS, SESSION_ARGS, BOOT_PROMPT.
 
+# Native-process queries for a Git Bash host. A fixture that copies this file without the
+# helper keeps the POSIX commands.
+if ! declare -F sutando_host_windows > /dev/null; then
+  if [ -r "${BASH_SOURCE[0]%/*}/../../host-proc.sh" ]; then
+    . "${BASH_SOURCE[0]%/*}/../../host-proc.sh"
+  else
+    sutando_host_windows() { return 1; }
+  fi
+fi
+
 # Resolve the Python interpreter (same policy as scripts/sutando-config.sh). On a
 # fresh Mac there is NO system python3 — bare `python3` resolves to Apple's
 # Xcode-CLT stub, which returns nothing, so the onboarding seed (which runs an
@@ -28,12 +38,20 @@ resolve_claude_py() {
   fi
 }
 
+forward_claude_bash() {
+  sutando_host_windows || return 0
+  ENV_ARGS+=(-e "SUTANDO_BASH=${SUTANDO_BASH:-$(sutando_bash_exe)}")
+  # Without it the terminal's cursor stands outside the input box there, and a sender withholds its line.
+  ENV_ARGS+=(-e "CLAUDE_CODE_NATIVE_CURSOR=${CLAUDE_CODE_NATIVE_CURSOR:-1}")
+}
+
 # Sutando-friendly tmux defaults (mouse scrollback + alt-screen wheel fix).
 # Idempotent: re-applying to an already-configured server is a no-op. Reads
 # TMUX_SOCKET.
 apply_claude_tmux_defaults() {
   command -v tmux > /dev/null 2>&1 || return 0
-  tmux -S "$TMUX_SOCKET" start-server 2>/dev/null || true
+  # The Windows multiplexer answers start-server with a spare server that outlives every session.
+  sutando_host_windows || tmux -S "$TMUX_SOCKET" start-server 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" set-option -g mouse on 2>/dev/null || true
   # Shift+Enter and OSC 8 links reach the pane only with these; an array option, so append once.
   [ "$(tmux -S "$TMUX_SOCKET" show-options -sv extended-keys 2>/dev/null)" = off ] \
@@ -46,6 +64,8 @@ apply_claude_tmux_defaults() {
   _pin_sessions="$(tmux -S "$TMUX_SOCKET" list-sessions -F '#{session_name}' 2>/dev/null || true)"
   while IFS= read -r _pin_sess; do
     [ -n "$_pin_sess" ] || continue
+    # The global environment is each session's own there, so the line above cleared only one.
+    ! sutando_host_windows || tmux -S "$TMUX_SOCKET" setenv -g -t "=$_pin_sess" -u SUTANDO_CORE_MODEL 2>/dev/null || true
     tmux -S "$TMUX_SOCKET" setenv -t "=$_pin_sess" -u SUTANDO_CORE_MODEL 2>/dev/null || true
   done <<< "$_pin_sessions"
   # Wheel-scroll fix (sutando-plus#46): predicate on mouse_any_flag, NOT
@@ -62,6 +82,12 @@ apply_claude_tmux_defaults() {
 # so a pane-command match would falsely report it dead. Reads TMUX_SOCKET,
 # SESSION.
 claude_named_pids() {
+  if sutando_host_windows; then
+    local table
+    table="$(sutando_proc_table)" || return 1
+    printf '%s\n' "$table" | sutando_proc_named_cli claude "$SESSION"
+    return 0
+  fi
   # -a: BSD/macOS pgrep excludes the caller's ANCESTORS by default, so when
   # this script runs from inside the very session it's checking (e.g. an
   # in-session restart), the live process would otherwise be invisible.
@@ -101,6 +127,8 @@ claude_named_process_running() {
 # A private socket (SUTANDO_TMUX_SOCKET set, e.g. a desktop install) is shared
 # with no other install, so a same-name claude outside its server is foreign.
 claude_private_socket_in_use() {
+  # Windows: the launcher exports the shared default too, in its native spelling.
+  if sutando_host_windows && [ "${SUTANDO_TMUX_SOCKET:-}" = "$(sutando_native_path /tmp/sutando-tmux.sock)" ]; then return 1; fi
   [ -n "${SUTANDO_TMUX_SOCKET:-}" ]
 }
 
@@ -108,6 +136,7 @@ claude_private_socket_in_use() {
 # server on $TMUX_SOCKET (the pane pid itself or one of its descendants).
 claude_named_pids_on_socket() {
   local panes pid p depth
+  if sutando_host_windows; then _claude_named_pane_pids; return; fi
   panes="$(tmux -S "$TMUX_SOCKET" list-panes -a -F '#{pane_pid}' 2>/dev/null)" || return 0
   [ -n "$panes" ] || return 0
   for pid in $(claude_named_pids); do
@@ -117,6 +146,41 @@ claude_named_pids_on_socket() {
       p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
       depth=$((depth + 1))
     done
+  done
+}
+
+# Windows: same-name cores whose command line names this checkout or this install's settings file.
+# Fails when the process table cannot be read.
+claude_named_pids_of_checkout() {
+  local named repo settings table
+  table="$(sutando_proc_table)" || return 1
+  named=" $(printf '%s\n' "$table" | sutando_proc_named_cli claude "$SESSION" | tr '\n' ' ') "
+  repo="$(sutando_native_path "$REPO" | tr '[:upper:]' '[:lower:]')"
+  settings="$(_claude_settings_file | tr '[:upper:]' '[:lower:]')"
+  printf '%s\n' "$table" | SUTANDO_OWN_PIDS="$named" SUTANDO_OWN_REPO="$repo" SUTANDO_OWN_SETTINGS="$settings" awk -F '\t' '
+    index(ENVIRON["SUTANDO_OWN_PIDS"], " " $1 " ") {
+      cmd = tolower($0); gsub(/\\/, "/", cmd)
+      own = ENVIRON["SUTANDO_OWN_SETTINGS"]
+      if (index(cmd, ENVIRON["SUTANDO_OWN_REPO"] "/") || (own != "" && index(cmd, own))) print $1
+    }'
+  return 0
+}
+
+# Windows: the multiplexer starts the CLI as the pane's own process and records its command
+# line, so the panes answer without the second-long process-table read. Fails when a live session can't be listed.
+_claude_named_pane_pids() {
+  local rows pid dead cmd flat seen
+  rows="$(tmux -S "$TMUX_SOCKET" list-panes -a -F '#{pane_pid} #{pane_dead} #{pane_start_command}' 2>/dev/null)" || { ! claude_named_tmux_session_exists; return; }
+  printf '%s\n' "$rows" | while read -r pid dead cmd; do
+    [ "$dead" = 0 ] || continue
+    [ "$(sutando_windows_pane_program "$cmd")" = claude ] || continue
+    flat="$(printf '%s' "$cmd" | tr -d "\"'")"
+    case " $flat " in
+      *" --name $SESSION "*|*" --name=$SESSION "*) ;;
+      *) continue ;;
+    esac
+    seen=0; _sutando_proc_seen "$pid" || seen=$?
+    case "$seen" in 0) echo "$pid" ;; 1) ;; *) exit 1 ;; esac
   done
 }
 
@@ -167,9 +231,14 @@ resolve_claude_config_dir_and_seed() {
     if [ -n "$PY" ] && "$PY" -c 'import sys' > /dev/null 2>&1; then
       # No override: claude starts in this checkout, which a git repo makes Claude Code ask
       # about (2026-10-22: a PR checkout's core restarted into that prompt and sat there).
+      _trust_start="${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}"
+      _trust_home="$(cd "$HOME" 2>/dev/null && pwd -P)"
+      if sutando_host_windows; then
+        _trust_start="$(sutando_native_path "$_trust_start")"
+        _trust_home="$(sutando_native_path "$_trust_home")"
+      fi
       _seed=("$PY" "$(dirname "${BASH_SOURCE[0]}")/seed_claude_config.py" --config-dir "$_ccd"
-             --trust-dir "${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}"
-             --trust-dir "$(cd "$HOME" 2>/dev/null && pwd -P)")
+             --trust-dir "$_trust_start" --trust-dir "$_trust_home")
       [ -z "${SUTANDO_ACCEPT_BYPASS_PERMISSIONS:-}" ] || _seed+=(--accept-bypass)
       "${_seed[@]}" || echo "  ⚠ onboarding-seed skipped (non-fatal)"
     fi
@@ -254,6 +323,25 @@ claude_guard_settings_json() {
 # or a `"` broke hand-rolled interpolation in the past). Reads REPO and the
 # working dir resolve_claude_cwd_args canonicalized. Sets SETTINGS_ARGS and
 # exports SUTANDO_OBS_ENDPOINT.
+# Windows: the settings file of this session's core.
+_claude_settings_file() {
+  [ -z "${CLAUDE_CONFIG_DIR:-}" ] || printf '%s' "$(sutando_native_path "$CLAUDE_CONFIG_DIR")/launch-settings-${SESSION:-session}.json"
+}
+
+# The word --settings is given: the JSON itself, or on Windows a file holding it, because the
+# multiplexer re-quotes a new window's argv and breaks a JSON word.
+_claude_settings_word() {
+  local _json="$1" _file
+  if sutando_host_windows && [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    _file="$(_claude_settings_file)"
+    if printf '%s\n' "$_json" > "$_file.tmp" 2>/dev/null && mv -f "$_file.tmp" "$_file"; then
+      printf '%s' "$_file"
+      return 0
+    fi
+  fi
+  printf '%s' "$_json"
+}
+
 resolve_claude_settings_args() {
   OBS_ENDPOINT="${SUTANDO_OBS_ENDPOINT:-}"
   export SUTANDO_OBS_ENDPOINT="$OBS_ENDPOINT"
@@ -264,7 +352,7 @@ resolve_claude_settings_args() {
     SETTINGS_ARGS+=(--append-system-prompt "This session's working folder is not the Sutando checkout, so the checkout's CLAUDE.md was not loaded. Read $REPO/CLAUDE.md now and follow it for every task. Answer each TASK_FILE through \"\${SUTANDO_PY:-python3}\" '$REPO/src/result_publish.py' (body on stdin; its path argument is the task's result file, named after the task id in the workspace's results folder; workspace: \$SUTANDO_WORKSPACE_DIR, else the output of bash '$REPO/scripts/sutando-config.sh' workspace), never only in this terminal.")
   fi
   if ! command -v node > /dev/null 2>&1; then
-    SETTINGS_ARGS+=(--settings "$(claude_guard_settings_json "$_stop_hook")")
+    SETTINGS_ARGS+=(--settings "$(_claude_settings_word "$(claude_guard_settings_json "$_stop_hook")")")
     echo "session hooks: node unavailable — only the session guards are registered; obs and skill telemetry disabled this session" >&2
     return 0
   fi
@@ -286,14 +374,14 @@ resolve_claude_settings_args() {
   local _core_rc=0
   CLAUDE_SETTINGS_JSON="$(node "$REPO/src/agent/claude/cli/build-core-settings.mjs" "$REPO/hooks/skip-ask-user-question.py" "$OBS_JSON" "$REPO/hooks/skill-usage-telemetry.py" "$REPO/hooks/gmail-write-guard.py" "$REPO/hooks/gdocs-write-guard.py" "$REPO/hooks/native-pim-guard.py" "$REPO/hooks/shell-trap-guard.py" "$REPO/hooks/stale-head-post-guard.py" "$_stop_hook")" || _core_rc=$?
   if [ "$_core_rc" -ne 0 ]; then
-    SETTINGS_ARGS+=(--settings "$(claude_guard_settings_json "$_stop_hook")")
+    SETTINGS_ARGS+=(--settings "$(_claude_settings_word "$(claude_guard_settings_json "$_stop_hook")")")
     echo "session hooks: settings builder failed (exit $_core_rc) — launch continues with only the session guards registered" >&2
   elif [ -n "$CLAUDE_SETTINGS_JSON" ]; then
-    SETTINGS_ARGS+=(--settings "$CLAUDE_SETTINGS_JSON")
+    SETTINGS_ARGS+=(--settings "$(_claude_settings_word "$CLAUDE_SETTINGS_JSON")")
     echo "session hooks: AskUserQuestion guard registered (PreToolUse deny — a headless session can't answer it)"
     if [ -n "$_stop_hook" ]; then echo "session hooks: Stop hook registered (cwd is outside the checkout)"; fi
   else
-    SETTINGS_ARGS+=(--settings "$(claude_guard_settings_json "$_stop_hook")")
+    SETTINGS_ARGS+=(--settings "$(_claude_settings_word "$(claude_guard_settings_json "$_stop_hook")")")
     echo "session hooks: settings builder printed nothing — launch continues with only the session guards registered" >&2
   fi
 }
@@ -337,6 +425,10 @@ resolve_claude_credential_proxy() {
     return 0
   fi
   _proxy_listener_up() {
+    if sutando_host_windows && ! command -v lsof > /dev/null 2>&1; then
+      sutando_port_listening 7846
+      return
+    fi
     lsof -nP -iTCP:7846 -sTCP:LISTEN > /dev/null 2>&1
   }
   if [ -z "${ANTHROPIC_BASE_URL:-}" ]; then
@@ -346,6 +438,8 @@ resolve_claude_credential_proxy() {
     if launchctl print "gui/$(id -u)/com.sutando.credential-proxy" > /dev/null 2>&1; then
       PROXY_EXPECTED="launchd job loaded"
     elif pgrep -f 'credential-proxy\.(js|ts)( |$)' > /dev/null 2>&1; then
+      PROXY_EXPECTED="proxy process running"
+    elif sutando_host_windows && [ -n "$(sutando_proc_find 'credential-proxy\.(js|ts)("| |$)')" ]; then
       PROXY_EXPECTED="proxy process running"
     elif [ -n "${SUTANDO_APP_SUPPORT:-}" ]; then
       # Under the desktop host, startup.sh always starts the proxy; across an app restart it may not be up yet.
@@ -393,6 +487,8 @@ add_plugin_dir() {
     *[[:space:]]*) ;;
     *) SURFACE_ARGS+=(--plugin-dir "$dir"); return 0 ;;
   esac
+  # Windows has no link or owner check to build the path below from; a path with a space loads there.
+  if sutando_host_windows; then SURFACE_ARGS+=(--plugin-dir "$dir"); return 0; fi
   target="$dir"
   # A plugin of this checkout keeps its place under it: our plugins find the repo from their own path.
   for base in "$REPO" "$(cd "$REPO" 2>/dev/null && pwd -P)"; do
@@ -573,15 +669,63 @@ install_claude_personal_hook() {
   bash "$REPO/scripts/install-watcher-rearm-hook.sh" || echo "session-launch: watcher re-arm hook install failed (rc=$?) — hook may be absent" >&2
 }
 
+# claude_server_env <show-environment|set-environment> <argument>...: the environment $SESSION gets from
+# its server. The Windows multiplexer keeps one per session, and unnamed it means the newest session's.
+claude_server_env() {
+  local verb="$1"; shift
+  if sutando_host_windows; then set -- -t "=$SESSION" "$@"; fi
+  tmux -S "$TMUX_SOCKET" "$verb" -g "$@" 2>/dev/null
+}
+
 # PATH a core pane runs under: tmux gives it the session's, else the server's global
 # environment, never this shell's. Falls back to $PATH when no server answers.
 claude_pane_path() {
   local line
   line="$(tmux -S "$TMUX_SOCKET" show-environment -t "=$SESSION" PATH 2>/dev/null)" || line=""
-  case "$line" in PATH=*) printf '%s' "${line#PATH=}"; return 0 ;; esac
-  line="$(tmux -S "$TMUX_SOCKET" show-environment -g PATH 2>/dev/null)" || line=""
-  case "$line" in PATH=*) printf '%s' "${line#PATH=}"; return 0 ;; esac
+  case "$line" in PATH=*) _claude_print_path "${line#PATH=}"; return 0 ;; esac
+  line="$(claude_server_env show-environment PATH)" || line=""
+  case "$line" in PATH=*) _claude_print_path "${line#PATH=}"; return 0 ;; esac
   printf '%s' "$PATH"
+}
+
+# A Windows multiplexer reports its PATH as a native ;-separated list; bash needs its own form.
+_claude_print_path() {
+  if sutando_host_windows; then
+    printf '%s' "$(sutando_bash_path_list "$1")"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# Sets CLAUDE_EXEC, the pane command's leading words, and CLAUDE_BOOT_ARG. On Windows the
+# multiplexer runs an argv unparsed only after `--`, and starts a native program by its path.
+resolve_claude_exec() {
+  local bin url
+  CLAUDE_EXEC=("${CLAUDE_BIN:-claude}")
+  CLAUDE_BOOT_ARG="$BOOT_PROMPT"
+  CLAUDE_HOME_ARG="$HOME"
+  sutando_host_windows || return 0
+  # MSYS respells most paths for a native program by itself, but not one with an apostrophe or a semicolon.
+  CLAUDE_HOME_ARG="$(sutando_native_path "$HOME")"
+  # Windows: the multiplexer cannot run the route prefix's shell words, so a local proxy URL the
+  # server still carries is dropped from the server instead.
+  if [ "${#CLAUDE_ROUTE_PREFIX[@]}" -gt 0 ] && url="$(claude_server_env show-environment ANTHROPIC_BASE_URL)" \
+    && claude_proxy_url_is_local "${url#ANTHROPIC_BASE_URL=}"; then
+    claude_server_env set-environment -u ANTHROPIC_BASE_URL || true
+  fi
+  CLAUDE_ROUTE_PREFIX=()
+  bin="$(PATH="$(claude_pane_path)"; hash -r; command -v "${CLAUDE_BIN:-claude}" 2>/dev/null)" || bin=""
+  [ -n "$bin" ] || return 0
+  if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
+  # MSYS rewrites a leading-slash argument as a path and takes one slash off a doubled one: once on the
+  # way to the multiplexer, and once more when a script starts the native CLI.
+  case "$BOOT_PROMPT" in /*) CLAUDE_BOOT_ARG="/$BOOT_PROMPT" ;; esac
+  case "$bin" in
+    *.[eE][xX][eE]) CLAUDE_EXEC=(-- "$(sutando_native_path "$bin")") ;;
+    # A script: env, an MSYS program, honours its interpreter line; a native launch cannot.
+    *) CLAUDE_EXEC=(-- "$(sutando_native_path /usr/bin/env.exe)" "$(sutando_native_path "$bin")")
+       case "$BOOT_PROMPT" in /*) CLAUDE_BOOT_ARG="//$BOOT_PROMPT" ;; esac ;;
+  esac
 }
 
 # Returns 1, with the reason in CLAUDE_LAUNCH_FAILURE and on stderr, when `claude` does
@@ -605,10 +749,12 @@ resolve_claude_setup_token_env() {
   . "$REPO/src/claude_setup_token.sh"
   claude_drop_setup_token_client
   # A tmux server started from inside the core holds a secret globally; no pane may inherit it.
-  case "$(tmux -S "$TMUX_SOCKET" show-environment -g CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null)" in
+  case "$(claude_server_env show-environment CLAUDE_CODE_OAUTH_TOKEN)" in
     "CLAUDE_CODE_OAUTH_TOKEN=$SUTANDO_SETUP_TOKEN_CLIENT_PREFIX"*)
-      tmux -S "$TMUX_SOCKET" set-environment -g -u CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null || true ;;
+      claude_server_env set-environment -u CLAUDE_CODE_OAUTH_TOKEN || true ;;
   esac
+  # The multiplexer of Windows cannot start the script that takes the secret: the account's own sign-in is used.
+  ! sutando_host_windows || return 0
   # Test harnesses use the host's real workspace; they must not change the launch they inspect.
   [ "${SUTANDO_TEST_MODE:-}" != 1 ] || return 0
   { [ -n "${PY:-}" ] && [ -f "$REPO/src/claude_setup_token.py" ]; } || return 0
@@ -622,10 +768,11 @@ resolve_claude_setup_token_env() {
 # Sets CLAUDE_CMD, the claude command line built from the caller's globals. Call it once per start:
 # the setup-token file it names is read once.
 build_claude_cmd() {
+  resolve_claude_exec
   resolve_claude_setup_token_env
   CLAUDE_CMD=(${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} ${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"}
-    "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME"
-    ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} -- "$BOOT_PROMPT")
+    "${CLAUDE_EXEC[@]}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$CLAUDE_HOME_ARG"
+    ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} -- "$CLAUDE_BOOT_ARG")
 }
 
 # Creates the tmux session running claude, from the globals in the caller contract above.
@@ -650,11 +797,23 @@ launch_claude_session() {
   return 1
 }
 
+# claude_pane_of <window target>: a target for that window's pane. The Windows multiplexer numbers panes
+# per session, so there it names the session and window too. Fails when the window has no pane.
+claude_pane_of() {
+  local form='#{pane_id}' pane
+  if sutando_host_windows; then form="=$SESSION:#{window_index}.#{pane_id}"; fi
+  pane="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$1" "$form" 2>/dev/null)" || return 1
+  case "$pane" in *%[0-9]*) printf '%s' "$pane" ;; *) return 1 ;; esac
+}
+
+# The window of pane target $1, for set-option -w: the Windows multiplexer refuses a pane there.
+claude_pane_window() { printf '%s' "${1%.%*}"; }
+
 # Starts claude in the existing pane $1, replacing what runs there. The pane is kept if claude
 # exits, so its last words can be read; claude_pane_settles ends that.
 respawn_claude_pane() {
   build_claude_cmd
-  tmux -S "$TMUX_SOCKET" set-option -w -t "$1" remain-on-exit on 2>/dev/null || true
+  tmux -S "$TMUX_SOCKET" set-option -w -t "$(claude_pane_window "$1")" remain-on-exit on 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" clear-history -t "$1" 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" respawn-pane -k -t "$1" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
     -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" "${CLAUDE_CMD[@]}"
@@ -700,7 +859,7 @@ claude_pane_settles() {
     fi
     sleep 0.2; i=$((i + 1))
   done
-  [ -n "$1" ] && tmux -S "$TMUX_SOCKET" set-option -wu -t "$1" remain-on-exit 2>/dev/null
+  [ -n "$1" ] && tmux -S "$TMUX_SOCKET" set-option -wu -t "$(claude_pane_window "$1")" remain-on-exit 2>/dev/null
   # Read after the option is off: an exit just before that leaves a dead pane behind.
   [ -n "$1" ] && claude_pane_quit "$1" && return 1
   claude_named_session_running

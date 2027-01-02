@@ -9,7 +9,7 @@ from delivery import codex_pickup
 URGENT = "task-u.txt"
 
 
-class Queue:
+class Steps:
     """Runs the shipped queue functions in one notifier process, step by step; `worker` takes the other path."""
     runtime = "codex"
     worker = batch = False
@@ -63,6 +63,10 @@ for step in "$@"; do eval "$step"; done
         """A normal line whose Enter was refused, with an urgent task behind it."""
         self.deliver("refuse", f"put {TASK} normal", "turn", f"put {URGENT} urgent", *more)
 
+
+class Queue(Steps):
+    """The cases that hold for both programs."""
+
     def test_the_unsent_line_goes_before_an_urgent_task(self):
         self.begin()
         self.stuck("allow", "turn", f"answered {TASK}", "turn")
@@ -80,7 +84,19 @@ for step in "$@"; do eval "$step"; done
         self.begin()
         self.stuck("turn", "turn", "turn")
         self.assertEqual(self.sent(), ["in the box"], self.said)
-        self.assertEqual(self.said.count(f"the typed line of {TASK} was not sent, and nothing else is typed"), 1, self.said)
+        said = f"the typed line of {TASK} was not sent, and nothing else is typed until the input box is empty: "
+        self.assertEqual(self.said.count(said + "another sender or a person has the keyboard\n"), 1, self.said)
+
+    def test_the_log_has_a_reason_for_every_refusal(self):
+        self.begin()
+        self.stuck("allow", 'eval "real_$(declare -f notifier_send_keys)"', 'eval "real_$(declare -f notifier_prompt_marker)"',
+                   "send_tracked_keys() { return $code; }", "notifier_send_keys() { return $code; }", "code=124", "turn", "code=2", "turn",
+                   'notifier_prompt_marker() { [ "$1" != begin-enter ] && real_notifier_prompt_marker "$@"; }', "turn",
+                   "notifier_enter() { return 1; }", "turn")
+        for why in ("tmux did not answer in time", "the key was refused (exit code 2)", "its record could not be written",
+                    "the screen allowed it, but a later check did not"):
+            self.assertIn(f"until the input box is empty: {why}\n", self.said)
+        self.assertEqual(self.sent(), ["in the box"], self.said)
 
     def test_a_finished_task_takes_its_line_along(self):
         for gone in (f"answered {TASK}", f'rm "{{ws}}/tasks/{TASK}"', f'rm "$queue_dir/{TASK}"'):

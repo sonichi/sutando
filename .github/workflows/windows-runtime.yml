@@ -352,6 +352,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'watcher-windows-task-shell.test.sh failed' }
           & 'C:\Program Files\Git\bin\bash.exe' tests/local-services-windows-port.test.sh
           if ($LASTEXITCODE -ne 0) { $failures += 'local-services-windows-port.test.sh failed' }
+          & 'C:\Program Files\Git\bin\bash.exe' tests/claude-plugin-dir-windows-spaces.test.sh
+          if ($LASTEXITCODE -ne 0) { $failures += 'claude-plugin-dir-windows-spaces.test.sh failed' }
           python tests/skill-scripts-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'skill-scripts-windows.test.py failed' }
           python tests/connect-apps-precheck-windows.test.py
@@ -418,6 +420,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'codex-task-notifier-worker-holds.test.py failed' }
           python tests/forced-stop-start-time.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'forced-stop-start-time.test.py failed' }
+          python tests/install-claude-hooks-filters.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'install-claude-hooks-filters.test.py failed' }
           python tests/watch-tasks-stream-announces-while-running.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'watch-tasks-stream-announces-while-running.test.py failed' }
           python tests/quota-projection.test.py RecordSample.test_cross_process_acks_all_survive RecordSample.test_concurrent_writers_lose_no_acknowledged_sample
@@ -451,6 +455,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'tmux-pane-keys-psmux-live.test.py failed' }
           python tests/codex-core-windows-live.test.py
           if ($LASTEXITCODE -ne 0) { throw 'codex-core-windows-live.test.py failed' }
+          python tests/claude-core-windows-live.test.py
+          if ($LASTEXITCODE -ne 0) { throw 'claude-core-windows-live.test.py failed' }
 
       - name: Run Windows TypeScript integrations
         if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}

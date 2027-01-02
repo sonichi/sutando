@@ -125,7 +125,8 @@ export function versionAtLeast(have: string, min: string): boolean {
 
 /** The repo checkout this Mod ships in, from its plugin root; null when it is not where the repo puts it. */
 export function repoFromPluginRoot(root: string): string | null {
-  const r = root.replace(/\/+$/, '')
+  // Windows names it with backslashes; elsewhere one can belong to a folder's name.
+  const r = (/^([A-Za-z]:|\\)\\/.test(root) ? root.replace(/\\/g, '/') : root).replace(/\/+$/, '')
   return r.endsWith(MOD_DIR) && r.length > MOD_DIR.length ? r.slice(0, -MOD_DIR.length) : null
 }
 

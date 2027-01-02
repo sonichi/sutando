@@ -12,19 +12,20 @@ asks about each one that lacks the key. Merge-only; a dir is trusted by the path
 import argparse
 import json
 import os
+import sys
 
 
 def seed(ccd, trust_dirs=(), accept_bypass=False):
     target = os.path.join(ccd, ".claude.json")
     try:
-        cfg = json.load(open(target)) if os.path.exists(target) else {}
+        cfg = json.load(open(target, encoding="utf-8")) if os.path.exists(target) else {}
         if not isinstance(cfg, dict):
             cfg = {}
     except Exception:
         cfg = {}
     glob = {}
     try:
-        with open(os.path.join(os.path.expanduser("~"), ".claude.json")) as f:
+        with open(os.path.join(os.path.expanduser("~"), ".claude.json"), encoding="utf-8") as f:
             g = json.load(f)
             if isinstance(g, dict):
                 glob = g
@@ -54,7 +55,11 @@ def seed(ccd, trust_dirs=(), accept_bypass=False):
     # A detached session cannot answer a trust prompt: trust only its start dir and the
     # --add-dir home folder, by physical path (what getcwd() reports).
     trusted_dirs = []
-    for d in dict.fromkeys(x for x in trust_dirs if x):
+    trust_dirs = [x for x in trust_dirs if x]
+    if os.name == "nt":
+        # The key is the CLI's own spelling of the dir; cover the native and forward-slash forms.
+        trust_dirs = [f for n in map(os.path.realpath, trust_dirs) for f in (n, n.replace("\\", "/"))]
+    for d in dict.fromkeys(trust_dirs):
         projects = cfg.get("projects")
         if not isinstance(projects, dict):
             projects = cfg["projects"] = {}
@@ -70,7 +75,7 @@ def seed(ccd, trust_dirs=(), accept_bypass=False):
     if accept_bypass:
         settings_path = os.path.join(ccd, "settings.json")
         try:
-            st = json.load(open(settings_path)) if os.path.exists(settings_path) else {}
+            st = json.load(open(settings_path, encoding="utf-8")) if os.path.exists(settings_path) else {}
             if not isinstance(st, dict):
                 st = {}
         except Exception:
@@ -78,13 +83,13 @@ def seed(ccd, trust_dirs=(), accept_bypass=False):
         if st.get("skipDangerousModePermissionPrompt") is not True:
             st["skipDangerousModePermissionPrompt"] = True
             s_tmp = settings_path + ".tmp"
-            with open(s_tmp, "w") as f:
+            with open(s_tmp, "w", encoding="utf-8") as f:
                 json.dump(st, f, indent=2)
             os.replace(s_tmp, settings_path)
             print("  ✓ dangerous-mode-seed: skipDangerousModePermissionPrompt set in settings.json")
     if changed:
         tmp = target + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
         os.replace(tmp, target)
         print("  ✓ onboarding-seed: hasCompletedOnboarding set in .claude.json")
@@ -104,6 +109,9 @@ def main(argv=None):
     ap.add_argument("--accept-bypass", action="store_true",
                     help="also acknowledge bypass-permissions mode (detached sessions only)")
     a = ap.parse_args(argv)
+    if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
+        # The notes carry a check mark; a Windows code page without it must not stop the seed.
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     os.makedirs(a.config_dir, exist_ok=True)
     seed(a.config_dir, a.trust_dir, a.accept_bypass)
 

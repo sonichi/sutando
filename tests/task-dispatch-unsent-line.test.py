@@ -3,6 +3,7 @@ import hashlib
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -11,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import process_incarnation  # noqa: E402
-from delivery import codex_pickup, task_dispatch  # noqa: E402
+from delivery import task_dispatch  # noqa: E402
 
 TASK, CORE, LINE = "task-a.txt", "41:Tue Aug 5 10:00:00 2026", "Sutando task ready: task-a.txt."
 
@@ -44,7 +45,7 @@ class UnsentLine(unittest.TestCase):
 
     def test_the_last_typed_line_comes_back_with_its_text_for_the_same_core_only(self):
         line = LINE + " Read C:\\T\u00e4sks\\task-a.txt."
-        self.assertEqual(self.ask("unsent-line", "one too many")[0], 2)
+        self.assertEqual(self.ask("unsent-line", "parts", "one too many")[0], 2)
         asked = lambda core: task_dispatch.unsent_line(self.top / "inflight", core)
         self.assertIsNone(asked(CORE))
         self.ask("staged-mark", CORE, "a mark", stdin=line)
@@ -124,17 +125,35 @@ class UnsentLine(unittest.TestCase):
         code, episode = self.ask("inflight-overdue", "60")
         self.assertEqual((code, episode), (0, f"{TASK}-{self.sent.stat().st_mtime_ns}"))
 
-    def test_an_answered_task_leaves_no_record(self):
-        other = codex_pickup.inflight_dir(self.top)
-        self.assertEqual(other, self.top / "state/codex-notifier-inflight")
-        self.ask("begin-enter", CORE)
+    def test_the_newest_record_counts_whole_line_or_part(self):
+        parts, ask = self.top / "parts", lambda core=CORE: task_dispatch.unsent_line(self.top / "inflight", core, self.top / "parts")
+        self.assertIsNone(ask())
         self.ask("staged-mark", CORE)
-        task_dispatch.mark_inflight(other, TASK, CORE)
-        self.assertEqual(self.ask("delivery-finished", str(other))[0], 0)
-        self.assertFalse(self.sent.exists() or self.staged.exists() or (other / TASK).exists())
-        self.assertEqual(self.ask("delivery-finished", "a", "b")[0], 2)
-        self.staged.mkdir()        # no system removes a folder as a file
-        self.assertEqual(self.ask("delivery-finished")[0], 2)
+        task_dispatch.mark_partial_paste(parts, "task-b.txt", CORE, "a part")
+        now = time.time()
+        os.utime(self.staged, (now - 1000, now - 1000))
+        self.assertEqual(ask(), ("task-b.txt", "", "a part"))
+        os.utime(parts / "task-b.txt", (now - 2000, now - 2000))
+        self.assertEqual(ask(), (TASK, "", LINE))
+        task_dispatch.mark_partial_paste(parts, "nudge-seat", CORE)        # what landed could not be told
+        self.assertEqual(ask(), ("nudge-seat", "", ""))
+        task_dispatch.mark_partial_paste(parts, TASK, CORE)
+        os.utime(parts / TASK, (now + 5, now + 5))
+        self.assertEqual(ask(), (TASK, "", LINE))
+        (parts / TASK).unlink()
+        (parts / "nudge-seat").write_bytes(b"\xff")
+        self.assertEqual(ask(), (TASK, "", LINE))
+        self.assertIsNone(ask("42:another"))
+        self.assertEqual(len(list(parts.iterdir())), 2)
+
+    def test_claude_code_s_old_record_stays_while_its_program_runs(self):
+        parts = self.top / "parts"
+        task_dispatch.mark_partial_paste(parts, TASK, "41", "a part")
+        os.utime(parts / TASK, (1000, 1000))
+        for running, stays in (("41:Tue Aug 5 10:00:00 2026", True), ("", False)):
+            with mock.patch.object(process_incarnation, "incarnation", return_value=running):
+                self.assertIsNone(task_dispatch.unsent_line(self.top / "inflight", "43", parts))
+            self.assertEqual((parts / TASK).exists(), stays)
 
 
 if __name__ == "__main__":

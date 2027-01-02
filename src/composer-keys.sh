@@ -49,7 +49,9 @@ look() {
   if [ -n "$KEY_WORKSPACE" ] && [ "$pid" != "${EXPECT[1]}" ]; then
     SEEN=away; WHY="another process runs in the pane"; AT=""
   fi
-  [ "$SEEN" = may ]
+  [ "$SEEN" = may ] || return 1
+  # Kept by every later refusal that has no words of its own.
+  WHY="the screen allowed it, but a later check did not"
 }
 # key_when <held text> <known|dialog|clear> <limit|""> <keys...>. Exit 1 means nothing went.
 # The server checks pane, process and cursor again when it applies the key.
@@ -78,7 +80,13 @@ key_when() {
   # Between this look and the key, Windows starts several programs: the same is asked once more right before it.
   [ -z "$WINDOWS" ] || again=(--look-again "$ASKED${ACCOUNT:+.$ACCOUNT}")
   "$KEY_SENDER" ${again[@]+"${again[@]}"} --fence-keys "$pred" -- "$@"; rc=$?
-  [ "$rc" != 1 ] || { SEEN=moved; WHY="the pane changed as the key went, or it was not sent"; }
+  case "$rc" in
+    0) ;;
+    1) SEEN=moved; WHY="the pane changed as the key went, or it was not sent" ;;
+    75) WHY="another sender or a person has the keyboard" ;;
+    124) WHY="tmux did not answer in time" ;;
+    *) WHY="the key was refused (exit code $rc)" ;;
+  esac
   return "$rc"
 }
 
@@ -120,14 +128,9 @@ codex_below_mark() {
 }
 
 notifier_finished() {
-  local partial=()
-  [ "$CORE_RUNTIME" != claude ] || partial=("$PARTIAL_DIR")
-  # The record of an unsent line stays until line_without_task has seen the line gone from Codex's box.
-  if [ "$CORE_RUNTIME" = codex ]; then
-    "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$1"
-    return
-  fi
-  "$NOTIFIER_PY" "$DISPATCH_PY" delivery-finished "$INFLIGHT_DIR" "$1" ${partial[@]+"${partial[@]}"}
+  # The record of an unsent line stays until line_without_task has seen the line gone from the box.
+  if [ "$CORE_RUNTIME" = claude ] && { [ -z "$IN_BOX" ] || [ "$LINE_FILE" != "$1" ]; }; then rm -f "$PARTIAL_DIR/$1" || true; fi
+  "$NOTIFIER_PY" "$DISPATCH_PY" inflight-clear "$INFLIGHT_DIR" "$1"
 }
 
 notifier_prompt_marker() {
@@ -189,7 +192,13 @@ erase_text() {
   [ -n "$text" ] || return 0
   until look "$text" clear; do
     # Right after a key the box may still be being drawn: a busy program shows it empty until then.
-    if [ $((SECONDS - t0)) -ge "$DRAW_S" ]; then [ "$SEEN" = empty ]; return; fi
+    if [ $((SECONDS - t0)) -ge "$DRAW_S" ]; then
+      [ "$SEEN" = empty ] || return 1
+      # Empty for one look may only be a box that is drawn anew.
+      sleep "$STEP"
+      if look "$text" clear; then break; fi
+      [ "$SEEN" = empty ]; return
+    fi
     sleep "$STEP"
   done
   key_when "$text" clear "" -N "$COUNT" BSpace || return 1
@@ -227,14 +236,18 @@ line_answered() {
 # Asked again at each task while another sender holds the keyboard.
 line_settle() { [ -z "${UNWANTED:-}" ] || [ -n "${STOP_TRAPS:-}" ] || line_cleanup; }
 
-# Takes up the unsent line of the record again: an earlier notifier may have typed it, and other keys use the same settings.
+# Takes up the unsent line of the newest record again: an earlier notifier may have typed it, and other keys use the same settings.
 line_recall() {
-  local found incarnation rc=0
-  [ -d "$INFLIGHT_DIR-staged" ] || return 0
-  # A folder that can't be listed is not an empty one.
-  ! found="$(ls "$INFLIGHT_DIR-staged" 2>/dev/null)" || [ -n "$found" ] || return 0
+  local found incarnation folder name text rc=0 any=""
+  for folder in "$INFLIGHT_DIR-staged" ${PARTIAL_DIR:+"$PARTIAL_DIR"}; do
+    [ -d "$folder" ] || continue
+    # A folder that can't be listed is not an empty one.
+    if found="$(ls "$folder" 2>/dev/null)" && [ -z "$found" ]; then continue; fi
+    any=1
+  done
+  [ -n "$any" ] || return 0
   TARGET="$(core_target)" && incarnation="$(pane_incarnation "$TARGET")" && notifier_pane "$TARGET" "$incarnation" || return 0
-  found="$("$NOTIFIER_PY" "$DISPATCH_PY" unsent-line "$INFLIGHT_DIR" "$incarnation")" || rc=$?
+  found="$("$NOTIFIER_PY" "$DISPATCH_PY" unsent-line "$INFLIGHT_DIR" "$incarnation" ${PARTIAL_DIR:+"$PARTIAL_DIR"})" || rc=$?
   # 3: every record names another program. It may be in the window again later, so its record stays.
   [ "$rc" != 3 ] || IN_BOX=""
   case "$rc" in
@@ -244,8 +257,10 @@ line_recall() {
   esac
   [ "$rc" = 0 ] || return 0
   found="${found%$'\r'}"
-  LINE_FILE="${found%%$'\t'*}"; found="${found#*$'\t'}"
-  BELOW_WAS="${found%%$'\t'*}"; IN_BOX="${found#*$'\t'}"
+  name="${found%%$'\t'*}"; found="${found#*$'\t'}"; text="${found#*$'\t'}"
+  # No text: what landed in the box could not be told. This notifier may still know what it typed.
+  if [ -z "$text" ] && [ "$name" = "${LINE_FILE:-}" ]; then return 0; fi
+  LINE_FILE="$name"; BELOW_WAS="${found%%$'\t'*}"; IN_BOX="$text"
 }
 
 # Whether our unsent line may stand in the box: only an empty one says no, a low window shows just a part of it.
@@ -265,7 +280,7 @@ line_without_task() {
     [ -n "$IN_BOX" ] || LINE_TRIED=""
   elif core_is_idle; then
     IN_BOX=""
-    rm -f "$INFLIGHT_DIR-staged/$LINE_FILE" || true
+    rm -f "$INFLIGHT_DIR-staged/$LINE_FILE" ${PARTIAL_DIR:+"$PARTIAL_DIR/$LINE_FILE"} || true
   fi
 }
 
@@ -273,7 +288,7 @@ line_without_task() {
 line_resume() {
   local filename="$LINE_FILE" why
   WHY="nothing was tried"
-  submit_task "$filename" "$1"
+  submit_task "$filename" ${1:+"$1"}
   [ -n "${IN_BOX:-}" ] && [ "$LINE_FILE" = "$filename" ] || { LINE_SAID=""; return 0; }
   why="the typed line of $filename was not sent, and nothing else is typed until the input box is empty: $WHY"
   [ "$why" = "${LINE_SAID:-}" ] || log_notifier "$why"
@@ -283,21 +298,31 @@ line_resume() {
 
 # An unwanted unsent line goes out again, while this notifier still holds the keyboard.
 line_take_back() {
-  local was="${BELOW_WAS:-}" BELOW_WAS="" DRAW_S="${DRAW_S:-0}"
+  local was="${BELOW_WAS:-}" BELOW_WAS="" DRAW_S="${DRAW_S:-0}" rest="" why="" left=""
   # Only with the keyboard: line_begin comes before it and line_end after it.
   [ -n "${STOP_TRAPS:-}" ] && line_unwanted || return 0
   # The supervisor waits 90 s for all of this.
   [ "$DRAW_S" -le 20 ] || DRAW_S=20
   # Codex can hide its footer: then only what stood below before the typing says that no dialog is there.
   look "$IN_BOX" clear || BELOW_WAS="$was"
-  if erase_text "$IN_BOX"; then
+  if ! erase_text "$IN_BOX"; then
+    left=1; why="$WHY"
+    # An earlier Claude notifier may have been killed before it typed the last chunk of its record. Not once all was typed.
+    if [ "$CORE_RUNTIME" = claude ] && [ -f "$PARTIAL_DIR/$LINE_FILE" ] && [ ! -f "$INFLIGHT_DIR-staged/$LINE_FILE" ]; then
+      rest="$(text_before_last_chunk "$IN_BOX")"
+    fi
+    if [ -n "$rest" ] && look "$rest" clear; then
+      if erase_text "$rest"; then left=""; else why="$WHY"; fi
+    fi
+  fi
+  if [ -z "$left" ]; then
     IN_BOX=""
     [ -z "$LINE_FILE" ] || rm -f "$INFLIGHT_DIR-staged/$LINE_FILE" ${PARTIAL_DIR:+"$PARTIAL_DIR/$LINE_FILE"} || true
     log_notifier "took $LINE_FILE out of the input box again: $UNWANTED"
     UNWANTED=""
   else
     UNWANTED=""
-    log_notifier "$LINE_FILE may still be in the input box: $WHY"
+    log_notifier "$LINE_FILE may still be in the input box: $why"
   fi
 }
 
@@ -320,14 +345,14 @@ notifier_enter() {
   local label="$1" prompt="$2" incarnation="$3" marker="${4-$1}" rc=0
   IN_BOX="$prompt" LINE_FILE="$marker" UNWANTED=""
   if [ -n "$marker" ]; then
-    notifier_prompt_marker begin-enter "$marker" "$prompt" "$incarnation" || return 1
+    notifier_prompt_marker begin-enter "$marker" "$prompt" "$incarnation" || { WHY="its record could not be written"; return 1; }
   fi
   key_when "$prompt" dialog "" Enter || rc=$?
   case "$rc" in
     0) IN_BOX=""; taken && return 0 ;;
     1|2|75|124)
       if [ -n "$marker" ]; then
-        notifier_prompt_marker withheld "$marker" "$prompt" "$incarnation" || return 1
+        notifier_prompt_marker withheld "$marker" "$prompt" "$incarnation" || { WHY="$WHY; its record could not be written"; return 1; }
       fi
       log_notifier "Enter withheld for $label (rc $rc): $WHY"
       return 1 ;;

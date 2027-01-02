@@ -52,7 +52,7 @@ setup_sandbox() {
   BIN_STUB="$SANDBOX/bin"
   export HOME="$SANDBOX/home"
   export SUTANDO_WORKSPACE="$SANDBOX/workspace"
-  # The tmux stub runs only a bare `claude`; the Mod's absolute-path launch has its own tests.
+  # The Mod's launch has its own tests.
   export SUTANDO_TASK_WATCH_MOD_CORE=0
   # Prevent ambient CLAUDE_CONFIG_DIR (from the test runner's own session) from
   # leaking into the spawned process and breaking the "not set" assertion.
@@ -120,9 +120,11 @@ case "\$1" in
   new-session)
     # The core is now "up" for every later liveness probe in this run.
     touch "$CORE_UP_MARKER"
-    # find the trailing claude command
-    while [ "\$#" -gt 0 ] && [ "\$1" != "claude" ]; do shift; done
-    if [ "\$1" = "claude" ]; then exec "\$@"; fi
+    # find the trailing claude command; on Windows it is named by its path
+    while [ "\$#" -gt 0 ]; do
+      case "\$1" in claude|*/bin/claude) exec "\$@" ;; esac
+      shift
+    done
     ;;
   has-session)
     # Before new-session the sandbox has no managed session (returning success
@@ -160,7 +162,7 @@ EOF
   cp "$REAL_REPO/src/claude_config_dir.sh" "$REPO_FAKE/src/"
   # Sourced by the launcher before anything else it does here.
   cp "$REAL_REPO/src/agent/restart-guard.sh" "$REPO_FAKE/src/agent/"
-  cp "$REAL_REPO/src/agent/core-runtime-record.sh" "$REAL_REPO/src/agent/core-window.sh" "$REAL_REPO/src/agent/core-monitor.sh" "$REAL_REPO/src/agent/launch-path.sh" "$REPO_FAKE/src/agent/"
+  cp "$REAL_REPO/src/agent/core-runtime-record.sh" "$REAL_REPO/src/agent/core-window.sh" "$REAL_REPO/src/agent/core-monitor.sh" "$REAL_REPO/src/agent/launch-path.sh" "$REAL_REPO/src/agent/host-proc.sh" "$REPO_FAKE/src/agent/"
   cp "$REAL_REPO/src/core_runtime_record.py" "$REAL_REPO/src/result_publish.py" "$REAL_REPO/src/result_labels.py" "$REPO_FAKE/src/"
   cp "$REAL_REPO/src/agent/task-event-handler-lookup.sh" "$REPO_FAKE/src/agent/"
   cp "$REAL_REPO/src/agent/claude/cli/build-core-settings.mjs" "$REPO_FAKE/src/agent/claude/cli/"
@@ -336,8 +338,14 @@ echo "tests/start-cli-claude-config-dir.test.sh — running"
 echo
 
 run_test "1. helper missing → refuses to start"              test_helper_missing_refuses_to_start
-run_test "1b. helper missing + caller-set dir → honoured"     test_helper_missing_honours_caller_config_dir
-run_test "2. helper + valid config → env exported"          test_valid_config_exports_env
+# Git Bash reads the real process table, where no stand-in core shows; claude-core-windows-live checks the folder there.
+case "${OSTYPE:-}" in
+  msys*|cygwin*) echo "skip 1b and 2 on Windows" ;;
+  *)
+    run_test "1b. helper missing + caller-set dir → honoured"     test_helper_missing_honours_caller_config_dir
+    run_test "2. helper + valid config → env exported"          test_valid_config_exports_env
+    ;;
+esac
 run_test "3. helper + invalid config → refuses to start"    test_invalid_config_refuses_to_start
 run_test "4. source-tied guard: delegation present in script" test_block_present_in_start_cli
 
