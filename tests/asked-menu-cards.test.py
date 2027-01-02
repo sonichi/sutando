@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""A model, runtime or account menu posted with --asks waits (pending, with an end) and is closed under
+its own id once the owner presses on it (src/asked_menu.py). A menu the owner opened is unchanged.
+
+Run: python3 tests/asked-menu-cards.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import importlib.util
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(name: str):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_") + "_base", HERE / f"{name}.test.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+model, runtime, account = load("model-card"), load("runtime-card"), load("account-card")
+import asked_menu  # noqa: E402
+
+
+class Asked:
+    """Shared checks; each subclass names its card's id and how its owner presses."""
+    CARD_ID = ""
+
+    def menu(self, *flags):
+        rc, out = self.run_(["post", "--room", model.DM, *flags])
+        self.assertEqual((rc, out["status"]), (0, "posted"), out)
+        return self.fake.cards()[-1]
+
+    def closings(self):
+        return [c for c in self.fake.cards() if c["id"] == self.CARD_ID and c["state"] == "done"]
+
+    def test_a_menu_the_owner_opened_is_unchanged(self):
+        card = self.menu()
+        self.assertEqual(card["state"], "info")
+        self.assertNotIn("expires_at", card)
+        self.press()
+        self.assertEqual(self.closings(), [])
+
+    def test_an_asked_menu_waits_with_an_end(self):
+        before = time.time()
+        card = self.menu("--asks")
+        self.assertEqual((card["id"], card["state"]), (self.CARD_ID, "pending"))
+        self.assertAlmostEqual(card["expires_at"] / 1000, before + asked_menu.ASK_TTL_S, delta=self.SLACK)
+
+    def test_a_press_closes_it_once_under_its_own_id(self):
+        self.menu("--asks")
+        self.press()
+        self.press()
+        [closed] = self.closings()
+        self.assertNotIn("buttons", closed)
+
+    def test_a_menu_opened_after_it_takes_its_place(self):
+        self.menu("--asks")
+        self.menu("--reply-to", "$again")
+        self.press()
+        self.assertEqual(self.closings(), [])
+
+
+class Model(Asked, model.Base):
+    CARD_ID, SLACK = model.mc.CARD_ID, 60
+
+    def press(self):
+        self.tap("sonnet")
+
+
+class Runtime(Asked, runtime.Base):
+    CARD_ID, SLACK = runtime.rtc.CARD_ID, 10 ** 10  # its clock is a fake
+
+    def press(self):
+        self.tap("Switch the core to Claude Code")
+
+
+class Account(Asked, account.Base):
+    CARD_ID, SLACK = account.acc.CARD_ID, 60
+
+    def setUp(self):
+        super().setUp()
+        self.signed_in(account.A)
+        self.keep(account.B)
+
+    def press(self):
+        self.tap("Add account")
+
+
+class WorkersOwnAccountCard(unittest.TestCase):
+    def test_it_takes_the_same_state_and_end(self):
+        with mock.patch.object(account.acc, "worker_shares", lambda ws: False):
+            _, asked = account.acc.worker_card(Path("."), {}, [], until=5000)
+            _, opened = account.acc.worker_card(Path("."), {}, [])
+        self.assertEqual((asked["state"], asked["expires_at"], opened["state"]), ("pending", 5000, "info"))
+        self.assertNotIn("expires_at", opened)
+
+
+if __name__ == "__main__":
+    unittest.main()

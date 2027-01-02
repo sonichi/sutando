@@ -75,6 +75,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
+import asked_menu  # noqa: E402
 import issued_cards  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-runtime-switch", "runtime", "core"
@@ -233,12 +234,12 @@ def sign_in_card(rt: str, state: Optional[bool], waiting: bool = True) -> tuple:
 
 # ── the cards ─────────────────────────────────────────────────────────────────────────────────────
 
-def menu_card(current: str) -> tuple:
+def menu_card(current: str, until: Optional[int] = None) -> tuple:
     buttons = [ac.button(name(rt), "reply", style="primary" if rt == current else "secondary",
                          reply=f"Switch the core to {name(rt)}", command=ac.reply(KIND, TARGET, rt))
                for rt in ORDER]
     using = f"I'm using {name(current)}."
-    return ac.build(CARD_ID, "info", title="Runtime", avatar_=ac.avatar(initial="R"),
+    return ac.build(CARD_ID, "pending" if until else "info", expires_at_ms=until, title="Runtime", avatar_=ac.avatar(initial="R"),
                     text=f"{using} Pick a runtime to switch to; the core restarts on it after its current turn.",
                     buttons=buttons, note=CARRIES, note_tone="dim",
                     body=f"{using} Reply \"switch to Codex\" or \"switch to Claude Code\".")
@@ -342,7 +343,8 @@ def _read_json(path: Path) -> dict:
 def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
     try:
         shown = runtime()
-        body, card = menu_card(shown)
+        asks = bool(getattr(args, "asks", False))
+        body, card = menu_card(shown, asked_menu.ends_ms(asks, now()))
     except ac.CardError as e:
         return _emit({"status": "failed", "why": str(e)}, 1)
     if args.print:
@@ -351,6 +353,7 @@ def cmd_post(ws: Path, args, *, core=None, execute=None, now=time.time) -> int:
     # The runtime shown is part of the id: a retry after the runtime changed is a new card, not the old one.
     out = _post(ws, args.room, body, card, f"runtime-card:menu:{ac.send_key(args.room, reply_to, now)}:{shown}",
                 reply_to=reply_to, core=core, execute=execute)
+    asked_menu.posted(ws, card, args.room, out, asks)
     return _emit(out, 0 if out["status"] == "posted" else 1)
 
 
@@ -805,6 +808,8 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         return _emit(other, 1)
     rt, room = verdict.command.verb, str(headers.get("channel_id") or "")
     event = str(headers.get("reply_to_event") or "")
+    asked_menu.pressed(ws, CARD_ID, "Runtime", room, event, lambda body, card, op: _post(
+        ws, room, body, card, op, reply_to=event, core=core or None, execute=execute))
     if verdict.command.target != TARGET or rt not in NAMES:
         return _emit({"status": "refused", "say": GONE}, 2)
     current = runtime()
@@ -1272,6 +1277,7 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     s.add_argument("--room", required=True)
     s.add_argument("--reply-to", default="")
     s.add_argument("--print", action="store_true")
+    s.add_argument("--asks", action="store_true", help="the agent asks this of the owner on its own: the menu waits (pending) until they press")
     r = sub.add_parser("reply")
     r.add_argument("--task-file", required=True)
     w = sub.add_parser("switch")

@@ -164,6 +164,9 @@ as a Codex model). Nothing is typed into a pane. Under the same lock:
 `src/agent/codex/cli/start-cli.sh` launches the core with `-m` from the record whenever this launch
 sets no `SUTANDO_CORE_MODEL` (an explicit one wins). The pool's worker launcher reads none of it.
 
+Posting the menu as your own ask of the owner (they did not ask for it)? Add `--asks`: it waits on
+them (`pending`, with an end a day out) and is closed under its own id once they press.
+
 ## The model card (`scripts/model_card.py`)
 
 When the owner asks in their DM which model the core is on, or asks to change it without naming one,

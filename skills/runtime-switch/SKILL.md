@@ -17,6 +17,9 @@ python3 skills/runtime-switch/scripts/runtime_card.py post --room <owner DM> --p
 python3 skills/runtime-switch/scripts/runtime_card.py status                          # JSON: in use, next start, confirmed core
 ```
 
+Posting the menu as your own ask of the owner (they did not ask for it)? Add `--asks`: it waits on
+them (`pending`, with an end a day out) and is closed under its own id once they press.
+
 Post the card even when the owner already named the runtime: the switch happens on the tap.
 
 ## The card

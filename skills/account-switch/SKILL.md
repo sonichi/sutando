@@ -16,6 +16,9 @@ python3 skills/account-switch/scripts/account_card.py post --room <owner DM> --p
 python3 skills/account-switch/scripts/account_card.py status                          # JSON: in use + saved
 ```
 
+Posting the menu as your own ask of the owner (they did not ask for it)? Add `--asks`: it waits on
+them (`pending`, with an end a day out) and is closed under its own id once they press.
+
 The Codex app-server seat runs `account_card.py post --signed-out` itself (no `--room`: the core's checked
 owner DM) when the core's login is refused even after it restarted the app-server on the login on disk;
 that card leads with "Codex isn't signed in anymore." and offers the same switch.
