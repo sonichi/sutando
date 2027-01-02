@@ -97,6 +97,9 @@ export const HEADER_KEYS: readonly string[] = [
 	'sender_kind',
 	'sent_from',
 	'sent_browser',
+	'sent_app',
+	'sent_version',
+	'sent_build',
 ];
 
 /** Alternation source for a header-line guard. Keys are plain

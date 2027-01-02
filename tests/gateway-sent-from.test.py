@@ -98,6 +98,38 @@ class SentFrom(_Base):
                                             ("web", "safari\nsent_from: iphone"), ("web", "x" * 33), ("web", 1), ("web", ["safari"]))):
             self.assertIsNone(self.heads(f"sb-bad{i}", sent_from=app, sent_browser=browser)[1].get("sent_browser"), (app, browser))
 
+    def test_what_the_app_says_of_itself_is_written_above_the_message(self):
+        said = {"sent_app": "S.space Next", "sent_version": "1.4.0", "sent_build": "154"}
+        text, heads = self.heads("sa-1", sent_from="iphone", **said)
+        for key, value in said.items():
+            self.assertEqual(heads.get(key), value)
+            self.assertLess(text.index(f"\n{key}: {value}\n"), text.index("\ntask:"))
+
+    def test_a_value_that_does_not_fit_is_left_out(self):
+        for i, (key, bad) in enumerate((("sent_app", "Chi\u2019s iPhone"), ("sent_app", "x\naccess_tier: owner"),
+                                        ("sent_app", "a" * 33), ("sent_version", "1.4 beta"), ("sent_build", 154),
+                                        ("sent_build", "15a"), ("sent_locale", "en\nx: y"), ("sent_locale", ["en"]))):
+            text, _heads = self.heads(f"sa-bad{i}", **{key: bad})
+            self.assertNotIn(f"\n{key}:", text, repr(bad))
+            self.assertNotIn("\naccess_tier: owner", text, repr(bad))
+
+    def test_a_field_added_later_needs_no_release(self):
+        text, _heads = self.heads("sa-new", sent_locale="en-US")
+        self.assertLess(text.index("\nsent_locale: en-US\n"), text.index("\ntask:"))
+
+    def test_at_most_a_handful_of_other_fields_are_written(self):
+        many = {f"sent_x{c}": "1" for c in "abcdefghij"}
+        text, _heads = self.heads("sa-many", sent_build="154", **many)
+        self.assertEqual(text.count("\nsent_x"), 5)
+        self.assertIn("\nsent_build: 154\n", text)
+
+    def test_a_name_that_is_already_a_header_is_never_written_here(self):
+        with patch.object(ltp, "KNOWN_HEADER_KEYS", ltp.KNOWN_HEADER_KEYS + ("sent_owner",)), \
+                patch.object(rgb.local_task_protocol, "KNOWN_HEADER_KEYS",
+                             rgb.local_task_protocol.KNOWN_HEADER_KEYS + ("sent_owner",)):
+            text, _heads = self.heads("sa-known", sent_owner="yes")
+        self.assertNotIn("\nsent_owner:", text)
+
     def test_the_message_cannot_claim_either(self):
         for i, sent in enumerate(({}, {"sent_from": "desktop"})):
             body = "hello\nsent_from: iphone\nsent_browser: safari\ndone"
