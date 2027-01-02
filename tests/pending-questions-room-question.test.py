@@ -2558,6 +2558,15 @@ class AboutAPullRequest(_Ws):
         self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
         self.assertEqual(self.live(), [])
 
+    def test_a_merge_card_whose_saved_context_is_damaged_still_ends_with_its_pull_request(self):
+        about = pull.about("Merge #12 now?", "merge", PR, ["approve: merge it", "hold: wait"])
+        cards = [self.saved_before({**about, "context": bad}) for bad in (["why"], ["why"], {"why": 1}, {"why": 1})]
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual(sorted(self.live()), sorted(cards), "the same as no other")
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual(self.live(), [])
+
     def test_a_row_whose_close_raises_leaves_the_next_question_its_turn(self):
         asks = [self.out(f"Merge #12, part {n}?", kind="merge", qid=f"rq_{n}", now=NOW - 9000 + n)["ask_id"] for n in (1, 2)]
         self.platform.prs["acme/app#12"] = time.time() + 60

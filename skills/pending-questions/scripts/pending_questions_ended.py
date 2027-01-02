@@ -138,7 +138,7 @@ def _question(ask_id: str, asked, who: str, about: Optional[dict], posted: bool,
     # One saved before its context was kept is the same as no other. "merge" was the word then for one that asks that.
     merge = bool(about) and about.get("merge", about["asks"] == "merge")
     same = (who, room, task or own_task, about["pr"], merge, about["asks"], about["context"],
-            tuple(about["choices"])) if about and "context" in about and (room or task or own_task) else None
+            tuple(about["choices"])) if about and isinstance(about.get("context"), str) and (room or task or own_task) else None
     hash((same, room, task))
     return _Question(ask_id, float(asked), same, about["pr"] if merge else None, posted,
                      (task_room or room, task) if (task_room or room) and task else None)

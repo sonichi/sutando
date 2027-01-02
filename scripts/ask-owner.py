@@ -266,7 +266,9 @@ def _pr(text: str) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Send a pending question to the owner and record it.")
     ap.add_argument("question", nargs="?", default="")
-    ap.add_argument("--context", default=None, help="one or two lines of why; choices go in --option")
+    ap.add_argument("--context", default=None,
+                    help="one or two lines of why; choices go in --option. Another context makes it another question: "
+                         "see --pr")
     ap.add_argument("--urgency", choices=("live", "durable"), default="live",
                     help="live also fires the macOS notification; durable sends and records only")
     ap.add_argument("--task-file", default=None,

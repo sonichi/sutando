@@ -195,7 +195,7 @@ is a room question, for the core and every pool worker alike:
   none is ever read from its words or its links. When the same session asks the same about it again in the same
   room, with the same words, context and choices, for the same task, the older question is closed once the new one
   has been posted. Case, spacing, backticks and a question mark or full stop at the end don't count as other
-  words. `--users-get-it` is part of the context. So keep whatever changes by itself, such as a commit, a time or a
+  words. `--users-get-it` is part of the context; `--reason` isn't compared. So keep whatever changes by itself, such as a commit, a time or a
   count, out of the question and the context; otherwise the repeat isn't recognised and both stay open. Two cards
   with neither a task nor a room both stay open too. A question in other words is another one, a merge question too:
   both stay open until each is answered or, for a merge, the pull request is over. Two tasks that ask the same
