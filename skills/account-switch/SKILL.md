@@ -477,6 +477,10 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
 
 ## A tap
 
+With `cards.account_status` on (off by default, docs/workspace-config.md), `post` also sends the card as an
+`AccountStatus` screen (`scripts/account_status.py`) and records its buttons from it; the edit that closes the
+card closes the screen too. The confirmation, sign-in-code, API-key and "Switching" cards stay panels.
+
 `src/agent_card.py click` routes a tap to `account_card.py reply` (the recorded handler). A "Runs on"
 pick is handed as it is to `skills/runtime-switch/scripts/runtime_card.py`'s own `reply`. Only the
 owner's tap, in the DM the card was posted in, on a card this agent posted, acts

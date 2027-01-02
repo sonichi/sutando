@@ -52,6 +52,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
 	'stand',
 	'skills',
 	'notifications',
+	'cards',
 	'egress',
 	'launch',
 ]);
@@ -72,6 +73,7 @@ const OBJECT_TOP_LEVEL_KEYS = new Set([
 	'bridges',
 	'skills',
 	'notifications',
+	'cards',
 	'egress',
 	'launch',
 ]);

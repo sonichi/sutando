@@ -218,6 +218,18 @@
         }
       }
     },
+    "cards": {
+      "type": "object",
+      "description": "What the cards Sutando posts carry. See docs/workspace-config.md.",
+      "additionalProperties": false,
+      "properties": {
+        "account_status": {
+          "type": "boolean",
+          "default": false,
+          "description": "Send the account card also as an AccountStatus screen (space.ag2.surface), beside the card it is today. Off by default; only JSON true opts in, and any other value or an unreadable config is off. Read by resolve_account_status() in src/sutando_config.py."
+        }
+      }
+    },
     "launch": {
       "type": "object",
       "description": "Which launchers start Sutando on this host. See docs/workspace-config.md.",

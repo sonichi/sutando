@@ -94,6 +94,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import account_status  # noqa: E402
 import agent_card as ac  # noqa: E402
 import claude_add  # noqa: E402
 import claude_api_keys as api_keys  # noqa: E402
@@ -103,6 +104,7 @@ import codex_api_keys as codex_keys  # noqa: E402
 import codex_signins  # noqa: E402
 import issued_cards  # noqa: E402
 import signin_labels  # noqa: E402
+from sutando_config import resolve_account_status  # noqa: E402
 from ag2_sparrow.desktop_accounts import DataDirUnsettled, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
 
 CARD_ID, KIND, TARGET = "core-account-switch", "account", "core"
@@ -763,7 +765,9 @@ def settle_card(ws: Path, event: str, signed_out: bool = False, *, core=None, ex
             found = _item_again(ws, named, event, _owner_dm(ws, core))
         if found is not None and not found.terminal:
             with manager.store.locked():        # kept first: the edit that says resolved shows the panel too
-                found.subject = {**(found.subject or {}), "closing_panel": over_card(signed_out)[1]}
+                panel = over_card(signed_out)[1]
+                at = manager.store.projection(found.id).get("event_id") or event
+                found.subject = {**(found.subject or {}), "closing_panel": panel, "closing_surface": _closing(ws, at, panel)}
                 manager.store.save(found, projection=manager.store.projection(found.id))
             manager.resolve(found.id)
             found = manager.store.load(found.id) or found
@@ -814,17 +818,24 @@ def over_card(signed_out: bool) -> tuple:
                     body=f"Account: {words}")
 
 
+def _closing(ws: Path, event: str, panel: dict) -> Optional[dict]:
+    """The closed screen beside `panel`, when the message at `event` showed a screen; None when it did not."""
+    return account_status.closing(panel, (issued_cards.unclosed(ws, event) or {}).get("surface"))
+
+
 DONE, WORDS, REFUSED, LATER, LOST = "done", "words", "refused", "later", "lost"     # what became of a closing edit
 _NO_ANSWER = re.compile(r"\b(?:HTTP (?:0|408|429|5\d\d)|None)\b|outcome unknown", re.I)
 
 
-def _edit_over(via: tuple, event: str, body: str, card: dict) -> tuple:
-    """(DONE, WORDS, REFUSED, LATER or LOST, why) of the closing edit at `event`, with its panel: the bridge's own edit,
-    the Action where that is refused, and words where the Action takes no panel. WORDS is not closed: the
+def _edit_over(via: tuple, event: str, body: str, card: dict, screen: Optional[dict] = None) -> tuple:
+    """(DONE, WORDS, REFUSED, LATER or LOST, why) of the closing edit at `event`, with its panel and
+    `screen`: the bridge's own edit, the Action where that is refused, and words where the Action takes no panel. WORDS is not closed: the
     apps still list that card. LATER (the server failed) and LOST (no answer came): it may have been done, so
     no other way is tried; asked again, it is the same send to the server and edits once."""
     room, execute, room_op = via
     op, extra = f"account-card:over:{ac.send_key(room, event, lambda: 0.0)}", {ac.CARD_KEY: card}
+    if screen:
+        extra[account_status.FIELD] = screen
     if room_op is not None:
         try:
             status, said = room_op({"op": "edit", "room_id": room, "event_id": event, "body": body,
@@ -850,7 +861,8 @@ def _edit_over(via: tuple, event: str, body: str, card: dict) -> tuple:
 def _over_in_words(ws: Path, event: str, signed_out: bool, *, core=None, execute=None, room_op=None) -> tuple:
     """`settle` for one card that carries no item: its message is edited to say it is over."""
     try:
-        way, why = _edit_over(_editor(ws, core, execute, room_op), event, *over_card(signed_out))
+        body, panel = over_card(signed_out)
+        way, why = _edit_over(_editor(ws, core, execute, room_op), event, body, panel, _closing(ws, event, panel))
     except Exception as e:  # noqa: BLE001 - not edited: the card stays as it was
         return {"status": "failed", "why": f"{type(e).__name__}: {e}", "lost": True}, 1
     if way == REFUSED:
@@ -1303,7 +1315,8 @@ def _close_also(ws: Path, item, *, core=None, execute=None, room_op=None) -> Non
     from hitl.projector import fallback_body
     via = _editor(ws, core, execute, room_op)
     for event in also:
-        way, why = _edit_over(via, event, fallback_body(item), over_card(item.kind == "auth")[1])
+        panel = over_card(item.kind == "auth")[1]
+        way, why = _edit_over(via, event, fallback_body(item), panel, _closing(ws, event, panel))
         if way != DONE:
             raise RuntimeError(f"a second message of the item was not edited: {why}")
 
@@ -1322,20 +1335,28 @@ def _item_again(ws: Path, carried: dict, event: str, room: str):
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None, item=None, stop: str = "") -> dict:
+          execute=None, item=None, stop: str = "", screen_of: Optional[dict] = None) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps. With
     `item` the same message carries it, and it is kept for the edit that closes it. `stop`: the limit or
-    sign-out the card tells of."""
+    sign-out the card tells of. `screen_of` ({} or whose stop it is, stop_marks): the card also goes out as
+    an AccountStatus screen, and its buttons are recorded from that, while `cards.account_status` is on."""
+    screen = None
     try:
         core = core if core is not None else _core(ws)
         lane = str(core.get("instance") or "")
         dm = _owner_dm(ws, core)
         execute = execute if execute is not None else _execute(ws, lane or None)
         issued = issued_cards.intend(ws, operation_id)  # unwritable ledger: no card, its buttons could not act
-        beside = None
+        beside = {}
         if item is not None:
             from hitl.schema import WIRE_FIELD
-            beside = {WIRE_FIELD: item.to_wire()}
+            beside[WIRE_FIELD] = item.to_wire()
+        if screen_of is not None and resolve_account_status():
+            key = stop or "menu_" + hashlib.sha256(operation_id.encode()).hexdigest()[:12]
+            screen = account_status.of_card(card, "account_" + key, str(core.get("owner_mxid") or ""),
+                                            {"stop_id": stop, **screen_of} if stop else None)
+        if screen:
+            beside[account_status.FIELD] = screen
         eid = ac.send_card(execute, room, body, card, operation_id=operation_id, reply_to=reply_to, owner_dm=dm,
                            beside=beside)
     except ac.CardError as e:
@@ -1348,7 +1369,9 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
         except Exception:  # noqa: BLE001 - posted; `settle` then closes it with words alone
             pass
     try:
-        kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued, stop=stop)
+        kept = issued_cards.record(ws, eid, account_status.offers(screen, card) if screen else card, room=dm, lane=lane,
+                                   handler=HANDLER, issued_at=issued, stop=stop,
+                                   surface=account_status.shown(screen) if screen else None)
     except OSError as e:
         return {"status": "posted", "event_id": eid, "why": f"its buttons will not act ({type(e).__name__})",
                 **({"item": item_printed(item)} if item is not None else {})}
@@ -1517,7 +1540,7 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         op = send_id(ws, f"account-card:stop:{stop}", cur.get("held") or [])
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute,
                 item=waiting_item(body, args.signed_out, room, op, stop, vars(args))
-                if stuck and not getattr(args, "no_item", False) else None, stop=stop)
+                if stuck and not getattr(args, "no_item", False) else None, stop=stop, screen_of=stop_marks(vars(args)))
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
