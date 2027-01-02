@@ -220,6 +220,24 @@ class Chose(Row):
             self.assertTrue(ok, msg)
             self.assertEqual(self.answer_cell(ask), cell, room)
 
+    def test_an_answered_close_without_how_says_answered_on_the_card(self):
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered")
+        self.assertTrue(ok, msg)
+        self.assertEqual(fallback_body(self.m.get(self.card.id)).split("\n")[0], "Answered")
+
+    def test_a_row_the_owner_set_to_answered_closes_its_card_as_answered(self):
+        for n, (status, first) in enumerate((("Answered", "Answered"), ("Resolved", "Closed, no answer needed"))):
+            ask = f"ask-{n + 1}"
+            if ask != "ask-1":
+                self.m.create(HumanRequirement(
+                    kind="choice", runtime=cards.CARD_RUNTIME, message="Keep it?", guard=ask,
+                    actions=[Action(id="approve", kind="confirmation", label="Approve")], subject={"ask_id": ask}))
+            self.store.close(ask, status)
+            gone = []
+            adapter._retire_closed_cards(self.ws, self.store, self.m, gone)
+            self.assertEqual(len(gone), 1, status)
+            self.assertEqual(fallback_body(self.m.get(gone[0])).split("\n")[0], first)
+
     def test_the_reader_command_passes_why_on_and_its_refusals_hold(self):
         reader = sys.modules[fallback_body.__module__] and __import__("pending_questions_reader")
         with mock.patch.object(reader, "_adapter", lambda a: (adapter, None)):
@@ -231,8 +249,8 @@ class Chose(Row):
         self.assertEqual(self.m.get(self.card.id).closed_note(), "Closed, no answer needed: dropped")
 
     def test_why_is_refused_with_an_answer_or_when_long_and_nothing_changes(self):
-        for kw in ({"chose": "Approve"}, {"how": "chat"}, {"how": "superseded", "why": "x" * 121}):
-            ok, msg = adapter.resolve(self.ws, "ask-1", "Resolved", **{"why": "dropped", **kw})
+        for kw in ({"chose": "Approve"}, {"how": "chat"}, {"how": "superseded", "why": "x" * 121}, {"status": "Answered"}):
+            ok, msg = adapter.resolve(self.ws, "ask-1", **{"status": "Resolved", "why": "dropped", **kw})
             self.assertFalse(ok, kw)
             self.assertIn("--why", msg)
         self.assertEqual(self.m.get(self.card.id).status, "pending")

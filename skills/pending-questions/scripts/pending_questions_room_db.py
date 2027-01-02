@@ -236,7 +236,8 @@ def _retire_closed_cards(ws: Path, store, manager, gone: list) -> None:
     status = {e["ask_id"]: e["status"] for e in store.entries()}  # one room read, before any cancel
     for req in live:
         ask_id = (req.subject or {}).get("ask_id") or req.guard
-        if ask_id and status.get(ask_id) in TERMINAL and cards.cancel_if_pending(manager, req.id):
+        note = "Answered" if status.get(ask_id) == "Answered" else ""
+        if ask_id and status.get(ask_id) in TERMINAL and cards.cancel_if_pending(manager, req.id, *([note] if note else [])):
             gone.append(req.id)
 
 
@@ -417,7 +418,7 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
     when the question's room is the room the rows live in.
     The id of the question's card or row will do for `ask_id`."""
     reason = " ".join((why or "").split())
-    if reason and (how == "chat" or chose or answer is not None):
+    if reason and (how == "chat" or chose or answer is not None or status == "Answered"):
         return False, "not closed: --why is for a close with no answer; nothing changed"
     if len(reason) > WHY_MAX:
         return False, f"not closed: --why takes at most {WHY_MAX} characters; nothing changed"
@@ -447,6 +448,9 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
             note = f"Closed, no answer needed: {_redacted(reason)}" if reason else CARD_CLOSED.get(how, "")
+            if status == "Answered" and how != "chat":
+                label_given = answer.get("label") if isinstance(answer, dict) else None
+                note = f"Answered: {_redacted(label_given)}" if label_given else "Answered"
             gone = cards.retire_cards(manager, ask_id, note)
         except Exception as e:  # noqa: BLE001 — the row's close stands; a live card is only reported
             msg += f"; its decision card could not be retired ({type(e).__name__}: {e})"
