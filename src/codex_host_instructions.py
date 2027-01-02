@@ -12,12 +12,15 @@ component of CODEX_HOME must be a real directory (no symlink anywhere, no `..`),
 opened without following links, and the walk stops before entering or creating anything
 that is, or would become, the owner's `~/.codex`, judged both by its lexical path and by
 directory identity. Nothing already at
-`$CODEX_HOME/AGENTS.md` is removed or replaced.
+`$CODEX_HOME/AGENTS.md` is removed or replaced, except, on Windows, the unchanged hard link to
+an older host file that this module made itself.
 """
 import argparse
 import codecs
 import errno
+import hashlib
 import os
+import secrets
 import stat
 import sys
 import unicodedata
@@ -369,23 +372,102 @@ def _win_linked(target, source):
         return "foreign"
 
 
+_WIN_RECORD = "AGENTS.md.host-link"
+
+
+class _WinChanged(Exception):
+    """AGENTS.md stopped being the file that _win_link made."""
+
+
+def _win_identity(name, fd=None):
+    """Windows: the file ID of `name` and the hash of its text, as the line _win_remember keeps."""
+    with os.fdopen(win_open(name, os.O_RDONLY | WIN_NOFOLLOW, dir_fd=fd), "rb") as file:
+        return f"{os.fstat(file.fileno()).st_ino} {hashlib.sha256(file.read()).hexdigest()}\n".encode()
+
+
+def _win_in_place(path, make):
+    """Windows: put what `make(temp)` creates in place of `path`, which stays if a step fails."""
+    temp = f"{path}.{secrets.token_hex(8)}.tmp"
+    make(temp)
+    try:
+        os.replace(temp, path)
+    finally:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+
+
+def _win_remember(fd, source):
+    """Windows: note which host file AGENTS.md is now. Best effort: without the note, a later
+    host file is not linked ("foreign"), and the next start writes the note again."""
+    def write(temp):
+        with open(temp, "xb") as file:
+            file.write(found)
+    try:
+        found = _win_identity("AGENTS.md", fd)
+        # Another file may have been saved over the link since it was looked at.
+        if found == _win_identity(source):
+            _win_in_place(os.path.join(win_path(fd), _WIN_RECORD), write)
+    except OSError:
+        pass
+
+
+def _win_still_ours(fd):
+    """Windows: True when AGENTS.md is the very file noted at the last start, with the same text.
+    The text counts because an edit in place keeps the file ID."""
+    try:
+        with os.fdopen(win_open(_WIN_RECORD, os.O_RDONLY | WIN_NOFOLLOW, dir_fd=fd), "rb") as file:
+            noted = file.read()
+        return noted == _win_identity("AGENTS.md", fd)
+    except OSError:
+        return False
+
+
+def _win_relink(fd, source, target):
+    """Windows: put a hard link to `source` in place of the older one at `target`."""
+    def link(temp):
+        os.link(source, temp)
+        # Looked at again right before the replacement: a person may have saved meanwhile.
+        if not _win_still_ours(fd):
+            os.unlink(temp)
+            raise _WinChanged
+    try:
+        _win_in_place(target, link)
+    except _WinChanged:
+        return "foreign"
+    except OSError:
+        if _win_linked(target, source) != "already-set":
+            raise
+        return "already-set"
+    return "linked"
+
+
 def _win_link(fd, source, home, anchor, missing):
     """The end of ensure_linked for Windows; closes `fd`.
 
     A symlink needs a privilege most Windows accounts lack. Without it the host file is hard
-    linked: Codex reads the same file and a rerun still answers "already-set". Unlike a
-    symlink, a hard link keeps the old file once the host's AGENTS.md is replaced by rename
-    (the next run then answers "foreign"), and it needs both paths on one volume.
+    linked: Codex reads the same file and a rerun still answers "already-set". It needs both
+    paths on one volume. Unlike a symlink, a hard link keeps the old file once the host's
+    AGENTS.md is replaced by rename, so each run notes which file it linked: the next one links
+    the new file if AGENTS.md is still the noted one, unchanged, and answers "foreign" if not.
     """
     try:
         if _active_override(fd):
             return "overridden"
         target = os.path.join(win_path(fd), "AGENTS.md")
         found = _win_linked(target, source)
-        if found != "absent":
+        relink = found == "foreign" and _win_still_ours(fd)
+        if found == "already-set" and not os.path.islink(target) and not _owner_moved(home, anchor, missing):
+            _win_remember(fd, source)
+        if found != "absent" and not relink:
             return found
         if _owner_moved(home, anchor, missing):
             return "owner-home"
+        if relink:
+            outcome = _win_relink(fd, source, target)
+            _win_remember(fd, source)
+            return outcome
         try:
             try:
                 os.symlink(source, target)
@@ -393,6 +475,7 @@ def _win_link(fd, source, home, anchor, missing):
                 if getattr(exc, "winerror", None) != _WIN_PRIVILEGE_NOT_HELD:
                     raise
                 os.link(source, target)
+                _win_remember(fd, source)
         except FileExistsError:
             return "already-set" if _win_linked(target, source) == "already-set" else "foreign"
         return "linked"
@@ -570,7 +653,8 @@ def ensure_linked(codex_home, repo, home):
     """Returns "no-host", "invalid-home", "owner-home", "overridden", "foreign", "dangling",
     "already-set" or "linked".
 
-    Never removes or replaces anything already at the target: only a missing target is linked.
+    Only a missing target is linked; on Windows also one that is still the unchanged hard link
+    made for an older host file. Nothing else at the target is removed or replaced.
     """
     source = host_instructions(repo)
     if source is None:

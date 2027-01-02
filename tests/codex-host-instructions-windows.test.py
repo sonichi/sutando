@@ -231,6 +231,133 @@ class Drive(unittest.TestCase):
             self.assertEqual((self.link(), self.link()), ("linked", "already-set"))
         self.assertTrue(os.path.samefile(self.host, f"{APP}/AGENTS.md"))
 
+    def hard_links_only(self):
+        error = OSError("no")
+        error.winerror = 1314
+        patch = mock.patch.object(os, "symlink", side_effect=error)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.assertEqual(self.link(), "linked")
+        return Path(APP, "AGENTS.md")
+
+    def update(self, text="new\n"):
+        Path("C:/engine/next").write_text(text, encoding="utf-8")
+        os.replace("C:/engine/next", self.host)
+
+    def test_a_host_file_replaced_by_an_update_is_linked_again(self):
+        target = self.hard_links_only()
+        for text in ("new\n", "newer\n"):
+            self.update(text)
+            self.assertEqual((self.link(), self.link()), ("linked", "already-set"))
+            self.assertEqual(target.read_text(encoding="utf-8"), text)
+        with open(self.host, "a", encoding="utf-8") as host:    # the host edits its own file
+            host.write("more\n")
+        self.assertEqual(self.link(), "already-set")
+        self.update()
+        self.assertEqual((self.link(), target.read_text(encoding="utf-8")), ("linked", "new\n"))
+        self.assertEqual(sorted(os.listdir(APP)), ["AGENTS.md", "AGENTS.md.host-link"])
+
+    def test_what_a_person_wrote_is_kept_after_an_update(self):
+        target = self.hard_links_only()
+        with open(target, "a", encoding="utf-8") as mine:       # in place: the file ID stays
+            mine.write("mine\n")
+        self.update()
+        self.assertEqual((self.link(), target.read_text(encoding="utf-8")), ("foreign", "host\nmine\n"))
+        os.unlink(target)
+        self.assertEqual(self.link(), "linked")
+        Path(APP, "own").write_text("new\n", encoding="utf-8")  # the same text in another file
+        os.replace(Path(APP, "own"), target)
+        kept = os.stat(target).st_ino
+        self.update("newer\n")
+        self.assertEqual((self.link(), os.stat(target).st_ino), ("foreign", kept))
+
+    def test_without_a_readable_note_nothing_is_replaced(self):
+        target = self.hard_links_only()
+        note = Path(APP, "AGENTS.md.host-link")
+        text = note.read_text(encoding="utf-8")
+        self.update()
+        for broken in ("", "[]", text[:-1]):
+            note.write_text(broken, encoding="utf-8")
+            self.assertEqual(self.link(), "foreign")
+        note.unlink()
+        self.assertEqual((self.link(), target.read_text(encoding="utf-8")), ("foreign", "host\n"))
+        self.assertFalse(note.exists())
+
+    def test_a_link_that_cannot_be_renewed_leaves_the_old_text(self):
+        target = self.hard_links_only()
+        self.update()
+        for call in ("link", "replace"):
+            with mock.patch.object(os, call, side_effect=PermissionError), self.assertRaises(PermissionError):
+                self.link()
+            self.assertEqual(target.read_text(encoding="utf-8"), "host\n")
+        with mock.patch.object(chi, "_owner_moved", return_value=True):
+            self.assertEqual(self.link(), "owner-home")
+        self.assertEqual(sorted(os.listdir(APP)), ["AGENTS.md", "AGENTS.md.host-link"])
+
+        def raced(source, name):
+            os.unlink(target)
+            real(self.host, target)
+            raise PermissionError(name)
+        real = os.link
+        with mock.patch.object(os, "link", raced):
+            self.assertEqual(self.link(), "already-set")
+
+    def saving(self, target, text, after):
+        """A person saves their own file over `target` once `after` has answered."""
+        def saved(*args):
+            answer = real(*args)
+            Path("C:/mine").write_text(text, encoding="utf-8")
+            os.replace("C:/mine", target)
+            return answer
+        real = getattr(chi, after)
+        return mock.patch.object(chi, after, saved)
+
+    def test_a_file_saved_while_the_core_starts_is_kept(self):
+        target = self.hard_links_only()
+        for after in ("_win_linked", "_owner_moved"):
+            with self.saving(target, "mine\n", after):         # as it finds its own link
+                self.assertEqual(self.link(), "already-set")
+            self.update(f"{after}\n")
+            self.assertEqual((self.link(), target.read_text(encoding="utf-8")), ("foreign", "mine\n"))
+            os.unlink(target)
+            self.assertEqual(self.link(), "linked")
+        self.update()
+        with self.saving(target, "mine\n", "_owner_moved"):    # as it renews the link
+            self.assertEqual(self.link(), "foreign")
+        self.assertEqual((self.link(), target.read_text(encoding="utf-8")), ("foreign", "mine\n"))
+        self.assertEqual(sorted(os.listdir(APP)), ["AGENTS.md", "AGENTS.md.host-link"])
+
+    def test_no_note_is_written_once_the_folder_is_the_owners(self):
+        self.hard_links_only()
+        Path(APP, "AGENTS.md.host-link").unlink()
+        with mock.patch.object(chi, "_owner_moved", return_value=True):
+            self.assertEqual(self.link(), "already-set")
+        self.assertEqual(os.listdir(APP), ["AGENTS.md"])
+
+    def test_a_temporary_name_already_in_use_is_left_alone(self):
+        self.hard_links_only()
+        note = Path(APP, "AGENTS.md.host-link")
+        note.unlink()
+        taken = [Path(f"{APP}/{name}.taken.tmp") for name in ("AGENTS.md", "AGENTS.md.host-link")]
+        for path in taken:
+            path.write_text("other", encoding="utf-8")
+        with mock.patch.object(chi.secrets, "token_hex", return_value="taken"):
+            self.assertEqual((self.link(), note.exists()), ("already-set", False))
+            taken[1].unlink()
+            self.assertEqual((self.link(), note.exists()), ("already-set", True))
+            self.update()
+            with self.assertRaises(FileExistsError):
+                self.link()
+        self.assertEqual(taken[0].read_text(encoding="utf-8"), "other")
+
+    def test_a_note_that_cannot_be_written_is_written_at_the_next_start(self):
+        with mock.patch.object(os, "replace", side_effect=PermissionError):
+            target = self.hard_links_only()
+        self.assertEqual(os.listdir(APP), ["AGENTS.md"])
+        self.assertEqual(self.link(), "already-set")
+        self.update()
+        self.assertEqual((self.link(), target.read_text(encoding="utf-8")), ("linked", "new\n"))
+
     def test_another_launch_that_links_first_wins(self):
         real = os.symlink
         for text, answer in ((None, "already-set"), ("nowhere", "foreign")):

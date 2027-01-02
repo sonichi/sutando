@@ -1106,6 +1106,39 @@ class WindowsLinks(Base):
             with self.assertRaises(OSError):
                 self.link(codex_home=self.root / "other-home")
 
+    def linked_then_updated(self, edit=""):
+        """The host file is hard linked, perhaps edited in place, then replaced by rename."""
+        denied = OSError(None, "A required privilege is not held by the client", None, 1314)
+        refused = patch.object(os, "symlink", side_effect=denied)
+        refused.start()
+        self.addCleanup(refused.stop)
+        self.assertEqual(self.link(), "linked")
+        if edit:
+            with open(self.target, "a", encoding="utf-8", newline="") as mine:
+                mine.write(edit)
+        fresh = self.engine / "AGENTS.md.new"
+        fresh.write_text("new", encoding="utf-8")
+        os.replace(fresh, self.host)
+
+    def test_a_host_file_replaced_by_an_update_is_linked_again(self):
+        self.linked_then_updated()
+        self.assertEqual((self.link(), self.link()), ("linked", "already-set"))
+        self.assertEqual(self.target.read_text(encoding="utf-8"), "new")
+        self.assertTrue(os.path.samefile(self.target, self.host))
+        self.assertEqual(sorted(os.listdir(self.codex_home)), ["AGENTS.md", "AGENTS.md.host-link"])
+
+    def test_a_line_added_in_place_before_an_update_is_kept(self):
+        self.linked_then_updated("mine")
+        self.assertEqual((self.link(), self.link()), ("foreign", "foreign"))
+        self.assertTrue(self.target.read_text(encoding="utf-8").endswith("mine"))
+
+    def test_a_file_put_there_before_an_update_is_kept(self):
+        self.linked_then_updated()
+        self.target.unlink()
+        self.target.write_text("host\n")
+        self.assertEqual(self.link(), "foreign")
+        self.assertEqual(self.target.read_text(), "host\n")
+
     def test_an_open_home_cannot_be_renamed_away_and_neither_can_a_directory_above_it(self):
         """The pin the Windows walk relies on in place of descriptor-relative opens."""
         self.codex_home.mkdir(parents=True)
