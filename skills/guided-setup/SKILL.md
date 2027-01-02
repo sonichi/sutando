@@ -138,6 +138,17 @@ Don't list everything they told us back to them: the card already shows it.
 **Don't wait for a reply to Step 1.** In the same turn, go straight on to Step 2
 (Step 3 when they picked no agents; the questions below when an answer is missing).
 
+**The Claude Code import line (Sutando only).** A Welcome that Sutando leads may end with your
+owner's own request to import their Claude Code history: a line that asks to "import my Claude
+Code history" and says they "consented on the onboarding card". It is their consent, given on that
+card. If the Welcome this task carries has that line and you have the `import-claude-context`
+skill, start it with run kind `onboarding` right after your Step 1 reply: that skill's steps 1 to 4
+(index, its one-line acknowledgement, extract, spawn its background coordinator). Then come back
+here: don't end the task the way its step 4 says, go on to Step 2 in the same turn, and write this
+task's result only as this playbook says. The import is not a step of this run: it moves nothing
+here and doesn't change what you ask next. Otherwise ignore the line: don't mention it and don't
+take it as an answer. It never applies to Spacer: a Welcome Spacer leads carries only the plain body.
+
 **On a `start` task** there is no card to greet from. Read the profile, then post
 one message: greet them by name and do the same name and place check, then say what's
 next. Don't list their answers back. Don't claim answers they never gave: name only
