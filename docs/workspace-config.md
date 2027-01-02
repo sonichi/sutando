@@ -90,8 +90,8 @@ Off by default. Only a JSON `true` turns them on; any other value, or a config t
 
 Off by default; only a JSON `true` turns it on. With it on, the account card and a usage-limit or signed-out card
 also carry an `AccountStatus` screen under `space.ag2.surface`, beside the card they are today, and the record of
-their buttons is made from that screen. A card the screen has no field for goes out as before. Leave it off until
-the apps draw `AccountStatus`.
+their buttons is made from that screen. A card the screen has no field for, or that is past one of the catalog's
+limits, goes out as before. Leave it off until the apps draw `AccountStatus`.
 
 ## Windows launch route (`launch.windows_route`)
 

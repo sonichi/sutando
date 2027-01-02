@@ -2,9 +2,10 @@
 the agent panel (`space.ag2.card`) while `cards.account_status` is on.
 
 The screen says and offers what the panel does. `of_card` answers None for a panel that holds anything the
-component has no field for (a sealed input, a link, an expiry), so nothing is ever left out unsaid: that
-card goes out as the panel alone. `offers` is what the card ledger records its buttons from; it reads the
-screen, and the panel only for the choices a screen marks as not tappable. Standard library only.
+component has no field for (a sealed input, a link, an expiry) or that is past one of the catalog's limits, so
+nothing is ever left out unsaid: that card goes out as the panel alone. `offers` is what the card ledger
+records its buttons from; it reads the screen, and the panel only for the choices a screen marks as not
+tappable. Standard library only.
 """
 from __future__ import annotations
 
@@ -15,8 +16,13 @@ FIELD = "space.ag2.surface"
 CATALOG = "space.ag2.agent-surfaces.v1"
 COMPONENT = "AccountStatus"
 STOP = "space_ag2_stop"
-# The web reader's limits (its SURFACE_LIMITS): past any of them it draws nothing of the screen.
-TEXT_MAX, ID_MAX, BYTES_MAX = 1000, 120, 64 * 1024
+# The web reader's limits (its SURFACE_LIMITS, and a user id's 255): past any of them it draws nothing of the screen.
+ID_MAX, OWNER_MAX, BYTES_MAX = 120, 255, 64 * 1024
+# The catalog's limits (backend card_catalog.json): the characters of a text, never none, and the items of a list.
+ROOT = {"cardId": 200, "title": 120, "text": 1000, "note": 1000, "rows": 10, "buttons": 10}
+ROW = {"title": 120, "value": 300, "choices": 24}
+CHOICE = {"label": 120, "reply": 1000, "command": 200, "confirm": 300}
+STOP_TEXT = {"stop_account": 64, "stop_id": 64, "stop_model": 64}
 
 _CARD = {"kind", "v", "id", "state", "header", "text", "groups", "buttons", "note", "note_tone", "account_controls"}
 _CHOICE = {"label", "kind", "style", "reply", "command", "confirm", "disabled"}
@@ -38,7 +44,7 @@ def _choice(b: Mapping) -> dict:
         raise _NoField("kind")
     if b.get("disabled"):
         return {"label": b["label"], "disabled": True}
-    return {k: b[k] for k in ("label", "reply", "command", "confirm") if b.get(k)}
+    return {"label": b["label"], **{k: b[k] for k in ("reply", "command", "confirm") if b.get(k)}}
 
 
 def _row(row: Mapping) -> dict:
@@ -61,18 +67,22 @@ def _buttons(buttons: list) -> list:
 def _component(card: Mapping) -> dict:
     header = _only(_only(card, _CARD)["header"], {"title", "avatar"})
     groups = [_only(g, {"rows"}) for g in card.get("groups") or []]
-    out = {"id": "root", "component": COMPONENT, "cardId": card["id"], "title": header["title"], "text": card["text"],
-           "rows": [_row(r) for g in groups for r in g["rows"]], "buttons": _buttons(card.get("buttons") or []),
-           "note": card.get("note")}
-    return {k: v for k, v in out.items() if v}
+    more = {"rows": [_row(r) for g in groups for r in g["rows"]], "buttons": _buttons(card.get("buttons") or []),
+            "note": card.get("note")}
+    return {"id": "root", "component": COMPONENT, "cardId": card["id"], "title": header["title"], "text": card["text"],
+            **{k: v for k, v in more.items() if v}}
 
 
-def _fits(value: object) -> bool:
-    if isinstance(value, str):
-        return len(value) <= TEXT_MAX
-    if isinstance(value, dict):
-        return all(_fits(v) for v in value.values())
-    return all(_fits(v) for v in value) if isinstance(value, list) else True
+def _within(given: Mapping, limits: Mapping) -> bool:
+    """Every named field the mapping has is a text of 1 to so many characters, or a list of at most so many items."""
+    return all(isinstance(given[k], (str, list)) and len(given[k]) <= most and given[k] != ""
+               for k, most in limits.items() if k in given)
+
+
+def _fits(root: Mapping, stop: Mapping) -> bool:
+    rows, buttons = root.get("rows") or [], root.get("buttons") or []
+    return (_within(root, ROOT) and all(_within(r, ROW) for r in rows) and _within(stop, STOP_TEXT)
+            and all(_within(c, CHOICE) for c in [*buttons, *(c for r in rows for c in r["choices"])]))
 
 
 def of_card(card: Mapping, surface_id: str, owner: str, stop: Optional[Mapping] = None, closed: bool = False) -> Optional[dict]:
@@ -87,8 +97,8 @@ def of_card(card: Mapping, surface_id: str, owner: str, stop: Optional[Mapping] 
     out = {"version": 1, "surface_id": surface_id, "for": owner, **({"closed": True} if closed else {}),
            "messages": [{"version": "1.0", "createSurface": create}]}
     size = len(json.dumps(out, ensure_ascii=False).encode("utf-8"))
-    known = owner.startswith("@") and 0 < len(surface_id) <= ID_MAX
-    return out if known and size <= BYTES_MAX and _fits(out) else None
+    known = owner.startswith("@") and len(owner) <= OWNER_MAX and 0 < len(surface_id) <= ID_MAX
+    return out if known and size <= BYTES_MAX and _fits(create["components"][0], stop or {}) else None
 
 
 def shown(surface: Mapping) -> dict:

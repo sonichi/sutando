@@ -84,16 +84,86 @@ class Screen(unittest.TestCase):
                 "a named group": panel(groups=[{"label": "More", "rows": [ac.row("Account")]}]),
                 "sealed input": panel(buttons=[button(uses_input=True)], input_={
                     "name": "code", "label": "Code", "seal": {"alg": ac.SEAL_ALG, "key": "B" + "a" * 86}}),
-                "text past the reader's limit": panel(text="x" * 1001),
                 "no text": {k: v for k, v in panel().items() if k != "text"}}.items():
             with self.subTest(name):
                 self.assertIsNone(self.of(card))
-        self.assertIsNotNone(self.of(panel(text="x" * 1000)))
-        for owner in ("", "ana"):
+        for owner in ("", "ana", "@" + "a" * 255):
             self.assertIsNone(status.of_card(panel(), "account_menu_1", owner), "nobody to show it to")
         self.assertIsNone(status.of_card(panel(), "a" * 121, OWNER))
-        row = [ac.row("R", actions=[button(reply="é" * 900)]) for _ in range(40)]
-        self.assertIsNone(self.of(panel(groups=[{"rows": row}])), "over 64 KiB")
+        row = ac.row("R", actions=[button(reply="é" * 900) for _ in range(4)])
+        self.assertIsNone(self.of({**panel(), "groups": [{"rows": [row] * 10}]}), "over 64 KiB")
+        self.assertIsNotNone(self.of({**panel(), "groups": [{"rows": [row] * 8}]}), "under it")
+
+    def holds(self, most, card):
+        """`card(n)`, with n characters or items, is a screen up to `most` and the old card alone past it."""
+        self.assertIsNotNone(self.of(card(most)))
+        self.assertIsNone(self.of(card(most + 1)))
+
+    def one(self, **kw):
+        """A panel with one row and one choice, and `kw` changed in the choice."""
+        return {**panel(), "groups": [{"rows": [{"title": "Account", "actions": [{**button(), **kw}]}]}]}
+
+    def test_the_card_id_holds_200_characters(self):
+        self.holds(200, lambda n: {**panel(), "id": "x" * n})
+
+    def test_the_title_holds_120_characters(self):
+        self.holds(120, lambda n: {**panel(), "header": {"title": "x" * n}})
+
+    def test_the_text_holds_1000_characters(self):
+        self.holds(1000, lambda n: {**panel(), "text": "x" * n})
+
+    def test_the_note_holds_1000_characters(self):
+        self.holds(1000, lambda n: {**panel(), "note": "x" * n})
+
+    def test_a_card_holds_10_rows(self):
+        self.holds(10, lambda n: {**panel(), "groups": [{"rows": [{"title": "Account"}] * n}]})
+
+    def test_the_rows_of_all_groups_count_together(self):
+        self.holds(10, lambda n: {**panel(), "groups": [{"rows": [{"title": "Account"}] * 9}, {"rows": [{"title": "Account"}] * (n - 9)}]})
+
+    def test_a_card_holds_10_buttons(self):
+        self.holds(10, lambda n: {**panel(), "buttons": [button()] * n})
+
+    def test_a_row_title_holds_120_characters(self):
+        self.holds(120, lambda n: {**panel(), "groups": [{"rows": [{"title": "x" * n}]}]})
+
+    def test_a_row_value_holds_300_characters(self):
+        self.holds(300, lambda n: {**panel(), "groups": [{"rows": [{"title": "Account", "subtitle": "x" * n}]}]})
+
+    def test_a_row_holds_24_choices(self):
+        self.holds(24, lambda n: {**panel(), "groups": [{"rows": [{"title": "Account", "actions": [
+            {"label": "Change", "kind": "menu", "items": [button()] * n}]}]}]})
+
+    def test_a_label_holds_120_characters(self):
+        self.holds(120, lambda n: self.one(label="x" * n))
+
+    def test_a_reply_holds_1000_characters(self):
+        self.holds(1000, lambda n: self.one(reply="x" * n))
+
+    def test_a_command_holds_200_characters(self):
+        self.holds(200, lambda n: self.one(command="x" * n))
+
+    def test_a_confirm_question_holds_300_characters(self):
+        self.holds(300, lambda n: self.one(confirm="x" * n))
+
+    def test_a_button_has_the_limits_of_a_choice(self):
+        for key, most in {"label": 120, "reply": 1000, "command": 200, "confirm": 300}.items():
+            with self.subTest(key):
+                self.holds(most, lambda n: {**panel(), "buttons": [{**button(), key: "x" * n}]})
+
+    def test_a_stop_holds_64_characters_a_field(self):
+        for key in ("stop_id", "stop_account", "stop_model"):
+            with self.subTest(key):
+                self.assertIsNotNone(self.of(panel(), stop={"stop_id": "stop_a", key: "x" * 64}))
+                self.assertIsNone(self.of(panel(), stop={"stop_id": "stop_a", key: "x" * 65}))
+
+    def test_an_empty_text_is_no_screen(self):
+        row = {"title": "", "actions": [button()]}
+        for name, card in {"card id": {**panel(), "id": ""}, "title": {**panel(), "header": {"title": ""}},
+                           "text": {**panel(), "text": ""}, "label": self.one(label=""),
+                           "row title": {**panel(), "groups": [{"rows": [row]}]}}.items():
+            with self.subTest(name):
+                self.assertIsNone(self.of(card))
 
     def test_the_panel_may_be_left_out_of_the_record(self):
         """What the ledger keeps comes from the screen alone, but for the choices a panel marks not tappable."""
@@ -226,6 +296,12 @@ class Sent(suite.Base):
         self.turn(True)
         self.assertEqual(self.run_(["settle", "--stop", "stop_a", "--event", event])[0], 0)
         self.assertEqual(set(self.content()), {PANEL})
+
+    def test_a_card_past_a_limit_goes_out_as_the_old_card(self):
+        with mock.patch.dict(status.ROW, {"choices": 0}):
+            self.post()
+        self.assertEqual(set(self.content()), {PANEL})
+        self.assertTrue(self.record()["offers"])
 
     def test_a_card_that_is_no_screen_goes_out_as_before(self):
         with mock.patch.object(status, "of_card", return_value=None):
