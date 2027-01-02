@@ -743,7 +743,10 @@ def windows_screen_check(socket, args, guard, token=None):
         return UNREAD if token else None        # only this check can answer a token
     asks = ["capture-pane", "-p", "-t", option("-t")]
     if token:       # the styles tell a hint from typed text, and the cursor belongs to the same screen
-        asks = ["display-message", "-p", "-t", option("-t"), "#{cursor_x} #{cursor_y}", ";", *asks, "-e"]
+        fields = "#{cursor_x} #{cursor_y}"
+        if "#{pane_width}" in fence:
+            fields += " #{pane_width}"
+        asks = ["display-message", "-p", "-t", option("-t"), fields, ";", *asks, "-e"]
     try:
         shot = subprocess.run([tmux_bin, "-u", "-S", str(socket), *asks],
                               capture_output=True, encoding="utf-8", errors="replace", timeout=5,
@@ -755,7 +758,7 @@ def windows_screen_check(socket, args, guard, token=None):
     screen = shot.stdout
     if token:
         at, _, screen = screen.partition("\n")
-        if not _still_may(token, screen, at):
+        if not _still_may(token, screen, at, "#{pane_width}" in fence):
             return False
     drawn = [unstyled(row).rstrip() for row in screen.splitlines()]
     if not all(any(re.search(want, row) for row in drawn) for want in rows):
@@ -914,10 +917,13 @@ def windows_direct_send(work, args, guard_pid, started, out, err):
     return subprocess.CompletedProcess([plan["tmux"], *plan["argv"]], rc)
 
 
-def _still_may(token, screen, at):
+def _still_may(token, screen, at, with_width=False):
     """The sender's own check of the composer, on this screen. Only the sender in this repo asks for it."""
     from delivery.pane_gate import asked_again
     try:
+        if with_width:
+            x, y, width = map(int, at.split())
+            return asked_again(token, screen, (x, y), width)
         x, y = map(int, at.split())
         return asked_again(token, screen, (x, y))
     except (ValueError, KeyError, TypeError):

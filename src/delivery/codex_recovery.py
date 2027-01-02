@@ -18,6 +18,8 @@ from runtime_observation import load
 from workspace_default import write_status
 
 BOOTSTRAP_PROMPT = "Reply exactly READY. Do not use tools."
+# Under the Windows multiplexer C-m reaches Codex as a Ctrl+M key event, which submits nothing.
+SUBMIT_KEY = "Enter" if sys.platform == "win32" else "C-m"
 BACKOFF_S = 30
 RENDER_TIMEOUT_S = 2
 RENDER_POLL_S = 0.05
@@ -62,6 +64,23 @@ def capture(socket, target):
     return result.stdout
 
 
+class RecoveryUnconfirmed(Exception):
+    pass
+
+
+def guarded_recovery(workspace, session, incarnation, socket, target, failed_task):
+    from host_bash import bash_exe
+    notifier = Path(__file__).resolve().parents[1] / "agent/codex/cli/task-notifier.sh"
+    env = {**os.environ, "SUTANDO_WORKSPACE_DIR": str(workspace), "SUTANDO_TMUX_SESSION": session,
+           "SUTANDO_TMUX_SOCKET": socket, "SUTANDO_PY": sys.executable}
+    command = [bash_exe(), notifier.as_posix(), "--recover-claimed", target, incarnation,
+               json.dumps(failed_task, separators=(",", ":"))]
+    code = subprocess.run(command, env=env).returncode
+    if code in (2, 125):
+        raise RecoveryUnconfirmed(code)
+    return code == 0
+
+
 def recover(workspace, session, incarnation, socket, target, now=None):
     workspace = Path(workspace)
     supplied_now = now
@@ -95,6 +114,8 @@ def recover(workspace, session, incarnation, socket, target, now=None):
             return False
         write_status("codex-recovery.json", {"incarnation": incarnation, "claimed_at": now,
                      "terminal_at": record["failed_task"]["completed_at"]}, workspace)
+        if os.name == "nt":
+            return guarded_recovery(workspace, session, incarnation, socket, target, record["failed_task"])
         if not same_incarnation(incarnation) or send_keys(socket, target, incarnation, "-l", "--", BOOTSTRAP_PROMPT) != 0:
             return False
         deadline = time.monotonic() + RENDER_TIMEOUT_S
@@ -115,7 +136,7 @@ def recover(workspace, session, incarnation, socket, target, now=None):
                 if time.monotonic() > deadline:
                     print("codex recovery refused: post-paste render timeout", file=sys.stderr)
                     return False
-                return same_incarnation(incarnation) and send_keys(socket, target, incarnation, "C-m") == 0
+                return same_incarnation(incarnation) and send_keys(socket, target, incarnation, SUBMIT_KEY) == 0
             if text is None or not BOOTSTRAP_PROMPT.startswith(text):
                 print("codex recovery refused: post-paste composer mismatch", file=sys.stderr)
                 return False
@@ -126,12 +147,24 @@ def recover(workspace, session, incarnation, socket, target, now=None):
             time.sleep(min(RENDER_POLL_S, remaining))
 
 
+def recovery_status(*args):
+    try:
+        return 0 if recover(*args) else 1
+    except RecoveryUnconfirmed as exc:
+        return exc.args[0]
+
+
 def main():
     if sys.argv[1:] == ["prompt"]:
         print(BOOTSTRAP_PROMPT)
         return 0
     try:
-        return 0 if recover(*sys.argv[1:]) else 1
+        if sys.argv[1:2] == ["current"]:
+            workspace, session, incarnation, failed = sys.argv[2:]
+            record = candidate(workspace, session, incarnation, time.time())
+            return 0 if (record and record["failed_task"] == json.loads(failed)
+                         and same_incarnation(incarnation)) else 1
+        return recovery_status(*sys.argv[1:])
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         return 2
 
