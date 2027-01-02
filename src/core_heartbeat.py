@@ -65,6 +65,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workspace_default import resolve_workspace  # noqa: E402
 from tmux_probe import classify as _classify_session_probe  # noqa: E402
+from tmux_probe import env_socket as _env_tmux_socket  # noqa: E402
+from tmux_probe import confirm_absent as _confirm_session_absent  # noqa: E402
 import core_lineage  # noqa: E402
 import session_runtime  # noqa: E402
 
@@ -116,6 +118,8 @@ def _locality() -> dict[str, str]:
 
 def _socket_path() -> str:
     """The tmux socket this core runs on. Mirrors start-cli.sh's resolution."""
+    if os.name == "nt":  # no /tmp there: the spelling `sutando-config.sh tmux-socket` prints
+        return _env_tmux_socket()
     return os.environ.get("SUTANDO_TMUX_SOCKET", "/tmp/sutando-tmux.sock")
 
 
@@ -187,6 +191,9 @@ def _tmux_backend(sock: str | None = None, sess: str | None = None) -> dict:
         try:
             r = subprocess.run([chosen, "-V"], capture_output=True, text=True, timeout=2)
             out = (r.stdout or r.stderr or "").strip()
+            if os.name == "nt":
+                # First line only: the tmux-compatible build there prints its own version after it.
+                out = (out.splitlines() or [""])[0]
             if r.returncode == 0 and out.lower().startswith("tmux "):
                 version = out.split(None, 1)[1][:_MAX_FIELD]
         except Exception:
@@ -239,6 +246,49 @@ def _tmux(sock: str, *args: str) -> subprocess.CompletedProcess | None:
         return None
 
 
+def _windows_writer_args(pid: int) -> str:
+    """`<python> <script> [flags]` when `pid` runs core_heartbeat.py now, else "". Read from the live
+    process and its own argument list, so neither a reused pid nor a mention in an argument passes."""
+    import windows_process
+    argv = windows_process.argv_vector(pid) or []
+    if len(argv) < 2 or any(_SCRIPT.name in word for word in argv[2:]):
+        return ""
+    program, script = argv[0].replace("/", chr(92)), argv[1].replace("/", chr(92))
+    if not re.search(r"(^|\\)python[0-9.]*(\.exe)?$", program, re.IGNORECASE) \
+            or script.rpartition(chr(92))[2] != _SCRIPT.name:
+        return ""
+    return " ".join(["python", script, *argv[2:]])
+
+
+def _ps_args(pid) -> subprocess.CompletedProcess:
+    """`ps -o args= -p <pid>`. No such ps on Windows: there only a heartbeat writer gets an answer."""
+    if os.name != "nt":
+        return subprocess.run(["ps", "-o", "args=", "-p", str(pid)],
+                              capture_output=True, text=True, timeout=5)
+    args = _windows_writer_args(int(pid))
+    return subprocess.CompletedProcess(["ps"], 0 if args else 1, args + "\n", "")
+
+
+def _windows_named_pane_pid(sock: str, sess: str) -> int | None:
+    """The pane of the exact session started as `claude --name <sess>`. The Windows multiplexer runs
+    the CLI as the pane's own process and records its command line, so no `ps` is needed."""
+    try:
+        lp = _tmux(sock, "list-panes", "-s", "-t", f"={sess}", "-F",
+                   "#{pane_pid} #{pane_dead} #{pane_start_command}")
+    except Exception:
+        return None
+    if lp is None or lp.returncode != 0:
+        return None
+    from sutando_platform import windows_args, windows_pane_program
+    for row in (lp.stdout or "").splitlines():
+        pid, _, rest = row.strip().partition(" ")
+        dead, _, command = rest.partition(" ")
+        if pid.isdigit() and dead == "0" and windows_pane_program(command) == "claude" \
+                and _argv_names_session(windows_args(command), sess):
+            return int(pid)
+    return None
+
+
 def _argv_names_session(args: str, sess: str) -> bool:
     """True only if argv names EXACTLY this session via --name.
 
@@ -270,6 +320,11 @@ def _session_present(sock: str, sess: str) -> bool | None:
     has = _tmux(sock, "has-session", "-t", f"={sess}")
     _LAST_SESSION_PROBE = (None if has is None
                            else _classify_session_probe(has.returncode, has.stderr))
+    if _LAST_SESSION_PROBE is None and has is not None and os.name == "nt":
+        # The Windows multiplexer exits 1 without a message; its session list confirms absence.
+        _LAST_SESSION_PROBE = _confirm_session_absent(
+            has.returncode, has.stderr, sess,
+            lambda: _tmux(sock, "list-sessions", "-F", "#{session_name}"))
     return _LAST_SESSION_PROBE
 
 
@@ -371,6 +426,12 @@ def core_pid(socket_path: str | None = None, session: str | None = None) -> int 
                     return int(pid_s)
     except Exception:
         pass
+    if os.name == "nt":
+        # No `ps -o args=` there, so the loop above matched nothing: the panes' own start
+        # commands name the core.
+        named = _windows_named_pane_pid(sock, sess)
+        if named is not None:
+            return named
 
     # Fallback: the process-name sweep.
     #
@@ -620,6 +681,9 @@ def run_forever(interval: float = 30.0, status: str = "running") -> int:
 
 
 def _pid_running(pid: int) -> bool:
+    if os.name == "nt":  # signal 0 is no probe there: os.kill ends the process
+        from outbox import OwnerState, process_identity
+        return process_identity(pid).state != OwnerState.DEAD
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -692,7 +756,7 @@ def stop_other_writers(timeout_s: float = 5.0) -> int:
         if pid in (me, parent) or pid <= 1:
             continue
         try:
-            r = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+            r = _ps_args(pid)
         except Exception:
             continue
         if r.returncode == 0 and _this_checkouts_writer(pid, (r.stdout or "").strip()):
@@ -701,13 +765,19 @@ def stop_other_writers(timeout_s: float = 5.0) -> int:
     return len(pids)
 
 
+def _unless_gone(pid: int, exc: OSError) -> None:
+    """Raise `exc` unless the process has ended; Windows reports that as other errors too."""
+    if not isinstance(exc, ProcessLookupError) and (os.name != "nt" or _pid_running(pid)):
+        raise exc
+
+
 def _terminate(pids: list[int], timeout_s: float) -> None:
     """SIGTERM, wait for exit, SIGKILL past the timeout."""
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        except OSError as exc:
+            _unless_gone(pid, exc)
     deadline = time.monotonic() + timeout_s
     left = list(pids)
     while left and time.monotonic() < deadline:
@@ -716,9 +786,12 @@ def _terminate(pids: list[int], timeout_s: float) -> None:
             time.sleep(0.1)
     for pid in left:
         try:
+            if os.name == "nt":  # one way to end a process there, and os.kill takes it for SIGTERM
+                os.kill(pid, signal.SIGTERM)
+                continue
             os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except OSError as exc:
+            _unless_gone(pid, exc)
 
 
 def mark_stopped() -> None:
@@ -739,6 +812,9 @@ _SCRIPT = Path(__file__).resolve()
 # The writer's own argv carries no flags (every launcher starts it bare); one-shot CLI calls do.
 _ONE_SHOT_FLAGS = ("--ensure", "--stop", "--once", "--mark-stopped", "--helper-receipt-dir")
 ENSURE_LOG = Path("/tmp/core-heartbeat.log")
+if os.name == "nt":  # no /tmp there: a drive-relative path, missing on most hosts
+    import tempfile
+    ENSURE_LOG = Path(tempfile.gettempdir()) / "core-heartbeat.log"
 
 
 def _writer_argv(args: str) -> bool:
@@ -791,13 +867,20 @@ def running_writer_pids() -> list[int]:
             candidates.update(int(t) for t in r.stdout.split() if t.isdigit())
     except Exception:
         pass
+    if os.name == "nt":
+        # No pgrep there: the process table names every process run from this script. An unreadable one
+        # names nobody: a second writer loses the lock and exits, while none at all would leave no .alive.
+        from sutando_platform import process_snapshot
+        for row in (process_snapshot() or "").splitlines():
+            pid, _, args = row.strip().partition(" ")
+            if pid.isdigit() and any(s in args.replace("/", chr(92)) for s in scripts):
+                candidates.add(int(pid))
     found = []
     for pid in sorted(candidates - {me}):
         if pid <= 1:
             continue
         try:
-            args = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True,
-                                  text=True, timeout=5).stdout.strip()
+            args = _ps_args(pid).stdout.strip()
         except Exception:
             continue
         if _this_checkouts_writer(pid, args):
@@ -825,6 +908,8 @@ def ensure_running(log_path: Path = ENSURE_LOG) -> tuple[bool, int]:
                                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             # Hold the lock until the child's argv is its own, so a racing ensure sees it.
             deadline = time.monotonic() + 3
+            if os.name == "nt":  # a child there is created with its final command line: no wait
+                deadline = 0
             while time.monotonic() < deadline and child.pid not in running_writer_pids():
                 if child.poll() is not None:
                     break
@@ -884,8 +969,7 @@ def _take_over_from_another_checkout(timeout_s: float = 5.0) -> int | None:
     if not pid or pid <= 1 or pid in (os.getpid(), os.getppid()):
         return None
     try:
-        args = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True,
-                              text=True, timeout=5).stdout.strip()
+        args = _ps_args(pid).stdout.strip()
     except Exception:
         return None
     if not _writer_argv(args):

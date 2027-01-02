@@ -1037,7 +1037,7 @@ def compose_state(pane, base_health, gateway_alive, process=True, prev_pane=None
         kind = _HOOK_KIND.get(hook[1], "permission")
         tail = "\n".join([ln for ln in pane.splitlines() if ln.strip()][-14:])
         return "blocked-human", f"awaiting user: {kind} (hook)", tail or None, kind
-    if not gateway_alive:
+    if gateway_alive is False:
         return "gateway-down", "core up but relay gateway not running", None, None
     state, detail = _BASE_TO_STATE.get(base_health, _BASE_TO_STATE["unknown"])
     if state == "hung":
@@ -1088,7 +1088,19 @@ def still_step(pane, prev, now):
 
 
 # ---- Bundled-context probes (NOT part of runtime-health's coarse health). --- #
+_WINDOWS_PGREP = {}  # pattern -> (monotonic time, answer)
+
+
 def _pgrep(pattern):
+    if os.name == "nt":
+        # No pgrep there, and the native query costs a second: one answer serves 15 s of ticks.
+        seen = _WINDOWS_PGREP.get(pattern)
+        if seen is None or time.monotonic() - seen[0] > 15:
+            from sutando_platform import process_snapshot
+            table = process_snapshot()
+            found = None if table is None else pattern.lower() in table.lower()  # None: unknown
+            seen = _WINDOWS_PGREP[pattern] = (time.monotonic(), found)
+        return seen[1]
     try:
         return subprocess.run(["pgrep", "-f", pattern],
                               capture_output=True, timeout=6).returncode == 0

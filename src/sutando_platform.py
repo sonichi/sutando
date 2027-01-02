@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -174,6 +175,51 @@ def process_executable(pid: str | int) -> str | None:
         return None
 
 
+def windows_args(command: str) -> str:
+    """A Windows command line, or a Windows multiplexer's pane start command, the way
+    `ps -o args=` prints one: the program unquoted and without `.exe`, the rest without quotes."""
+    quote = command[:1]
+    if quote in ("'", '"') and quote in command[1:]:
+        program, _, rest = command[1:].partition(quote)
+    else:
+        program, sep, rest = command.partition(" ")
+        rest = sep + rest
+    if program.lower().endswith(".exe"):
+        program = program[:-4]
+    return program + rest.replace('"', "").replace("'", "")
+
+
+def _unwrap_routed_command(command: str) -> str:
+    """Like `sutando_unwrap_routed_cmd` in src/agent/core-window.sh: what src/claude_routing.sh's
+    `sh -c` wrapper starts, also when psmux put one pair of quotes around the whole command."""
+    quote = '"' if command.startswith('"sh -c ') else ""
+    if not re.match(r"sh -c .*claude_unset_local_proxy.*/claude_routing\.sh", command[len(quote):], re.S):
+        return command
+    rest = command.partition("/claude_routing.sh")[2].removeprefix('"').removeprefix(" ")
+    return rest if rest.startswith('"') else quote + rest
+
+
+def windows_pane_program(command: str) -> str:
+    """The program a Windows multiplexer's pane was started as, like `sutando_windows_pane_program`
+    in src/agent/host-proc.sh: no folder, no `.exe`, and past an `env` or the routing wrapper."""
+    rest = _unwrap_routed_command(command.strip())
+    while True:
+        quote = rest[:1]
+        if quote in ("'", '"') and quote:
+            word, _, rest = rest[1:].partition(quote)
+            # Quoted, either one path that may hold spaces (an .exe, or a file here) or a whole command.
+            if re.match(r"(?i)([a-z]:)?[\\/].*?\.exe( |$)", word):
+                word = re.sub(r"(?i)(\.exe) .*", r"\1", word)
+            elif not os.path.isfile(word):
+                word = word.partition(" ")[0]
+        else:
+            word, _, rest = rest.partition(" ")
+        rest = rest.lstrip(" ")
+        word = re.sub(r"(?i)\.exe$", "", re.split(r"[\\/]", word)[-1])
+        if word != "env" or not rest:
+            return word
+
+
 def process_snapshot() -> str | None:
     """Return a `PID PPID ARGS` process table, or None when unavailable."""
     try:
@@ -249,6 +295,17 @@ def windows_process_rows(*, allow_partial: bool = False) -> "list[tuple[int, int
         return None
 
 
+def _expand_alternatives(pattern: str) -> list[str]:
+    """`a-(b|c)-d` -> [`a-b-d`, `a-c-d`]; groups do not nest. A pattern with none is itself."""
+    start = pattern.find("(")
+    end = pattern.find(")", start + 1)
+    if start < 0 or end < 0 or "|" not in pattern[start:end]:
+        return [pattern]
+    head, tail = pattern[:start], pattern[end + 1:]
+    return [out for option in pattern[start + 1:end].split("|")
+            for out in _expand_alternatives(head + option + tail)]
+
+
 def split_windows_command(line: str) -> "list[str] | None":
     """Split a Windows command line using the system parser."""
     import ctypes
@@ -293,20 +350,23 @@ def probe_pids(pattern: str, *, timeout: float | None = None) -> tuple[list[str]
             pids = [p for p in (r.stdout or "").strip().split("\n") if p]
             return pids, True
         if is_windows():
-            anchor_start = pattern.startswith("^")
-            anchor_end = pattern.endswith("$")
-            core = pattern[1:] if anchor_start else pattern
-            core = core[:-1] if anchor_end else core
-            core = core.replace("\\.", ".").replace("\\", "")  # de-regex for literal compare
-            safe = core.replace("'", "''").lower()
-            if anchor_start and anchor_end:
-                cond = f"$cl -eq '{safe}'"
-            elif anchor_end:
-                cond = f"$cl.EndsWith('{safe}')"
-            elif anchor_start:
-                cond = f"$cl.StartsWith('{safe}')"
-            else:
-                cond = f"$cl.Contains('{safe}')"
+            conds = []
+            # Callers use `(a|b)`, `[[:space:]]`, anchors and `\.`: each alternative becomes its
+            # own literal compare, with its own anchors.
+            for alt in _expand_alternatives(pattern):
+                anchor_start, anchor_end = alt.startswith("^"), alt.endswith("$")
+                alt = alt[anchor_start:len(alt) - anchor_end].replace("[[:space:]]", " ")
+                alt = alt.replace("\\.", ".").replace("\\", "")  # de-regex for literal compare
+                safe = alt.replace("'", "''").lower()
+                if anchor_start and anchor_end:
+                    conds.append(f"$cl -eq '{safe}'")
+                elif anchor_end:
+                    conds.append(f"$cl.EndsWith('{safe}')")
+                elif anchor_start:
+                    conds.append(f"$cl.StartsWith('{safe}')")
+                else:
+                    conds.append(f"$cl.Contains('{safe}')")
+            cond = conds[0] if len(conds) == 1 else "(" + " -or ".join(conds) + ")"
             # Tag the query and exclude its tag/$PID so the interpolated pattern
             # cannot make the helper or its wrapper self-match.
             sentinel = "__sutando_find_pids__"
@@ -315,7 +375,7 @@ def probe_pids(pattern: str, *, timeout: float | None = None) -> tuple[list[str]
                 "Get-CimInstance Win32_Process -ErrorAction Stop | "
                 "Where-Object { $_.CommandLine -and $_.ProcessId -ne $PID } | "
                 "ForEach-Object { $cl = $_.CommandLine.ToLower().Trim(); "
-                "$cl = $cl.Trim('\"').Trim(\"'\"); "
+                "$cl = $cl.Replace('\"', '').Trim(\"'\"); "
                 f"if ($cl -notlike '*{sentinel}*' -and {cond}) {{ $_.ProcessId }} }}"
             )
             r = subprocess.run(
@@ -349,7 +409,8 @@ def is_process_running(pattern: str) -> bool:
         if is_windows():
             safe = pattern.replace("'", "''").lower()
             script = (
-                "Get-CimInstance Win32_Process | Where-Object { "
+                # The query's own shell carries the pattern in its command line: skip it.
+                "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and "
                 f"$_.CommandLine -and $_.CommandLine.ToLower().Contains('{safe}') }} | "
                 "Select-Object -First 1 ProcessId"
             )
@@ -375,7 +436,8 @@ def kill_process(pattern: str) -> None:
         if is_windows():
             safe = pattern.replace("'", "''").lower()
             script = (
-                "Get-CimInstance Win32_Process | Where-Object { "
+                # The query's own shell carries the pattern in its command line: skip it.
+                "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and "
                 f"$_.CommandLine -and $_.CommandLine.ToLower().Contains('{safe}') }} | "
                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
             )
@@ -390,6 +452,18 @@ def kill_process(pattern: str) -> None:
 
 
 # ---------- Port-in-use check ----------
+
+def _port_accepts(port: int, timeout: float = 0.5) -> bool:
+    """A loopback connection to `port` is accepted: something listens there."""
+    import socket
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
 
 def is_port_in_use(port: int) -> bool:
     """True iff any process is listening on `port`."""
@@ -406,6 +480,9 @@ def is_port_in_use(port: int) -> bool:
             for line in (r.stdout or "").splitlines():
                 if needle in line and "LISTENING" in line.upper():
                     return True
+            # netstat's table is not complete on every Windows build, so a listener it does
+            # not show is still found by connecting to it, as the shell-side port check does.
+            return _port_accepts(port)
     except Exception:
         pass
     return False

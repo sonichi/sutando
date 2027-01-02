@@ -385,6 +385,15 @@ class EnsureInProcess(unittest.TestCase):
             setattr(self.ch, k, v)
         shutil.rmtree(self.td, ignore_errors=True)
 
+    def _on_posix(self):
+        """These two describe `pgrep` and `ps`; Windows reads its own process list (windows-process-readers.test.py)."""
+        class Posix:
+            name = "posix"
+            __getattr__ = staticmethod(lambda attr: getattr(os, attr))
+        host = unittest.mock.patch.object(self.ch, "os", Posix())
+        host.start()
+        self.addCleanup(host.stop)
+
     def _fake_run(self, pgrep, args_by_pid):
         def run(cmd, *a, **kw):
             if cmd[0] == "pgrep":
@@ -431,6 +440,7 @@ class EnsureInProcess(unittest.TestCase):
             self.assertIsNone(ch._pid_cwd(1))
 
     def test_running_writer_pids_filters_candidates(self):
+        self._on_posix()
         ch, s = self.ch, str(self.ch._SCRIPT)
         ch._recorded_writer_pids = lambda: [1, 501, 505]
         args = {501: "python3 src/core_heartbeat.py", 502: f"python3 {s}", 503: f"python3 {s} --stop",
@@ -442,6 +452,7 @@ class EnsureInProcess(unittest.TestCase):
             self.assertEqual(ch.running_writer_pids(), [501, 502])
 
     def test_running_writer_pids_pgrep_outcomes(self):
+        self._on_posix()
         ch = self.ch
         ch._recorded_writer_pids = lambda: [601]
         args = {601: "python3 src/core_heartbeat.py"}

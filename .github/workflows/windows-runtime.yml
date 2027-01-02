@@ -350,6 +350,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'process-mark-windows.test.sh failed' }
           & 'C:\Program Files\Git\bin\bash.exe' tests/watcher-windows-task-shell.test.sh
           if ($LASTEXITCODE -ne 0) { $failures += 'watcher-windows-task-shell.test.sh failed' }
+          & 'C:\Program Files\Git\bin\bash.exe' tests/local-services-windows-port.test.sh
+          if ($LASTEXITCODE -ne 0) { $failures += 'local-services-windows-port.test.sh failed' }
           python tests/skill-scripts-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'skill-scripts-windows.test.py failed' }
           python tests/connect-apps-precheck-windows.test.py
@@ -388,6 +390,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-fswatch-native.test.py failed' }
           python tests/watcher-native-pid.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'watcher-native-pid.test.py failed' }
+          python tests/windows-process.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process.test.py failed' }
+          python tests/windows-process-list.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-list.test.py failed' }
+          python tests/windows-process-readers.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-readers.test.py failed' }
+          python tests/core-monitor-windows-socket.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-monitor-windows-socket.test.py failed' }
           python tests/watch-tasks-stream-announces-while-running.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'watch-tasks-stream-announces-while-running.test.py failed' }
           python tests/quota-projection.test.py RecordSample.test_cross_process_acks_all_survive RecordSample.test_concurrent_writers_lose_no_acknowledged_sample
