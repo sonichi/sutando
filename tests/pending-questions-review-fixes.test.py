@@ -105,6 +105,74 @@ class TestOutageIsNeverZero(_Room):
         self.assertNotIn("0 pending", out.getvalue())
 
 
+class TestACloseNamesItsQuestion(_Room):
+    """A close takes the question's card id or row id too; offline, no other id is written down."""
+
+    def card(self, ask_id, runtime=adapter.cards.CARD_RUNTIME):
+        from hitl import cards as hitl_cards
+        m = adapter.cards.manager_for(self.ws)
+        req = hitl_cards.create_choice("first?", [("go", "Go")], ask_id, {"ask_id": ask_id}, runtime=runtime,
+                                       device={"id": "d"}, manager=m)
+        return m, req.id
+
+    def recorded(self):
+        return sorted(pqo.Outbox(self.ws).closes())
+
+    def test_a_card_or_row_id_closes_its_question_once_the_room_is_back(self):
+        ask = self.a["ask_id"]
+        for name in ("live card", "archived card", "row", "row with this computer's mark"):
+            with self.subTest(name):
+                self.setUp()
+                ask = self.a["ask_id"]
+                given = {"row": f"q-{ask}", "row with this computer's mark": self.store._rid(ask)}.get(name)
+                if given is None:
+                    m, given = self.card(ask)
+                    if name == "archived card":
+                        m.cancel(given)
+                        self.assertTrue(m.store.archive(given))
+                        self.assertFalse((m.store.root / f"{given}.json").exists())
+                with self.outage():
+                    ok, msg = adapter.resolve(self.ws, given, "Answered")
+                self.assertTrue(ok, msg)
+                self.assertEqual(self.recorded(), [ask])
+                if name == "live card":
+                    self.assertEqual(m.active(), [], "its card takes no press any more")
+                self.assertEqual(adapter.reconcile_pass(self.ws, environ={})["closed"], [ask])
+                self.assertEqual((self.store.status_of(ask), self.recorded()), ("Answered", []))
+
+    def test_a_card_or_row_id_closes_the_row_at_once_while_the_room_is_there(self):
+        for given in (self.card(self.a["ask_id"])[1], f"q-{self.b['ask_id']}"):
+            ok, msg = adapter.resolve(self.ws, given, "Resolved")
+            self.assertTrue(ok, msg)
+        self.assertEqual(adapter.count(self.ws)["open"], 0)
+
+    def test_an_id_that_names_no_question_is_refused_and_nothing_is_recorded(self):
+        ask = self.a["ask_id"]
+        other = self.card(ask, runtime="claude")[1]
+        broken = self.card(ask)[1]
+        m = adapter.cards.manager_for(self.ws)
+        (m.store.root / f"{broken}.json").write_text("[not a card")
+        for given in ("hitl_0123456789ab", other, broken, "hitl_../x", f"q-{ask}~0123456789ab", "q-nope", "qh-" + "0" * 64,
+                      "ask", "ask-", ask[:-1], ask[:20], f"{ask}0", f"{ask}\n", "first?", ""):
+            with self.subTest(given), self.outage():
+                ok, msg = adapter.resolve(self.ws, given, "Answered")
+                self.assertFalse(ok, msg)
+                self.assertIn("`list` prints the question's own id", msg)
+                self.assertEqual(self.recorded(), [])
+        for given in ("q-nope", f"q-{ask}~0123456789ab"):      # the room is there: the same answer
+            ok, msg = adapter.resolve(self.ws, given, "Answered")
+            self.assertFalse(ok, msg)
+            self.assertIn("names no question of this computer", msg)
+        self.assertEqual(adapter.count(self.ws)["open"], 2)
+
+    def test_a_whole_id_is_still_recorded_an_old_entrys_too(self):
+        for ask in (self.a["ask_id"], "legacy-0123456789abcdef"):
+            with self.outage():
+                ok, msg = adapter.resolve(self.ws, ask, "Resolved")
+            self.assertTrue(ok, msg)
+            self.assertIn(ask, self.recorded())
+
+
 class TestClosesSurviveAnOutage(_Room):
     def test_resolve_during_an_outage_records_locally_and_the_next_reconcile_applies_it(self):
         with self.outage():

@@ -42,6 +42,7 @@ ROOM_ANSWERS_DIR = "room-answers"
 ROOM_CHOICES_DIR = "room-choices"
 ROOM_CLOSERS_DIR = "room-closers"
 WITHDRAWN_DIR = "withdrawals"
+REPLACED_DIR = "replacements"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -168,7 +169,7 @@ class RoomAsks:
     `question_id` is None until linked, and then `linked_operation` is the operation the server
     says posted it. `withdraw` counts the closes sent once it is not needed, and numbers the operation they go out
     under; a record from before it was kept has none and is never withdrawn. `about` is the pull request it asks
-    about, if any, and `asker` the session that asks. The file stem is the ask id. Not a held question: nothing counts it."""
+    about, if any, `replaces` the ask id of the question it takes the place of, and `asker` the session that asks. The file stem is the ask id. Not a held question: nothing counts it."""
 
     def __init__(self, workspace):
         self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_ASKS_DIR
@@ -177,14 +178,15 @@ class RoomAsks:
     def save(self, question: dict, room: str, operation_id: str, link: Optional[str] = None,
              now: Optional[float] = None, owner: Optional[str] = None, task_id: Optional[str] = None,
              prompt: Optional[str] = None, options=None, mark: Optional[str] = None,
-             choices: Optional[dict] = None, about: Optional[dict] = None, asker: Optional[str] = None) -> Path:
+             choices: Optional[dict] = None, about: Optional[dict] = None, asker: Optional[str] = None,
+             replaces: Optional[str] = None) -> Path:
         ask_id = safe_ask_id((question or {}).get("ask_id"))
         return self._recs.write(ask_id, {
             "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
             "owner": owner, "task_id": task_id, "prompt": prompt, "options": list(options or []),
             "mark": mark, "choices": dict(choices or {}),
             "question_id": None, "linked_operation": None, "created_by": None, "withdraw": {"tries": 0},
-            "about": about, "asker": asker,
+            "about": about, "asker": asker, "replaces": replaces,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
     def get(self, ask_id: str) -> Optional[dict]:
@@ -266,6 +268,27 @@ class Withdrawals:
 
     def save(self, ask_id: str, rec: dict) -> Path:
         return self._recs.write(safe_ask_id(ask_id), {**rec, "ask_id": ask_id})
+
+    def entries(self) -> list:
+        return [(name, rec) for name, rec, _ in self._recs.entries()]
+
+    def delete(self, ask_id: str) -> None:
+        self._recs.delete(safe_ask_id(ask_id))
+
+
+class Replacements:
+    """Which question takes the place of which, by the newer one's ask id: {"replaces", "asker", "card"}. Written
+    before the newer one can be answered, since its own record goes with its answer: for a card before it is stored
+    (`card` names it, and says through the card store whether it was posted), for a room question once the server
+    shows it posted. Kept until nothing is left to withdraw of the older one."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / REPLACED_DIR
+        self._recs = RecordDir(self.dir, lambda d: d.get("ask_id"))
+
+    def save(self, ask_id: str, replaces: str, asker: str, card: Optional[str] = None) -> Path:
+        return self._recs.write(safe_ask_id(ask_id), {"ask_id": ask_id, "replaces": safe_ask_id(replaces),
+                                                      "asker": asker, "card": card})
 
     def entries(self) -> list:
         return [(name, rec) for name, rec, _ in self._recs.entries()]

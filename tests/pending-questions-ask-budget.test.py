@@ -231,10 +231,10 @@ class ReconcileBudget(unittest.TestCase):
                     out = reminder.gather(adapter)
                 self.assertTrue(out['unavailable'])
             elif entry == 'resolve':
-                ok, message = adapter.resolve(self.ws, 'ask-target', 'Answered')
+                ok, message = adapter.resolve(self.ws, 'ask-1798873467000-123-abcdef', 'Answered')
                 self.assertTrue(ok, message)
                 self.assertIn('recorded locally', message)
-                self.assertIn('ask-target', store_mod.HeldRecords(self.ws).closes())
+                self.assertIn('ask-1798873467000-123-abcdef', store_mod.HeldRecords(self.ws).closes())
             else:
                 self.fail(entry)
         room_calls = [call for call in children.call_args_list if 'input' in call.kwargs]

@@ -42,6 +42,7 @@ from contextlib import nullcontext, suppress
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -56,7 +57,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
-from pending_questions_ended import withdraw_ended
+from pending_questions_ended import replaceable, withdraw_ended
 from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices, RoomClosers
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
@@ -309,10 +310,13 @@ def count(workspace: Path) -> dict:
 
 def local_close_allowed(ws: Path, ask_id: str) -> tuple:
     """(allowed, why): a local close stands in for the row only when the outbox holds the ask
-    (the row is not born yet) or a row of this workspace was ever confirmed (outage mode)."""
+    (the row is not born yet) or a row of this workspace was ever confirmed (outage mode). No row can
+    be looked up then, so an id that is no whole ask id is refused: its close would wait for ever."""
     if any(e["ask_id"] == ask_id for e in HeldRecords(ws).entries()):
         return True, "held in the outbox"
     if store_history(ws):
+        if not WHOLE_ASK_ID_RE.match(ask_id):
+            return False, f"{ask_id!r} is not a whole ask id; {LIST_PRINTS_IT}"
         return True, "outage mode: a room row was confirmed here before"
     return False, f"no held question {ask_id} and no room row was ever confirmed here; nothing to close"
 
@@ -363,6 +367,27 @@ def _close_locally(ws: Path, ask_id: str, status: str, why: str, basis: Optional
     return True, f"recorded locally as {status} in {p} ({why}; {basis}); the next reconcile applies it to the row"
 
 
+def _question_named(manager, given: str) -> tuple:
+    """(ask id, why not) for what a close was given. A decision card's id and this computer's row key are
+    turned into their question's ask id, from the card's record and the key itself; one of these that
+    names no question here is (None, why). Any other id is returned as it is."""
+    from util_paths import host_label  # noqa: PLC0415
+    if given.startswith("hitl_"):
+        try:
+            req = manager.get(given)
+        except Exception as e:  # noqa: BLE001
+            return None, f"{given!r} is a card's id, and its record cannot be read ({type(e).__name__})"
+        ask = ((req.subject or {}).get("ask_id") or req.guard) if req and req.runtime == cards.CARD_RUNTIME else None
+        return (ask, "") if ask else (None, f"{given!r} is a card's id, and no question's card here has it")
+    if given.startswith((ROW_PREFIX, "qh-")):
+        key, _, suffix = given.partition("~")
+        ask = key[len(ROW_PREFIX):] if key.startswith(ROW_PREFIX) else ""
+        if not WHOLE_ASK_ID_RE.match(ask) or ("~" in given and suffix != host_suffix(host_label())):
+            return None, f"{given!r} is a row's id, and names no question of this computer"
+        return ask, ""
+    return given, ""
+
+
 def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None, how: Optional[str] = None,
             chose: Optional[str] = None) -> tuple:
     """`_close_row`, then the question's decision card is retired once the row is closed (or recorded
@@ -371,8 +396,12 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
     superseded, expired) or that the asking agent closed it with no button. `chat` is refused while the
     question's card can still be tapped, or when a tap already answered it. `chose` (an option's id or exact
     label of the live card; implies `chat`) only records and shows it, as "Answered in chat: <label>" on the
-    row and the closed card: an unknown one is refused with nothing changed, and nothing is carried out."""
+    row and the closed card: an unknown one is refused with nothing changed, and nothing is carried out.
+    The id of the question's card or row will do for `ask_id`."""
     manager = manager or cards.manager_for(workspace)
+    ask_id, why = _question_named(manager, ask_id)
+    if ask_id is None:
+        return False, f"not closed: {why}; {LIST_PRINTS_IT}. Nothing changed"
     label = None
     if chose:
         if how not in (None, "chat") or answer is not None:
@@ -635,12 +664,23 @@ def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:
 
 # ---- the ask ----------------------------------------------------------------------
 
+def question_to_replace(workspace: Path, given: str, manager=None) -> tuple:
+    """(ask id, '') of the waiting question a new one is to take the place of, or (None, why not). It has to be one
+    this session asked; the id of its card or row will do."""
+    ws = Path(workspace)
+    manager = manager or cards.manager_for(ws)
+    ask_id, why = _question_named(manager, given)
+    if ask_id is not None and not replaceable(ws, ask_id, manager):
+        ask_id, why = None, f"{given!r} is no card or room question of this session that still waits for an answer"
+    return ask_id, why and f"{why}; {LIST_PRINTS_IT}"
+
+
 def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live",
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None, store=None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
               options=(), priority: str = "Medium", kind: Optional[str] = None,
-              pr: Optional[str] = None) -> dict:
+              pr: Optional[str] = None, replaces: Optional[str] = None) -> dict:
     """Hold (core), row, card or text, bounded reconcile, notify — each step reported, none raising.
     `store` is this adapter's store; None leaves the question in the outbox. No outbox record,
     no row: the question is still queued to the owner, and the report says it was not held. A
@@ -658,7 +698,7 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
                  "open it any time from that room. Questions are sent to you as they come up, not on a schedule.")
     link = getattr(store, "link", None) if store is not None else None
     out = core_ask.queue_question(question, context, task_file, ws, host, now, link, intro,
-                                  default_action, reason, options, priority, kind=kind, pr=pr)
+                                  default_action, reason, options, priority, kind=kind, pr=pr, replaces=replaces)
     out.update({"reconcile": rec, "record": None, "db_error": out["outbox_error"], "link": link,
                 "macos": None, "macos_fix": None, "history_error": None})
     if (out["proactive_file"] or out["card"]) and intro:
@@ -892,7 +932,7 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
 
 
 def _withdraw_replaced(ws: Path) -> None:
-    """A room question that has just been posted takes the place of an older one like it. What fails here is
+    """A room question that has just been posted takes the place of the one it names. What fails here is
     done, or reported, by the next pass, which also does this for a card once it is posted."""
     with suppress(Exception):
         withdraw_ended(ws, _close_for_good, only_replaced=True)
@@ -1184,6 +1224,9 @@ def room_question_receipt(workspace: Path, question_id: str, room: Optional[str]
 
 
 ROW_PREFIX = "q-"
+# Every ask id made here: `new_ask_id`'s, or the digest of an entry of the old per-host file.
+WHOLE_ASK_ID_RE = re.compile(r"(?:ask-[0-9]+-[0-9]+-[0-9a-f]{6}|legacy-[0-9a-f]{16})\Z")
+LIST_PRINTS_IT = "`list` prints the question's own id (`ask-...`)"
 NOT_A_QUESTION_ID = "that is a row or ask id, not a room question id; use `status <ask-id>`"
 
 

@@ -330,11 +330,12 @@ class TestAdapterLookupsAndMarks(rdb._Ws):
             p.unlink()
         closed_dir.rmdir()
         closed_dir.write_text("not a directory")
-        ok, msg = adapter._close_locally(self.ws, "ask-x", "Resolved", "why")
+        ask = "ask-1798873467000-123-abcdef"
+        ok, msg = adapter._close_locally(self.ws, ask, "Resolved", "why")
         self.assertFalse(ok)
-        self.assertTrue(msg.startswith("not recorded: no held question ask-x"), msg)
+        self.assertTrue(msg.startswith(f"not recorded: no held question {ask}"), msg)
         pqo.mark_store_used(self.ws, "ask-earlier")  # outage mode: the write is attempted, and fails
-        ok, msg = adapter._close_locally(self.ws, "ask-x", "Resolved", "why")
+        ok, msg = adapter._close_locally(self.ws, ask, "Resolved", "why")
         self.assertFalse(ok)
         self.assertTrue(msg.startswith("UNRECORDED: why; and the local close record failed"), msg)
 

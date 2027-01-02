@@ -351,12 +351,13 @@ class LocalCloseGate(rdb._Ws):
 
     def test_an_unknown_id_closes_locally_only_in_outage_mode(self):
         pqo.mark_store_used(self.ws, "ask-earlier")
-        ok, msg = adapter.resolve(self.ws, "ask-remote", "Answered")
+        ask = "ask-1798873467000-123-abcdef"
+        ok, msg = adapter.resolve(self.ws, ask, "Answered")
         self.assertTrue(ok, msg)
         self.assertIn("outage mode", msg)
         g = adapter.gather(self.ws, environ={})
         self.assertTrue(g["unavailable"], "and the count stays unknown, not done 1")
-        self.assertEqual(g["pending_close"], ["ask-remote"])
+        self.assertEqual(g["pending_close"], [ask])
 
 
 if __name__ == "__main__":

@@ -2,9 +2,9 @@
 
 - the owner stopped its task after it was asked, by the server's own record (`NO_ANSWER_NEEDED`). Any other end of
   a task says nothing: an agent asks, ends its task with a reply, and carries on when the answer comes;
-- the same session asked the same again in the same room, for the same task or for none: the same words, context
-  and choices about the same pull request, and that one is posted. With neither a task nor a room on record, or
-  saved before its context was kept, it never counts; or
+- the session that asked it named it as replaced (`ask-owner.py --replaces`) by a newer one, and that one is posted.
+  Two that read the same are two questions: each may have somebody waiting for its answer. A note on disk
+  (`Replacements`) keeps this when the newer one is answered before the older one is closed; or
 - it asks to merge a pull request that was merged after it was asked, or closed then and over an hour ago.
 
 A press wins. A card is cancelled first, under the store lock a press takes, and its row is closed only after
@@ -12,8 +12,8 @@ that; a note on disk (`Withdrawals`) lets a later pass finish what this one coul
 press and the close of a room question, which goes out as `no_longer_needed`. The card and the row say why.
 
 The server lists only the tasks of the agent that asks it, so a pass acts on its own agent's questions. Only asks
-recorded with a `withdraw` part, and cards that name their task or their pull request, take part: the ones made
-before are left as they are. Each refused or lost close is counted on the ask's record before it is sent, waits
+recorded with a `withdraw` part, and cards that name their task or their pull request, are looked at for the first
+and the last: the ones made before are left as they are. Each refused or lost close is counted on the ask's record before it is sent, waits
 longer each time, and after `MAX_TRIES` is reported by every pass until somebody closes it.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ import pending_questions_clicks as cards
 import pending_questions_pr as pull
 import pending_questions_room_question as room_q
 from file_lock import LockTimeout, locked_file
-from pending_questions_outbox import RoomAsks, Withdrawals
+from pending_questions_outbox import Replacements, RoomAsks, Withdrawals
 
 TASK_LIST, CLOSE, NO_LONGER_NEEDED = "room.task.list", "room.question.close", "no_longer_needed"
 ENDED_PHASES = ("responded", "suppressed", "dead")
@@ -75,7 +75,7 @@ def _waiting_asks(ws: Path) -> list:
 def _waiting_cards(manager) -> list:
     from hitl.schema import STATUS_PENDING  # noqa: PLC0415
     return [r for r in manager.active() if r.runtime == cards.CARD_RUNTIME and r.status == STATUS_PENDING
-            and (r.subject or {}).get("ask_id") and (r.subject.get("platform_task") or r.subject.get("about"))]
+            and (r.subject or {}).get("ask_id")]
 
 
 def _withdrawn(question: dict) -> bool:
@@ -122,26 +122,21 @@ def _mine(ws: Path, rec: dict) -> bool:
 
 
 class _Question(NamedTuple):
-    """A waiting question, checked. `same` is equal for two that ask the same, `pr` is what it asks to merge, and
-    `task` is the server's task behind it with its room."""
+    """A waiting question, checked. `who` is the session that asked, `pr` is what it asks to merge, and `task` is
+    the server's task behind it with its room."""
     id: str
     asked: float
-    same: Optional[tuple]
+    who: str
     pr: Optional[str]
-    posted: bool
     task: Optional[tuple]
 
 
-def _question(ask_id: str, asked, who: str, about: Optional[dict], posted: bool, room, task, own_task=None,
-              task_room=None) -> _Question:
-    """`room` is where it is asked. Raises when a part of the record has not the form it is written in."""
-    # One saved before its context was kept is the same as no other. "merge" was the word then for one that asks that.
-    merge = bool(about) and about.get("merge", about["asks"] == "merge")
-    same = (who, room, task or own_task, about["pr"], merge, about["asks"], about["context"],
-            tuple(about["choices"])) if about and "context" in about and (room or task or own_task) else None
-    hash((same, room, task))
-    return _Question(ask_id, float(asked), same, about["pr"] if merge else None, posted,
-                     (task_room or room, task) if (task_room or room) and task else None)
+def _question(ask_id: str, asked, who: str, about: Optional[dict], room, task) -> _Question:
+    """`room` is where its task is. Raises when a part of the record has not the form it is written in."""
+    # "merge" was the word kept for one that asks that, before there was a flag for it.
+    merge = bool(about) and (about["merge"] if "merge" in about else about["asks"] == "merge")
+    hash((room, task))
+    return _Question(ask_id, float(asked), who, about["pr"] if merge else None, (room, task) if room and task else None)
 
 
 def _apart(errors: list, ask_id: str, step):
@@ -155,29 +150,48 @@ def _apart(errors: list, ask_id: str, step):
 
 def _questions(ws: Path, manager, asks: list, live: list, errors: list) -> list:
     def of_ask(ask_id, r):
-        return _question(ask_id, r["question"]["asked_at"], r.get("asker") or cards.CORE, r.get("about"), True,
+        return _question(ask_id, r["question"]["asked_at"], r.get("asker") or cards.CORE, r.get("about"),
                          r["room"], r["task_id"]) if _mine(ws, r) else None
 
     def of_card(r):
         s = r.subject
         return _question(s["ask_id"], r.created_at, cards.asker_of(s), s.get("about"),
-                         bool(manager.projection_target(r.id)), r.room, s.get("platform_task"), s.get("task"),
-                         s.get("task_room"))
+                         s.get("task_room") or r.room, s.get("platform_task"))
 
     found = [_apart(errors, a, lambda a=a, r=r: of_ask(a, r)) for a, r in asks]
     found += [_apart(errors, r.subject["ask_id"], lambda r=r: of_card(r)) for r in live]
     return [q for q in found if q]
 
 
-def _replaced(questions: list) -> dict:
-    """{ask id: the reason} for each that a newer one asks again: the same session, in the same room, for the same
-    task (or for none, when the room is known), the same words, context and choices about the same pull request.
-    Another task's question is not the same: its answer goes to that task, and it ends with that task. Only one the owner can see takes an older one's place."""
-    newest: dict = {}
-    for q in questions:
-        if q.same and q.posted:
-            newest[q.same] = max(newest.get(q.same, (0.0, "")), (q.asked, q.id))
-    return {q.id: REPLACED for q in questions if q.same and newest.get(q.same, (0.0, "")) > (q.asked, q.id)}
+def _replaced(ws: Path, manager, questions: list, errors: list) -> dict:
+    """{ask id: the reason} for each that its own session named as replaced by a question the owner can see, or
+    could: one answered at once still takes the older one's place, also when its own record or card is gone."""
+    def of_note(r):
+        seen = not r.get("card") or manager.projection_target(r["card"])
+        return {(r.get("asker") or cards.CORE, r["replaces"])} if seen else set()
+
+    newer = set()
+    for ask_id, r in Replacements(ws).entries():
+        newer |= _apart(errors, ask_id, lambda r=r: of_note(r)) or set()
+    return {q.id: REPLACED for q in questions if (q.who, q.id) in newer}
+
+
+def _forget_settled(ws: Path, manager) -> None:
+    """Drop each note of a replacement whose older question has no record and no waiting card any more."""
+    notes = Replacements(ws).entries()
+    held = {r.subject["ask_id"] for r in _waiting_cards(manager)} if notes else set()
+    for ask_id, note in notes:
+        old = note.get("replaces")
+        if old not in held and RoomAsks(ws).get(old) is None:
+            Replacements(ws).delete(ask_id)
+
+
+def replaceable(ws: Path, ask_id: str, manager) -> bool:
+    """Whether this session asked `ask_id` itself, as a card or a room question that is still held as waiting."""
+    who = cards.session_asker()
+    return (any(r.subject["ask_id"] == ask_id and cards.asker_of(r.subject) == who for r in _waiting_cards(manager))
+            or any(a == ask_id and isinstance(r.get("withdraw"), dict) and not r.get("texted_at")
+                   and (r.get("asker") or cards.CORE) == who and _mine(ws, r) for a, r in RoomAsks(ws).entries()))
 
 
 def _ended_prs(questions: list, now: float) -> dict:
@@ -211,7 +225,8 @@ def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: b
     about tasks nor GitHub: it is for the moment a new question has gone out."""
     now = datetime.now(timezone.utc).timestamp() if now is None else now
     manager = manager or cards.manager_for(ws)
-    if not (_waiting_asks(ws) or _waiting_cards(manager) or Withdrawals(ws).entries()):
+    if not (_waiting_asks(ws) or _waiting_cards(manager) or Withdrawals(ws).entries()
+            or Replacements(ws).entries()):
         return [], []  # and nothing is written
     try:
         with locked_file(Withdrawals(ws).dir / ".lock", timeout=0):
@@ -224,7 +239,7 @@ def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> 
     notes, asks, live = Withdrawals(ws), _waiting_asks(ws), _waiting_cards(manager)
     done, errors = [], []
     questions = _questions(ws, manager, asks, live, errors)
-    over = _replaced(questions)
+    over = _replaced(ws, manager, questions, errors)
     if not only_replaced:
         over.update(_ended_prs([q for q in questions if q.id not in over], now))
         over.update(_stopped_tasks(ws, [q for q in questions if q.id not in over]))
@@ -251,6 +266,7 @@ def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> 
     for ask_id, note in notes.entries():
         if _apart(errors, ask_id, lambda a=ask_id, n=note: _finish(ws, close_row, manager, a, n, errors)):
             done.append(f"{ask_id}: withdrawn, {note['reason']}")
+    _forget_settled(ws, manager)
     return done, errors
 
 
