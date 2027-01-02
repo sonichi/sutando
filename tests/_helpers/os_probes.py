@@ -15,9 +15,16 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+SYMLINK_SKIP_REASON = (
+    "this account cannot create symlinks (Windows without the privilege or Developer "
+    "Mode), so the symlink case cannot be set up"
+)
+FIFO_SKIP_REASON = "this computer cannot make a FIFO, so the FIFO case cannot be set up"
+JUNCTION_SKIP_REASON = "this computer cannot make a junction, so the junction case cannot be set up"
 PS_SKIP_REASON = "`ps` is unavailable here, so the live-OS probe cannot run"
 SWIFTC_SKIP_REASON = (
     "the Swift probes build macOS-targeted sources, so they run only on macOS "
@@ -61,6 +68,37 @@ def swiftc_usable() -> bool:
         ).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def symlinks_usable() -> bool:
+    """True when this process can create a symlink: always on POSIX, on Windows only with
+    the create-symlink privilege. Probed by creating one, never guessed from the platform."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.symlink(os.path.join(d, "target"), os.path.join(d, "link"))
+        except (OSError, NotImplementedError):
+            return False
+    return True
+
+
+def fifos_usable() -> bool:
+    """True when this process can make a FIFO, found by making one."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.mkfifo(os.path.join(d, "fifo"))
+        except (AttributeError, OSError, NotImplementedError):
+            return False
+    return True
+
+
+def make_junction(target, link) -> bool:
+    """A Windows folder junction at `link`, which needs no privilege; False where none can be made."""
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    except (ImportError, AttributeError, OSError):
+        return False
+    return True
 
 
 def ps_available() -> bool:

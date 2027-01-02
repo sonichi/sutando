@@ -12,7 +12,6 @@ resolved; it is never created here.
 """
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 import subprocess
@@ -21,6 +20,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_host_instructions  # noqa: E402
+
+if sys.platform == "win32":
+    import file_lock  # noqa: E402 - Windows has no fcntl; this is the repo's lock without it
+else:
+    import fcntl  # noqa: E402
 
 try:
     import tomllib
@@ -87,10 +91,76 @@ def _locked_home(codex_home, guarded, home):
 def _record(codex_home, root, repo, home):
     """On a desktop host the config is reached only below the owner-guarded descriptor."""
     guarded = codex_host_instructions.host_instructions(repo) is not None
+    if sys.platform == "win32":
+        return _win_record(codex_home, root, guarded, home)
     with _locked_home(codex_home, guarded, home) as fd:
         if guarded:
             return _trust("config.toml", fd, root)
         return _trust(Path(codex_home) / "config.toml", None, root)
+
+
+WIN_LOCK_NAME = "config.toml.lock"
+
+
+def _win_record(codex_home, root, guarded, home):
+    """_record for Windows, which has no dir_fd and cannot lock a directory.
+
+    The home is held open (never created) and the config is reached by the path of that
+    handle; the lock is a byte range of `config.toml.lock` beside the config, a file that
+    stays. On a desktop host no link is followed: not the home, the config or the lock file.
+    """
+    chi = codex_host_instructions
+    if guarded:
+        fd = chi.open_home(codex_home, Path.home() if home is None else home)
+    else:
+        fd = chi.win_open(codex_home, chi.WIN_DIRECTORY)
+    try:
+        base = chi.win_path(fd)
+        nofollow = chi.WIN_NOFOLLOW if guarded else 0
+        lock = chi.win_open(os.path.join(base, WIN_LOCK_NAME), os.O_RDWR | os.O_CREAT | nofollow)
+        try:
+            file_lock.lock_fd(lock)
+            try:
+                return _win_trust(os.path.join(base, "config.toml"), nofollow, root)
+            finally:
+                file_lock.unlock_fd(lock)
+        finally:
+            os.close(lock)
+    finally:
+        os.close(fd)
+
+
+def _win_trust(config, nofollow, root):
+    """_trust for Windows. The file is read and written as UTF-8 with LF, whatever the code
+    page. There are no mode bits to keep: the new file takes the home's access list."""
+    chi = codex_host_instructions
+    try:
+        with os.fdopen(chi.win_open(config, os.O_RDONLY | nofollow), encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    projects = tomllib.loads(text).get("projects", {})
+    if isinstance(projects, dict) and str(root) in projects:
+        return "already-set"
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += f'\n[projects.{json.dumps(str(root))}]\ntrust_level = "trusted"\n'
+    tomllib.loads(text)  # never write a file Codex could not parse
+    tmp = f"{config}.tmp.{os.getpid()}"
+    fd = chi.win_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, config)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    return "trusted"
 
 
 def _trust(config, dir_fd, root):
@@ -144,6 +214,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.repo is None and not args.folder_only:
         parser.error("repo is required unless --folder-only")
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        # Windows text mode writes CRLF; the launcher's shell compares this word as printed.
+        sys.stdout.reconfigure(newline="\n")
     try:
         if not args.codex_home:
             raise ValueError("no Codex home given")

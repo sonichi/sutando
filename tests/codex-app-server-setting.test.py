@@ -299,6 +299,8 @@ class Cli(unittest.TestCase):
                 shutil.copy2(src, dest)
             else:
                 dest.write_text("")
+        if os.name == "nt":   # sutando_config's lock is file_lock's stand-in there
+            shutil.copy2(REPO / "src/file_lock.py", self.root / "src/file_lock.py")
         (self.root / "sutando.config.json").write_text("{}")
         (self.root / "workspace").mkdir()
         self.env = {k: v for k, v in os.environ.items()

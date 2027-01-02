@@ -25,6 +25,11 @@ import codex_host_instructions as chi  # noqa: E402
 
 SCRIPT = REPO / "src/codex_host_instructions.py"
 DARWIN_MAXSYMLINKS = 32
+WINDOWS = sys.platform == "win32"
+posix_symlinks = unittest.skipIf(
+    WINDOWS, "builds symlinks, which need a privilege on Windows; WindowsLinks covers junctions there")
+# Windows has no dir_fd: the helper opens through its own win_open, shaped like os.open.
+OPEN = (chi, "win_open") if WINDOWS else (os, "open")
 
 
 class Base(unittest.TestCase):
@@ -62,6 +67,23 @@ class Base(unittest.TestCase):
     def link(self, codex_home=None, repo=None):
         return chi.ensure_linked(codex_home or self.codex_home, repo or self.repo, self.home)
 
+    def assert_host_link(self, path):
+        if WINDOWS:  # a hard link when the symlink privilege is missing: the host file itself
+            self.assertTrue(os.path.samefile(path, self.host))
+        else:
+            self.assertEqual(Path(os.readlink(path)), self.host)
+
+    def cli_env(self):
+        env = {**os.environ, "HOME": str(self.home)}
+        if WINDOWS:  # Path.home() reads USERPROFILE there, never HOME
+            env["USERPROFILE"] = str(self.home)
+        return env
+
+    def open_dir(self, path):
+        if WINDOWS:  # os.open cannot open a directory there
+            return chi.win_open(os.fspath(path), chi.WIN_DIRECTORY)
+        return os.open(path, os.O_RDONLY)
+
     def assert_refused_unchanged(self, codex_home, expected):
         before = self.tree()
         self.assertEqual(self.link(codex_home=codex_home), expected)
@@ -73,7 +95,7 @@ class Linking(Base):
     def test_a_fresh_codex_home_gets_the_host_file_and_a_rerun_changes_nothing(self):
         self.assertFalse(chi.is_owner_codex_home(self.codex_home, self.home))
         self.assertEqual(self.link(), "linked")
-        self.assertEqual(Path(os.readlink(self.target)), self.host)
+        self.assert_host_link(self.target)
         self.assertEqual(self.target.read_text(), "host\n")
         self.assertEqual(self.link(), "already-set")
         self.assertFalse(chi.is_owner_codex_home(self.codex_home, self.home))
@@ -95,6 +117,8 @@ class Linking(Base):
         self.target.write_text("mine\n")
         self.assertEqual(self.link(), "foreign")
         self.assertEqual(self.target.read_text(), "mine\n")
+        if WINDOWS:
+            self.skipTest("the rest builds a symlink, which needs a privilege on Windows")
         self.target.unlink()
         other = self.codex_home / "other.md"
         other.write_text("other\n")
@@ -102,6 +126,7 @@ class Linking(Base):
         self.assertEqual(self.link(), "foreign")
         self.assertEqual(Path(os.readlink(self.target)), other)
 
+    @posix_symlinks
     def test_a_dangling_link_is_reported_and_never_touched(self):
         self.codex_home.mkdir(parents=True)
         gone = self.codex_home / "gone.md"
@@ -109,6 +134,7 @@ class Linking(Base):
         self.assertEqual(self.link(), "dangling")
         self.assertEqual(Path(os.readlink(self.target)), gone)
 
+    @posix_symlinks
     def test_a_dangling_link_swapped_for_an_owners_file_after_the_check_survives(self):
         self.codex_home.mkdir(parents=True)
         self.target.symlink_to(self.codex_home / "gone.md")
@@ -134,6 +160,7 @@ class Linking(Base):
             self.assertEqual(self.link(), "foreign")
         self.assertEqual(self.target.read_text(), "owner's file\n")
 
+    @posix_symlinks
     def test_a_concurrent_launch_that_links_first_wins(self):
         real_symlink = os.symlink
 
@@ -167,16 +194,16 @@ class Linking(Base):
             raise FileExistsError(name)
         with patch.object(os, "mkdir", raced):
             self.assertEqual(self.link(), "linked")
-        self.assertTrue(self.target.is_symlink())
+        self.assertTrue(os.path.samefile(self.target, self.host) if WINDOWS else self.target.is_symlink())
 
     def test_an_unexpected_open_error_is_raised(self):
-        real_open = os.open
+        real_open = getattr(*OPEN)
 
         def denied(path, flags, *a, **k):
             if path == "workspace":
                 raise PermissionError(errno.EACCES, "denied", path)
             return real_open(path, flags, *a, **k)
-        with patch.object(os, "open", denied):
+        with patch.object(*OPEN, denied):
             with self.assertRaises(PermissionError):
                 self.link()
             self.assertTrue(chi.is_owner_codex_home(self.codex_home, self.home))
@@ -202,6 +229,7 @@ class OwnerGuard(Base):
             self.skipTest("case-sensitive filesystem: .CODEX is a different directory")
         self.assert_refused_unchanged(variant, "owner-home")
 
+    @posix_symlinks
     def test_an_owners_codex_home_reached_through_its_own_symlink_is_refused(self):
         real = self.root / "real-codex"
         real.mkdir()
@@ -220,7 +248,7 @@ class OwnerGuard(Base):
         before = self.tree()
         with patch.object(os, "stat", eio_for_owner), \
                 patch.object(os, "mkdir", side_effect=mutation) as mkdir, \
-                patch.object(os, "open", side_effect=mutation) as opened, \
+                patch.object(*OPEN, side_effect=mutation) as opened, \
                 patch.object(os, "symlink", side_effect=mutation) as symlink:
             self.assertEqual(self.link(codex_home=self.owner), "owner-home")
             self.assertEqual(self.link(), "owner-home")
@@ -263,6 +291,7 @@ class OwnerGuard(Base):
         self.assertEqual(result, "owner-home")
         self.assertEqual(os.listdir(self.owner), [])
 
+    @posix_symlinks
     def test_the_owners_codex_home_under_a_symlinked_home_is_still_refused(self):
         self.owner.mkdir()
         home_link = self.root / "home-link"
@@ -294,12 +323,14 @@ class OwnerGuard(Base):
         with patch.object(chi, "_owner_anchor", retarget_after_snapshot):
             return chi.ensure_linked(candidate, self.repo, self.home)
 
+    @posix_symlinks
     def test_an_owner_link_retargeted_to_an_existing_candidate_before_the_link_is_refused(self):
         candidate = self.root / "candidate"
         candidate.mkdir()
         self.assertEqual(self.retarget(candidate), "owner-home")
         self.assertEqual(os.listdir(candidate), [])
 
+    @posix_symlinks
     def test_an_owner_link_retargeted_to_a_missing_candidate_before_its_mkdir_is_refused(self):
         candidate = self.root / "new-candidate"
         self.assertEqual(self.retarget(candidate), "owner-home")
@@ -369,6 +400,8 @@ class OwnerGuard(Base):
                  ("replaced-old-kept", "dir", replaced_old_kept),
                  ("replaced-by-a-file", "dir", replaced_by_a_file),
                  ("retargeted", "link", retargeted)]
+        if WINDOWS:  # the last case builds symlinks, which need a privilege there
+            cases = cases[:-1]
         for name, start, transition in cases:
             with self.subTest(transition=name):
                 self.reset_owner(start, elsewhere)
@@ -399,20 +432,22 @@ class OwnerGuard(Base):
                 if reuse:
                     self.assertEqual(result, "linked")
                 if result == "linked":
-                    self.assertEqual(Path(os.readlink(home / "AGENTS.md")), self.host)
+                    self.assert_host_link(home / "AGENTS.md")
 
     def test_an_unchanged_owner_lets_the_same_path_link(self):
         """Positive control for the transition tests: no transition, same hook, a link."""
         self.owner.mkdir()
         self.assertEqual(self.at_pre_symlink(lambda: None), "linked")
-        self.assertEqual(Path(os.readlink(self.target)), self.host)
+        self.assert_host_link(self.target)
 
+    @posix_symlinks
     def test_an_owner_link_to_the_missing_app_home_is_refused_before_any_mkdir(self):
         app_home = self.root / "app" / "workspace" / ".codex-sutando"
         self.owner.symlink_to(app_home)
         self.assert_refused_unchanged(app_home, "owner-home")
         self.assertFalse(os.path.lexists(self.root / "app"))
 
+    @posix_symlinks
     def test_an_owner_link_chain_relative_and_too_long_is_handled(self):
         (self.root / "app").mkdir()
         self.owner.symlink_to("../hop")
@@ -422,6 +457,7 @@ class OwnerGuard(Base):
         self.owner.symlink_to(self.owner.name)
         self.assert_refused_unchanged(self.codex_home, "owner-home")
 
+    @posix_symlinks
     def test_an_owner_link_chain_of_32_hops_resolves_and_33_refuses(self):
         target = self.root / "app" / ".codex-sutando"
         (self.root / "app").mkdir()
@@ -448,6 +484,7 @@ class OwnerGuard(Base):
                     self.assertIsNone(spellings, "33 hops must refuse")
                 self.assert_refused_unchanged(target, expected)
 
+    @posix_symlinks
     def test_a_stable_owner_link_to_the_candidate_is_refused(self):
         candidate = self.root / "candidate"
         candidate.mkdir()
@@ -463,6 +500,7 @@ class OwnerGuard(Base):
                 self.assertEqual(self.link(codex_home=sibling), "linked")
         self.assertEqual(os.listdir(self.owner), [])
 
+    @posix_symlinks
     def test_the_lexical_guard_matches_another_unicode_form_of_the_owners_codex_home(self):
         nfc, nfd = "caf\u00e9", "cafe\u0301"
         for configured, aliased in ((nfc, nfd), (nfd, nfc)):
@@ -477,7 +515,7 @@ class OwnerGuard(Base):
     def test_the_identity_layer_matches_a_missing_owner_in_another_unicode_form(self):
         missing_owner = self.root / "cafe\u0301" / ".codex"
         anchor, missing = chi._owner_anchor(missing_owner.parent.parent / "cafe\u0301")
-        fd = os.open(self.root, os.O_RDONLY)
+        fd = self.open_dir(self.root)
         try:
             self.assertTrue(chi._at_owner(fd, anchor, missing, ["caf\u00e9", ".codex", "sub"]))
             self.assertFalse(chi._at_owner(fd, anchor, missing, ["cafe", ".codex"]))
@@ -487,7 +525,7 @@ class OwnerGuard(Base):
     def test_the_identity_layer_matches_a_missing_owner_by_case_folded_suffix(self):
         """The identity layer alone: reached when a path names ~/.codex by another route."""
         anchor, missing = chi._owner_anchor(self.home)
-        fd = os.open(self.home, os.O_RDONLY)
+        fd = self.open_dir(self.home)
         try:
             self.assertTrue(chi._at_owner(fd, anchor, missing, [".CODEX", "sub"]))
             self.assertFalse(chi._at_owner(fd, anchor, missing, [".codex-other"]))
@@ -504,6 +542,7 @@ class OwnerGuard(Base):
 
 
 class NoSymlinkScope(Base):
+    @posix_symlinks
     def test_any_symlink_component_is_invalid_and_creates_nothing(self):
         (self.owner / "sub").mkdir(parents=True)
         (self.root / "real-parent" / "child").mkdir(parents=True)
@@ -527,12 +566,14 @@ class NoSymlinkScope(Base):
         self.assertEqual(os.listdir(self.owner), ["sub"])
         self.assertFalse(os.path.lexists(self.root / "real-parent" / "codex-home" / "AGENTS.md"))
 
+    @posix_symlinks
     def test_a_symlinked_intermediate_component_is_invalid(self):
         (self.root / "real" / "mid").mkdir(parents=True)
         (self.root / "via").symlink_to(self.root / "real")
         self.assert_refused_unchanged(self.root / "via" / "mid" / "home", "invalid-home")
         self.assertEqual(os.listdir(self.root / "real" / "mid"), [])
 
+    @posix_symlinks
     def test_a_chain_longer_than_darwins_limit_is_invalid(self):
         (self.root / "end").mkdir()
         prev = self.root / "end"
@@ -559,22 +600,23 @@ class NoSymlinkScope(Base):
         self.assert_refused_unchanged(self.root / "a-file" / "home", "invalid-home")
 
     def test_eloop_and_enotdir_from_a_component_open_are_both_invalid(self):
-        real_open = os.open
+        real_open = getattr(*OPEN)
         for code in (errno.ELOOP, errno.ENOTDIR):
             def fail(path, flags, *a, _code=code, **k):
                 if path == "workspace":
                     raise OSError(_code, os.strerror(_code), path)
                 return real_open(path, flags, *a, **k)
             with self.subTest(errno=errno.errorcode[code]):
-                with patch.object(os, "open", fail):
+                with patch.object(*OPEN, fail):
                     self.assert_refused_unchanged(self.codex_home, "invalid-home")
 
+    @posix_symlinks
     def test_an_intermediate_swapped_to_the_owners_home_mid_walk_creates_nothing_there(self):
         """`mid` becomes a link to ~/.codex after the checks, before the first directory open."""
         (self.owner / "deep").mkdir(parents=True)
         mid = self.root / "safe" / "mid"
         (mid / "deep").mkdir(parents=True)
-        real_open, swapped = os.open, []
+        real_open, swapped = getattr(*OPEN), []
 
         def swap_first(path, flags, *a, **k):
             if not swapped:
@@ -583,7 +625,7 @@ class NoSymlinkScope(Base):
                 mid.rmdir()
                 mid.symlink_to(self.owner)
             return real_open(path, flags, *a, **k)
-        with patch.object(os, "open", swap_first):
+        with patch.object(*OPEN, swap_first):
             self.assertEqual(self.link(codex_home=mid / "deep" / "new"), "invalid-home")
         self.assertEqual(sorted(p.name for p in self.owner.rglob("*")), ["deep"])
         self.assertTrue(mid.is_symlink())
@@ -606,13 +648,14 @@ class Overrides(Base):
         self.assertEqual(self.link(codex_home=home), expected)
         self.assertEqual(self.shape(override), before, "the override was touched")
         if expected == "linked":
-            self.assertEqual(Path(os.readlink(home / "AGENTS.md")), self.host)
+            self.assert_host_link(home / "AGENTS.md")
         else:
             self.assertFalse(os.path.lexists(home / "AGENTS.md"))
 
     def test_a_readable_regular_file_overrides(self):
         self.check("regular", lambda p: p.write_text("owner\n"), "overridden")
 
+    @posix_symlinks
     def test_a_link_to_a_readable_regular_file_overrides(self):
         def make(p):
             (p.parent / "real.md").write_text("owner\n")
@@ -647,11 +690,14 @@ class Overrides(Base):
         cases = [("directory", directory), ("dangling", dangling),
                  ("link-to-directory", link_to_directory), ("self-loop", self_loop),
                  ("long-chain", long_chain), ("fifo", fifo)]
+        if WINDOWS:  # no FIFO there, and the link cases need the symlink privilege
+            cases = cases[:1]
         for name, make in cases:
             with self.subTest(override=name):
                 self.check(name, make, "linked")
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read mode 000")
+    @unittest.skipIf(WINDOWS, "chmod 0 does not make a file unreadable on Windows")
     def test_an_unreadable_regular_override_does_not_block_the_link(self):
         def make(p):
             p.write_text("owner\n")
@@ -729,13 +775,13 @@ class Overrides(Base):
     def test_an_override_open_or_stat_error_does_not_block_the_link(self):
         home, override = self.make_home("eacces")
         override.write_text("owner\n")
-        real_open = os.open
+        real_open = getattr(*OPEN)
 
         def eacces(path, flags, *a, **k):
             if path == "AGENTS.override.md":
                 raise PermissionError(errno.EACCES, "denied", path)
             return real_open(path, flags, *a, **k)
-        with patch.object(os, "open", eacces):
+        with patch.object(*OPEN, eacces):
             self.assertEqual(self.link(codex_home=home), "linked")
         (home / "AGENTS.md").unlink()
         real_fstat, probes = os.fstat, []
@@ -750,13 +796,14 @@ class Overrides(Base):
             if fd in probes:
                 raise OSError(errno.EIO, "I/O error")
             return real_fstat(fd)
-        with patch.object(os, "open", record), patch.object(os, "fstat", fstat_fails_on_probe):
+        with patch.object(*OPEN, record), patch.object(os, "fstat", fstat_fails_on_probe):
             self.assertEqual(self.link(codex_home=home), "linked")
         self.assertEqual(len(probes), 1)
         self.assertEqual(override.read_text(), "owner\n")
 
 
 class CheckMode(Base):
+    @posix_symlinks
     def test_check_reports_what_would_be_refused_and_creates_nothing(self):
         app_home = self.root / "app" / ".codex-sutando"
         (self.root / "a-link").symlink_to(self.root)
@@ -783,7 +830,7 @@ class CheckMode(Base):
     def test_the_check_flag_on_the_cli(self):
         out = subprocess.run([sys.executable, str(SCRIPT), "--check", str(self.codex_home),
                               str(self.repo)], capture_output=True, text=True,
-                             env={**os.environ, "HOME": str(self.home)})
+                             env=self.cli_env())
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "ok"), out.stderr)
         self.assertFalse(os.path.lexists(self.codex_home))
 
@@ -799,6 +846,7 @@ class CreateHome(Base):
             self.assertEqual(chi.create_home(bad, self.home), "invalid-home")
         self.assertEqual(self.tree(), before)
 
+    @posix_symlinks
     def test_the_owner_home_and_a_link_component_are_refused_creating_nothing(self):
         (self.root / "workspace").symlink_to(self.root / "elsewhere")
         (self.root / "elsewhere").mkdir()
@@ -833,6 +881,7 @@ class OpenHome(Base):
             chi.open_home(self.codex_home, self.home)
         self.assertEqual(self.tree(), before)
 
+    @posix_symlinks
     def test_a_link_component_is_refused(self):
         (self.root / "elsewhere").mkdir()
         (self.root / "workspace").symlink_to(self.root / "elsewhere")
@@ -846,6 +895,7 @@ class OpenHome(Base):
 
 
 class EnsureChildDir(Base):
+    @posix_symlinks
     def test_a_child_the_owners_codex_links_to_is_refused_unchanged(self):
         self.codex_home.mkdir(parents=True)
         self.owner.symlink_to(self.codex_home / "skills")
@@ -894,6 +944,7 @@ class DesktopLayout(Base):
     COPIED = ("scripts/sutando-config.sh", "scripts/python-binary.sh",
               "src/sutando_config.py", "sutando.config.json")
 
+    @posix_symlinks
     def test_the_codex_home_the_desktop_configures_is_all_real_directories_and_links(self):
         app = self.root / "app-support"
         engine = app / "engine"
@@ -950,10 +1001,155 @@ class Cli(Base):
 
     def test_cli_prints_the_outcome(self):
         out = subprocess.run([sys.executable, str(SCRIPT), str(self.codex_home), str(self.repo)],
-                             capture_output=True, text=True, env={**os.environ, "HOME": str(self.home)})
+                             capture_output=True, text=True, env=self.cli_env())
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "linked")
-        self.assertTrue(self.target.is_symlink())
+        self.assertTrue(os.path.samefile(self.target, self.host) if WINDOWS else self.target.is_symlink())
+
+
+@unittest.skipUnless(WINDOWS, "the Windows walk: junctions, Win32 spellings, the hard-link fallback")
+class WindowsLinks(Base):
+    """What the symlink tests pin on POSIX, with the link an unprivileged Windows user can make."""
+
+    def junction(self, link, dest):
+        import _winapi
+        _winapi.CreateJunction(str(dest), str(link))
+
+    def test_a_junction_component_is_invalid_and_creates_nothing(self):
+        (self.owner / "sub").mkdir(parents=True)
+        (self.root / "real" / "mid").mkdir(parents=True)
+        for name, dest in (("to-owner", self.owner), ("to-plain-dir", self.root / "real")):
+            alias = self.root / name
+            self.junction(alias, dest)
+            for spelled in (alias, alias / "mid" / "home"):
+                with self.subTest(alias=name, path=str(spelled)):
+                    self.assert_refused_unchanged(spelled, "invalid-home")
+                    self.assertEqual(chi.create_home(spelled, self.home), "invalid-home")
+                    with self.assertRaises(ValueError):
+                        chi.open_home(spelled, self.home)
+        self.assertEqual(os.listdir(self.owner), ["sub"])
+        self.assertEqual(os.listdir(self.root / "real" / "mid"), [])
+
+    def test_an_owners_codex_home_that_is_a_junction_is_refused_at_its_target(self):
+        real = self.root / "real-codex"
+        real.mkdir()
+        self.junction(self.owner, real)
+        for spelled in (real, real / "sub"):
+            with self.subTest(path=str(spelled)):
+                self.assert_refused_unchanged(spelled, "owner-home")
+
+    def test_an_owner_junction_to_the_missing_app_home_is_refused_before_any_mkdir(self):
+        app_home = self.root / "app" / "workspace" / ".codex-sutando"
+        app_home.mkdir(parents=True)
+        self.junction(self.owner, app_home)
+        shutil.rmtree(self.root / "app")
+        self.assert_refused_unchanged(app_home, "owner-home")
+        self.assertEqual(chi.check(app_home, self.repo, self.home), "owner-home")
+        self.assertFalse(os.path.lexists(self.root / "app"))
+
+    def test_an_intermediate_swapped_for_a_junction_mid_walk_creates_nothing_there(self):
+        (self.owner / "deep").mkdir(parents=True)
+        mid = self.root / "safe" / "mid"
+        (mid / "deep").mkdir(parents=True)
+        real_open, swapped = chi.win_open, []
+
+        def swap_first(path, flags, *a, **k):
+            if not swapped:
+                swapped.append(True)
+                (mid / "deep").rmdir()
+                mid.rmdir()
+                self.junction(mid, self.owner)
+            return real_open(path, flags, *a, **k)
+        with patch.object(chi, "win_open", swap_first):
+            self.assertEqual(self.link(codex_home=mid / "deep" / "new"), "invalid-home")
+        self.assertEqual(sorted(p.name for p in self.owner.rglob("*")), ["deep"])
+
+    def test_a_child_that_is_a_junction_is_invalid_and_nothing_is_written_through_it(self):
+        self.codex_home.mkdir(parents=True)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        self.junction(self.codex_home / "skills", elsewhere)
+        self.assertEqual(chi.ensure_child_dir(self.codex_home, "skills", self.home), "invalid-child")
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_spellings_win32_would_rewrite_are_invalid(self):
+        self.owner.mkdir()
+        home = str(self.home)
+        for spelled in (home + "\\.codex.", home + "\\.codex ", home + "\\.codex::$DATA",
+                        home + "\\.codex.\\sub", "\\\\?\\" + str(self.codex_home),
+                        "\\\\localhost\\share\\home", str(self.codex_home)[2:], "C:relative"):
+            with self.subTest(path=spelled):
+                self.assert_refused_unchanged(spelled, "invalid-home")
+        for name in ("skills.", "a\\b", "a:b", "skills "):
+            with self.subTest(child=name), self.assertRaises(ValueError):
+                chi.ensure_child_dir(self.home, name, self.home)
+        self.assertEqual(os.listdir(self.owner), [])
+
+    def test_forward_slashes_and_another_case_name_the_same_home(self):
+        self.owner.mkdir()
+        self.assertEqual(chi.check(str(self.codex_home).replace("\\", "/"), self.repo, self.home), "ok")
+        self.assertEqual(chi.check(str(self.owner).replace("\\", "/").upper(), self.repo, self.home),
+                         "owner-home")
+
+    def test_without_the_symlink_privilege_the_host_file_is_hard_linked(self):
+        denied = OSError(None, "A required privilege is not held by the client", None, 1314)
+        with patch.object(os, "symlink", side_effect=denied):
+            self.assertEqual(self.link(), "linked")
+            self.assertFalse(self.target.is_symlink())
+            self.assertTrue(os.path.samefile(self.target, self.host))
+            self.assertEqual(self.link(), "already-set")
+            self.target.unlink()
+            self.target.write_text("host\n")
+            self.assertEqual(self.link(), "foreign", "equal bytes are not the host file")
+            self.assertEqual(self.host.read_text(), "host\n")
+        with patch.object(os, "symlink", side_effect=OSError(errno.EIO, "I/O error")):
+            with self.assertRaises(OSError):
+                self.link(codex_home=self.root / "other-home")
+
+    def linked_then_updated(self, edit=""):
+        """The host file is hard linked, perhaps edited in place, then replaced by rename."""
+        denied = OSError(None, "A required privilege is not held by the client", None, 1314)
+        refused = patch.object(os, "symlink", side_effect=denied)
+        refused.start()
+        self.addCleanup(refused.stop)
+        self.assertEqual(self.link(), "linked")
+        if edit:
+            with open(self.target, "a", encoding="utf-8", newline="") as mine:
+                mine.write(edit)
+        fresh = self.engine / "AGENTS.md.new"
+        fresh.write_text("new", encoding="utf-8")
+        os.replace(fresh, self.host)
+
+    def test_a_host_file_replaced_by_an_update_is_linked_again(self):
+        self.linked_then_updated()
+        self.assertEqual((self.link(), self.link()), ("linked", "already-set"))
+        self.assertEqual(self.target.read_text(encoding="utf-8"), "new")
+        self.assertTrue(os.path.samefile(self.target, self.host))
+        self.assertEqual(sorted(os.listdir(self.codex_home)), ["AGENTS.md", "AGENTS.md.host-link"])
+
+    def test_a_line_added_in_place_before_an_update_is_kept(self):
+        self.linked_then_updated("mine")
+        self.assertEqual((self.link(), self.link()), ("foreign", "foreign"))
+        self.assertTrue(self.target.read_text(encoding="utf-8").endswith("mine"))
+
+    def test_a_file_put_there_before_an_update_is_kept(self):
+        self.linked_then_updated()
+        self.target.unlink()
+        self.target.write_text("host\n")
+        self.assertEqual(self.link(), "foreign")
+        self.assertEqual(self.target.read_text(), "host\n")
+
+    def test_an_open_home_cannot_be_renamed_away_and_neither_can_a_directory_above_it(self):
+        """The pin the Windows walk relies on in place of descriptor-relative opens."""
+        self.codex_home.mkdir(parents=True)
+        fd = chi.open_home(self.codex_home, self.home)
+        try:
+            for held in (self.codex_home, self.codex_home.parent):
+                with self.subTest(path=held.name), self.assertRaises(OSError):
+                    os.rename(held, held.with_name(held.name + "-moved"))
+            self.assertEqual(os.path.normcase(chi.win_path(fd)[4:]), os.path.normcase(str(self.codex_home)))
+        finally:
+            os.close(fd)
 
 
 if __name__ == "__main__":

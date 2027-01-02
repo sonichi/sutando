@@ -2,6 +2,7 @@
 // Read-only observer of the Codex core: publishes its runtime observation record from the rollout
 // file the core's process holds open. Args: --engine --tmux-socket --session [--workspace] [--seat].
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -256,7 +257,7 @@ export class Observer {
       this.select(null);
       this.ident.coreIncarnation = incarnation;
     }
-    const paths = await this.deps.openRollouts(panePid);
+    const paths = await this.deps.openRollouts(panePid, incarnation);
     // Only the open files' classification is kept; an unreadable session_meta is retried.
     const kept = new Map();
     for (const p of paths) {
@@ -374,7 +375,9 @@ export function parseArgs(argv) {
   // The seat the record is written for: the core, or a pool worker by its 32-hex id.
   const seat = out.seat || 'core';
   if (!/^(core|[0-9a-f]{32})$/.test(seat)) throw new Error('bad --seat');
-  return {engine: out.engine, tmuxSocket: out['tmux-socket'], session: out.session, workspace: out.workspace || '', seat};
+  // codex-home and python: given by a Windows launcher, where neither lsof nor a bare bash answers.
+  return {engine: out.engine, tmuxSocket: out['tmux-socket'], session: out.session, workspace: out.workspace || '', seat,
+    ...(out['codex-home'] ? {codexHome: out['codex-home']} : {}), ...(out.python ? {python: out.python} : {})};
 }
 
 // partialOk: exit 1 with output is a result (lsof exits 1 when one listed pid has gone).
@@ -391,6 +394,125 @@ function run(file, args, input, partialOk = false) {
 
 export async function lsofRollouts(pids) {
   return rolloutPaths((await run('lsof', ['-a', '-p', pids.join(','), '-Fn'], undefined, true)) || '');
+}
+
+// Epoch seconds of the start time in a `<pid>:<lstart, UTC>` incarnation; 0 when unreadable.
+export function incarnationStart(incarnation) {
+  const at = String(incarnation || '').indexOf(':');
+  const ms = at < 0 ? NaN : Date.parse(`${incarnation.slice(at + 1)} UTC`);
+  return Number.isFinite(ms) ? ms / 1000 : 0;
+}
+
+// Rollouts under <codexHome>/sessions/YYYY/MM/DD created at or after `since` (epoch s), oldest
+// first. Day directories are named in local time: two days of slack cover any zone.
+export function sessionRollouts(codexHome, since, io = fs) {
+  const list = (dir, pattern) => {
+    try { return io.readdirSync(dir).filter((name) => pattern.test(name)).sort(); } catch { return []; }
+  };
+  const root = path.join(codexHome, 'sessions');
+  const found = [];
+  for (const y of list(root, /^\d{4}$/)) {
+    for (const m of list(path.join(root, y), /^\d{2}$/)) {
+      for (const d of list(path.join(root, y, m), /^\d{2}$/)) {
+        if (Date.UTC(Number(y), Number(m) - 1, Number(d) + 2) / 1000 < since) continue;
+        const day = path.join(root, y, m, d);
+        for (const name of list(day, /^rollout-.*\.jsonl$/)) {
+          try {
+            const born = io.statSync(path.join(day, name)).birthtimeMs / 1000;
+            if (born >= since) found.push({path: path.join(day, name), born});
+          } catch { /* gone between the listing and the stat */ }
+        }
+      }
+    }
+  }
+  return found.sort((a, b) => a.born - b.born || (a.path < b.path ? -1 : 1)).map((f) => f.path);
+}
+
+// Windows has no lsof to say which rollout the core's process holds open. The core writes under
+// its own home and opens its thread as it starts, so its rollout is the first top-level one created
+// since its process started; a later one is a thread it launched. Returns the rollouts up to and
+// including that one. An unreadable one ends the list: discovery reads it as ambiguous.
+//
+// A pool worker shares that home with the core and every other seat, so the first thread since its
+// start can be another seat's. `names(path)` then says whether a rollout is this seat's own: the
+// one top-level rollout it names is returned alone, and none while no rollout names the seat yet.
+//
+// The core is given `foreign(path)` instead: a rollout a worker's launcher opened is passed over
+// wherever it falls, so a worker that opens its thread before the core opens its own (a core
+// restart beside a running pool) is never read as the core's.
+export async function rolloutsSinceStart(codexHome, incarnation, readMeta, io = fs, names = null, foreign = null) {
+  const since = incarnationStart(incarnation);
+  if (!since) return [];
+  const out = [];
+  // The start time is cut to whole seconds, so the core's own file is never older than it.
+  for (const p of sessionRollouts(codexHome, since, io)) {
+    const meta = await readMeta(p);
+    if (meta?.source === 'exec') continue;  // `codex exec` in the same home, never the core's TUI
+    const topLevel = !meta || (!meta.parent_thread_id && !meta.agent_path && !meta.source?.subagent);
+    if (names) {
+      if (meta && topLevel && names(p)) return [p];
+      continue;
+    }
+    if (foreign && foreign(p)) continue;
+    out.push(p);
+    if (topLevel) break;
+  }
+  return out;
+}
+
+// The line a worker's launcher opens its session with (launch-codex-worker-session.sh), which
+// Codex records as the thread's first user message.
+export const workerBootMarker = (seat) => `You are Sutando worker ${seat}.`;
+
+// The boot line of any seat, at the start of a message.
+const WORKER_BOOT = /^\s*You are Sutando worker [0-9a-f]{32}\./;
+
+// True when a worker's launcher opened the thread in `file`: a user message of its first turn
+// starts with a seat's boot line. Only that: the same words further on (a core that reads a
+// worker's log) name nothing. Lines still being written do not parse and are passed over, so a
+// thread with no first message yet is not a worker's, and the next tick asks again.
+export function openedByWorker(file, io = fs, limit = 2 * 1024 * 1024) {
+  let head;
+  try {
+    const fd = io.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(limit, io.fstatSync(fd).size));
+      const n = buf.length ? io.readSync(fd, buf, 0, buf.length, 0) : 0;
+      head = buf.subarray(0, n).toString('utf8');
+    } finally {
+      io.closeSync(fd);
+    }
+  } catch { return false; }
+  for (const line of head.split('\n')) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const p = row?.payload;
+    if (!p || typeof p !== 'object') continue;
+    if (row.type === 'response_item' && p.type === 'message') {
+      if (p.role === 'assistant') return false;
+      if (p.role === 'user' && Array.isArray(p.content)
+        && p.content.some((part) => typeof part?.text === 'string' && WORKER_BOOT.test(part.text))) return true;
+    } else if (row.type === 'event_msg') {
+      if (p.type === 'user_message' && typeof p.message === 'string' && WORKER_BOOT.test(p.message)) return true;
+      if (p.type === 'task_complete') return false;
+    }
+  }
+  return false;
+}
+
+// True when the head of `file` holds `text`. The head is session_meta (base instructions, up to
+// hundreds of KB) and then the first turn; a file that cannot be read does not hold it.
+export function headHolds(file, text, io = fs, limit = 2 * 1024 * 1024) {
+  try {
+    const fd = io.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(limit, io.fstatSync(fd).size));
+      const n = buf.length ? io.readSync(fd, buf, 0, buf.length, 0) : 0;
+      return buf.subarray(0, n).includes(text);
+    } finally {
+      io.closeSync(fd);
+    }
+  } catch { return false; }
 }
 
 // One fd, one size snapshot: the returned end is exactly where the bytes read stop, so a write
@@ -428,8 +550,8 @@ function firstLine(file, limit = 4 * 1024 * 1024) {
   }
 }
 
-export function fileDeps(opts, io = fs) {
-  return {
+export function fileDeps(opts, io = fs, platform = process.platform) {
+  const deps = {
     now: () => Date.now() / 1000,
     after: (ms, fn) => setTimeout(fn, ms),
     panePid: async () => Number(((await run('tmux', ['-S', opts.tmuxSocket, 'list-panes', '-t', `=${opts.session}`,
@@ -469,6 +591,31 @@ export function fileDeps(opts, io = fs) {
       if (opts.workspace) args.push('--workspace', opts.workspace);
       return run(python, args, JSON.stringify(steps));
     },
+  };
+  if (platform !== 'win32') return deps;
+  // Windows: a pane pid is native, so ps cannot read it and there is no lsof; a bare `bash` can
+  // be the WSL launcher, and a path it prints is not one node can open.
+  let python = opts.python || '';
+  const codexHome = opts.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const resolvePython = async () => {
+    python ||= ((await run(process.env.SUTANDO_BASH || 'bash', ['-c',
+      '. "$1/scripts/python-binary.sh" && p="$(resolve_python "$1")" && [ -n "$p" ] && cygpath -m "$p"',
+      'resolve', opts.engine])) || '').trim();
+    return python;
+  };
+  return {
+    ...deps,
+    resolvePython,
+    coreIncarnation: async (panePid) => {
+      const py = await resolvePython();
+      if (!py) return '';
+      return ((await run(py, [path.join(opts.engine, 'src', 'process_incarnation.py'), String(panePid)])) || '').trim();
+    },
+    // A worker seat takes only the rollout its own boot prompt opened; the core takes none that
+    // a worker's boot prompt opened.
+    openRollouts: (panePid, incarnation) => (opts.seat && opts.seat !== 'core'
+      ? rolloutsSinceStart(codexHome, incarnation, deps.readMeta, io, (file) => headHolds(file, workerBootMarker(opts.seat), io))
+      : rolloutsSinceStart(codexHome, incarnation, deps.readMeta, io, null, (file) => openedByWorker(file, io))),
   };
 }
 
