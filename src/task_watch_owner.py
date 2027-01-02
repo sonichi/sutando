@@ -34,6 +34,8 @@ from task_envelope import attested_task_headers, verify_text  # noqa: E402
 # The channels a person types or speaks into. Machine writers (cron, health-check, the runtime API,
 # connectors, workstream grouping) use other sources and keep the turn-end path.
 HUMAN_SOURCES = frozenset({"ag2space", "discord", "telegram", "slack", "voice", "phone", "chat"})
+# A question spoken in an s.space call; that source also carries the call-end task, whose id says `voice-end-`.
+CALL_SOURCE, CALL_ASK_PREFIX = "matrixrtc-voice", "ask-"
 # What a bridge on a human channel writes on its own account, not for something the person said.
 MACHINE_INTERACTIONS = frozenset({"system_event"})
 # The one such event that stands for the owner's own request: their schedule's run on s.space.
@@ -42,13 +44,19 @@ SCHEDULE_SOURCE, SCHEDULE_FIRED = "ag2space", "schedule.fired"
 MAX_BYTES = 262_144
 
 
+def _is_call_ask(task_id: str) -> bool:
+    """Whether the id names a spoken question, on the primary lane (`task-ask-…`) or another (`task-<lane>~ask-…`)."""
+    return task_id.strip().rpartition("~")[2].removeprefix("task-").startswith(CALL_ASK_PREFIX)
+
+
 def is_human_owner(text: str, workspace: Path) -> bool:
     """Owner tier, a human channel, something the person said (not the bridge's own event), and a sender
     that is not an agent, from headers a body cannot forge."""
     headers = attested_task_headers(text, workspace).headers
     if canonical_access_tier(headers.get("access_tier")) != "owner":
         return False
-    if (headers.get("source") or "").strip().lower() not in HUMAN_SOURCES:
+    source = (headers.get("source") or "").strip().lower()
+    if source not in HUMAN_SOURCES and not (source == CALL_SOURCE and _is_call_ask(headers.get("id") or "")):
         return False
     # A human channel also carries what its bridge writes by itself (a call's end-of-session task):
     # the bridge marks that `interaction_type: system_event`, above `task:`, where a body cannot.

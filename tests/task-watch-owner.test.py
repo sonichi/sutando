@@ -156,6 +156,18 @@ class IsHumanOwner(unittest.TestCase):
         text = gateway().replace("source: ag2space\n", "source: ag2space\ninteraction_type: system_event\n")
         self.assertFalse(self.owner(stamp_text(text, self.ws)))
 
+    def test_a_question_spoken_in_a_call_is_owner_and_the_call_end_task_is_not(self):
+        def call(task_id, tier="owner", user="@person:example.org"):
+            text = gateway(tier=tier, source="matrixrtc-voice", user=user).replace("id: task-g1\n", f"id: {task_id}\n")
+            return text + "interaction_type: message\n"
+        for task_id in ("task-example~ask-mydch3tf-a1b2", "ask-mydch3tf-a1b2", "task-ask-mydch3tf-a1b2"):
+            self.assertTrue(self.owner(stamp_text(call(task_id), self.ws)), task_id)
+            self.assertFalse(self.owner(call(task_id)), "unsigned")
+            self.assertFalse(self.owner(stamp_text(call(task_id, tier="guest"), self.ws)), "another person in the call")
+            self.assertFalse(self.owner(stamp_text(call(task_id, user="@helper.agent:example.org"), self.ws)), "an agent")
+        for task_id in ("task-example~voice-end-28b0", "voice-end-28b0", "task-g1", ""):
+            self.assertFalse(self.owner(stamp_text(call(task_id), self.ws)), task_id)
+
     def test_missing_tier_is_not(self):
         self.assertFalse(self.owner("id: task-n1\nsource: chat\ntask: hi\n"))
 
