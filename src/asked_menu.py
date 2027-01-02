@@ -38,10 +38,11 @@ def posted(ws: Path, card: dict, room: str, out: dict, asks: bool) -> None:
 
 
 def pressed(ws: Path, card_id: str, title: str, room: str, headers: dict,
-            post: Callable[[str, dict, str], dict]) -> Optional[dict]:
-    """After an accepted press on any menu of this id, post the waiting one's id once more as done.
-    `post(body, card, operation_id)` is the caller's sender; a failed send keeps the record."""
-    if (ac.card_click(headers) or {}).get("card_id") != card_id:
+            post: Callable[[str, dict, str], dict], also: tuple = ()) -> Optional[dict]:
+    """After a press that answers the ask, on any menu of this id (or on a card in `also`), post the
+    waiting menu's id once more as done. `post(body, card, operation_id)` is the caller's sender, which
+    must not ledger the card: that would retire a menu opened since. A failed send keeps the record."""
+    if (ac.card_click(headers) or {}).get("card_id") not in (card_id, *also):
         return None
     path = _at(ws, card_id, room)
     try:
@@ -60,8 +61,9 @@ def pressed(ws: Path, card_id: str, title: str, room: str, headers: dict,
     return out
 
 
-def unless_refused(run: Callable, close: Callable[[], object]):
-    """`run()`, a card handler's action that prints its answer; `close()` after one that took the press."""
+def if_answered(run: Callable, close: Callable[[], object]):
+    """`run()`, a card handler's action that prints its answer; `close()` after one that answers the ask.
+    Refused, failed, a further question ("asked") or an answer marked `waits` leave it waiting."""
     said = io.StringIO()
     try:
         with contextlib.redirect_stdout(said):
@@ -69,9 +71,10 @@ def unless_refused(run: Callable, close: Callable[[], object]):
     finally:
         print(said.getvalue(), end="")
     try:
-        status = json.loads(said.getvalue().strip().splitlines()[-1]).get("status")
+        answer = json.loads(said.getvalue().strip().splitlines()[-1])
+        status, waits = answer.get("status"), answer.get("waits")
     except (IndexError, ValueError, AttributeError):
         return got
-    if status not in ("refused", "failed", ac.FORGED):
+    if not waits and status not in ("refused", "failed", "asked", ac.FORGED):
         close()
     return got

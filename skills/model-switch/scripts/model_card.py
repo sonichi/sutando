@@ -498,7 +498,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None) -> dict:
+          execute=None, record: bool = True) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps; a newer
     menu retires the older one there, and a card with no buttons retires none."""
     try:
@@ -512,6 +512,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
         return {"status": "failed", "why": str(e), "body": body}
     except Exception as e:  # noqa: BLE001 — no core lane or no credential: named, nothing posted
         return {"status": "failed", "why": f"{type(e).__name__}: {e}", "body": body}
+    if not record:
+        return {"status": "posted", "event_id": eid}
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
     except OSError as e:
@@ -766,10 +768,11 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     elif other is None and current_model(ws)["model"] == alias:
         other, code = {"status": "say", "say": f"I'm already using {name_of(alias)}. Nothing changed."}, 0
     room, attempt = str(headers.get("channel_id") or ""), new_attempt(now())
-    if other is None or (other["status"] == "say" and slug):
+
+    def close():
         event = str(headers.get("reply_to_event") or "")
         asked_menu.pressed(ws, card_id(), "Model", room, headers, lambda body, card, op: _post(
-            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute))
+            ws, room, body, card, op, reply_to=event, core=core or None, execute=execute, record=False))
     if other is None:
         try:
             save_outcome(ws, attempt, room, alias, None, now())
@@ -780,6 +783,8 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     delivered = deliver_owed(ws, core=core or None, execute=execute, now=now())
     extra = {"delivered": delivered} if delivered else {}
     if other is not None:
+        if other["status"] == "say" and slug:    # the model asked for is the one in use
+            close()
         return _emit({**other, **extra}, code)
     say = switching_words(alias)
     tapped = str(headers.get("reply_to_event") or "")
@@ -794,6 +799,7 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
         told.setdefault("say", outcome(ws, alias, -1)[1])
         return _emit({"status": "failed", "attempt": attempt, "say": told["say"], **extra,
                       "why": f"the switch could not be started ({type(e).__name__}: {e})"}, 1)
+    close()
     out = {"status": "started", "model": alias, "attempt": attempt, "pid": pid, "say": say, **extra}
     if posted.get("event_id"):
         out["event_id"] = posted["event_id"]

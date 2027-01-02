@@ -164,9 +164,6 @@ as a Codex model). Nothing is typed into a pane. Under the same lock:
 `src/agent/codex/cli/start-cli.sh` launches the core with `-m` from the record whenever this launch
 sets no `SUTANDO_CORE_MODEL` (an explicit one wins). The pool's worker launcher reads none of it.
 
-Posting the menu as your own ask of the owner (they did not ask for it)? Add `--asks`: it waits on
-them (`pending`, with an end a day out) and is closed under its own id once they press.
-
 ## The model card (`scripts/model_card.py`)
 
 When the owner asks in their DM which model the core is on, or asks to change it without naming one,
@@ -189,6 +186,9 @@ says it reads "the default model". A
 card shows up to six models as buttons; a longer list (up to 60) is a row per family ("GPT-6 Sol"),
 its levels ("High", "Low") the row's taps, the family in use tagged "In use", so every model is one tap. With no readable list the menu is not posted (`{"status": "failed", "why": …}`: say
 the `why`). It goes only to the owner's checked DM. `status` prints the same reading as JSON.
+
+Posting the menu as your own ask of the owner (they did not ask for it)? Add `--asks`: it waits on
+them (`pending`, with an end a day out) and is closed under its own id once they press.
 
 A tap is matched by the core's one command (CLAUDE.md, "Card clicks"); when it prints `run:
 skills/model-switch/scripts/model_card.py reply`, run that with `--task-file <task file>`:

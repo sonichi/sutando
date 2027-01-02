@@ -1011,7 +1011,7 @@ def confirm_tap(ws: Path, headers: dict, kind: str, nonce: str, *, core=None, ex
                               avatar_=ac.avatar(initial="A"), status="Cancelled", text=kept, body=kept)
         posted = _post(ws, room, body, card, f"account-card:confirm-outcome:{nonce}", reply_to=event,
                        core=core, execute=execute)
-        return _emit({"status": "say", "say": kept, **_where(posted)}), "", {}
+        return _emit({"status": "say", "say": kept, "waits": True, **_where(posted)}), "", {}
     return None, key, read
 
 
@@ -1035,7 +1035,7 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
         return _emit({"status": "refused", "say": GONE}, 2), "", {}
     try:
         if tap and not take_tap(ws, tap, t):
-            return _emit({"status": "say", "say": WORKER_ASKED}), "", {}
+            return _emit({"status": "say", "say": WORKER_ASKED, "waits": True}), "", {}
         full = signins.no_room(ws, claude_core_dir(), verb)
         if full:
             release_tap(ws, tap)
@@ -1077,7 +1077,7 @@ def _owner_dm(ws: Path, core: dict) -> str:
 
 
 def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, reply_to: str = "", core=None,
-          execute=None) -> dict:
+          execute=None, record: bool = True) -> dict:
     """Post `card` in `room`, which must be the owner's checked DM, and record it for its taps."""
     try:
         core = core if core is not None else _core(ws)
@@ -1090,6 +1090,8 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
         return {"status": "failed", "why": str(e)}
     except Exception as e:  # noqa: BLE001 - no core lane or no credential: named, nothing posted
         return {"status": "failed", "why": type(e).__name__}    # its text may hold the card's
+    if not record:
+        return {"status": "posted", "event_id": eid}
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
     except OSError as e:
@@ -1458,8 +1460,9 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     def close():
         asked_menu.pressed(ws, WORKER_CARD_ID if WORKER else CARD_ID, "Account", room, headers,
                            lambda body, card, op: _post(ws, room, body, card, op, reply_to=event, core=core or None,
-                                                        execute=execute))
-    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: asked_menu.unless_refused(lambda: _act(
+                                                        execute=execute, record=False),
+                           also=(WORKER_CONFIRM_ID if WORKER else CORE_CONFIRM_ID,))
+    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: asked_menu.if_answered(lambda: _act(
         ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read),
         close))
     if code is not None:
@@ -1540,11 +1543,11 @@ def _act(ws: Path, args, headers: dict, verdict, *, core, execute, popen, now, r
     try:
         if tap and not take_tap(ws, tap, t):
             audit(ws, headers, key, "refused:tap_acted_on", t)
-            return _emit({"status": "say", "say": ACTED})
+            return _emit({"status": "say", "say": ACTED, "waits": True})
         admitted = admit(ws, rec, t)
         if not admitted:
             audit(ws, headers, key, "busy", t)
-            return _emit({"status": "say", "say": BUSY})
+            return _emit({"status": "say", "say": BUSY, "waits": True})
     except OSError as e:
         release_tap(ws, tap)
         audit(ws, headers, key, "failed", t)
@@ -1591,7 +1594,7 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
     try:
         if tap and not take_tap(ws, tap, t):
             audit(ws, headers, audit_key, "refused:tap_acted_on", t)
-            return _emit({"status": "say", "say": ACTED})
+            return _emit({"status": "say", "say": ACTED, "waits": True})
     except OSError as e:
         audit(ws, headers, audit_key, "failed", t)
         return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",
@@ -1954,7 +1957,7 @@ def codex_forget(ws: Path, headers: dict, key: str, t: float, *, core=None, exec
     try:
         if tap and not take_tap(ws, tap, t):
             audit(ws, headers, audit_key, "refused:tap_acted_on", t)
-            return _emit({"status": "say", "say": ACTED})
+            return _emit({"status": "say", "say": ACTED, "waits": True})
     except OSError as e:
         audit(ws, headers, audit_key, "failed", t)
         return _emit({"status": "failed", "say": "I couldn't act on that tap. Nothing changed.",

@@ -10,7 +10,9 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -72,6 +74,14 @@ class Asked:
         self.press(event="$card2")
         self.assertEqual(len(self.closings()), 1)
 
+    def test_closing_leaves_a_menu_the_owner_opened_since_live(self):
+        import issued_cards
+        self.menu("--asks")
+        self.menu("--reply-to", "$again")
+        self.press(event="$card2")
+        self.assertEqual(len(self.closings()), 1)
+        self.assertIsNotNone(issued_cards.live(self.ws, "$card2"))
+
     def test_a_refused_press_closes_nothing_and_the_menu_keeps_waiting(self):
         self.menu("--asks")
         with self.refusing():
@@ -112,6 +122,13 @@ class Account(Asked, account.Base):
     def press(self, event="$card1"):
         self.tap("Add account", event=event)
 
+    def test_a_busy_answer_leaves_the_menu_waiting(self):
+        self.menu("--asks")
+        with mock.patch.object(account.acc, "admit", lambda *a, **k: False):
+            self.tap("Use bob@work.io")
+        self.assertIn(account.acc.BUSY, self.outputs[-1])
+        self.assertEqual(self.closings(), [])
+
     def refusing(self):
         return mock.patch.object(account.acc, "_act",
                                  lambda *a, **k: account.acc._emit({"status": "refused", "say": "no"}, 2))
@@ -124,6 +141,33 @@ class WorkersOwnAccountCard(unittest.TestCase):
             _, opened = account.acc.worker_card(Path("."), {}, [])
         self.assertEqual((asked["state"], asked["expires_at"], opened["state"]), ("pending", 5000, "info"))
         self.assertNotIn("expires_at", opened)
+
+
+class WhatAnswersTheAsk(unittest.TestCase):
+    def closed_by(self, **answer):
+        closed = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            got = asked_menu.if_answered(lambda: print(json.dumps(answer)) or 7, lambda: closed.append(1))
+        self.assertEqual((got, json.loads(out.getvalue())), (7, answer))
+        return bool(closed)
+
+    def test_only_an_answer_closes(self):
+        for status in ("started", "done", "say"):
+            self.assertTrue(self.closed_by(status=status), status)
+        for status in ("refused", "failed", "asked", account.ac.FORGED):
+            self.assertFalse(self.closed_by(status=status), status)
+        self.assertFalse(self.closed_by(status="say", waits=True))
+
+    def test_a_confirmation_card_answers_for_its_menu_only_when_named(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ws, sent = Path(tmp.name), []
+        asked_menu.posted(ws, {"id": "a-menu"}, "!r", {"status": "posted", "event_id": "$menu"}, True)
+        headers = {"card_click": json.dumps({"card_id": "a-confirm", "action": "Switch"})}
+        post = lambda body, card, op: sent.append(card["id"]) or {"status": "posted"}
+        self.assertIsNone(asked_menu.pressed(ws, "a-menu", "Account", "!r", headers, post))
+        asked_menu.pressed(ws, "a-menu", "Account", "!r", headers, post, also=("a-confirm",))
+        self.assertEqual(sent, ["a-menu"])
 
 
 class FailedWrites(unittest.TestCase):
