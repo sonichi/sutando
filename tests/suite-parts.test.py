@@ -74,6 +74,18 @@ class SuiteParts(unittest.TestCase):
                 for ci in (True, False):
                     self.assertEqual(self.run_file(file, name, ci=ci)[1], [name.split(".")[1]], (file, ci))
 
+    def test_each_part_keeps_the_suite_class_of_the_module(self):
+        (self.dir / "big.test.py").write_text(
+            "import unittest\nclass Side(unittest.TestSuite):\n    def run(self, result, debug=False):\n"
+            "        print('side by side')\n        return super().run(result, debug)\n"
+            "def load_tests(loader, tests, pattern):\n    return Side(tests)\n" + BASE)
+        (self.dir / "big-part2.test.py").write_text(PART)
+        for name in ("big.test.py", "big-part2.test.py"):
+            got = subprocess.run([sys.executable, str(self.dir / name)], capture_output=True, text=True,
+                                 env={**os.environ, "CI": "true"})
+            self.assertEqual((got.returncode, got.stdout), (0, "side by side\n"), got.stderr)
+        self.assertEqual(sorted(sum(self.ran_in_ci(), [])), ALL)
+
     def test_a_gap_in_the_part_numbers_stops_every_part(self):
         (self.dir / "big-part3.test.py").write_text(PART)
         for name in ("big.test.py", "big-part3.test.py"):

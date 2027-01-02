@@ -45,9 +45,10 @@ class PartLoader(unittest.TestLoader):
         self.index, self.count = index, count
 
     def loadTestsFromModule(self, module, *args, **kwargs):
-        tests = sorted(_flat(super().loadTestsFromModule(module, *args, **kwargs)),
-                       key=lambda t: t.id().split(".")[-2:])
-        return self.suiteClass(tests[self.index::self.count])
+        whole = super().loadTestsFromModule(module, *args, **kwargs)
+        tests = sorted(_flat(whole), key=lambda t: t.id().split(".")[-2:])
+        # A module's own load_tests may run its tests side by side: each part does too.
+        return type(whole)(tests[self.index::self.count])
 
 
 def main(file: str) -> None:

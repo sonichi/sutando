@@ -20,7 +20,7 @@ for t in lsof launchctl pgrep; do printf '#!/bin/sh\nexit 1\n' > "$TMP/bin/$t"; 
 cat > "$TMP/bin/tmux" <<'SH'
 #!/bin/sh
 case " $* " in
-  *" show-environment -g PATH "*) [ -n "$STUB_PANE_PATH" ] && { echo "PATH=$STUB_PANE_PATH"; exit 0; } ;;
+  *" show-environment -g PATH "*|*" show-environment -g "*" PATH "*) [ -n "$STUB_PANE_PATH" ] && { echo "PATH=$STUB_PANE_PATH"; exit 0; } ;;
   *" new-session "*) printf '%s\n' "$@" > "$STUB_TMUX_LOG"; exit 0 ;;
 esac
 exit 1
@@ -60,12 +60,14 @@ pane() {  # pane <pane PATH>; prints "<TASK_WATCH_MOD>|<CLAUDE_BIN>|<tmux new-se
     launch_claude_session >/dev/null 2>&1
     printf "%s|%s|%s" "$TASK_WATCH_MOD" "${CLAUDE_BIN:-}" "$(tr "\n" " " < "$STUB_TMUX_LOG" 2>/dev/null)"' 2>/dev/null
 }
+# The word the launch names the CLI by: under Git Bash, the spelling a native multiplexer opens.
+launched() { case "${OSTYPE:-}" in msys*|cygwin*) cygpath -m "$1" ;; *) printf '%s' "$1" ;; esac; }
 out="$(pane "$TMP/old:$TMP/bin:/usr/bin:/bin")"
 [ "${out%%|*}" = "" ]; check $? "an older claude first on the pane's PATH keeps the Monitor, though the caller's claude is new" "$out"
-case "$out" in *"|$TMP/old/claude|"*" $TMP/old/claude --name sutando-test "*) r=0 ;; *) r=1 ;; esac
+case "$out" in *"|$TMP/old/claude|"*" $(launched "$TMP/old/claude") --name sutando-test "*) r=0 ;; *) r=1 ;; esac
 check "$r" "the gate and the launch use the same absolute claude, the one the pane resolves" "$out"
 out="$(pane "$TMP/bin:$TMP/old:/usr/bin:/bin")"
-case "$out" in "1|$TMP/bin/claude|"*" $TMP/bin/claude --name sutando-test "*"--plugin-dir $MOD "*) r=0 ;; *) r=1 ;; esac
+case "$out" in "1|$TMP/bin/claude|"*" $(launched "$TMP/bin/claude") --name sutando-test "*"--plugin-dir $MOD "*) r=0 ;; *) r=1 ;; esac
 check "$r" "a new claude first on the pane's PATH installs the Mod and is the one launched" "$out"
 
 # The worker launcher's env probe.
@@ -118,7 +120,7 @@ bounded() {  # bounded <secs> <fn> <args...>: the fn's stdout, or exit 124 once 
 for kind in hang vhang; do
   rm -f "$HOME/probe.pid"
   out="$(bounded 12 pane "$TMP/$kind:$TMP/bin:/usr/bin:/bin")"; r=$?
-  case "$r|$out" in "0||$TMP/$kind/claude|"*" new-session "*" $TMP/$kind/claude --name sutando-test "*)
+  case "$r|$out" in "0||$TMP/$kind/claude|"*" new-session "*" $(launched "$TMP/$kind/claude") --name sutando-test "*)
     case "$out" in *"--plugin-dir"*) r=1 ;; *) r=0 ;; esac ;; *) r=1 ;; esac
   check "$r" "$kind: a hung --version probe ends in the bound, the session is created on the Monitor" "$out"
   p="$(cat "$HOME/probe.pid" 2>/dev/null)"

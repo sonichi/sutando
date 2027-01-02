@@ -234,11 +234,11 @@ exec bash "{REPO}/src/tmux-pane-keys.sh" "$@"
         (self.top / ".claude.json").write_text(json.dumps({"oauthAccount": {
             "accountUuid": who, "emailAddress": who + "@example.com"}}))
 
-    def deliver(self, *args):
+    def deliver(self, *args, ends=(0, 1)):
         done = subprocess.run(["bash", str(self.notifier), *(args or ("--event", TASK))],
                               env=hermetic_env(self.top, **self.env), capture_output=True, text=True, timeout=45,
                               start_new_session=True)
-        self.assertIn(done.returncode, (0, 1), done.stderr)
+        self.assertIn(done.returncode, ends, done.stderr)
         self.said = done.stderr
         return done.returncode
 

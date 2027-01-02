@@ -514,7 +514,7 @@ def _staged_files(folder: Path) -> list:
         names = os.listdir(folder)
     except FileNotFoundError:
         return []
-    return [folder / name for name in names if name.endswith(".txt") and not name.startswith(".")]
+    return [folder / name for name in names if name.endswith(".txt") or name.startswith("nudge-")]
 
 
 def _staged_proof(staged: Path, strict: bool = False) -> list:
@@ -528,18 +528,37 @@ def _staged_proof(staged: Path, strict: bool = False) -> list:
     return (proof + [""] * 4)[:4]
 
 
-def unsent_line(directory: "Path | str", incarnation: str) -> "tuple | None":
-    """(task file, mark of what stood below, text) of the line last typed but not sent into this core."""
-    staged = sorted(_staged_files(Path(str(directory) + "-staged")), key=lambda p: p.stat().st_mtime_ns)
-    for path in reversed(staged):
-        core, digest, below, text = _staged_proof(path, strict=True)
-        if incarnation and core == incarnation and hashlib.sha256(text.encode()).hexdigest() == digest:
+def unsent_line(directory: "Path | str", incarnation: str, partial_dir: "Path | str | None" = None) -> "tuple | None":
+    """(task file, mark of what stood below, text) of the line last typed but not sent into this core. `partial_dir` has
+    the lines of which only a part was typed; their text is empty when nobody could tell what landed in the box."""
+    partial = Path(partial_dir) if partial_dir else None
+    records = _staged_files(Path(str(directory) + "-staged")) + (_staged_files(partial) if partial else [])
+    found, now = [], {}
+    for path in records:
+        with contextlib.suppress(FileNotFoundError):        # another notifier's, gone meanwhile
+            found.append((path.stat().st_mtime_ns, path))
+    for stamp, path in sorted(found, reverse=True):
+        if path.parent == partial:
+            try:
+                core, _, text = path.read_text(encoding="utf-8").partition("\n")
+            except (FileNotFoundError, ValueError):
+                continue
+            below, whole = "", True
+            staged = _staged_proof(Path(str(directory) + "-staged") / path.name, strict=False) if not text else [""] * 4
+            if staged[0] == core and hashlib.sha256(staged[3].encode()).hexdigest() == staged[1]:
+                below, text = staged[2:]        # all of it was typed before something could not be told
+        else:
+            core, digest, below, text = _staged_proof(path, strict=True)
+            whole = hashlib.sha256(text.encode()).hexdigest() == digest
+        if incarnation and core == incarnation and whole:
             return path.name, below, text
-        if core != incarnation and time.time() - path.stat().st_mtime > 86400:
+        if core != incarnation and time.time() - stamp / 1e9 > 86400:
             from process_incarnation import incarnation as running
             # Its program may only be in another pane; and somebody can hold the file open.
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                if running(core.split(":")[0]) != core:
+                pid = core.split(":")[0]
+                now[pid] = now[pid] if pid in now else running(pid)
+                if now[pid] != core and not (core == pid and now[pid]):        # Claude Code's is the pid alone
                     path.unlink()
     return None
 
@@ -768,23 +787,16 @@ def _main(argv: list[str]) -> int:
         print(found)
         return 0
     if cmd == "unsent-line":
-        try:
-            found = unsent_line(first, second)
-        except OSError:
-            return 2
-        if rest or not found:
-            return 2 if rest else 3
-        print("\t".join(found))
-        return 0
-    if cmd == "delivery-finished":
         if len(rest) > 1:
             return 2
         try:
-            for directory in [*rest, first + "-staged", first]:
-                clear_inflight(directory, second)
-            return 0
-        except (ValueError, OSError):
+            found = unsent_line(first, second, *rest)
+        except OSError:
             return 2
+        if not found:
+            return 3
+        print("\t".join(found))
+        return 0
     if cmd in ("staged-match", "staged-mark", "begin-enter", "withheld", "inflight-overdue"):
         if len(rest) not in (1, 2):
             return 2

@@ -46,6 +46,11 @@ CODEX = '''SESSION=core; WATCHER_SESSION=w; OBSERVER_SESSION=o; TMUX_SOCKET=s; _
 tmux_available() { return 0; }; core_window_target() { echo "=$SESSION:$1"; }
 session_exists() { return 0; }; sutando_core_pane_pids() { echo 41; echo 42; }; sutando_core_window_ids() { return 1; }
 ''' + block("src/agent/codex/cli/start-cli.sh", '  _old_cores=""\n', "\n  # Hand the heartbeat over")
+CLAUDE = '''SESSION=core; WATCHER_SESSION=w; TMUX_SOCKET=s; PY=py
+claude_named_tmux_session_exists() { return 1; }; claude_named_pids_on_socket() { echo 41; }
+claude_named_pids_of_checkout() { echo 42; }; claude_named_pids() { :; }
+claude_named_process_running() { return 0; }; log_restart_attempt() { :; }; release_orchestrator_lock() { :; }
+''' + block("src/agent/claude/cli/start-cli.sh", '  _own_cores=""\n', "\n    else\n") + "    :\n    fi\n  fi\n"
 
 
 @unittest.skipIf(sys.platform == "win32", "the stand-ins replace what the real system answers; see RealProcess")
@@ -69,7 +74,7 @@ class ForcedStop(unittest.TestCase):
         return done, sorted(killed.read_text().split()) if killed.exists() else []
 
     def both(self):
-        for name, script in (("codex", CODEX),):
+        for name, script in (("codex", CODEX), ("claude", CLAUDE)):
             with self.subTest(name):
                 yield script
 
@@ -123,7 +128,7 @@ class ForcedStop(unittest.TestCase):
         return self.t
 
     def test_a_core_that_cannot_be_listed_is_not_touched(self):
-        for script, listed in ((CODEX, "{ echo 41; echo 42; }"),):
+        for script, listed in ((CODEX, "{ echo 41; echo 42; }"), (CLAUDE, "{ echo 41; }"), (CLAUDE, "{ echo 42; }")):
             self.assertIn(listed, script)
             done, killed = self.restart('tmux() { : > "$T/closed"; }\n' + script.replace(listed, "{ return 1; }"))
             self.assertEqual((killed, done.returncode, (self.t / "closed").exists()), ([], 1, False), done.stderr)
@@ -143,10 +148,16 @@ class ForcedStop(unittest.TestCase):
 
     def test_the_wait_takes_only_a_whole_number(self):
         for grace, said in (("08", "08s"), ("soon", "15s"), ("", "15s")):
-            for script in (CODEX,):
+            for script in (CODEX, CLAUDE):
                 done, killed = self.restart(f"SUTANDO_RESTART_GRACE_S='{grace}'\n" + script)
                 self.assertEqual((killed, done.returncode), (["41", "42"], 0), (grace, done.stderr))
                 self.assertIn(f"still alive {said}", done.stderr)
+
+    def test_a_core_without_a_session_is_stopped_though_a_later_look_fails(self):
+        script = CLAUDE.replace("claude_named_process_running() { return 0; }", "claude_named_process_running() { return 1; }")
+        self.assertNotEqual(script, CLAUDE)
+        done, killed = self.restart(script)
+        self.assertEqual((killed, done.returncode), (["41", "42"], 0), done.stderr)
 
     def test_a_core_that_ended_by_itself_needs_no_stop(self):
         for script in self.both():
@@ -158,16 +169,25 @@ class ForcedStop(unittest.TestCase):
             done, killed = self.restart(script, f"printf '%s' '{NEW}' > \"$T/start.41\"")
             self.assertEqual((killed, done.returncode), (["42"], 0), done.stderr)
 
+    def test_a_new_core_that_starts_while_the_old_one_ends_is_not_taken_for_it(self):
+        done, killed = self.restart(CLAUDE.replace("{ echo 42; }", '{ [ ! -f "$T/closed" ] || echo 43; }'),
+                                    f"touch \"$T/closed\"; printf '41\\n43\\n' > \"$T/alive\"; printf '%s' '{NEW}' > \"$T/start.43\"")
+        self.assertEqual((killed, done.returncode), (["41"], 0), done.stderr)
+
     def test_the_other_runtimes_core_is_the_old_core_too(self):
         rows = '41 0 "C:/a/codex.exe" -C x\\n42 0 claude --name core\\n43 1 codex\\n44 0 bash gateway.sh\\nx 0 codex\\n'
         done = subprocess.run([BASH, "-c", STUBS + f"tmux() {{ printf '{rows}'; }}; SESSION=core; TMUX_SOCKET=s; sutando_core_pane_pids"],
                               capture_output=True, text=True, timeout=60,
                               env={"PATH": os.environ["PATH"], "REPO": str(REPO), "T": str(self.t)})
         self.assertEqual(done.stdout.split(), ["41", "42"], done.stderr)
+        script = CLAUDE.replace("claude_named_tmux_session_exists() { return 1; }", "claude_named_tmux_session_exists() "
+                                '{ [ ! -f "$T/asked" ] && : > "$T/asked"; }').replace("{ echo 42; }", "{ :; }")
+        done, killed = self.restart("sutando_core_pane_pids() { echo 42; }\n" + script)
+        self.assertEqual((killed, done.returncode), (["41", "42"], 0), done.stderr)
 
     def test_a_number_given_away_while_the_cores_are_listed_is_not_stopped(self):
         # 41 ends after the first listing; its number is another program's when the start time is read.
-        for script, lister, old in ((CODEX, "sutando_core_pane_pids", "_old_cores"),):
+        for script, lister, old in ((CODEX, "sutando_core_pane_pids", "_old_cores"), (CLAUDE, "claude_named_pids_on_socket", "_own_cores")):
             again = f'{lister}() {{ [ -f "$T/asked" ] || echo 41; touch "$T/asked"; }}\n'
             script = script.replace(f"\n  {old}=\"\"", f"\n{again}  {old}=\"\"", 1).replace("{ echo 42; }", "{ :; }")
             self.assertIn(again, script)
