@@ -47,7 +47,7 @@ def migrate_owner_routing(record_path: Path, *,
     path = Path(record_path)
     removed, pending, swept = 0, 0, False
     try:
-        removed, pending, swept = sweep_legacy_temps(path)
+        removed, pending, swept = sweep_legacy_temps(path, log=log)
     except Exception as e:  # noqa: BLE001 - the sweep reruns at the next load; the rewrite still runs
         log(f"owner-routing temp sweep failed ({type(e).__name__}) — retried at the next load")
     if removed:
@@ -95,13 +95,28 @@ def _rewrite_legacy_record(path: Path, record_for, write) -> str:
         return FAILED
 
 
-def sweep_legacy_temps(record_path: Path) -> "tuple[int, int, bool]":
+def sweep_legacy_temps(record_path: Path, *,
+                       log: Callable[[str], None] = lambda _msg: None) -> "tuple[int, int, bool]":
     """Unlink `.<record name>.<pid>.tmp` in the record's dir older than TEMP_MAX_AGE_S: regular
     files only (no symlink is followed), this uid's; the age alone decides, never the pid, which
     may be reused (this process's own included). (removed, pending: the younger ones left for a
-    later load, finished: no entry errored)."""
+    later load, finished: no error or unverifiable file)."""
     pattern = re.compile(re.escape(f".{record_path.name}.") + r"[0-9]{1,10}\.tmp")
     try:
+        if not hasattr(os, "geteuid"):
+            # Windows cannot open a directory as a POSIX fd or verify the temp's uid.
+            # Inspect names and metadata only. An unverified file must keep the migration unfinished.
+            for name in os.listdir(record_path.parent):
+                if not pattern.fullmatch(name):
+                    continue
+                try:
+                    entry = os.stat(record_path.parent / name, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(entry.st_mode):
+                    log("owner-routing: legacy temp left in place because ownership cannot be verified")
+                    return 0, 0, False
+            return 0, 0, True
         dfd = os.open(str(record_path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except FileNotFoundError:
         return 0, 0, True
