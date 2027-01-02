@@ -238,6 +238,25 @@ class Hook(_Ws):
         again = self.child(HOOK, text='{"stop_hook_active": true}')
         self.assertEqual((again.stdout, again.returncode), ("", 0))
 
+    def test_the_hook_and_the_list_within_one_process(self):
+        ident = self.record()
+        self.assertEqual(self.cli("list"), (0, f"{ident}\topen\t1x\tbuild the blue page\n"))
+        self.now += 60
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch("sys.stdin", io.StringIO("{}")):
+            asks.hook()
+        self.assertEqual(json.loads(out.getvalue())["decision"], "block")
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch("sys.stdin", io.StringIO("not json")):
+            asks.hook()
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(f"{ME}: nothing brought up (JSONDecodeError", (self.ws / "logs" / "open-asks.log").read_text())
+
+    def test_a_fault_in_the_question_holds_no_answer(self):
+        self.task("task-1")
+        with mock.patch("open_asks.gate", side_effect=OSError):
+            self.assertEqual(gate.check(self.ws / "results" / "task-1.txt", "x\ncommitment: none\n", self.ws), ("", "x\n"))
+
     def test_turn_ends_at_the_same_moment_show_it_once(self):
         mock.patch.stopall()
         self.now = T - 400 * 86400  # before the real clock the children read
