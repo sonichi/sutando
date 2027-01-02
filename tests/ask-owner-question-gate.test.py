@@ -205,6 +205,10 @@ class NamedPullRequests(unittest.TestCase):
         with mock.patch.object(ask_owner, "write_text_whole", side_effect=OSError("full")):
             self.assertEqual(self.ask("--pr", "acme/shop#1"), (0, []))
 
+    def test_a_ledger_that_cannot_be_written_never_fails_the_ask(self):
+        with mock.patch.object(ask_owner.owner_asks, "record", side_effect=OSError("full")):
+            self.assertEqual(self.ask("--pr", "acme/shop#1"), (0, []))
+
     def test_a_text_that_names_no_pull_request_is_refused(self):
         with self.assertRaises(SystemExit):
             self.ask("--pr", "the big one")

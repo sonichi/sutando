@@ -327,6 +327,7 @@ class Record(unittest.TestCase):
     def test_the_state_lives_under_the_workspace(self):
         path = op.state_path()
         self.assertEqual((path.name, path.parent.name), ("own-pr-shepherd.json", "state"))
+        self.assertEqual(op.owner_ledger_path(), path.with_name("owner-asks.jsonl"))
 
     def test_record_refuses_an_unknown_class(self):
         self.assertEqual(op.main(["record", "o/r#1", "bogus", "--sha", HEAD]), 2)

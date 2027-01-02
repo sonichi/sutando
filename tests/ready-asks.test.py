@@ -8,7 +8,9 @@ Run: python3 tests/ready-asks.test.py
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import subprocess
@@ -31,6 +33,7 @@ sys.path.insert(0, str(SKILL / "scripts"))
 import owner_asks  # noqa: E402
 import ready_asks as ra  # noqa: E402
 
+START_REFRESH = ra.start_refresh
 RULES = "acme/shop@main:review+release=the-captain+owner+live,acme/shop:review"
 KEY = "acme/shop#12"
 LINK = "https://github.com/acme/shop/pull/12"
@@ -305,6 +308,48 @@ class Hook(Base):
                 record[KEY]["facts"]["at"] -= ra.FACTS_TTL_S + 1
             ra.hook(STOP, self.ws)
         self.assertTrue(self.spawned.called, "old facts are read again beside the turn")
+
+    def main(self, *args, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(stdin)), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return ra.main(list(args)), out.getvalue(), err.getvalue()
+
+    def test_the_entry_point_blocks_once_and_lets_every_fault_go(self):
+        self.add(baseRefName="dev")
+        code, out, _ = self.main("hook", stdin=json.dumps(STOP))
+        self.assertEqual((code, json.loads(out)["decision"]), (0, "block"))
+        self.assertEqual(self.main("hook", stdin=json.dumps(STOP)), (0, "", ""))
+        self.assertIn("not checked", self.main("hook", stdin="nonsense")[2])
+        with mock.patch.dict(os.environ, {"SUTANDO_INSTANCE_ID": "", "SUTANDO_CORE_SESSION": ""}):
+            self.assertEqual(self.main("hook", stdin=json.dumps(STOP)), (0, "", ""))
+        with mock.patch.dict(os.environ, {"READY_ASKS_ONLY": "core,agent-z"}):
+            self.assertFalse(ra.watched())
+        with mock.patch.dict(os.environ, {"READY_ASKS_AGAIN_MINUTES": "soon"}):
+            self.assertEqual(ra.again_s(), 1800)
+
+    def test_opening_one_records_it_and_starts_one_read(self):
+        self.assertEqual(self.main("hook", stdin=json.dumps(CREATED)), (0, "", ""))
+        self.assertEqual(list(ra.load(self.ws)), [KEY])
+        self.assertEqual(self.spawned.call_args.kwargs, {"gap": 0})
+        self.assertEqual(ra.opened({"tool_name": "Read"}), (False, []))
+        self.assertEqual(ra.hook({"hook_event_name": "Other"}, self.ws), "")
+        self.assertIn("not read from GitHub yet", ra.status(self.ws))
+        with mock.patch.object(ra.subprocess, "Popen") as popen:
+            START_REFRESH(self.ws, time.time())
+            START_REFRESH(self.ws, time.time())
+        self.assertEqual(popen.call_count, 1)
+
+    def test_the_commands_say_what_they_could_not_do(self):
+        self.github(view(isDraft=True))
+        self.assertIn("still being built", self.main("add", LINK)[1])
+        self.assertIn("review: NOT ASKED", self.main("ready", KEY)[1])
+        self.assertIn("no open change", self.main("drop", KEY)[1])
+        with mock.patch.dict(os.environ, {"READY_ASKS_REPOS": "nonsense"}):
+            self.assertEqual(self.main("status")[::2], (1, "ready-asks: READY_ASKS_REPOS: can't read 'nonsense'\n"))
+        with self.assertRaises(SystemExit):
+            self.main("add", "the big one")
+        (self.dir / "gh.json").unlink()
+        self.assertIn("not read", self.main("add", KEY)[2])
 
     def test_a_failed_read_keeps_the_last_facts(self):
         self.add()
