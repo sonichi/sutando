@@ -1086,7 +1086,7 @@ def _post(ws: Path, room: str, body: str, card: dict, operation_id: str, *, repl
     except ac.CardError as e:
         return {"status": "failed", "why": str(e)}
     except Exception as e:  # noqa: BLE001 - no core lane or no credential: named, nothing posted
-        return {"status": "failed", "why": f"{type(e).__name__}: {e}"}
+        return {"status": "failed", "why": type(e).__name__}    # its text may hold the card's
     try:
         kept = issued_cards.record(ws, eid, card, room=dm, lane=lane, handler=HANDLER, issued_at=issued)
     except OSError as e:
@@ -1608,8 +1608,10 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         ok, words, outcome, state, status = False, POOL_RESTARTS, "refused:pool_restarts", "error", "Not switched"
     else:
         read = read or {}
-        # A switch that can't be written is refused by `switch` at once, never after a confirmation.
-        if not read and not WORKER and consent(ws, cdir, key)[1] and not signins.no_room(ws, cdir, key):
+        # A switch that can't be written is refused here, not left to `switch`, which could by then make it unasked.
+        asks = not read and not WORKER and consent(ws, cdir, key)[1]
+        full = signins.no_room(ws, cdir, key) if asks else ""
+        if asks and not full:
             asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute)
             if asked.get("event_id"):
                 audit(ws, headers, audit_key, "asked", t)
@@ -1617,8 +1619,9 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         # The words were not shown: the switch goes on and approves nothing, so each session's screen asks.
         left = "" if read else signins.current_key(cdir)
         was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
-        ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or (),
-                                   unsaved="" if asked_unsaved(ws, event) else "ask")
+        ok, words = (False, full) if full else \
+            signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or (),
+                           unsaved="" if asked_unsaved(ws, event) else "ask")
         if ok is False and words.startswith(signins.ASK_FIRST.split("{")[0]):
             release_tap(ws, tap)
             audit(ws, headers, audit_key, "asked:unsaved", t)

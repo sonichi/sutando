@@ -48,20 +48,27 @@ class OneLine(unittest.TestCase):
         except signins.TooLarge:
             return ""
 
+    def test_the_limit_is_4095_bytes_the_line_end_counted(self):
+        empty = len(signins._line("Café sign-in", "someone", "").encode("utf-8"))
+        line = signins._line("Café sign-in", "someone", "x" * (4095 - empty))
+        self.assertEqual((len(line.encode("utf-8")), len(line)), (4095, 4094))
+        with self.assertRaises(signins.TooLarge):
+            signins._line("Café sign-in", "someone", "x" * (4096 - empty))
+
     def test_just_over_the_limit_the_sizes_are_told_in_bytes(self):
         most = max(n for n in range(3500, 4300) if self.line(record(n)))
         with self.assertRaises(signins.TooLarge) as e:
             signins._line(SERVICE, ACCOUNT, record(most + 1))
         self.assertRegex(str(e.exception), rf"^slightly too large to write safely \(it is {most + 1:,} bytes, 3\.\d KB of it "
-                                           rf"sign-ins of connected apps; about {most:,} fit\)$")
+                                           rf"sign-ins made with /mcp; about {most:,} fit\)$")
 
     def test_the_words_of_a_refusal_name_sizes_and_what_to_do_and_nothing_of_the_record(self):
         with self.assertRaises(signins.TooLarge) as e:
             signins._line(SERVICE, ACCOUNT, record(5400))
         words = f"{e.exception}{e.exception.way('a@example.com')}"
-        self.assertRegex(words, r"it is 5\.4 KB, 5\.\d KB of it sign-ins of connected apps; about \d\.\d KB fits")
-        self.assertIn("sign in to a@example.com on the computer itself: type /login in Claude Code", words)
-        self.assertIn("use /mcp there", words)
+        self.assertRegex(words, r"it is 5\.4 KB, 5\.\d KB of it sign-ins made with /mcp; about \d\.\d KB fits")
+        self.assertIn("sign in to a@example.com on the computer itself: type /login in the terminal this agent runs in", words)
+        self.assertIn("use /mcp in that terminal", words)
         self.assertNotIn("ttt", words)
         with self.assertRaises(signins.TooLarge) as e:
             signins._line(SERVICE, ACCOUNT, "x" * 5400)

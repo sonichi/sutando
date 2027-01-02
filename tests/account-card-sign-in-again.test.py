@@ -282,7 +282,7 @@ class PutInUse(suite.SelfRunBase):
             ok, words = self.put()
         self.assertFalse(ok)
         self.assertIn("the sign-in is too large to write safely", words)
-        self.assertIn("type /login in Claude Code", words)
+        self.assertIn("type /login in the terminal this agent runs in", words)
         self.untouched()
         calls = []
 

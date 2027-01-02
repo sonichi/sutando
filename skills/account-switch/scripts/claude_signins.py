@@ -28,7 +28,7 @@ An account added from the card (claude_add.py) is signed in in a folder of its o
 folder's sign-in as its account's saved one (replacing a saved copy: it is known to be the owner's new
 sign-in) and `drop_staging` deletes that folder's item and the folder. Neither reads the core's folder.
 
-Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
+Secrets: the live item is read only by `_live_blob` (to save, switch, and word a refusal: `no_room`, `on_card`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
 `security -i`, the command and the secret on its stdin, never on any argv: a printable-ASCII secret (every
 Claude Code sign-in, compact JSON) quoted after `-w`, anything else as hex (`-X`), which takes twice the room.
@@ -131,9 +131,10 @@ UNKNOWN_FOLDER = "I can't tell which accounts are in use here, so I kept it. It 
 LEFT_ANOTHER = " Another sign-in is there now, so I left that one in place; ask me for the account card to check."
 MAY_BE_LOCKED = ("The Mac's Keychain didn't answer and may be locked. Look for a password window on that Mac, "
                  "then try again.")
-SIGN_IN_THERE = "sign in to {label} on the computer itself: type /login in Claude Code where this sign-in is used."
-CLEAR_APPS = " Or use /mcp there to clear the sign-in of a connected app you no longer use, then pick {label} here again."
-_APPS_AT = CLEAR_APPS.split(",")[0]
+SIGN_IN_THERE = ("sign in to {label} on the computer itself: type /login in the terminal this agent runs in. In any other "
+                 "Claude Code, it changes nothing here.")
+_APPS_AT = "the sign-in of a tool you no longer use"
+CLEAR_APPS = f" Or use /mcp in that terminal to clear {_APPS_AT}, then pick {{label}} here again."
 # A record's key for a connected app: its name as set up in Claude Code (a plugin's ends with it), then 16 hex.
 _APP_KEY = re.compile(r"(?:plugin:[^|]*:)?([A-Za-z][A-Za-z0-9 _-]{0,23})\|[0-9a-f]{16}")
 # A name that may be an id: five digits, or a run of eight hex ones with a digit in it.
@@ -169,7 +170,7 @@ class TooLarge(Unwritable):
     """The record does not fit one `security -i` line; sizes only, never content."""
 
     def __init__(self, size: int, fits: int, apps: int = 0):
-        of = f", {_kb(apps)} of it sign-ins of connected apps" if apps else ""
+        of = f", {_kb(apps)} of it sign-ins made with /mcp" if apps else ""
         if _kb(size) == _kb(fits):      # in bytes, or the two would read the same
             super().__init__(f"slightly too large to write safely (it is {size:,} bytes{of}; about {fits:,} fit)")
         else:

@@ -2212,11 +2212,11 @@ class SelfRunClaude(SelfRunBase):
         calls = len(self.security_log.read_text().splitlines())
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertRegex(out["say"], r"^Couldn't switch to alice@example\.com · Acme: the sign-in is too large to "
-                                     r"write safely \(it is 4\.\d KB, 4\.5 KB of it sign-ins of connected apps; about "
+                                     r"write safely \(it is 4\.\d KB, 4\.5 KB of it sign-ins made with /mcp; about "
                                      r"[34]\.\d KB fits\)\. Nothing changed\. Trying again won't help\. To use it, sign in "
-                                     r"to alice@example\.com · Acme on the computer itself: type /login in Claude Code where "
-                                     r"this sign-in is used\. Or use /mcp there to clear the sign-in of a connected app you "
-                                     r"no longer use, then pick alice@example\.com · Acme here again\.$")
+                                     r"to alice@example\.com · Acme on the computer itself: type /login in the terminal "
+                                     r"this agent runs in\. In any other Claude Code, it changes nothing here\. Or use /mcp "
+                                     r"in that terminal to clear the sign-in of a tool you no longer use, then pick alice@example\.com · Acme here again\.$")
         self.assertEqual(rc, 1)
         self.assertNotIn('["-i"]', self.security_log.read_text().splitlines()[calls:])
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
@@ -2229,7 +2229,22 @@ class SelfRunClaude(SelfRunBase):
                 rc, out = self.tap("Use alice@example.com · Acme", event="$card2", confirm=False,
                                    source_message_id=f"$size{size}")
                 self.assertEqual(out["status"] == "asked", asks, out)
-                self.assertEqual("type /login in Claude Code" in out["say"], not asks)
+                self.assertEqual("type /login in the terminal" in out["say"], not asks)
+
+    def test_a_record_that_shrinks_after_the_first_look_is_still_not_switched_unasked(self):
+        self.both_saved()
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x" * 4500}})
+        look = acc.signins.no_room
+
+        def then_it_shrinks(*a):
+            told = look(*a)
+            self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": {"s": "x"}})
+            return told
+        with mock.patch.object(acc.signins, "no_room", then_it_shrinks):
+            rc, out = self.tap("Use alice@example.com · Acme", event="$card2", confirm=False)
+        self.assertEqual((rc, out["status"], self.identity()), (1, "refused", ACCT_B), out)
+        self.assertIn("too large to write safely", out["say"])
+        self.assertEqual(json.loads(self.item(self.service))["claudeAiOauth"], OAUTH_B, "nobody was asked")
 
     def test_the_refusal_names_the_largest_apps_on_the_card_and_nowhere_else(self):
         self.both_saved()
@@ -2241,10 +2256,10 @@ class SelfRunClaude(SelfRunBase):
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertEqual(rc, 1, out)
         card = self.fake.cards()[-1]
-        self.assertIn("a connected app you no longer use (the largest: My_Drive, Linear, Notion), then pick", card["text"])
+        self.assertIn("a tool you no longer use (the largest: My_Drive, Linear, Notion), then pick", card["text"])
         for other in ("secret.example", "scopeword", "0123456789abcdef", "plugin", "Tiny", "Small"):
             self.assertNotIn(other, card["text"])
-        self.assertIn("a connected app you no longer use, then pick", out["say"])
+        self.assertIn("a tool you no longer use, then pick", out["say"])
         kept = json.dumps(out) + "".join(p.read_text(errors="replace") for p in self.ws.rglob("*") if p.is_file())
         self.assertFalse([n for n in ("My_Drive", "Linear", "Notion") if n in kept], "only the card names them")
 
@@ -2277,8 +2292,8 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual(rc, 1)
         self.assertEqual(out["say"], "Couldn't switch to alice@example.com · Acme: the sign-in could not be written "
                                      "(it did not read back). Nothing changed. Try again. If it fails again, sign in "
-                                     "to alice@example.com · Acme on the computer itself: type /login in Claude Code "
-                                     "where this sign-in is used.")
+                                     "to alice@example.com · Acme on the computer itself: type /login in the "
+                                     "terminal this agent runs in. In any other Claude Code, it changes nothing here.")
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
 
     def test_a_key_forgotten_since_the_card_changes_nothing(self):
@@ -2422,7 +2437,8 @@ class SelfRunClaudeEdges(SelfRunBase):
         self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: the folder's current "
                                               "sign-in record is not one I can read, so I left it in place. "
                                               "Nothing changed. To use it, sign in to alice@example.com · Acme on the "
-                                              "computer itself: type /login in Claude Code where this sign-in is used."))
+                                              "computer itself: type /login in the terminal this agent runs in. In any "
+                                              "other Claude Code, it changes nothing here."))
         self.sign_in(ACCT_B, OAUTH_B)
         self.assertEqual((self.item(self.service), self.identity()), before)
 
@@ -3402,8 +3418,8 @@ class WorkerSwitchConfirmation(WorkerBase):
         self.assertEqual((rc, out["status"], len(self.fake.calls), self.on()), (2, "refused", before + 1, "bob@work.io"), out)
         card = self.fake.cards()[-1]
         self.assertEqual((card["state"], card.get("buttons") or [], self.fake.calls[-1][3]), ("error", [], WDM))
-        self.assertIn("type /login in Claude Code", card["text"])
-        self.assertIn("type /login in Claude Code", out["say"])
+        self.assertIn("type /login in the terminal this agent runs in", card["text"])
+        self.assertIn("type /login in the terminal this agent runs in", out["say"])
 
     def test_a_use_tap_the_client_marked_confirmed_still_only_asks(self):
         _, eid = self.card()

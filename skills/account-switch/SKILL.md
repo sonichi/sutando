@@ -312,7 +312,7 @@ A **Claude core** (any; "self-run" below means the same) keeps its saved sign-in
   one `security -i` line (4095 bytes, so about 4 KB); nothing changed. That record is Claude Code's sign-in and, beside
   it, the sign-ins of its connected apps (`mcpOAuth`), which belong to this computer, not to the account: they are
   kept as they are and never dropped to make room. It is told at the tap, before any confirmation, with its size and what to
-  do: `/login` in Claude Code on the computer, or `/mcp` there to clear an app's sign-in. The card, and nothing else (not its
+  do: `/login` in the terminal this agent runs in (another Claude Code signs in another folder), or `/mcp` there to clear an app's sign-in. The card, and nothing else (not its
   fallback line, the script's output or a log), names up to three apps with the largest sign-ins, read from the record's keys. No other writer is used:
   another program's write (the Security framework from Python, say) makes macOS reset the item's partition list from
   `apple-tool:` to that program's own, and `security`, which Claude Code reads the item with, is then no longer on it. Each
