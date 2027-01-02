@@ -1298,6 +1298,26 @@ class EscapeNeverReachesIt(unittest.TestCase):
             got = ra._execute(verb, None, req, t, mock.Mock(), 1.0, [])
             self.assertEqual((got[0], pane.keys), ("done", keys), verb)
 
+    def test_a_refusal_on_the_second_screen_is_told_as_partly_carried_out(self):
+        pane, trace = FakePane(four=True), []
+
+        def send(at, pred, key, answer):
+            return "not-sent" if pane.stage == sag.CONTINUE_AS else pane.send(at, pred, key, answer)
+
+        def answer(account, dont_ask):
+            return sag.answer(pane.read, send, account, dont_ask=dont_ask, sleep=lambda s: None, trace=trace)
+
+        req = mock.Mock(subject={"account_email": EMAIL, "account_ref": "r", "account_start": STARTED,
+                                 "account_org": "", "account_paired": True})
+        t = self.target(pane.text(), answer=answer)
+        t.approve_pair, t.answer_trace = lambda a: True, lambda: list(trace)
+        got = ra._execute(recovery.CONTINUE_ACCOUNT_ALWAYS, None, req, t, mock.Mock(), 1.0, [])
+        self.assertEqual((got[0], pane.stage, pane.keys.count("Enter")), ("failed", sag.CONTINUE_AS, 1))
+        self.assertIn("first question was answered", got[2])
+        self.assertIn("may still be stopped", got[2])
+        for untrue in ("NOT carried out", "Enter was not pressed", "nothing was sent"):
+            self.assertNotIn(untrue, got[2])
+
     def test_a_card_answer_that_did_not_go_through_says_so(self):
         for outcome, said in ((sag.UNVERIFIED, "NOT carried out"), (sag.MISMATCH, "NOT carried out"),
                               (sag.UNCONFIRMED, "may still be stopped"), (sag.NOT_SHOWN, "nothing was sent")):
@@ -1384,6 +1404,17 @@ class MonitorHook(unittest.TestCase):
         _, _, card = self.step(memo, prompt=account_screen(caret=2))
         self.assertEqual(card["why"], sag.UNVERIFIED)
         self.assertIn("could not confirm the selection", M.account_card_copy(card)[1])
+
+    def test_each_screen_keeps_its_own_reason(self):
+        self.info = {"status": "expected", "email": EMAIL, "label": "L", "ref": "one", "approved": True}
+        self.outcome = sag.UNVERIFIED
+        _, memo, _ = self.step()
+        self.info["ref"], self.outcome = "two", sag.UNCONFIRMED
+        _, memo, card = self.step(memo, prompt=account_screen(caret=1))
+        self.assertEqual(card["why"], sag.UNCONFIRMED)
+        self.info["ref"] = "one"
+        _, _, card = self.step(memo, prompt=account_screen(caret=2))
+        self.assertEqual(card["why"], sag.UNVERIFIED)
 
     def test_a_question_the_filters_cut_is_read_from_the_pane_itself(self):
         screen = account_screen(started=STARTED, four=True)
