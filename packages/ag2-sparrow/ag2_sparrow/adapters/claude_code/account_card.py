@@ -362,8 +362,8 @@ class AccountCard(account_switch.AccountSwitch):
         agent_card, _ = connector_cards._core()
         built = agent_card.build(account_switch.NOTE, "pending", title="Account", body=SIGN_IN_FALLBACK,
                                  text=SIGN_IN_TEXT,
-                                 input_={"name": CODE_INPUT, "label": "Sign-in code",
-                                         "hint": "The code the sign-in page shows",
+                                 input_={"name": CODE_INPUT, "label": "Sign-in code (encrypted)",
+                                         "hint": "The code the sign-in page shows; encrypted for this agent",
                                          "pattern": "^(?:%s)$" % CODE_WORDS.pattern, "seal": seal},
                                  buttons=[agent_card.button("Open sign-in page", "url", url=link),
                                           agent_card.button("Submit code", "reply", reply="Submit code", uses_input=True,
