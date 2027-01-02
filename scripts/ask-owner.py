@@ -10,7 +10,7 @@ Usage:
       [--kind merge --pr <link> --changes "so that <after>, instead of <before>" \
        --code "<part>: <before> -> <after>" --code-short "<the main parts>" \
        --users-get-it "next release" --work-together "<why>"] \
-      [--kind other] [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
+      [--kind other] [--moot-when <trigger>] [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
   python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
   python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
 
@@ -48,6 +48,10 @@ buttons. Each --code stands first under Details. A merge ask without them, or wh
 whole, is refused (exit 3). --users-get-it says when
 users get the change and --work-together why several pull requests share the card; both are shown as
 lines after the context.
+--moot-when says what makes the question pointless (src/state_triggers.py: pr:OWNER/REPO#N:merged|closed|deployed,
+time:<ISO with offset>, reply:<room>/<@agent>). Once it happens the question closes by itself, with the reason on
+the card, unless the owner answered first, and whoever asked is told. A --kind merge card has one by default:
+every pull request it is about was merged or closed.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
 --unless-open, a question whose title matches one the store holds open is reported
 (`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
@@ -72,6 +76,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 sys.path.insert(0, str(REPO / "src"))
 import pending_questions_reader as reader  # noqa: E402
+import state_triggers  # noqa: E402
 from hitl import held
 from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
@@ -252,6 +257,20 @@ def _pr(text: str):
     return m[1], int(m[2])
 
 
+def _trigger(text: str) -> str:
+    try:
+        return state_triggers.parse(text).text
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
+
+
+def moot_when(args) -> list:
+    """The triggers that close this question by itself: the one given, else a merge card's pull requests."""
+    if args.moot_when:
+        return [args.moot_when]
+    return [f"pr:{repo}#{number}:closed" for repo, number in dict.fromkeys(args.pr)] if args.kind == "merge" else []
+
+
 def read_pulls(refs, limit: float = READ_LIMIT_S) -> list:
     """`files`, `added` and `removed` of each (repo, number), or {} where GitHub doesn't say. All are read at
     once, so that the whole read takes about `limit` seconds at most."""
@@ -430,6 +449,10 @@ def main(argv=None) -> int:
     ap.add_argument("--pr", action="append", type=_pr, default=[], metavar="LINK",
                     help="needed with --kind merge: the pull request, its full link or owner/repo#N; repeat it when "
                          "several share the card. The size of the change is read from it")
+    ap.add_argument("--moot-when", type=_trigger, default=None, metavar="TRIGGER",
+                    help="close the question by itself, unless it is answered first, once this happens: "
+                         "pr:OWNER/REPO#N:merged|closed|deployed, time:<ISO with offset>, or reply:<room>/<@agent>; "
+                         "a --kind merge card closes when its pull request is merged or closed")
     ap.add_argument("--priority", choices=("High", "Medium", "Low"), default="Medium")
     ap.add_argument("--unless-open", action="store_true",
                     help="file nothing when an open question already has this title; a merge ask needs all its "
@@ -512,6 +535,11 @@ def main(argv=None) -> int:
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
     if note:
         kw["approve_note"] = note
+    overtaken = moot_when(args)
+    if overtaken and "moot_when" in inspect.signature(mod.ask_owner).parameters:
+        kw["moot_when"] = overtaken
+    elif overtaken:
+        print("ask-owner: this store cannot close a question by itself; close it when it is overtaken", file=sys.stderr)
     store, where = mod.room_store(ws)
     if store is None:
         print(f"room database: not used ({where}); the question is held in the outbox")
