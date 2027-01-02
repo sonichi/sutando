@@ -23,10 +23,10 @@ EPOCH = 116444736000000000  # 1970 in the system's 100 ns ticks since 1601
 
 
 class Row(ctypes.Structure):
-    _fields_ = [("next", ctypes.c_ulong), ("threads", ctypes.c_ulong), ("reserved", ctypes.c_int64 * 3),
+    _fields_ = [("next", ctypes.c_uint32), ("threads", ctypes.c_uint32), ("reserved", ctypes.c_int64 * 3),
                 ("created", ctypes.c_int64), ("user", ctypes.c_int64), ("kernel", ctypes.c_int64),
                 ("name_len", ctypes.c_ushort), ("name_max", ctypes.c_ushort), ("name", ctypes.c_void_p),
-                ("priority", ctypes.c_long), ("pid", ctypes.c_void_p)]
+                ("priority", ctypes.c_int32), ("pid", ctypes.c_void_p), ("parent", ctypes.c_void_p)]
 
 
 class Imitated(unittest.TestCase):
@@ -50,6 +50,7 @@ class Imitated(unittest.TestCase):
             for n, (pid, created) in enumerate(rows):
                 row = Row.from_buffer(buf, n * step)
                 row.next, row.pid, row.created = (step if n + 1 < len(rows) or cut else 0), pid, created
+                row.parent = None if n == 0 else rows[n - 1][0]  # each started by the one before it
             needed._obj.value = len(rows) * step
             return status
         library = mock.Mock()
@@ -62,18 +63,20 @@ class Imitated(unittest.TestCase):
         self.assertEqual(wp.creation_usec(42), (True, 9))
         self.assertEqual(wp.creation_usec(43), (False, None))
         self.assertGreater(sizes[2], sizes[0])
+        self.assertEqual(wp.processes(), [(0, 0, -EPOCH // 10), (41, 0, 7), (42, 41, 9)])
         for bad in (0, -1, True, "7", 1 << 40):
             self.assertEqual(wp.creation_usec(bad), (None, None))
 
     def test_a_list_that_cannot_be_read_is_no_answer(self):
         self.process_list((41, EPOCH), status=0xC0000001)
-        self.assertEqual(wp.creation_usec(41), (None, None))
+        self.assertEqual((wp.creation_usec(41), wp.processes()), ((None, None), None))
         self.windows(ntdll=mock.Mock(spec=[]))
-        self.assertEqual(wp.creation_usec(41), (None, None))
+        self.assertEqual((wp.creation_usec(41), wp.processes()), ((None, None), None))
 
     def test_a_list_cut_short_never_says_a_process_ended(self):
         self.process_list((41, EPOCH + 70), cut=True)
         self.assertEqual((wp.creation_usec(41), wp.creation_usec(42)), ((True, 7), (None, None)))
+        self.assertIsNone(wp.processes())
 
     def test_a_process_that_may_not_be_opened_is_judged_by_the_list(self):
         api = mock.Mock()

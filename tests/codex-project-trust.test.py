@@ -130,6 +130,15 @@ class EnsureTrusted(unittest.TestCase):
         self.assertEqual(self.cpt.ensure_trusted(self.home, self.repo, self.repo), "already-set")
         self.assertEqual(self.config.read_text(), original)
 
+    @unittest.skipUnless(WINDOWS, "Codex ignores the case of this key on Windows only")
+    def test_a_choice_codex_saved_in_lower_case_is_left_alone(self):
+        self.home.mkdir()
+        original = f'[projects.{json.dumps(str(self.repo).lower())}]\ntrust_level = "untrusted"\n'
+        self.config.write_text(original)
+        self.assertNotIn(str(self.repo), original)
+        self.assertEqual(self.cpt.ensure_trusted(self.home, self.repo, self.repo), "already-set")
+        self.assertEqual(self.config.read_text(), original)
+
     def test_never_trusts_a_directory_outside_the_launchers_checkout(self):
         other = Path(self.tmp.name).resolve() / "other"
         other.mkdir()

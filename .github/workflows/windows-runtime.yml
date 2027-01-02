@@ -394,6 +394,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-process.test.py failed' }
           python tests/windows-process-list.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-list.test.py failed' }
+          python tests/windows-file-holders.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-file-holders.test.py failed' }
           python tests/windows-process-readers.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-readers.test.py failed' }
           python tests/core-monitor-windows-socket.test.py
@@ -404,6 +406,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'codex-host-instructions.test.py failed' }
           python tests/codex-project-trust.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'codex-project-trust.test.py failed' }
+          python tests/codex-windows-port.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'codex-windows-port.test.py failed' }
+          python tests/forced-stop-start-time.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'forced-stop-start-time.test.py failed' }
           python tests/watch-tasks-stream-announces-while-running.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'watch-tasks-stream-announces-while-running.test.py failed' }
           python tests/quota-projection.test.py RecordSample.test_cross_process_acks_all_survive RecordSample.test_concurrent_writers_lose_no_acknowledged_sample

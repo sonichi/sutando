@@ -130,6 +130,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/agent/core-monitor.sh",
             "src/core_monitor_reload.py",
             "src/agent/launch-path.sh",
+            "src/agent/host-proc.sh",
             "src/claude_config_dir.sh",
             "src/local_services.sh",
             "src/core_runtime_record.py",

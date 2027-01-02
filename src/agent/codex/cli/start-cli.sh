@@ -10,6 +10,15 @@ case "$0" in
 esac
 REPO="$(cd "$_self_dir/../../../.." && pwd)"
 unset _self_dir
+# Windows-only helpers. A tree without the file (macOS, Linux) launches as it always did.
+if [ -r "$REPO/src/agent/host-proc.sh" ]; then
+  # shellcheck source=../../host-proc.sh
+  . "$REPO/src/agent/host-proc.sh"
+else
+  sutando_host_windows() { return 1; }
+  sutando_open_lasting_session() { shift 2; "$@"; }
+  sutando_native_path() { printf '%s\n' "$1"; }
+fi
 cd "$REPO"
 # Shared with the claude launcher: one owner for the in-session restart policy.
 . "$REPO/src/agent/restart-guard.sh"
@@ -25,6 +34,13 @@ if [ -n "${SUTANDO_INSTANCE_ID:-}" ]; then
 fi
 
 TMUX_SOCKET="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"
+if sutando_host_windows; then
+  # The Windows multiplexer keys its server on the path text: one spelling for bash, python and node.
+  TMUX_SOCKET="$(sutando_native_path "$TMUX_SOCKET")"
+  export SUTANDO_TMUX_SOCKET="$TMUX_SOCKET" PSMUX_NO_WARM=1
+  # Native helpers this launch starts spawn the shell it runs under (src/host_bash.py).
+  export SUTANDO_BASH="${SUTANDO_BASH:-$(sutando_bash_exe)}"
+fi
 SESSION="${SUTANDO_TMUX_SESSION:-sutando-core}"
 WATCHER_SESSION="${SESSION}-watcher"
 OBSERVER_SESSION="${SESSION}-observer"
@@ -125,6 +141,11 @@ session_exists() { tmux_available && tmux -S "$TMUX_SOCKET" has-session -t "=$1"
 session_runtime() {
   tmux -S "$TMUX_SOCKET" show-environment -t "=$SESSION" SUTANDO_CORE_RUNTIME 2>/dev/null \
     | sed -n 's/^SUTANDO_CORE_RUNTIME=//p' || true
+}
+
+# A window id as a target. Under the Windows multiplexer each session counts its own, so there it needs the session's name.
+core_window_target() {
+  if sutando_host_windows; then printf '=%s:%s' "$SESSION" "$1"; else printf '%s' "$1"; fi
 }
 
 # Codex is installed by the desktop app into ~/.npm-global/bin, which a login
@@ -259,6 +280,11 @@ WORKING_DIR="$(cd "$WORKING_DIR" && pwd -P)"
 CORE_ENV_ARGS=(-e SUTANDO_CORE_SESSION=1 -e SUTANDO_CORE_RUNTIME=codex)
 [ -n "${SUTANDO_DEFAULT_WORKSPACE:-}" ] && CORE_ENV_ARGS+=(-e "SUTANDO_DEFAULT_WORKSPACE=$SUTANDO_DEFAULT_WORKSPACE")
 [ -n "${CODEX_HOME:-}" ] && CORE_ENV_ARGS+=(-e "CODEX_HOME=$CODEX_HOME")
+# Windows: the bash the desktop app chose (its own unpacked copy on a machine with no
+# Git for Windows), for the engine's resolvers inside the pane.
+if sutando_host_windows && [ -n "${SUTANDO_BASH:-}" ]; then
+  CORE_ENV_ARGS+=(-e "SUTANDO_BASH=$SUTANDO_BASH")
+fi
 # Skills read channel state (ag2space access.json) under it; tmux's server env can predate it.
 CORE_ENV_ARGS+=(-e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR")
 # tmux's server environment can predate the product-mode override, so forward
@@ -283,6 +309,16 @@ CODEX_ARGS=(
   # The checkout's AGENTS.md is larger than Codex's 32 KiB default, which drops its tail.
   -c project_doc_max_bytes=131072
 )
+if sutando_host_windows; then
+  # Native Codex opens these two itself: there they go in the spelling it can open.
+  CODEX_ARGS[1]="$(sutando_native_path "$WORKING_DIR")"
+  CODEX_ARGS[3]="$(sutando_native_path "$HOME")"
+fi
+# Windows: a login shell loads the user's PowerShell profile before every command, which can take 7-8 s.
+# Without one the profile's aliases and conda environment are absent; SUTANDO_CODEX_LOGIN_SHELL=1 keeps it.
+if sutando_host_windows; then
+  [ "${SUTANDO_CODEX_LOGIN_SHELL:-0}" = "1" ] || CODEX_ARGS+=(-c allow_login_shell=false)
+fi
 # The Codex core's own pick (skills/model-switch, src/codex_core_model.py) when this launch sets no
 # SUTANDO_CORE_MODEL: core-only, so the pool's Codex workers, which share CODEX_HOME, keep theirs.
 # CODEX_CORE_MODEL_WORKING is the last model Codex took, which an app-server launch starts on.
@@ -308,6 +344,12 @@ if [ -n "$(heartbeat_python)" ]; then
 fi
 if [ -n "${SUTANDO_CORE_MODEL:-}" ]; then
   CODEX_ARGS+=(-m "$SUTANDO_CORE_MODEL")
+fi
+# The pane command's leading words: `codex`, or on Windows its resolved path after `--`.
+CODEX_EXEC=(codex)
+if sutando_host_windows; then
+  sutando_pane_exec codex
+  CODEX_EXEC=("${SUTANDO_PANE_EXEC[@]}")
 fi
 # On unless =0 (docs/codex-core.md): hooks that tell the core supervisor when Codex is blocked
 # on a dialog. Passed only once Codex has recorded trust for exactly these hooks.
@@ -375,7 +417,8 @@ prepare_codex_home() {
 
 apply_tmux_defaults() {
   tmux_available || return 0
-  tmux -S "$TMUX_SOCKET" start-server 2>/dev/null || true
+  # The Windows multiplexer answers start-server with a spare server that outlives every session.
+  sutando_host_windows || tmux -S "$TMUX_SOCKET" start-server 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" set-option -g mouse on 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" bind -n WheelUpPane if-shell -F -t = '#{mouse_any_flag}' 'send-keys -M' 'copy-mode -e; send-keys -M' 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" bind -n WheelDownPane send-keys -M 2>/dev/null || true
@@ -411,7 +454,7 @@ ensure_task_notifier() {
   # A Codex core always types; pinned so a stale or global "alert" in the tmux server never reaches it.
   NOTIFIER_ENV_ARGS+=(-e "SUTANDO_STANDBY_MODE=type")
   # The folder Codex shows in its footer; always set, so another core's value is never inherited.
-  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_CODEX_CWD=$WORKING_DIR")
+  NOTIFIER_ENV_ARGS+=(-e "SUTANDO_CODEX_CWD=$(sutando_native_path "$WORKING_DIR")")
   [ -n "${SUTANDO_TASK_EVENT_HANDLER:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_TASK_EVENT_HANDLER=$SUTANDO_TASK_EVENT_HANDLER")
   # The stop handler reads it in the watcher's environment; it is in the version, so a change restarts it.
   # Always set, empty included: an omitted one inherits whatever the tmux server's global env holds.
@@ -430,8 +473,21 @@ ensure_task_notifier() {
   # runs, same forwarding pattern as every other var above.
   [ -n "${SUTANDO_NOTIFIER_GRACE_PERIOD:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_GRACE_PERIOD=$SUTANDO_NOTIFIER_GRACE_PERIOD")
   [ -n "${SUTANDO_NOTIFIER_ROLE_POLL:-}" ] && NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_ROLE_POLL=$SUTANDO_NOTIFIER_ROLE_POLL")
-  tmux -S "$TMUX_SOCKET" new-session -d -s "$WATCHER_SESSION" \
-    "${NOTIFIER_ENV_ARGS[@]}" bash "$NOTIFIER_SUPERVISOR"
+  local supervisor_cmd=(bash "$NOTIFIER_SUPERVISOR")
+  if sutando_host_windows; then
+    # An argv after `--` runs unparsed, and bash goes by path, not by a PATH search. The
+    # supervisor's default `python3` can be the Store stub there, so it gets the resolved one.
+    supervisor_cmd=(-- "$(sutando_bash_exe)" "$(sutando_native_path "$NOTIFIER_SUPERVISOR")")
+    if [ -n "$_HB_PY" ]; then
+      NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_PY=$(sutando_native_path "$_HB_PY")")
+    fi
+    # The two Windows-only switches the notifier and its key sends read (both default on).
+    [ -z "${SUTANDO_NOTIFIER_BATCH:-}" ] || NOTIFIER_ENV_ARGS+=(-e "SUTANDO_NOTIFIER_BATCH=$SUTANDO_NOTIFIER_BATCH")
+    [ -z "${SUTANDO_PANE_KEYS_DIRECT:-}" ] || NOTIFIER_ENV_ARGS+=(-e "SUTANDO_PANE_KEYS_DIRECT=$SUTANDO_PANE_KEYS_DIRECT")
+  fi
+  sutando_open_lasting_session "$TMUX_SOCKET" "$WATCHER_SESSION" \
+    tmux -S "$TMUX_SOCKET" new-session -d -s "$WATCHER_SESSION" \
+    "${NOTIFIER_ENV_ARGS[@]}" "${supervisor_cmd[@]}"
 }
 
 # HealthStatus evidence for the core, read from the rollout file Codex holds open. The observer
@@ -452,6 +508,18 @@ ensure_codex_observer() {
   local args=(--engine "$REPO" --tmux-socket "$TMUX_SOCKET" --session "$SESSION")
   local ws
   ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" && [ -n "$ws" ] && args+=(--workspace "$ws")
+  if sutando_host_windows; then
+    # Native node: an argv after `--`, every path in the spelling it can open. With no lsof
+    # there, the observer finds the core's rollout under its home, and takes the interpreter.
+    [ -f "$node_bin.exe" ] && node_bin="$node_bin.exe"
+    args=(--engine "$(sutando_native_path "$REPO")" --tmux-socket "$TMUX_SOCKET" --session "$SESSION")
+    [ -n "$ws" ] && args+=(--workspace "$ws")
+    args+=(--codex-home "$(sutando_native_path "${CODEX_HOME:-$HOME/.codex}")")
+    [ -n "$_HB_PY" ] && args+=(--python "$(sutando_native_path "$_HB_PY")")
+    tmux -S "$TMUX_SOCKET" new-session -d -s "$OBSERVER_SESSION" -e "SUTANDO_OBSERVER_VERSION=$expected_version" \
+      -- "$(sutando_native_path "$node_bin")" "$(sutando_native_path "$REPO/src/agent/codex/cli/codex-observer.mjs")" "${args[@]}" 2>/dev/null || true
+    return 0
+  fi
   tmux -S "$TMUX_SOCKET" new-session -d -s "$OBSERVER_SESSION" -e "SUTANDO_OBSERVER_VERSION=$expected_version" \
     "$node_bin" "$REPO/src/agent/codex/cli/codex-observer.mjs" "${args[@]}" 2>/dev/null || true
 }
@@ -466,6 +534,13 @@ ensure_core_monitor() {
   ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
   [ -n "$ws" ] || return 0
   mon_out="$ws/state/core-supervisor.json"
+  if sutando_host_windows; then
+    # A bare `python3` can be the Store stub there: the resolved interpreter instead.
+    local mon_py
+    mon_py="$(heartbeat_python)" || return 0
+    sutando_ensure_core_monitor "$mon_py" "$REPO" "$TMUX_SOCKET" "$SESSION" "$mon_out" /tmp/core-input-watch.log
+    return 0
+  fi
   # One monitor per socket; one started before a change to the code it loads is replaced.
   sutando_ensure_core_monitor python3 "$REPO" "$TMUX_SOCKET" "$SESSION" "$mon_out" /tmp/core-input-watch.log
 }
@@ -538,6 +613,10 @@ ensure_durable_schedules() {
 }
 
 ensure_codex_scheduler() {
+  if sutando_host_windows; then
+    echo "  ⚠ Scheduled Codex prompts do not run on Windows yet" >&2
+    return 0
+  fi
   local ws host scheduler
   ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
   host="${SUTANDO_HOST_LABEL:-}"
@@ -618,30 +697,64 @@ case "${SUTANDO_CODEX_APP_SERVER:-}" in
       CODEX_SEAT_ON=1
     fi ;;
 esac
+# Windows: the seat needs flock and process groups that host lacks; the TUI runs whatever was chosen.
+if [ "$CODEX_SEAT_ON" = 1 ] && sutando_host_windows; then
+  CODEX_SEAT_ON=""
+  echo "start-cli: the Codex app-server seat does not run on Windows yet; starting the Codex TUI" >&2
+fi
 # A core last started as an app-server seat (its declaration exists): --restart replaces that
 # window too, whichever mode this launch resolved.
 if [ "${1:-}" = "--restart" ] && tmux_available; then
   _seat_ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || _seat_ws=""
   if [ -n "$_seat_ws" ] && [ -f "$_seat_ws/state/codex-seat/$SESSION/host.json" ]; then
     for _win in $(sutando_core_window_ids "$TMUX_SOCKET" "$SESSION" all codex-seat 2>/dev/null); do
-      tmux -S "$TMUX_SOCKET" kill-window -t "$_win" 2>/dev/null || true
+      tmux -S "$TMUX_SOCKET" kill-window -t "$(core_window_target "$_win")" 2>/dev/null || true
     done
     [ "$CODEX_SEAT_ON" = 1 ] || rm -f "$_seat_ws/state/codex-seat/$SESSION/host.json"
   fi
 fi
 # <<< codex-app-server-seat
 if [ "${1:-}" = "--restart" ]; then
+  _old_cores=""
+  # Asked once: what is closed below is what was read here.
+  _had_session=""
+  if session_exists "$SESSION"; then _had_session=1; fi
+  if sutando_host_windows && [ -n "$_had_session" ]; then
+    # Read before anything is closed, while the panes still say which processes are this core.
+    if ! _old_cores="$(sutando_proc_marks_listed "$_HB_PY" sutando_core_pane_pids)"; then
+      echo "  ⚠ could not read which processes are the $SESSION core — aborting restart, nothing was stopped." >&2
+      exit 1
+    fi
+  fi
   tmux_available && tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
   tmux_available && tmux -S "$TMUX_SOCKET" kill-session -t "=$OBSERVER_SESSION" 2>/dev/null || true
   # Only the core's window (either CLI, for a runtime switch): its last window takes the
   # session with it, and a surviving sibling leaves the session for the heal below.
-  if session_exists "$SESSION"; then
+  if [ -n "$_had_session" ]; then
     if _wins="$(sutando_core_window_ids "$TMUX_SOCKET" "$SESSION" all codex claude)"; then
       for _win in $_wins; do
-        tmux -S "$TMUX_SOCKET" kill-window -t "$_win" 2>/dev/null || true
+        tmux -S "$TMUX_SOCKET" kill-window -t "$(core_window_target "$_win")" 2>/dev/null || true
       done
     else
       tmux -S "$TMUX_SOCKET" kill-session -t "=$SESSION" 2>/dev/null || true
+    fi
+  fi
+  if [ -n "$_old_cores" ]; then
+    # No SIGTERM there: the closing pane is the graceful stop. A core of this session alive
+    # past the grace has only the forced stop left, or the new core would share its inbox.
+    _old_core_alive() { _old_cores="$(sutando_proc_marks_left "$_HB_PY" $_old_cores)"; [ -n "$_old_cores" ]; }
+    _grace="${SUTANDO_RESTART_GRACE_S:-15}"
+    case "$_grace" in *[!0-9]*) _grace=15 ;; esac
+    _deadline=$(( SECONDS + 10#$_grace ))
+    while [ "$SECONDS" -lt "$_deadline" ] && _old_core_alive; do sleep 1; done
+    if _old_core_alive; then
+      echo "  core still alive ${_grace}s after its pane closed — stopping it" >&2
+      sutando_proc_kill_marked "$_HB_PY" $_old_cores || true
+      for _ in 1 2 3 4 5; do _old_core_alive || break; sleep 1; done
+      if _old_core_alive; then
+        echo "  ⚠ $SESSION core may still run — aborting restart. End it in Task Manager, then restart again." >&2
+        exit 1
+      fi
     fi
   fi
   # Hand the heartbeat over as well: ensure_core_heartbeat only starts one when none is running.
@@ -771,7 +884,8 @@ if ! tmux_available; then
   exit "$_exec_rc"
 fi
 
-if ! command -v fswatch >/dev/null 2>&1; then
+# Windows has no fswatch: the task watcher polls its inbox there (src/agent/host-posix-tools.sh).
+if ! sutando_host_windows && ! command -v fswatch >/dev/null 2>&1; then
   echo "fswatch not found — install it to enable Sutando task wakeups (brew install fswatch)." >&2
   exit 127
 fi
@@ -815,10 +929,10 @@ heal_core_window() {
   echo "  ⚠ $SESSION exists but its Codex core is gone — healing core window (sibling windows preserved)" >&2
   prepare_codex_bootstrap || return 1
   for _win in $(sutando_core_window_ids "$TMUX_SOCKET" "$SESSION" all codex); do
-    tmux -S "$TMUX_SOCKET" kill-window -t "$_win" 2>/dev/null || true
+    tmux -S "$TMUX_SOCKET" kill-window -t "$(core_window_target "$_win")" 2>/dev/null || true
   done
   prepare_codex_home
-  if ! idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" "${CORE_ENV_ARGS[@]}" -c "$REPO" codex "${CODEX_ARGS[@]}")" \
+  if ! idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" "${CORE_ENV_ARGS[@]}" -c "$REPO" "${CODEX_EXEC[@]}" "${CODEX_ARGS[@]}")" \
      || [ -z "$idx" ]; then
     echo "  ⚠ could not create a core window in $SESSION — sentinel NOT cleared, no core is serving." >&2
     return 1
@@ -857,7 +971,7 @@ start_core_session_and_helpers() {
   # <<< codex-app-server-seat
   prepare_codex_bootstrap || return 1
   prepare_codex_home
-  tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" "${CORE_ENV_ARGS[@]}" codex "${CODEX_ARGS[@]}"
+  tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" "${CORE_ENV_ARGS[@]}" "${CODEX_EXEC[@]}" "${CODEX_ARGS[@]}"
   wait_core_up "$SESSION" session_exists "$SESSION" || return 1
   log_session_start
   record_confirmed_core_runtime codex "$(heartbeat_python)"

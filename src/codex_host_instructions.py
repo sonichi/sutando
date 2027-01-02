@@ -295,7 +295,11 @@ def _win_is_link(path):
 
 def _win_link_text(path):
     """Windows: os.readlink without the device prefix it puts on an absolute target."""
-    target = os.readlink(path)
+    return _win_undevice(os.readlink(path))
+
+
+def _win_undevice(target):
+    """Windows: `target` without its `\\\\?\\` prefix."""
     device, unc = "\\\\?\\", "\\\\?\\UNC\\"
     if target.startswith(unc):
         return "\\\\" + target[len(unc):]
@@ -317,19 +321,36 @@ def _win_owner_spellings(home):
     return found
 
 
+def _win_names_owner(fd, rest, home):
+    """Windows: _lexically_owner for `rest` below the directory open at `fd`, by its full path: a
+    short name (`LONGNA~1`) in the given one hides a folder of the owner's."""
+    return _lexically_owner([p for p in _win_undevice(win_path(fd)).split(os.sep) if p] + rest, home)
+
+
 def _win_walk(parts, home, anchor, missing, create):
     """_walk for Windows: the same descent, from the drive root `parts[0]`, through win_open."""
     fd = win_open(parts[0] + os.sep, _WIN_DIR_FLAGS)
     try:
+        # A `subst` drive is a folder of another one: judge that path. A network drive is refused like a
+        # UNC path, since a share can lead back into a folder of this PC.
+        top = _win_undevice(win_path(fd))
+        if top.startswith(os.sep * 2):
+            return "invalid-home", None
+        if _lexically_owner([p for p in top.split(os.sep) if p] + parts[1:], home):
+            return "owner-home", None
         for i in range(1, len(parts) + 1):
             if _at_owner(fd, anchor, missing, parts[i:]):
                 return "owner-home", None
             if i == len(parts):
+                if _win_names_owner(fd, [], home):
+                    return "owner-home", None
                 opened, fd = fd, None
                 return "open", opened
             try:
                 child = win_open(parts[i], _WIN_DIR_FLAGS, dir_fd=fd)
             except FileNotFoundError:
+                if _win_names_owner(fd, parts[i:], home):
+                    return "owner-home", None
                 if not create:
                     return "absent", None
                 if _owner_moved(home, anchor, missing):
@@ -433,6 +454,10 @@ def _win_relink(fd, source, target):
             os.unlink(temp)
             raise _WinChanged
     try:
+        # Windows neither replaces nor deletes a read-only file: a link to one would stay as a leftover.
+        for path in (target, source):
+            if not os.stat(path).st_mode & stat.S_IWRITE:
+                raise PermissionError(errno.EACCES, "read-only", path)
         _win_in_place(target, link)
     except _WinChanged:
         return "foreign"
