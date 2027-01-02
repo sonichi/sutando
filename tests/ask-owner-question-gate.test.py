@@ -27,6 +27,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("ask_owner_gate", REPO / "scripts" / "ask-owner.py")
 ask_owner = importlib.util.module_from_spec(_spec)
