@@ -10,6 +10,8 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Added
 
+- own-pr-shepherd: the owner is asked about a pull request as soon as it is ready, beside the review instead of after the approval (`also=ask-owner`, class `owner_ask`). He is asked once, and once more at the approval only if the change moved after his card. Merging still needs the approval and his yes. `OWN_PR_SHEPHERD_HOLD_LABELS` (default `hold`) names the labels that mean the work is not finished.
+- ask-owner: `--pr <link>` (repeatable) names each pull request a question is about; once the owner is asked, it is written to `state/owner-asks.jsonl`.
 - late-date-check: a new optional skill, off by default (`LATE_DATE_CHECK=on` in `.env` or the environment turns it on; `LATE_DATE_CHECK_ONLY` limits it to some agents). When an agent is about to write that work is due more than two hours from now and names nothing it waits for, the first send is turned back with one question: start it now, ask for it now, or say what it waits for. The second send goes out, changed or not, and the text is never rewritten. It covers results published with `result_publish.py` and, in Claude Code, messages sent with the room tools. `late_date_gate.py report` counts what it asked and what became of it.
 - shell-trap-guard: a third rule for commands Claude Code cannot read, `dollar_brace`: `$$` directly before `{`, also inside a heredoc, is refused with the fix instead of stopping at a permission card.
 - Voice: installs without a `relayCheck` setting use local rules by default, with no turn check; suspected repeats are marked for the core instead of dropped. ([#7045])

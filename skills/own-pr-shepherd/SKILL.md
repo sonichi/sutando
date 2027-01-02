@@ -1,6 +1,6 @@
 ---
 name: own-pr-shepherd
-description: "One pass over the owner's own open pull requests: list every open non-draft PR in the configured repos whose last non-merge commit is the owner's, classify each by its next step (changes requested, no reviewer, behind or conflicting with base, CI red, approved), and do that step: fix and push, ask a reviewer, merge the base in, fix CI; an approved PR is the owner's call. Opt-in: the hourly schedule-crons `own-pr-shepherd` entry runs only once the owner enables it. Also use when the owner says 'keep my PRs moving' or 'shepherd my PRs'."
+description: "One pass over the owner's own open pull requests: list every open non-draft PR in the configured repos whose last non-merge commit is the owner's, classify each by its next step (changes requested, no reviewer, behind or conflicting with base, CI red, approved), and do that step: fix and push, ask a reviewer, merge the base in, fix CI; the owner is asked as soon as a PR is ready, beside the review, and merging stays the owner's call. Opt-in: the hourly schedule-crons `own-pr-shepherd` entry runs only once the owner enables it. Also use when the owner says 'keep my PRs moving' or 'shepherd my PRs'."
 user-invocable: true
 ---
 
@@ -27,6 +27,7 @@ One line per PR, then a `SUMMARY` line:
 
 ```
 PR o/r#123 class=changes_requested,ci_red next=fix acted=no head=1a2b3c4d sha=<40 hex> base=main failing=lint url=…
+PR o/r#124 class=waiting_review,owner_ask next=none also=ask-owner acted=no head=… url=…
 SUMMARY author=<login> email=<owner email> repos=1 prs=44 not_mine=3 due=12 complete=yes
 ```
 
@@ -63,7 +64,8 @@ SUMMARY author=<login> email=<owner email> repos=1 prs=44 not_mine=3 due=12 comp
 | `conflicting` | `merge-base` | Merge the base into the branch (`git merge origin/<base>`), resolve, run the tests the conflict touched, push. No rebase, no force-push. |
 | `ci_red` | `triage-ci` | `python3 skills/review-preflight/scripts/ci-triage.py <N> --repo <o/r>` maps failing checks to filed issues. Caused by this PR: fix and push. Already failing on the base or filed: comment the issue link once and record it. |
 | `behind` | `merge-base` | `gh pr update-branch <N> --repo <o/r>` (a merge, not a rebase). A mechanical base merge needs no reviewer ping. |
-| `approved` | `ask-owner` | Approved on the current head, mergeable, CI not red: ask the owner once with `scripts/ask-owner.py` (with `--option` and `--acts-on-answer self`, so it is a card). Do not merge and do not enqueue: a merge queue merges, and merging is the owner's call. |
+| `owner_ask` | `also=ask-owner` | The PR is ready: no draft, no `OWN_PR_SHEPHERD_HOLD_LABELS` label, no open change request, no conflict, CI not red. Ask the owner now, in the same pass as the review, with `scripts/ask-owner.py --kind merge --pr <link>` (with `--option` and `--acts-on-answer self`, so it is a card). The card says that the PR is merged only once approved. He is asked once, whatever is pushed during the review. |
+| `approved` | `ask-owner` | Approved on the current head, mergeable, CI not red. `acted=yes`: the owner has a card for these commits. `acted=no`: he was never asked, or the change moved after his card, so ask once more and say what changed. Merging needs the approval and his yes to this version. Do not merge and do not enqueue: a merge queue merges, and merging is the owner's call. |
 | `needs_reviewer` | `request-review` | No reviewer requested and no review yet. Pick reviewers with the `collaboration-intelligence` skill, request them on GitHub, and notify them where they read (step 4). |
 | `approved_ci_pending`, `waiting_review`, `queued` | `none` | Nothing to do this pass. |
 | `unknown` | `recheck` | GitHub has not computed mergeability yet; the next pass sees it. |
@@ -74,7 +76,7 @@ push. Before each push, re-read the PR (`gh pr view`): another session may have 
 **Pace.** Fixes are real work. Take at most five fix-class PRs (`fix`, `merge-base` with a
 conflict, `triage-ci` that needs a fix) per pass, oldest update first; heavy ones go to a
 subagent per `docs/subagent-delegation.md`. Cheap steps (`re-solicit`, `request-review`,
-`behind`, `ask-owner`) are done for every PR that is due. The rest wait for the next pass.
+`behind`, `next=` and `also=ask-owner`) are done for every PR that is due. The rest wait for the next pass.
 
 ## 3. Record
 
@@ -88,7 +90,8 @@ python3 skills/own-pr-shepherd/scripts/own_prs.py record <o/r#N> <class> --sha <
 branch's last non-merge commit (`git log -1 --no-merges --format=%H`), or the new head for
 `conflicting`, `behind` and `ci_red`. `list` then shows `acted=yes` for that class until that
 commit moves, so a reviewer is asked once per change, a CI failure that is not this PR's is
-triaged once per head, and the owner is asked once.
+triaged once per head. An ask sent with `ask-owner.py --pr` needs no `record`; for any other way of
+asking, record the class `owner_ask`.
 
 ## 4. Notify reviewers
 
@@ -104,7 +107,7 @@ Act without asking on everything above. Ask the owner (`scripts/ask-owner.py`) o
 
 - **product decisions**: a review asks for a behavior or scope change the owner has not decided;
 - **closing a PR**: superseded, duplicate, or no longer wanted. Never close one yourself;
-- **merging**: an approved PR goes to the owner. Never `gh pr merge`, never `--admin`, never a
+- **merging**: asked as soon as the PR is ready, done only once it is approved and the owner said yes. Never `gh pr merge`, never `--admin`, never a
   bypass, and never enqueue into a merge queue: this pass takes no merge step.
 
 Also never force-push, never rewrite another author's commits, and never push to a PR whose

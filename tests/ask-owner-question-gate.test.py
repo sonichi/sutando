@@ -173,5 +173,42 @@ def ask_owner_main(case, argv):
     return rc, err.getvalue()
 
 
+class NamedPullRequests(unittest.TestCase):
+    """--pr writes down which pull requests the owner was asked about, and only once he was asked."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        empty = self.ws / "no-skills"
+        empty.mkdir()
+        patch = mock.patch.object(skill_roots, "REPO_SKILLS", empty)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def ask(self, *more):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = ask_owner.main(["Merge both?", "--workspace", str(self.ws), *more])
+        ledger = self.ws / "state" / "owner-asks.jsonl"
+        rows = [json.loads(x) for x in ledger.read_text().splitlines()] if ledger.exists() else []
+        return rc, [(r["repo"], r["pr"]) for r in rows]
+
+    def test_one_card_may_cover_several(self):
+        self.assertEqual(self.ask("--pr", "https://github.com/Acme/Shop/pull/12", "--pr", "acme/shop#13"),
+                         (0, [("acme/shop", 12), ("acme/shop", 13)]))
+
+    def test_nothing_is_written_without_it_or_when_the_ask_is_refused_or_not_sent(self):
+        self.assertEqual(self.ask(), (0, []))
+        gate = self.ws / "deny.py"
+        gate.write_text("def refusal(question, context):\n    return 'no'\n")
+        self.assertEqual(self.ask("--pr", "acme/shop#1", "--question-gate", str(gate)), (3, []))
+        with mock.patch.object(ask_owner, "write_text_whole", side_effect=OSError("full")):
+            self.assertEqual(self.ask("--pr", "acme/shop#1"), (0, []))
+
+    def test_a_text_that_names_no_pull_request_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.ask("--pr", "the big one")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -225,6 +225,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`output_sanitizer.ts`** — Pure predicate + state machine, no deps — importable so tests exercise THIS code rather than a copy that can pass while the real sanitizer drifts.
 - **`overlay-manager-ui.ts`** — Overlay Manager view for the Sutando web UI.
 - **`owner_activity.py`** — Atomic publication of the owner's most recent messaging activity.
+- **`owner_asks.py`** — Which pull requests the owner was asked about, and when: one line per pull request and ask.
 - **`owner_channel.py`** — May the core speak in this channel?
 - **`owner_notice.py`** — A notice for the owner alone goes to the owner's DM through the proactive outbox, or nowhere.
 - **`owner_private_holds.py`** — Every owner-private message, card and notice that is held unsent, and why.

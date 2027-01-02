@@ -173,6 +173,7 @@ and "After opening the PR" sections. The short checklist:
 - **Live path (bridge / network / delivery loop / startup)?** Include a real post-restart round trip, not just unit tests — reviewers reject harness-only proof for these.
 - **Stacked PR?** Name the parent and merge order; after the parent lands, rebase/update the child and rerun its full checks.
 - Scan added lines for hardcoded host paths and inline path fallbacks; production code must use the repo's path helpers.
+- **Ready? Send every ask at the same time**: the review, the slot or exception from whoever decides about merges, and the owner's card where his yes is needed (`ask-owner.py --kind merge --pr <link>`; it is merged only once approved)
 - `license/cla` missing after a push or `update-branch`? It is SHA-bound and the auto-recheck comment is unreliable — **close+reopen the PR** is the retry that works. Full ABSENT-vs-FAILING triage: `CONTRIBUTING.md` → "Check the CLA status"
 
 ### Reviewing a PR

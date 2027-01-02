@@ -8,6 +8,7 @@ Usage:
       [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA" \
        --acts-on-answer self] \
       [--kind merge|other --users-get-it "next release" --work-together "<why>"] \
+      [--pr <pull request link> ...] \
       [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
   python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
   python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
@@ -25,6 +26,8 @@ for any agent: the row is written, and the report gives the exact `room.question
 the asking agent to make through its own MCP tool, then `--asked` (or `--not-asked`, which asks
 it as text). Its answer is a new turn of that task, and `pending_questions_reader.py answered`
 closes the row.
+--pr names each pull request the question is about (repeat it when several share the card). Once the
+owner is asked, it is written to <workspace>/state/owner-asks.jsonl (src/owner_asks.py).
 A question whose own text lists its choices ("1. … 2. …") without --option or --default is
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
 --acts-on-answer says who acts on the answer: self, or the id of the agent that will. Naming another
@@ -61,6 +64,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 sys.path.insert(0, str(REPO / "src"))
+import owner_asks  # noqa: E402
 import pending_questions_reader as reader  # noqa: E402
 from local_record import RecordDir, iso, new_name, write_text_whole
 from proactive_routing import proactive_filename, proactive_worker
@@ -142,6 +146,22 @@ def _option(text: str):
     if not sep or not label.strip():
         raise argparse.ArgumentTypeError("an option is 'Label=what it does'")
     return label.strip(), consequence.strip()
+
+
+def _pr(text: str):
+    try:
+        return owner_asks.pr_ref(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
+
+
+def _note_prs(ws: Path, ask_id, prs) -> None:
+    """Write down which pull requests the owner now has a question about; a fault never fails the ask."""
+    try:
+        if prs:
+            owner_asks.record(ws, ask_id, prs)
+    except OSError as e:
+        print(f"ask-owner: the owner is asked, but --pr was not recorded ({e})", file=sys.stderr)
 
 
 def _asker(name: str, ws: Path):
@@ -276,6 +296,8 @@ def main(argv=None) -> int:
                     help="when users get the change, e.g. 'live on merge', 'next release'")
     ap.add_argument("--work-together", metavar="WHY", default=None,
                     help="why more than one pull request shares this card")
+    ap.add_argument("--pr", action="append", type=_pr, default=[], metavar="LINK",
+                    help="a pull request this question is about; repeat it when several share the card")
     ap.add_argument("--priority", choices=("High", "Medium", "Low"), default="Medium")
     ap.add_argument("--unless-open", action="store_true",
                     help="file nothing when an open question already has this title")
@@ -331,12 +353,15 @@ def main(argv=None) -> int:
         why = why if mod is None else f"adapter {why} has no ask_owner"
         print(f"ask-owner: NO STORE ({why}); the owner is asked, and nothing holds the question — "
               "ask by hand if he does not answer", file=sys.stderr)
-        print("\n".join(ask_without_store(args.question, args.context, ws, why, args.default,
-                                           args.reason, args.option)))
+        lines = ask_without_store(args.question, args.context, ws, why, args.default, args.reason, args.option)
+        print("\n".join(lines))
+        if any(line.startswith("sent: queued") for line in lines):
+            _note_prs(ws, None, args.pr)
         return 0
     dup = reader.open_duplicate(ws, args.question, mod) if args.unless_open else None
     if dup is not None:
         print(f"already open: [{dup.get('ask_id')}] {dup.get('title')} — not filed again")
+        _note_prs(ws, dup.get("ask_id"), args.pr)
         return 0
     kw = dict(context=args.context, urgency=args.urgency, task_file=args.task_file, workspace=ws,
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
@@ -345,6 +370,8 @@ def main(argv=None) -> int:
         print(f"room database: not used ({where}); the question is held in the outbox")
     out = mod.ask_owner(args.question, store=store, **kw)
     lines = mod.report_lines(out)
+    if any(out.get(k) for k in ("room_question", "card", "proactive_file")):
+        _note_prs(ws, out.get("ask_id"), args.pr)
     if out.get("outbox") and out.get("db_error"):
         print(f"ask-owner: ROOM DATABASE WRITE FAILED ({out['db_error']}); the question is held in "
               f"{out['outbox']} until the next reconcile", file=sys.stderr)
