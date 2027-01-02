@@ -47,6 +47,7 @@ KEEP_CLOSED, KEEP_ASKED, SHOWN_CHARS = 200, 200, 400
 MARKER = re.compile(r"^[ \t]*ask:[ \t]*(finished|none)[ \t]*(?:\n|$)", re.M)
 _MXID = re.compile(r"@[A-Za-z0-9_=./+-]+:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*")
 _EVENT = re.compile(r"([!#][^/?\s]+)/(\$[^/?\s]+)")
+_SIGN_IN = {"login", "log-in", "log_in", "logon", "signin", "sign-in", "sign_in", "wp-login"}
 _PR = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)(?:[/?#].*)?$")
 CLI = "python3 skills/commitments/scripts/open_asks.py"
 
@@ -175,6 +176,13 @@ def _owner_dm(room: str, ws: Path) -> bool:
     return connections.is_owner_dm(room, ws)
 
 
+def _owner_ids(room: str, ws: Path) -> set:
+    """The owner's own ids in their DM `room`, from the rows of the agents that hold it; empty when none is recorded."""
+    import connections
+    return {str(r["owner_mxid"]) for r in connections.read_rows(ws)
+            if r.get("owner_mxid") and connections.owner_dm(r, ws) == room}
+
+
 def _message(link: str, ws: Path) -> Tuple[str, str, List[dict], Optional[dict]]:
     """(room, event, the room's newest messages, the linked one or None)."""
     m = _EVENT.search(urllib.parse.unquote(link))
@@ -215,7 +223,9 @@ def _pr_wait(link: str, pr) -> dict:
 
 def check_wait(link: str, ws: Path, known: Optional[dict] = None) -> dict:
     """The wait, when `link` is a question really sent to somebody outside this computer and still
-    unanswered; Refused with the reason otherwise. `known` is the same wait as it was found before."""
+    unanswered; Refused with the reason otherwise. `known` is the same wait as it was found before.
+    A wait for the owner ends with a later message from the owner's own id. Where that id is not recorded,
+    any later message in the DM from outside this computer ends it."""
     pr = _PR.match(link)
     if pr:
         return _pr_wait(link, pr)
@@ -233,9 +243,12 @@ def check_wait(link: str, ws: Path, known: Optional[dict] = None) -> dict:
                  "thread": asked.get("thread_root")}
     elif known is None:
         raise Refused("that message is not among the room's newest 100")
+    owners = _owner_ids(room, ws) if known["to"] == ["the owner"] else set()
     ties = {event, known.get("thread")} - {None}
     for m in messages:
         if m.get("sender") in local or _sent_at(m) <= known["at"]:
+            continue
+        if owners and m.get("sender") not in owners:
             continue
         if known["to"] == ["the owner"] or (m.get("sender") in known["to"] and (
                 ties & {m.get("in_reply_to"), m.get("thread_root")} or known["by"] in str(m.get("body") or ""))):
@@ -268,6 +281,22 @@ def _installed(owner: str, repo: str, number: str, switch: Optional[str]) -> Non
             raise Refused(f"installed, but {switch} is off")
 
 
+def _sign_in_parts(link: str) -> set:
+    return {p.partition(".")[0] for p in urllib.parse.urlsplit(link).path.lower().split("/")} & _SIGN_IN
+
+
+class _SamePage(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only on the same host, and not to an address that names a sign-in page."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = urllib.parse.urlsplit(newurl).hostname
+        other = host != urllib.parse.urlsplit(req.full_url).hostname
+        if other or _sign_in_parts(newurl) - _sign_in_parts(req.full_url):
+            raise Refused(f"that link leads to {host if other else 'a sign-in page'}; link the page itself if it opens "
+                          "without signing in, else the message that gave it to the owner")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _page_answers(link: str, rec: dict) -> None:
     from ag2space_links import app_origin_for
     from connections import _public_address
@@ -280,7 +309,7 @@ def _page_answers(link: str, rec: dict) -> None:
     try:
         if not all(_public_address(a[4][0]) for a in socket.getaddrinfo(url.hostname, url.port or 443)):
             raise Refused("that page is not public")
-        with urllib.request.urlopen(link, timeout=NET_S) as answer:  # noqa: S310 - https only, checked above
+        with urllib.request.build_opener(_SamePage).open(link, timeout=NET_S) as answer:
             answer.read(1)
     except OSError as exc:
         raise Refused(f"that page does not answer ({exc})") from exc

@@ -232,9 +232,10 @@ python3 skills/commitments/scripts/open_asks.py drop <id> --task <the owner's ta
 - One `step` is enough to end the turn, also when you wait for what you cannot show (your own helper, a running check).
 - `wait` counts only when the script finds the message sent by an agent of this computer, addressed to somebody
   outside it (or in the owner's DM), with no answer yet; or a review still requested on an open pull request.
+  In the owner's DM only the owner's own message is an answer, where their id is recorded.
   It is read again at later turn ends, and the ask is open again once there is an answer or it cannot be read.
 - `done` takes a message in the owner's DM or where they asked, sent after they last raised it; a public https
-  page that answers; or a pull request that is merged, installed here (another repository: deployed) and whose
+  page that answers without leading to another host or a sign-in address; or a pull request that is merged, installed here (another repository: deployed) and whose
   `--switch` reads as on. It checks that the thing is there, not that it is what the owner meant: that is yours.
 
 **Which one, and how often.** New and changed asks first (raised again, its wait ended): raised most often, then

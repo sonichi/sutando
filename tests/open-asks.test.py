@@ -14,8 +14,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.response
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from email import message_from_string
 from pathlib import Path
 from unittest import mock
 
@@ -441,6 +443,16 @@ class Waiting(_Ws):
         self.assertEqual(self.wait(question, link=link)[0], 0)
         self.assertIn("has answered", self.wait(question, message("$a", OWNER, "blue", T + 5), link=link)[1])
 
+    def test_in_the_owners_dm_only_the_owners_own_id_answers_where_it_is_known(self):
+        link, question = f"{DM}/$q", message("$q", US, "blue or green?")
+        agent, owner = message("$a", THEM, "blue", T + 5), message("$b", OWNER, "green", T + 6)
+        row = {"agent_mxid": US, "owner_mxid": OWNER}
+        for rows, holds, room, code in (([row], DM, (agent,), 0), ([row], DM, (agent, owner), 2),
+                                        ([{"agent_mxid": US}], DM, (agent,), 2), ([row], "!else:hs", (agent,), 2)):
+            with self.subTest(rows=rows, holds=holds, room=room), mock.patch("connections.read_rows", return_value=rows), \
+                    mock.patch("connections.owner_dm", return_value=holds):
+                self.assertEqual(self.wait(question, *room, link=link)[0], code)
+
     def test_an_answer_or_an_unreadable_room_opens_it_again(self):
         for after, why in (([self.asked, message("$a", THEM, "yes", T + 9, thread_root="$q")], "has answered"),
                            (RuntimeError("offline"), "could not be read")):
@@ -545,12 +557,36 @@ class Ending(_Ws):
         with address("127.0.0.1"):
             self.assertIn("not public", self.done("https://example.com/x")[1])
         with address("8.8.8.8"):
-            with mock.patch("urllib.request.urlopen", side_effect=OSError("404")):
+            with mock.patch("urllib.request.OpenerDirector.open", side_effect=OSError("404")):
                 self.assertIn("does not answer", self.done("https://example.com/x")[1])
             with mock.patch("ag2space_links.app_origin_for", return_value="https://app.example"):
                 self.assertIn("inside the app", self.done("https://app.example/home/x")[1])
-            with mock.patch("urllib.request.urlopen"):
+            with mock.patch("urllib.request.OpenerDirector.open"):
                 self.assertEqual(self.done("https://example.com/x")[0], 0)
+
+    def test_a_page_that_leads_to_another_host_or_a_sign_in_address_is_refused(self):
+        def site(first, target):
+            def https_open(_handler, req):
+                moved = req.full_url == first
+                answer = urllib.response.addinfourl(io.BytesIO(b"x"), message_from_string(
+                    f"Location: {target}\n\n" if moved else "\n"), req.full_url, 302 if moved else 200)
+                answer.msg = ""
+                return answer
+            return mock.patch("urllib.request.HTTPSHandler.https_open", https_open)
+        page = "https://example.com/x"
+        public = mock.patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("8.8.8.8", 443))])
+        for link, target, why in ((page, "https://id.example.org/a", "leads to id.example.org"),
+                                  (page, "https://www.example.com/x", "leads to www.example.com"),
+                                  (page, "/users/sign_in?next=x", "leads to a sign-in page"),
+                                  (page, "/Login.php", "leads to a sign-in page"),
+                                  (page, "/x/", ""), (page, "/how-to-login-faster", ""),
+                                  ("https://example.com/docs/login", "/docs/login/", "")):
+            with self.subTest(target=target), public, site(link, target):
+                asks._change(self.ws, lambda rows: rows[0].update(state="open"))
+                code, said = self.done(link)
+                self.assertEqual(code, 2 if why else 0, said)
+                self.assertIn(why, said)
+                self.assertEqual("else the message that gave it to the owner" in said, bool(why))
 
     def test_only_a_later_task_of_the_owner_drops_it_and_that_answer_passes_the_gate(self):
         self.task("task-g", "forget it", access_tier="guest")
