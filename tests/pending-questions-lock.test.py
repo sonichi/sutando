@@ -154,6 +154,34 @@ class Lock(unittest.TestCase):
         self.assertEqual(ledger.under_lock(self.lock, another), (None, None))
         self.assertTrue(self.lock.is_dir())
 
+    def test_a_left_over_folder_of_ours_that_cannot_be_removed_ends_in_a_refusal(self):
+        """Its maker is gone, but the folder is not empty, or the system refuses: no write, and an end to the wait."""
+        def refused_in_time():
+            began = time.monotonic()
+            err = self.save(wait=0.3)               # also checks that the write did not run
+            took = time.monotonic() - began
+            self.assertIn("could not acquire", err or "")
+            self.assertIn(f"rmdir '{self.lock}'", err)
+            self.assertGreaterEqual(took, 0.3)
+            self.assertLess(took, 5)
+            self.assertTrue(self.lock.is_dir())
+
+        self.lock.mkdir()
+        inside = self.lock / "note"
+        inside.write_text("mine")
+        self.lock.chmod(ledger.OUR_FOLDER_MODE)
+        self.addCleanup(lambda: self.lock.exists() and self.lock.chmod(0o755))
+        with self.subTest("not empty"):
+            refused_in_time()
+            self.assertEqual(inside.read_text(), "mine")
+        self.lock.chmod(0o755)
+        inside.unlink()
+        self.lock.chmod(ledger.OUR_FOLDER_MODE)
+        with self.subTest("removal refused"), mock.patch.object(ledger.os, "rmdir", side_effect=PermissionError):
+            refused_in_time()
+        self.assertIsNone(self.save(), "once it can be removed, the next save goes through")
+        self.assertFalse(self.lock.exists())
+
     def test_the_error_says_what_stands_in_the_way(self):
         hour = 3600
         for name, age, words in (("a folder", 0, "has been there for 0 minutes"), ("one from the future", -hour, "is dated in the future")):
