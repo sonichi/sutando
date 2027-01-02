@@ -182,6 +182,55 @@ class ProbeOwnership(unittest.TestCase):
         self.assertEqual(RM.entries(self.ws, "claude"), [])
 
 
+class SeatList(unittest.TestCase):
+    """A worker's own menu is for its own cards; what it lacks is the model the core runs on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = Path(self.tmp.name)
+        self.accounts = {None: "a", SEAT_SESSION: "a", "sutando-worker-x": "a"}
+        for p in (mock.patch.object(core_limit_hold, "signed_in", lambda ws, seat=None: self.accounts[seat]),
+                  mock.patch("core_session_model.observed", lambda ws: self.core)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.core = None
+        RM.record(self.ws, "claude", RM.parse_picker(PICKER, "claude"))
+
+    def labels(self, seat=SEAT_SESSION, limited="Fable"):
+        return [RM.shown_as(e) for e in RM.offer(self.ws, "claude", None, limited, seat)]
+
+    OLD = ["Opus 5.5 (may cost extra)", "Sonnet 5 (1M context) (may cost extra)", "Haiku 4.5 (may cost extra)"]
+
+    def test_its_own_list_while_fresh_and_of_its_account_else_the_cores(self):
+        self.assertEqual(self.labels(), self.OLD)
+        own = [{"label": "Opus 7", "model": "Opus 7", "arg": "claude-opus-7"}]
+        RM.record(self.ws, "claude", own, seat=SEAT_SESSION)
+        self.assertEqual((self.labels(), self.labels(None), self.labels("sutando-worker-x")), (["Opus 7"], self.OLD, self.OLD))
+        key = RM.entries(self.ws, "claude", SEAT_SESSION)[0]["key"]
+        self.assertIsNone(RM.entry(self.ws, "claude", key), "its token opens nothing on the core's card")
+        self.accounts[SEAT_SESSION] = "b"
+        self.assertEqual(self.labels(), self.OLD, "read on another account")
+        self.accounts[SEAT_SESSION] = "a"
+        RM.record(self.ws, "claude", own, now=time.time() - RM.SEAT_LIST_S - 1, seat=SEAT_SESSION)
+        self.assertEqual(self.labels(), self.OLD, "too old")
+
+    def test_the_model_the_core_runs_is_offered_where_the_list_lacks_it(self):
+        self.core = "claude-opus-5-6"
+        self.assertEqual(self.labels(), ["Opus 5.6 (may cost extra)", *self.OLD], "it may be missing because it is billed extra")
+        self.assertEqual(self.labels(None), self.OLD, "the core's own card is as it was")
+        key = RM.entries(self.ws, "claude", SEAT_SESSION)[0]["key"]
+        self.assertEqual(RM.entry(self.ws, "claude", key, SEAT_SESSION)["arg"], "claude-opus-5-6", "the tap finds it")
+        self.assertNotIn("Opus 5.6", self.labels(limited="Opus"))
+        self.core = "claude-opus-5-5"
+        self.assertEqual(self.labels(), self.OLD, "listed already: once, as its menu says it")
+        for self.core in ("opus", "claude-sonnet-5[1m]", "gpt-6"):
+            self.assertEqual(self.labels(), self.OLD)
+        self.core = "claude-opus-5-5"
+        RM.record(self.ws, "claude", [{"label": "Opus 5.5", "model": "Opus 5.5", "arg": "claude-opus-5-5"}], seat=SEAT_SESSION)
+        self.assertEqual(self.labels(), ["Opus 5.5"])
+
+
 class OpaqueTokens(unittest.TestCase):
     def test_each_read_issues_new_tokens_so_a_tap_on_an_older_list_runs_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
