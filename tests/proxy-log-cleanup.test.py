@@ -44,9 +44,9 @@ class Logs(unittest.TestCase):
         self.ws = Path(box.name) / "ws"
         (self.ws / "logs").mkdir(parents=True)
         self.tmp = Path(box.name) / "tmp.log"
-        patch = mock.patch.object(plc, "TMP_LOG", self.tmp)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(plc, "TMP_LOG", self.tmp), mock.patch.object(plc, "_own_home", return_value=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.log = plc.files(self.ws)[0]
 
     def clean(self, *parts) -> bytes:
@@ -131,7 +131,15 @@ class TheFile(Logs):
         self.assertEqual(plc.run(self.ws), 1)
         with open(self.log, "ab") as f:
             f.write(PLAIN * 300)
+        self.assertIsNone(plc.run(self.ws), "only what was added is looked at, and nothing is said of it")
         self.assertFalse(plc.pending(self.ws))
+        with open(self.log, "ab") as f:
+            f.write(HEAD + ARGS + VALUE + b"\n" + PLAIN)
+        with mock.patch.object(plc, "entries", side_effect=plc.entries) as looked:
+            self.assertEqual(plc.run(self.ws), 1, "an entry added later is found")
+        self.assertGreater(looked.call_args.args[2], 4096)
+        self.assertNotIn(b"MADEUPWORDS", self.log.read_bytes())
+        self.assertEqual(json.loads((self.ws / "state" / plc.DONE).read_text())[str(self.log)]["entries"], 2)
         inode = self.log.stat().st_ino
         with open(self.log, "r+b") as f:
             f.write(HEAD + ARGS + VALUE)
@@ -161,10 +169,10 @@ class TheFile(Logs):
             p.write_bytes(HEAD + ARGS + VALUE)
         real = plc.clean
         for error in (PermissionError("no"), plc.Changed()):
-            def fails(path):
+            def fails(path, since=0):
                 if path == self.log:
                     raise error
-                return real(path)
+                return real(path, since)
             with self.subTest(error=error), mock.patch.object(plc, "clean", fails), contextlib.redirect_stdout(io.StringIO()) as out:
                 plc.run(self.ws)
                 self.assertRegex(out.getvalue(), r"^proxy-log-cleanup: credential-proxy\.log left for the next start \(\w+\)\n$")
@@ -191,6 +199,47 @@ class TheFile(Logs):
         self.addCleanup(os.close, fd)
         with mock.patch.object(plc, "CHUNK", 64), self.assertRaises(plc.Changed):
             list(plc.entries(fd, 1 << 20))
+
+    def test_a_file_emptied_and_filled_again_keeps_its_new_lines(self):
+        whole = PLAIN + HEAD + ARGS + VALUE + b"\n"
+        for at in (0, 1):       # before the first step, and between two
+            self.log.write_bytes(whole)
+            real, steps = plc._blank, []
+
+            def refilled(fd, start, end):
+                real(fd, start, end)
+                steps.append(1)
+                if len(steps) == at:
+                    self.log.write_bytes(PLAIN * 20)
+            finish = plc._finish
+
+            def first(fd, batch):
+                if at == 0:
+                    self.log.write_bytes(PLAIN * 20)
+                finish(fd, batch)
+            with self.subTest(at=at), mock.patch.object(plc, "_blank", refilled), mock.patch.object(plc, "_finish", first), \
+                    self.assertRaises(plc.Changed):
+                plc.clean(self.log)
+            self.assertEqual(self.log.read_bytes(), PLAIN * 20)
+
+    def test_a_record_that_cannot_be_kept_ends_nothing(self):
+        import local_record
+        for p in (self.log, self.tmp):
+            p.write_bytes(HEAD + ARGS + VALUE)
+        with mock.patch.object(local_record, "write_whole", side_effect=OSError("full")), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(plc.run(self.ws))
+        self.assertEqual(out.getvalue().count("left for the next start (OSError)"), 2)
+        self.assertNotIn(b"MADEUPWORDS", self.log.read_bytes() + self.tmp.read_bytes())
+
+    def test_the_tmp_log_is_left_out_under_another_home_folder(self):
+        mock.patch.stopall()
+        with mock.patch.dict(os.environ, {"HOME": str(self.ws)}):
+            self.assertEqual(plc.files(self.ws), [self.log, self.log.with_name(self.log.name + ".1")])
+        import pwd
+        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir}):
+            self.assertEqual(len(plc.files(self.ws)), 3)
+        with mock.patch.object(pwd, "getpwuid", side_effect=KeyError("no such uid")):
+            self.assertEqual(len(plc.files(self.ws)), 2)
 
     def test_a_second_run_at_the_same_time_leaves_it_to_the_first(self):
         from file_lock import try_lock_fd
@@ -226,7 +275,7 @@ class WhileOthersWrite(Logs):
     def test_a_run_cut_off_at_any_write_is_finished_by_the_next(self):
         whole = PLAIN + (HEAD + ARGS + json.dumps(json.loads(VALUE), indent=1).encode() + b"\nsecurity: stays\n" + PLAIN) * 3
         want = PLAIN + (blank(HEAD + ARGS + json.dumps(json.loads(VALUE), indent=1).encode()) + b"\nsecurity: stays\n" + PLAIN) * 3
-        real, writes = os.pwrite, 6
+        real, writes = os.pwrite, 9     # three for each: its later lines, the rest of the first, the first words
         for stop in range(writes + 1):
             with self.subTest(after=stop):
                 self.log.unlink(missing_ok=True)
@@ -264,7 +313,7 @@ class WhileOthersWrite(Logs):
                     seen.update(blank(HEAD + ARGS + VALUE) + b"\n")
         before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         env = {**os.environ, "TMPDIR": str(self.ws)}
-        code = f"import sys; sys.path.insert(0, {str(REPO / 'src')!r}); import proxy_log_cleanup as p, pathlib; p.TMP_LOG = pathlib.Path({str(self.tmp)!r}); sys.exit(p.main())"
+        code = f"import sys; sys.path.insert(0, {str(REPO / 'src')!r}); import proxy_log_cleanup as p, pathlib; p.TMP_LOG = pathlib.Path({str(self.tmp)!r}); p._own_home = lambda: True; sys.exit(p.main())"
         began = time.monotonic()
         r = subprocess.run([sys.executable, "-c", code, "--workspace", str(self.ws)], env=env, capture_output=True, text=True, timeout=120)
         took = time.monotonic() - began
