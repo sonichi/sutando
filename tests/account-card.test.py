@@ -3829,11 +3829,18 @@ class SelfRunClaudeHealth(SelfRunBase):
         def held_later(*a):
             asks.append(1)
             return "core" if len(asks) % 2 == 0 else held(*a)
+
+        def unlisted_later(*a):
+            asks.append(1)
+            if len(asks) % 2 == 0:
+                raise PermissionError("the workers' folder")
+            return held(*a)
         return {"too large": ([], 3000, "too large to write safely"),
                 "unwritten": ([], 10, "could not be written"),
                 "locked": ([second(locked)], 10, sg.MAY_BE_LOCKED),
                 "moved": ([second(lambda cdir: live(cdir) + " ")], 10, "changed while I was checking"),
                 "held": ([mock.patch.object(sg, "held_by", held_later)], 10, "is in use by the core"),
+                "unlisted": ([mock.patch.object(sg, "held_by", unlisted_later)], 10, "Couldn't switch: PermissionError."),
                 "settings": ([mock.patch.object(sg, "_put_identity", side_effect=OSError("disk"))], 10, "settings could not be updated")}
 
     def refused_after_a_renewal(self, save, name):

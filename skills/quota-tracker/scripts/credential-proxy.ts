@@ -286,11 +286,22 @@ function keychainAccount(service: string): string | null {
 	}
 }
 
-function writeCred(service: string, oauth: ClaudeOAuth): boolean {
+// Pure: the item's record with only its Claude sign-in replaced, all else (the sign-ins of
+// connected tools) kept. Null when `current` is not a record that holds one.
+export function recordWithCred(current: string, oauth: ClaudeOAuth): string | null {
+	let record: unknown;
+	try { record = JSON.parse(current.trim()); } catch { return null; }
+	if (typeof record !== 'object' || record === null || Array.isArray(record) || !('claudeAiOauth' in record)) return null;
+	return JSON.stringify({ ...record, claudeAiOauth: oauth });
+}
+
+export function writeCred(service: string, oauth: ClaudeOAuth): boolean {
 	try {
 		const acct = keychainAccount(service);
 		if (!acct) { console.error(`${ts()} [Proxy] keychain write: account not found`); return false; }
-		const payload = JSON.stringify({ claudeAiOauth: oauth });
+		// Read again here: another program may have changed the rest since the refresh began.
+		const payload = recordWithCred(readKeychainSecret(service), oauth);
+		if (payload === null) { console.error(`${ts()} [Proxy] keychain write: the current record can't be read, so it was left as it is`); return false; }
 		// execFileSync (args array, no shell) — value passed as a single argv
 		// element, so no quoting/injection surface. -U updates the item in place.
 		// (Value is briefly visible in `ps` to the same user — acceptable on a
@@ -302,7 +313,8 @@ function writeCred(service: string, oauth: ClaudeOAuth): boolean {
 		const back = readCredFromService(service);
 		return back?.oauth.accessToken === oauth.accessToken; // rotation-lockout read-back guard
 	} catch (e) {
-		console.error(`${ts()} [Proxy] keychain write FAILED:`, (e as Error).message);
+		const { status, code } = e as { status?: number | null; code?: string };
+		console.error(`${ts()} [Proxy] keychain write FAILED: ${status ?? code ?? 'unknown'}`);
 		return false;
 	}
 }
