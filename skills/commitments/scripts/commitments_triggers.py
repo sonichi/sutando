@@ -80,9 +80,9 @@ def _run(argv: List[str], timeout: float = CHECK_TIMEOUT) -> Tuple[int, str]:
     return p.returncode, p.stdout
 
 
-def _read_room(room: str) -> List[dict]:
+def _read_room(room: str, timeout: float = CHECK_TIMEOUT) -> List[dict]:
     rc, out = _run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"), "read", room,
-                    "--limit", "100"])
+                    "--limit", "100"], timeout)
     data = json.loads(out) if rc == 0 else {}
     if not data.get("ok"):
         raise RuntimeError(f"room read failed: {data.get('reason') or out.strip()[:200]}")

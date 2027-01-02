@@ -65,6 +65,26 @@ def _owner_message(h: dict) -> bool:
 
 def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     """(refusal or "", the body to publish)."""
+    refusal, body = _commitment(path, text, workspace)
+    return (refusal, body) if refusal else _open_ask(Path(path), body, workspace)
+
+
+def _open_ask(path: Path, body: str, workspace: Optional[Path]) -> Tuple[str, str]:
+    """open_asks' one question; nothing changes while it is off, and a fault of it holds no result."""
+    try:
+        import open_asks  # noqa: PLC0415
+        if not open_asks.on(open_asks.holder()):
+            return "", body
+        workspace = _workspace(workspace)
+        task_id, headers = _task_headers(path, workspace)
+        if headers is None or not _owner_message(headers):
+            return "", open_asks.MARKER.sub("", body)
+        return open_asks.gate(task_id, body, workspace)
+    except Exception:  # noqa: BLE001
+        return "", body
+
+
+def _commitment(path, text: str, workspace: Optional[Path]) -> Tuple[str, str]:
     path = Path(path)
     if text.lstrip().startswith("[deduped:"):
         return "", MARKER.sub("", text)

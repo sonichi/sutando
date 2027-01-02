@@ -322,6 +322,13 @@ $(cat "$f")
   done
 fi
 
+# `--waiting`: the tasks this hook would hold the turn for, one per line; records nothing.
+if [ "${1:-}" = "--waiting" ]; then
+  # shellcheck disable=SC2086
+  [ -z "$UNPROCESSED" ] || printf '%s\n' ${UNPROCESSED_NAMES:-unreadable}
+  exit 0
+fi
+
 if [ -n "$OWN_INBOX" ]; then
   BLOCK_REASON="Unprocessed tasks in $TASKS_DIR/"
 elif [ -n "${SUTANDO_INSTANCE_ID:-}" ]; then
