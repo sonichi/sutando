@@ -112,7 +112,7 @@ def cmd_resolve(args: list) -> int:
     ap.add_argument("--how", choices=("chat", "superseded", "expired"), default=None,
                     help="how it was closed when no option button was pressed; the row's Answer says so")
     ap.add_argument("--why", default=None, help="a short reason no answer is needed, shown on the closed "
-                    "card and the row")
+                    "card (on the row only in its room)")
     ap.add_argument("--chose", default=None, help="the option (id or exact label) the owner's words chose; "
                     "recorded and shown as 'Answered in chat: <label>', never carried out")
     ap.add_argument("--workspace", default=None, help=argparse.SUPPRESS)

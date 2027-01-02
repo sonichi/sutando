@@ -201,12 +201,34 @@ class Chose(Row):
             self.assertEqual(body.split("\n")[0], first, how)
             self.assertNotIn("needs a decision", body)
 
-    def test_a_reason_given_with_why_is_on_the_card_and_the_row(self):
+    def test_a_reason_given_with_why_is_on_the_card_and_kept_off_another_rooms_row(self):
         ok, msg = adapter.resolve(self.ws, "ask-1", "Resolved", how="superseded", why="this change  was dropped")
         self.assertTrue(ok, msg)
-        self.assertEqual(self.answer_cell(), "superseded, no answer given. this change was dropped")
+        self.assertEqual(self.answer_cell(), "superseded, no answer given")
         self.assertEqual(fallback_body(self.m.get(self.card.id)).split("\n")[0],
                          "Closed, no answer needed: this change was dropped")
+
+    def test_the_row_carries_a_reason_only_for_a_question_in_the_rows_own_room(self):
+        for n, (room, cell) in enumerate(((ROOM, "superseded, no answer given. dropped"),
+                                          ("!other:s", "superseded, no answer given"))):
+            ask = f"ask-{n + 1}"
+            self.m.cancel(self.card.id) if ask == "ask-1" else None
+            self.m.create(HumanRequirement(
+                kind="choice", runtime=cards.CARD_RUNTIME, message="Keep it?", guard=ask, room=room,
+                actions=[Action(id="approve", kind="confirmation", label="Approve")], subject={"ask_id": ask}))
+            ok, msg = adapter.resolve(self.ws, ask, "Resolved", how="superseded", why="dropped")
+            self.assertTrue(ok, msg)
+            self.assertEqual(self.answer_cell(ask), cell, room)
+
+    def test_the_reader_command_passes_why_on_and_its_refusals_hold(self):
+        reader = sys.modules[fallback_body.__module__] and __import__("pending_questions_reader")
+        with mock.patch.object(reader, "_adapter", lambda a: (adapter, None)):
+            run = lambda *more: reader.main(["resolve", "ask-1", "--workspace", str(self.ws), *more])
+            for bad in (["--how", "chat", "--why", "dropped"], ["--why", "x" * 121]):
+                self.assertEqual(run(*bad), 1, bad)
+                self.assertEqual(self.m.get(self.card.id).status, "pending")
+            self.assertEqual(run("--how", "superseded", "--why", "dropped"), 0)
+        self.assertEqual(self.m.get(self.card.id).closed_note(), "Closed, no answer needed: dropped")
 
     def test_why_is_refused_with_an_answer_or_when_long_and_nothing_changes(self):
         for kw in ({"chose": "Approve"}, {"how": "chat"}, {"how": "superseded", "why": "x" * 121}):

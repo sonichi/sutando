@@ -166,7 +166,7 @@ class Cards(unittest.TestCase):
                                 drive()
                                 drive()
                                 self.assertEqual(len(self.room.events), 1, self.room.events)
-                                words = {("decision", False): "answer me", ("decision", True): "Resolved",
+                                words = {("decision", False): "answer me", ("decision", True): "Closed",
                                          ("agent_card", False): "one", ("agent_card", True): "two"}[kind.__name__, changed]
                                 self.assertIn(words, *self.room.events.values())
                                 self.assertEqual((self.room.gets, self.other.gets), (0, 0), "the target was asked")

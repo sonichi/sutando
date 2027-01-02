@@ -330,6 +330,17 @@ ANSWERED_IN_CHAT = cards.ANSWERED_IN_CHAT
 CARD_CLOSED = {"chat": "Answered in chat", "expired": "Closed, no answer needed: it expired"}
 
 
+def _redacted(text) -> str:
+    from chat_redaction import redact_chat_body  # noqa: PLC0415
+    return " ".join(redact_chat_body(str(text)).split())
+
+
+def _card_room(manager, ask_id: str) -> Optional[str]:
+    """The room of the question's live card, None when no card names one."""
+    return next((r.room for r in manager.active() if r.runtime == cards.CARD_RUNTIME
+                 and ((r.subject or {}).get("ask_id") or r.guard) == ask_id and r.room), None)
+
+
 def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
     """The Answer cell for a close: the pressed option's label, the owner's typed words if there were
     any and the question's room is the one this store's rows live in (else only that a note is in the
@@ -344,6 +355,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
         return f"{ANSWERED_IN_CHAT}{answer['chose']}"
     if not answer.get("label"):
         said = HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        if answer.get("reason") and store_room and answer.get("room") == store_room:
+            return f"{said}. {_redacted(answer['reason'])}"   # another room's reason stays on its card
         return f"{said}. {answer['why']}" if answer.get("why") else said
     at = answer.get("at")
     when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
@@ -400,7 +413,8 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
     question's card can still be tapped, or when a tap already answered it. `chose` (an option's id or exact
     label of the live card; implies `chat`) only records and shows it, as "Answered in chat: <label>" on the
     row and the closed card: an unknown one is refused with nothing changed, and nothing is carried out.
-    `why` is a short reason for a close that answers nothing, shown on the row and the closed card.
+    `why` is a short reason for a close that answers nothing, shown on the closed card, and on the row only
+    when the question's room is the room the rows live in.
     The id of the question's card or row will do for `ask_id`."""
     reason = " ".join((why or "").split())
     if reason and (how == "chat" or chose or answer is not None):
@@ -425,13 +439,14 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
             return False, f"not closed: {why}"
     ok, msg = _close_row(workspace, ask_id, status,
                          answer if answer is not None
-                         else {"how": how, **({"chose": label} if label else {}), **({"why": reason} if reason else {})})
+                         else {"how": how, **({"chose": label} if label else {}),
+                               **({"reason": reason, "room": _card_room(manager, ask_id)} if reason else {})})
     if label and not ok:
         return False, (f"the card is closed as “{ANSWERED_IN_CHAT}{label}” but the row was not written: {msg}; "
                        "run the same command again to finish")
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
-            note = f"Closed, no answer needed: {reason}" if reason else CARD_CLOSED.get(how, "")
+            note = f"Closed, no answer needed: {_redacted(reason)}" if reason else CARD_CLOSED.get(how, "")
             gone = cards.retire_cards(manager, ask_id, note)
         except Exception as e:  # noqa: BLE001 — the row's close stands; a live card is only reported
             msg += f"; its decision card could not be retired ({type(e).__name__}: {e})"
