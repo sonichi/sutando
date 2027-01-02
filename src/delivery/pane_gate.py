@@ -37,6 +37,8 @@ CLI:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -414,12 +416,12 @@ def _without_command_list(capture: str, adapter: RuntimeAdapter) -> str:
     return "\n".join([*rows[:at + 1], *below[:end + 1], *kept])
 
 
-def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optional[str]:
+def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0, frame: bool = True) -> Optional[str]:
     """Why keys may not go to the composer although it is the last prompt line: the dialog or picker drawn
     below it, or that its frame is not on screen. None when only the runtime's own chrome stands there,
     whose clocks, counters and list of helpers change all the time and say nothing."""
     capture = _without_command_list(capture, adapter)
-    if not composer_frame_visible(frame_plain(capture, adapter), adapter):       # a coloured rule is read as one too
+    if frame and not composer_frame_visible(frame_plain(capture, adapter), adapter):       # a coloured rule is read as one too
         return "its frame is not on the screen"
     # The banner of a limit it waits out by itself carries a key hint of its own, and is no dialog.
     below = "\n".join(ln for ln in after_prompt(capture, adapter, width).splitlines() if not LIMIT_WAIT.search(ln))
@@ -948,15 +950,19 @@ def _unstaged(capture: Optional[str], adapter: RuntimeAdapter, staged: str, widt
     return "\n".join(rows)
 
 
+# The last row of a Claude Code dialog that came up while text stood in the input box: once the text is gone, keys answer it.
+_WAITS_FOR_THE_BOX = re.compile(r"\bSend or clear your message to answer\b")
 #: What may_key answers when a key may go; every other word is a state no key goes in.
 MAY = "may"
 
 
 def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", width: int = 0, limit: bool = False,
-            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None) -> tuple:
+            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None,
+            below_was: str = "") -> tuple:
     """(state, why, row, text): the one answer to whether a sender's key may go to the composer now, off one screen.
     MAY: it holds exactly `holds`, the pane still waits on the limit (asked with `limit`), below it stands only what
-    Claude Code is known to draw (`below` "known"; "dialog": no dialog) and the `cursor` (x, y) is in it. Else "unread",
+    Claude Code is known to draw (`below` "known"; "dialog": no dialog; "clear", to take the text out: none that waits for that either), or what stood there before (`below_was`, a
+    below_mark), and the `cursor` (x, y) is in it. Else "unread",
     "empty", "part" (a beginning of `holds`), "more" (`holds` and letters behind it), "other", "ended" (the pane waits no
     more), "away" (the cursor is elsewhere) or "below"."""
     capture, wrapped, rows = pane_composer.joined(capture, adapter, holds, width)
@@ -967,6 +973,8 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
     if cursor is not None and row < cursor[1] <= row + rows:
         cursor = (cursor[0], row)
     text = line.text
+    if not text and pane_composer.typed_below(capture, adapter):
+        return "other", "the input box holds other text below an empty row", row, text
     if text != holds:
         state = ("other" if not holds else "empty" if not text else "more" if text.startswith(holds)
                  else "part" if holds.startswith(text) else "other")
@@ -974,7 +982,13 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
     if limit and not (staged_stop_holds(capture, adapter, holds, or_sign_in_stop, width) if holds else
                       limit_holds(capture, adapter) or (or_sign_in_stop and stopped_by_sign_in(capture, adapter))):
         return "ended", "the pane no longer waits on the usage limit alone", row, text
-    why = unknown_below(capture, adapter, width, holds) if below == "known" else dialog_below(capture, adapter, width)
+    # Compared with what stood there before, Codex needs no footer: it can be switched off.
+    why = (unknown_below(capture, adapter, width, holds) if below == "known" else
+           dialog_below(capture, adapter, width, frame=not below_was))
+    if not why and below == "clear" and _WAITS_FOR_THE_BOX.search(" ".join(_SGR.sub("", "\n".join(capture.splitlines()[:row])).split())):
+        why = "a dialog waits for the box to be empty"
+    if not why and below_was and below_mark(capture, adapter, width) != below_was:
+        why = "what stands below it has changed"
     if why:
         return "below", why, row, text
     if cursor is not None and cursor[1] != row:
@@ -1015,6 +1029,24 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
 def codex_below(below: str) -> str:
     """What stands below Codex's box (after_prompt), without the key hints that change as a line is typed."""
     return "\n".join(_CODEX_HINT.sub("", row).strip(" ·") for row in below.splitlines()).rstrip()
+
+
+def below_mark(capture: str, adapter: RuntimeAdapter, width: int = 0) -> str:
+    """What stands below the composer as one short word, for a later look to compare."""
+    below = after_prompt(capture, adapter, width)
+    return hashlib.sha256((codex_below(below) if adapter is CODEX else below).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def asked_again(token: str, capture: str, cursor: tuple) -> bool:
+    """A may-key answer's question (its token), asked once more of a newer screen."""
+    token, with_account, account = token.partition(".")
+    runtime, holds, width, limit, or_stop, below, was = json.loads(base64.urlsafe_b64decode(token))
+    if may_key(capture, ADAPTERS[runtime], holds, width, limit, or_stop, below, cursor, was)[0] != MAY:
+        return False
+    if not with_account:
+        return True
+    from core_limit_hold import still_signed_in
+    return bool(account) and still_signed_in(account)
 
 
 def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
@@ -1236,7 +1268,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe", "in-box", "what-stands"):
+    for name in ("classify", "pending", "after", "below-mark", "dialog-below", "unknown-below", "safe", "in-box", "what-stands"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
@@ -1287,7 +1319,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     mk.add_argument("--width", type=int, default=0)
     mk.add_argument("--limit", action="store_true", help="the pane must still wait on a usage limit")
     mk.add_argument("--or-sign-in-stop", action="store_true")
-    mk.add_argument("--below", choices=("known", "dialog"), default="known")
+    mk.add_argument("--below", choices=("known", "dialog", "clear"), default="known")
+    mk.add_argument("--below-was", default="", help="what `below-mark` said before the typing")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -1400,6 +1433,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return EXIT_UNSAFE
         print(v.state)
         return 0
+    if a.cmd == "below-mark":
+        print(below_mark(_read_stdin(), adapter, a.width))
+        return 0
     if a.cmd == "after":
         below = after_prompt(*_joined(a, adapter))
         print(codex_below(below) if adapter is CODEX else below)
@@ -1415,8 +1451,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         at = at.split()
         cursor = (int(at[2]), int(at[3])) if len(at) == 5 and at[2].isdigit() and at[3].isdigit() else None
         state, why, _, held = (("unread", "the pane did not answer", None, "") if cursor is None else
-                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor))
-        print(state, len(held), why)
+                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor, a.below_was))
+        asked = [a.runtime, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, a.below_was]
+        print(state, len(held), base64.urlsafe_b64encode(json.dumps(asked).encode()).decode(), why)
         return 0 if state == MAY else EXIT_UNSAFE
     if a.cmd == "limit-holds":
         text = _read_stdin()

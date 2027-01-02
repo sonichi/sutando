@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -58,7 +59,8 @@ with open(sys.argv[1], "ab") as log:
         log.write(ctypes.string_at(text, got.value * 2))
         log.flush()
 '''
-# The same, drawn as Codex's input box: what is typed stands in the box, and Enter empties it.
+# The same, drawn as Codex's input box: what is typed stands in the box, and Enter empties it. Codex shows its
+# last row only while the box is empty.
 BOX = '''
 import ctypes, sys
 kernel, got, text = ctypes.windll.kernel32, ctypes.c_ulong(), ctypes.create_unicode_buffer(256)
@@ -69,7 +71,8 @@ assert kernel.SetConsoleMode(ctypes.c_void_p(kernel.GetStdHandle(-11)), 7)
 sys.stdout.reconfigure(encoding="utf-8")
 def draw(typed):
     hint = "\\x1b[2mAsk Codex to do anything\\x1b[0m"
-    print("\\x1b[2J\\x1b[H\\x1b[1m\\u203a\\x1b[0m " + (typed or hint) + "\\n\\n  gpt-5 \\u00b7 90% left", flush=True)
+    print("\\x1b[2J\\x1b[H\\x1b[1m\\u203a\\x1b[0m " + (typed or hint) + "\\n\\n  gpt-5 \\u00b7 90% left"
+          + "\\n  \\u2190 for agents \\u00b7 ? for shortcuts" * (not typed) + "\\x1b[1;%dH" % (3 + len(typed)), end="", flush=True)
 typed = sys.argv[2] if len(sys.argv) > 2 else ""
 draw(typed)
 with open(sys.argv[1], "ab") as log:
@@ -80,6 +83,21 @@ with open(sys.argv[1], "ab") as log:
         typed = "" if "\\r" in keys else typed + keys
         draw(typed)
 '''
+
+# The reader again, with its text and the cursor right behind it; a file named swap beside it changes the text alone.
+SWAP = '''
+import os, sys, threading, time
+def show(text):
+    sys.stdout.reconfigure(encoding="utf-8")
+    print("\\x1b[2J\\x1b[H" + text + "\\n\\n  gpt-5 \\u00b7 90%% left\\x1b[1;%dH" % (1 + len(text)), end="", flush=True)
+def watch():
+    while not os.path.exists(os.path.join(os.path.dirname(sys.argv[1]), "swap")):
+        time.sleep(.05)
+    time.sleep(.2)
+    show("\\u203a " + (open(os.path.join(os.path.dirname(sys.argv[1]), "swap")).read().strip() or "1. Go"))
+threading.Thread(target=watch, daemon=True).start()
+''' + READER.replace('print(sys.argv[2] if len(sys.argv) > 2 else "ready", flush=True)',
+                     'kernel.SetConsoleMode(ctypes.c_void_p(kernel.GetStdHandle(-11)), 7)\nshow(sys.argv[2])')
 
 
 class PsmuxIsThere(unittest.TestCase):
@@ -111,6 +129,7 @@ class RealPane(unittest.TestCase):
         self.tmp = Path(tmp.name)
         (self.tmp / "reader.py").write_text(READER, encoding="utf-8")
         (self.tmp / "box.py").write_text(BOX, encoding="utf-8")
+        (self.tmp / "swap.py").write_text(SWAP, encoding="utf-8")
         self.sock = (self.tmp / "t.sock").as_posix()
         self.addCleanup(self.tmux, "kill-server")
 
@@ -151,6 +170,12 @@ class RealPane(unittest.TestCase):
         # Long enough for a send the server still held to show up.
         time.sleep(3)
         self.assertEqual(self.typed(log), text)
+
+    @staticmethod
+    def asked(holds):
+        """The question of a sender's look: does Codex's box hold exactly this?"""
+        return subprocess.run([sys.executable, str(REPO / "src/delivery/pane_gate.py"), "may-key", "--runtime", "codex", f"--holds={holds}",
+                               "--below", "dialog"], input="%1 1 0 0 0\n", capture_output=True, text=True).stdout.split()[2]
 
     def run_argv(self, argv, **env):
         began = time.monotonic()
@@ -305,10 +330,52 @@ class RealPane(unittest.TestCase):
         out = pane_gate.deliver("hello", "one", "codex", self.sock, refuse_if_pending=True)
         self.assertEqual((out.status, out.code), ("sent", 0), out.message)
         self.arrives(log, "hello\r")
+        # Git Bash would rewrite this one as a path in the sender's question; Codex's box must hold it as it is.
+        out = pane_gate.deliver("/clear it", "one", "codex", self.sock, refuse_if_pending=True)
+        self.assertEqual((out.status, out.code), ("sent", 0), out.message)
+        self.arrives(log, "hello\r/clear it\r")
         _target, log, _pid = self.pane("half typed", name="two", program="box.py")
         out = pane_gate.deliver("hello", "two", "codex", self.sock, refuse_if_pending=True)
         self.assertEqual((out.status, out.code), ("pending", 5), out.message)
         self.assertIn("half typed", out.message)
+        self.nothing_more_arrives(log)
+
+    def test_another_screen_after_the_last_look_gets_no_enter(self):
+        # The cursor stands in the same place on both screens, so only what they show tells them apart.
+        target, log, _pid = self.pane("\u203a hello", program="swap.py")
+        x, y = self.tmux("display-message", "-p", "-t", target, "#{cursor_x} #{cursor_y}").stdout.split()
+        asked = self.asked("hello")
+        fence = "#{==:#{cursor_x} #{cursor_y},%s %s}" % (x, y)
+        args = ["-S", self.sock, "-t", target, "--tmux", TMUX, "--python", sys.executable, "--look-again", asked,
+                "--fence-keys", fence, "--", "Enter"]
+        self.assertEqual(keys.run_guarded(self.sock, args), 0)
+        self.arrives(log, "\r")
+        look = keys.windows_screen_check
+
+        def then_another_screen(*question):
+            allowed = look(*question)
+            (self.tmp / "swap").touch()
+            self.assertIn("1. Go", self.until(lambda: self.tmux("capture-pane", "-p", "-t", target).stdout,
+                                               lambda text: "1. Go" in text))
+            return allowed
+        with mock.patch.object(keys, "windows_screen_check", then_another_screen):
+            self.assertEqual(keys.run_guarded(self.sock, args), keys.WITHHELD)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", target, "#{cursor_x} #{cursor_y}").stdout.split(), [x, y])
+        self.nothing_more_arrives(log, "\r")
+
+    def test_a_cursor_that_moves_after_the_last_look_gets_no_enter(self):
+        # The server's own step, last look included, runs to its end and says yes; only then does the cursor move.
+        target, log, _pid = self.pane("\u203a hello", program="swap.py")
+        x, y = self.tmux("display-message", "-p", "-t", target, "#{cursor_x} #{cursor_y}").stdout.split()
+        fence = "#{==:#{cursor_x} #{cursor_y},%s %s}" % (x, y)
+        slow = self.tmp / "slow.cmd"
+        slow.write_text(f'@echo off\n"{sys.executable}" %*\nset said=%errorlevel%\n>"{self.tmp}\\said" echo %said%\n'
+                        f'echo hello there> "{self.tmp}\\swap"\nping -n 4 127.0.0.1 > nul\nexit /b %said%\n', encoding="ascii")
+        args = ["-S", self.sock, "-t", target, "--tmux", TMUX, "--python", str(slow), "--look-again", self.asked("hello"),
+                "--fence-keys", fence, "--", "Enter"]
+        self.assertEqual(keys.run_guarded(self.sock, args), keys.WITHHELD)
+        self.assertEqual((self.tmp / "said").read_text().strip(), "0")
+        self.assertIn("hello there", self.tmux("capture-pane", "-p", "-t", target).stdout)
         self.nothing_more_arrives(log)
 
     def test_senders_at_the_same_time_never_mix_their_text(self):

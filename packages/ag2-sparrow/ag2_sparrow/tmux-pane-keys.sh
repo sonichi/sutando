@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t TARGET [--timeout SECS] [--expected-pid PID] -- <send-keys args...>
 # tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t PANE [--timeout SECS] --fence PREDICATE ACTION
+# --look-again TOKEN, before --: on Windows pane_gate.py may-key's question is asked again right before the key.
 # Leaves pane mode and sends in one tmux step, bounded; or runs ACTION only while the format PREDICATE
 # holds for PANE, else orphans the ticket (exit 1, nothing sent). Exit: status, 124 revoked timeout,
 # 125 uncertain, 75 busy, 2 usage. The interpreter for the guard is the caller's, never a repo helper.
@@ -27,6 +28,7 @@ while [ $# -gt 0 ]; do
     --fence) FENCE_PRED="${2:?}"; FENCE_ACTION="${3:?}"; FENCED=1; shift 3 ;;
     --fence-keys) FENCE_PRED="${2:?}"; FENCED=keys; shift 2 ;;
     --account-answer) shift ;;
+    --look-again) : "${2:?}"; shift 2 ;;  # the guard's (tmux_pane_keys.py)
     --) shift; break ;;
     *) echo "tmux-pane-keys: unknown argument $1" >&2; exit 2 ;;
   esac
