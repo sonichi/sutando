@@ -42,9 +42,10 @@ It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to 
 | spec | fires when |
 | --- | --- |
 | `pr:OWNER/REPO#N:merged` | the PR is merged (`gh pr view`) |
+| `pr:OWNER/REPO#N:closed` | the PR is not open any more: merged, or closed without a merge |
 | `pr:OWNER/REPO#N:ready` | approved, not a draft, and no check red or still running (or already merged) |
 | `pr:OWNER/REPO#N:deployed[:WORKFLOW]` | merged, and a run of WORKFLOW (default: a workflow whose name has "deploy") on the merge commit concluded success |
-| any `pr:` event, the pull request closed without a merge | the row turns due once and says so: give it a new event or drop it |
+| any other `pr:` event, the pull request closed without a merge | the row turns due once and says so: give it a new event or drop it |
 | `time:<ISO with offset>` | that time has passed |
 | `reply:<room>/<@person>` | that person posted in the room after the row was made |
 | `reply:<room>/<$event>` | a message replying in or threaded on that event came after it |

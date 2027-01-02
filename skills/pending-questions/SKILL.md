@@ -56,6 +56,11 @@ count (`python3 src/pending_questions_reader.py summary`).
   question, and `--code-short` stands above the buttons after the size from GitHub. Each
   `--code "<part>: <before> -> <after>"` stands under Details. Without them the ask is refused (exit 3, nothing
   sent or recorded).
+- **A question can close by itself.** `--moot-when <trigger>` names what makes it pointless, in the grammar of
+  `src/state_triggers.py`, which the commitments skill uses too: `pr:OWNER/REPO#N:merged|closed|deployed`,
+  `time:<ISO with offset>`, `reply:<room>/<@agent>`. A `--kind merge` ask has one by default: every pull request
+  it is about (`--pr`) was merged or closed. A new commit is no reason. See
+  "Overtaken questions".
 - From a pool worker that acts as its own agent, the text ask is queued under the name
   `result_publish.worker_published_path` gives it (`.by-<worker>`, unless it is bound for
   Discord, Slack or Telegram, which deliver it themselves), so that worker's own lane asks as its
@@ -200,6 +205,27 @@ is a room question, for the core and every pool worker alike:
 
 Any other question with choices bound for s.space (no task, another conversation, no turn context,
 more than ten choices) is a decision card, as below.
+
+## Overtaken questions
+
+The reconcile pass (`src/check-pending-questions.py`, in the proactive loop's step 2, just before
+`commitments.py due`) looks at each open question that has triggers
+(`state/pending-questions-outbox/moot-triggers/<ask id>.json`, `scripts/pending_questions_moot.py`). When all of
+a question's triggers have fired:
+
+1. **The card closes**, with one line under it: `No longer needed: #123 is merged.` Only an unpressed card does.
+   A decision card is cancelled under the store lock a press takes. A room question is closed by the server
+   (`room.question.close`, reason `no_longer_needed`), which words the card's last line itself. A press that
+   arrives at the same moment wins, and the question then goes on as any answered one.
+2. **The row closes** as Resolved; its Answer reads `superseded, no answer given. No longer needed: …`. While the
+   room is unreachable the close is recorded here and the next pass applies it.
+3. **Whoever asked is told**: the server wakes the task behind a room question; any other asker gets a task file
+   (`source: pending-questions`), routed to the worker that asked. No answer is not a yes.
+
+A trigger that can't be read closes nothing: the pass names it and the next one looks again. Only the agent that
+asked may close a room question, so a worker's is not closed by the core's pass: that worker gets one task to run
+the pass itself. A question asked as text can't be taken back from the chat; its row closes. Questions asked
+without a trigger are left as they are.
 
 ## Decision cards (the ask)
 

@@ -330,6 +330,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`sparrowd.py`** — sparrowd launcher — the adapter edge that names concrete workers.
 - **`startup-runtime.sh`** — Runtime/credential decisions shared by startup and behavior-level tests.
 - **`startup.sh`** — Sutando startup — starts available services + the selected core CLI.
+- **`state_triggers.py`** — Triggers on outside state: structured specs only, each evaluated by a check that reads state.
 - **`station_stamp.py`** — The desktop's station stamp: what the running core's sutando-station server was started with.
 - **`status_ack_policy.py`** — Whether to send one task's initial status acknowledgement, what it says, and where it goes.
 - **`stop-child.sh`** — shellcheck shell=bash Stop a process that may miss a TERM: ask again, each time only while it is provably the same process.

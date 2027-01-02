@@ -662,6 +662,7 @@ class NamedActions(Base):
                          {"room.media.upload": "execute",
                           "room.message.redact": "execute", "room.question.answer": "execute",
                           "room.question.ask": "execute", "room.question.inspect": "read",
+                          "room.question.close": "execute",
                           "room.skills.shared.list": "read", "room.skills.shared.fetch": "read",
                           "room.skills.package.stage": "execute", "room.skills.publish": "execute",
                           "room.skills.install": "execute", "room.skills.install.confirm": "execute",

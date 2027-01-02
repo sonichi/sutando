@@ -37,6 +37,7 @@ CAPABILITY_SKILLS = ("agent-room-ops",)
 CLI_MODULE = "room_ops.py"
 INSPECT = "room.question.inspect"
 ASK = "room.question.ask"
+CLOSE = "room.question.close"
 FOUND, ABSENT, UNKNOWN = "found", "absent", "unknown"
 # The one terminal status that posts a question, and the one record that says nothing was sent.
 SUCCEEDED, NOT_STARTED, NOT_DISPATCHED = "succeeded", "not_started", "not_dispatched"
@@ -62,6 +63,14 @@ def platform_read(workspace, verb: str, room: str, name: str, arguments: Optiona
     from room_action_cli import call  # noqa: PLC0415
     return call(room_ops_cli(workspace), CAPABILITY_SKILLS, verb, room, name, arguments,
                 runner=runner, timeout=timeout)
+
+
+def platform_execute(workspace, room: str, name: str, arguments: dict, operation_id: str,
+                     runner=subprocess.run, timeout: float = READ_TIMEOUT_SEC) -> dict:
+    """One Action as this session's agent, for no task: the same shape as `platform_read`."""
+    from room_action_cli import call  # noqa: PLC0415
+    return call(room_ops_cli(workspace), CAPABILITY_SKILLS, "execute", room, name, arguments,
+                extra=("--no-task", "--operation-id", operation_id), runner=runner, timeout=timeout)
 
 
 def receipt(result) -> Optional[dict]:

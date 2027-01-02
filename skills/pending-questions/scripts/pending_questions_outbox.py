@@ -41,6 +41,7 @@ ROOM_ASKS_DIR = "room-asks"
 ROOM_ANSWERS_DIR = "room-answers"
 ROOM_CHOICES_DIR = "room-choices"
 ROOM_CLOSERS_DIR = "room-closers"
+MOOT_DIR = "moot-triggers"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -237,6 +238,25 @@ class RoomAnswers:
         return self._recs.write(ask_id, {
             "ask_id": ask_id, "receipt": kept,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
+
+    def entries(self) -> list:
+        return [(name, rec) for name, rec, _ in self._recs.entries()]
+
+    def delete(self, ask_id: str) -> None:
+        self._recs.delete(safe_ask_id(ask_id))
+
+
+class MootTriggers:
+    """What makes an open question pointless, kept until it is closed. Record: {"ask_id", "triggers", "question",
+    "asker", "card", "room_question", "created_at"}, then "reason" once they fired (saved before anything is
+    closed), "told" and "tries"; the file stem is the ask id."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / MOOT_DIR
+        self._recs = RecordDir(self.dir, lambda d: d.get("ask_id"))
+
+    def save(self, ask_id: str, rec: dict) -> Path:
+        return self._recs.write(safe_ask_id(ask_id), {**rec, "ask_id": ask_id})
 
     def entries(self) -> list:
         return [(name, rec) for name, rec, _ in self._recs.entries()]

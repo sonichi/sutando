@@ -17,7 +17,8 @@ its held entry; a held entry with no row waits (not yet in the room), or is done
 locally; a local close naming neither is `pending_close`. `unavailable: True` and `done: None`
 when the room cannot be read — never a zero. `reconcile_pass(workspace)` is the explicit pass
 (outbox replay, local closes, stale marks, the transitional legacy ingest, the history
-backfill, retiring the unclicked card of a row closed without `resolve`); `ask_owner` queues
+backfill, retiring the unclicked card of a row closed without `resolve`, and closing the questions that
+what they ask about has overtaken, `pending_questions_moot`); `ask_owner` queues
 and holds its new question before room work, then reconciles after its row is confirmed, and
 writes no row when
 the outbox could not hold the question; a confirmed row commits the history marker BEFORE
@@ -55,6 +56,7 @@ for _p in (REPO / "src", HERE):
         sys.path.insert(0, str(_p))
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
+import pending_questions_moot as moot
 import pending_questions_room_question as room_q
 from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices, RoomClosers
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
@@ -180,19 +182,45 @@ def reconcile_pass(workspace: Path, environ=None, manager=None) -> dict:
     ws = Path(workspace)
     store, where = room_store(ws, environ)
     if store is None:
-        return _room_question_pass(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
-                                        "errors": [f"room database: not used ({where})"]})
+        return _last_steps(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
+                                "errors": [f"room database: not used ({where})"]}, manager)
     try:
         out = reconcile_pending(store, ws, host_label())
     except Exception as e:  # noqa: BLE001
-        return _room_question_pass(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
-                                        "errors": [f"{type(e).__name__}: {e}"]})
+        return _last_steps(ws, {"flushed": [], "closed": [], "moved": [], "retired": [],
+                                "errors": [f"{type(e).__name__}: {e}"]}, manager)
     out["retired"] = []
     try:
         _retire_closed_cards(ws, store, manager, out["retired"])
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"decision cards: {type(e).__name__}: {e}")
-    return _room_question_pass(ws, out)
+    return _last_steps(ws, out, manager)
+
+
+def _last_steps(ws: Path, out: dict, manager) -> dict:
+    """What the pass does with or without a store: the room questions, then the questions that what they ask
+    about has overtaken (`out["overtaken"]`), after every answer already given was applied."""
+    out = _room_question_pass(ws, out)
+    try:
+        out["overtaken"], errors = moot.close_overtaken(
+            ws, lambda ask_id, why: resolve(ws, ask_id, "Resolved", manager, how="superseded", why=why),
+            lambda: _closed_ids(ws), REFUSED_PREFIX, manager)
+        out["errors"] += errors
+    except Exception as e:  # noqa: BLE001
+        out["overtaken"] = []
+        out["errors"].append(f"overtaken questions: {type(e).__name__}: {e}")
+    return out
+
+
+def _closed_ids(ws: Path) -> set:
+    """The questions closed here or by their row; a store that cannot be read adds none."""
+    ids = set(HeldRecords(ws).closes())
+    try:
+        store, _ = room_store(ws)
+        ids |= {e["ask_id"] for e in store.entries() if e["status"] in TERMINAL} if store is not None else set()
+    except Exception:  # noqa: BLE001
+        pass
+    return ids
 
 
 def _room_question_pass(ws: Path, out: dict) -> dict:
@@ -319,7 +347,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
     if how == "chat" and answer.get("chose"):
         return f"{ANSWERED_IN_CHAT}{answer['chose']}"
     if not answer.get("label"):
-        return HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        said = HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        return f"{said}. {answer['why']}" if answer.get("why") else said
     at = answer.get("at")
     when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
         if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
@@ -346,29 +375,29 @@ def _close_locally(ws: Path, ask_id: str, status: str, why: str, basis: Optional
 
 
 def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None, how: Optional[str] = None,
-            chose: Optional[str] = None) -> tuple:
+            chose: Optional[str] = None, why: str = "") -> tuple:
     """`_close_row`, then the question's decision card is retired once the row is closed (or recorded
     closed) or the room refuses the close, so no later click can read as a decision. The row's Answer
     cell says what closed it: `answer` ({label, at, words, room}: the option pressed), else `how` (chat,
     superseded, expired) or that the asking agent closed it with no button. `chat` is refused while the
     question's card can still be tapped, or when a tap already answered it. `chose` (an option's id or exact
     label of the live card; implies `chat`) only records and shows it, as "Answered in chat: <label>" on the
-    row and the closed card: an unknown one is refused with nothing changed, and nothing is carried out."""
+    row and the closed card: an unknown one is refused with nothing changed, and nothing is carried out. `why` follows `how` on the row."""
     manager = manager or cards.manager_for(workspace)
     label = None
     if chose:
         if how not in (None, "chat") or answer is not None:
             return False, "not closed: --chose goes with --how chat only; nothing changed"
         how = "chat"
-    if how == "chat" and (why := _card_decides(Path(workspace), ask_id)):
-        return False, why
+    if how == "chat" and (refusal := _card_decides(Path(workspace), ask_id)):
+        return False, refusal
     if chose:
         # The card closes first, under the store lock, so a tap and these words never both count.
-        label, why = cards.close_with_choice(manager, ask_id, chose)
+        label, refusal = cards.close_with_choice(manager, ask_id, chose)
         if label is None:
-            return False, f"not closed: {why}"
+            return False, f"not closed: {refusal}"
     ok, msg = _close_row(workspace, ask_id, status,
-                         answer if answer is not None else {"how": how, **({"chose": label} if label else {})})
+                         answer if answer is not None else {"how": how, **({"chose": label} if label else {}), **({"why": why} if why else {})})
     if label and not ok:
         return False, (f"the card is closed as “{ANSWERED_IN_CHAT}{label}” but the row was not written: {msg}; "
                        "run the same command again to finish")
@@ -621,7 +650,8 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None, store=None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
-              options=(), priority: str = "Medium", approve_note: str = "") -> dict:
+              options=(), priority: str = "Medium", approve_note: str = "",
+              moot_when=()) -> dict:
     """Hold (core), row, card or text, bounded reconcile, notify — each step reported, none raising.
     `store` is this adapter's store; None leaves the question in the outbox. No outbox record,
     no row: the question is still queued to the owner, and the report says it was not held. A
@@ -630,6 +660,8 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
     marks only itself."""
     from util_paths import host_label
     from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
+    for spec in moot_when:
+        moot.triggers.parse(spec)  # a bad one is refused before anything is asked
     ws = Path(workspace) if workspace else resolve_workspace(migrate=False)
     host = host or host_label()
     rec = None
@@ -673,6 +705,12 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
             except Exception as e:  # noqa: BLE001
                 rec = {"flushed": [], "closed": [], "moved": [], "errors": [f"{type(e).__name__}: {e}"]}
     out["reconcile"] = rec
+    if moot_when:
+        out["moot_when"] = list(moot_when)
+        try:
+            moot.watch(ws, out, moot_when)
+        except Exception as e:  # noqa: BLE001 — the owner is asked either way
+            out["moot_error"] = f"{type(e).__name__}: {e}"
     if urgency == "live":
         out["macos"], out["macos_fix"] = core_ask.notify_macos(f"Question: {question}")
     return out
@@ -1265,6 +1303,10 @@ def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
 
 def report_lines(out: dict) -> list:
     lines = core_ask.report_lines(out)
+    if out.get("moot_error"):
+        lines.append(f"closes by itself: NO — {out['moot_error']}; close it yourself when it is overtaken")
+    elif out.get("moot_when"):
+        lines.append(f"closes by itself: once {' and '.join(out['moot_when'])}, unless the owner answers first")
     rec = out.get("reconcile") or {}
     for err in rec.get("errors") or []:
         lines.append(f"reconcile: FAILED — {err}")

@@ -44,6 +44,7 @@ import commitments_gate as gate  # noqa: E402
 
 import commitments_store as store  # noqa: E402
 import commitments_triggers as triggers  # noqa: E402
+import state_triggers  # noqa: E402
 import connections  # noqa: E402
 
 import result_publish  # noqa: E402
@@ -348,6 +349,33 @@ class Triggers(unittest.TestCase):
             got = self.fired(f"pr:acme/widget#42:{event}", run=self.gh({"mergedAt": None, "state": "CLOSED"}))
             self.assertEqual(got, triggers.CLOSED, event)
         self.assertIs(self.fired("pr:acme/widget#42:merged", run=self.gh({"mergedAt": None, "state": "OPEN"})), False)
+
+    def test_pr_closed_fires_on_a_merge_or_a_close(self):
+        for pr, want in (({"mergedAt": None, "state": "OPEN"}, False), ({"mergedAt": None, "state": "CLOSED"}, True),
+                         ({"mergedAt": "2026-12-02T00:00:00Z", "state": "MERGED"}, True)):
+            self.assertIs(self.fired("pr:acme/widget#42:closed", run=self.gh(pr)), want, pr)
+
+    def test_what_happened_is_said_in_words_only_once_it_did(self):
+        merged = {"mergedAt": "2026-12-02T00:00:00Z", "mergeCommit": {"oid": "abc123"}, "state": "MERGED"}
+        shut, still = {"mergedAt": None, "state": "CLOSED"}, {"mergedAt": None, "state": "OPEN"}
+        ready = {**still, "isDraft": False, "reviewDecision": "APPROVED", "mergeable": "MERGEABLE"}
+        deploy = [{"workflowName": "Deploy prod", "conclusion": "success"}]
+
+        def said(spec, pr=None, runs=None, **env):
+            run = self.gh(pr, runs)
+            env.setdefault("run", lambda argv, timeout=60: (0, "") if argv[:3] == ["gh", "pr", "checks"] else run(argv))
+            return state_triggers.what_happened(triggers.parse(spec), self.CREATED, state_triggers.Env(**env))
+        for event, pr, runs, want in (
+                ("merged", merged, [], "#42 is merged"), ("closed", merged, [], "#42 is merged"),
+                ("closed", shut, [], "#42 was closed without a merge"), ("ready", ready, [], "#42 is ready to merge"),
+                ("deployed", merged, deploy, "#42 is merged and deployed"), ("deployed", merged, [], ""),
+                ("merged", shut, [], ""), ("closed", still, [], "")):
+            self.assertEqual(said(f"pr:acme/widget#42:{event}", pr, runs), want, event)
+        at = "time:2026-12-24T09:00:00+00:00"
+        self.assertEqual(said(at, now=lambda: datetime(2026, 12, 24, 9, tzinfo=timezone.utc)), "its time has passed")
+        self.assertEqual(said(at, now=lambda: datetime(2026, 12, 24, 8, tzinfo=timezone.utc)), "")
+        with self.assertRaises(RuntimeError):
+            said("reply:!room:hs/@sam:hs")
 
     def test_pr_merged_and_deployed(self):
         merged = {"mergedAt": "2026-12-02T00:00:00Z", "mergeCommit": {"oid": "abc123"}}
