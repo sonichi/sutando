@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 REPO = Path(os.environ.get("RECOVERY_TEST_REPO", Path(__file__).resolve().parents[1]))
@@ -43,6 +44,7 @@ class RecoveryTests(unittest.TestCase):
             "›\ngpt-test · 100% left", "› " + recovery.BOOTSTRAP_PROMPT + "\ngpt-test · 100% left"]).start()
         self.send = mock.patch.object(recovery, "send_keys", return_value=0).start()
         self.identity = mock.patch.object(recovery, "same_incarnation", return_value=True).start()
+        mock.patch.object(recovery, "os", SimpleNamespace(name="posix", environ={})).start()   # the route typed here
         self.addCleanup(mock.patch.stopall)
 
     def publish(self, record):
@@ -60,7 +62,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(self.attempt())
         self.assertFalse(self.attempt())
         self.assertEqual([call.args[-1] for call in self.send.call_args_list],
-                         [recovery.BOOTSTRAP_PROMPT, "C-m"])
+                         [recovery.BOOTSTRAP_PROMPT, recovery.SUBMIT_KEY])
 
     def test_a_probe_in_the_boxed_composer_is_submitted(self):
         rule = "\x1b[38;5;244m" + "─" * 80
@@ -71,7 +73,7 @@ class RecoveryTests(unittest.TestCase):
                                    glyph + recovery.BOOTSTRAP_PROMPT + below]
         self.assertTrue(self.attempt())
         self.assertEqual([call.args[-1] for call in self.send.call_args_list],
-                         [recovery.BOOTSTRAP_PROMPT, "C-m"])
+                         [recovery.BOOTSTRAP_PROMPT, recovery.SUBMIT_KEY])
 
     def test_an_empty_composer_in_an_unknown_frame_is_left_untouched_and_unclaimed(self):
         rule = "\x1b[38;5;244m" + "─" * 80
@@ -110,7 +112,7 @@ class RecoveryTests(unittest.TestCase):
     def test_terminal_error_allows_only_one_probe_and_never_grants_ready(self):
         self.assertFalse(ready(self.ws, "core", INCARNATION, now=self.now))
         self.assertTrue(self.attempt())
-        self.assertEqual([x.args[-1] for x in self.send.call_args_list], [recovery.BOOTSTRAP_PROMPT, "C-m"])
+        self.assertEqual([x.args[-1] for x in self.send.call_args_list], [recovery.BOOTSTRAP_PROMPT, recovery.SUBMIT_KEY])
         self.assertFalse(self.attempt())
         self.assertFalse(ready(self.ws, "core", INCARNATION, now=self.now))
         self.assertEqual(self.send.call_count, 2)
@@ -170,19 +172,20 @@ class RecoveryTests(unittest.TestCase):
 
     def test_subprocess_cli_uses_string_workspace_and_never_reuses_a_grant(self):
         wrapper = self.ws / "recovery-cli.py"
-        wrapper.write_text("import sys\nfrom pathlib import Path\n"
+        wrapper.write_text("import sys\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
                            + "sys.path.insert(0, " + repr(str(REPO / "src")) + ")\n"
                            + '''from delivery import codex_recovery as recovery
 root = Path(sys.argv[1])
 panes = iter(["›\\ngpt-test · 100% left",
               "› " + recovery.BOOTSTRAP_PROMPT + "\\ngpt-test · 100% left"])
+recovery.os = SimpleNamespace(name="posix", environ={})
 recovery.capture = lambda *args: next(panes)
 recovery.same_incarnation = lambda incarnation: True
 def send(*args):
     assert (root / "state/codex-recovery.json").is_file()
-    assert args[-1] in (recovery.BOOTSTRAP_PROMPT, "C-m")
+    assert args[-1] in (recovery.BOOTSTRAP_PROMPT, recovery.SUBMIT_KEY)
     with (root / "keys").open("a") as stream:
-        stream.write("enter\\n" if args[-1] == "C-m" else "paste\\n")
+        stream.write("enter\\n" if args[-1] == recovery.SUBMIT_KEY else "paste\\n")
     return 0
 recovery.send_keys = send
 raise SystemExit(recovery.main())
@@ -307,6 +310,7 @@ class RenderBoundaryTests(unittest.TestCase):
         mock.patch.object(recovery, "same_incarnation", side_effect=lambda _: self.identity).start()
         mock.patch.object(recovery, "send_keys", side_effect=self.send).start()
         mock.patch.object(recovery.subprocess, "run", side_effect=self.tmux).start()
+        mock.patch.object(recovery, "os", SimpleNamespace(name="posix", environ={})).start()   # the route typed here
         self.addCleanup(mock.patch.stopall)
 
     def sleep(self, seconds):
@@ -335,7 +339,7 @@ class RenderBoundaryTests(unittest.TestCase):
 
     def test_async_tmux_render_waits_for_exact_probe_without_repasting(self):
         self.assertTrue(self.attempt())
-        self.assertEqual(self.keys, [recovery.BOOTSTRAP_PROMPT, "C-m"])
+        self.assertEqual(self.keys, [recovery.BOOTSTRAP_PROMPT, recovery.SUBMIT_KEY])
         self.assertGreaterEqual(self.elapsed, self.render_at)
         self.assertIn((0.0, ""), self.frames[1:])
         grant = (self.ws / "state/codex-recovery.json").read_bytes()
@@ -347,7 +351,7 @@ class RenderBoundaryTests(unittest.TestCase):
         self.partial = True
         self.assertTrue(self.attempt())
         self.assertEqual(self.frames[-1][1], recovery.BOOTSTRAP_PROMPT)
-        self.assertEqual(self.keys, [recovery.BOOTSTRAP_PROMPT, "C-m"])
+        self.assertEqual(self.keys, [recovery.BOOTSTRAP_PROMPT, recovery.SUBMIT_KEY])
 
     def test_no_render_times_out_once_with_no_enter(self):
         self.render_at = 10
@@ -448,11 +452,12 @@ class TransportBoundaryTests(unittest.TestCase):
         record, sent = failed_record(time.time()), []
         shown = lambda text: f"\x1b[0;1m›\x1b[0m {text}\x1b[0m\n\x1b[0m\n\x1b[0m  gpt-test · 100% left\x1b[0m\n\x1b[0m\n"
         with tempfile.TemporaryDirectory() as ws, mock.patch.object(recovery, "candidate", return_value=record), \
+                mock.patch.object(recovery, "os", SimpleNamespace(name="posix", environ={})), \
                 mock.patch.object(recovery, "same_incarnation", return_value=True), \
                 mock.patch.object(recovery, "capture", side_effect=[shown(""), shown(recovery.BOOTSTRAP_PROMPT)]), \
                 mock.patch.object(recovery, "send_keys", side_effect=lambda *a: sent.append(a[3:]) or 0):
             self.assertTrue(recovery.recover(ws, "core", INCARNATION, "socket", "%7"))
-        self.assertEqual(sent, [("-l", "--", recovery.BOOTSTRAP_PROMPT), ("C-m",)])
+        self.assertEqual(sent, [("-l", "--", recovery.BOOTSTRAP_PROMPT), (recovery.SUBMIT_KEY,)])
 
     def test_capture_preserves_terminal_attributes_and_propagates_transport_failure(self):
         pane = "›\n\x1b[2mgpt-test · 100% left\x1b[0m\n"

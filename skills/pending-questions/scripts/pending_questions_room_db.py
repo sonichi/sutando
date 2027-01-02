@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import asyncio
 import json
 import os
@@ -56,6 +56,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
+from pending_questions_ended import withdraw_ended
 from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices, RoomClosers
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
@@ -192,19 +193,35 @@ def reconcile_pass(workspace: Path, environ=None, manager=None) -> dict:
         _retire_closed_cards(ws, store, manager, out["retired"])
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"decision cards: {type(e).__name__}: {e}")
-    return _room_question_pass(ws, out)
+    return _room_question_pass(ws, out, manager)
 
 
-def _room_question_pass(ws: Path, out: dict) -> dict:
-    """The pass's room-question part: requested questions never linked are looked up, and confirmed
-    answers still held are applied. `out["room_questions"]` lists what changed; a failure is an error."""
+def _room_question_pass(ws: Path, out: dict, manager=None) -> dict:
+    """The pass's room-question part: requested questions never linked are looked up, confirmed
+    answers still held are applied, and then questions that need no answer any more are withdrawn.
+    `out["room_questions"]` lists what changed; a failure is an error."""
     try:
         out["room_questions"] = [f"{a}: {msg}" for a, verdict, msg in reconcile_room_asks(ws) if verdict != "waiting"]
         out["room_questions"] += [f"{r['ask_id']}: {r['message']}" for r in apply_room_answers(ws)]
     except Exception as e:  # noqa: BLE001
         out.setdefault("room_questions", [])
         out["errors"].append(f"room questions: {type(e).__name__}: {e}")
+    try:
+        done, errors = withdraw_ended(ws, _close_for_good, manager)
+        out["room_questions"] += done
+        out["errors"] += errors
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"questions no longer needed: {type(e).__name__}: {e}")
     return out
+
+
+def _close_for_good(ws: Path, ask_id: str, why: str) -> tuple:
+    """Close a withdrawn question's row: (whether this closed it, message, whether nothing is left to do). A
+    close recorded here that no row has yet stays as it is, with its own reason."""
+    if ask_id in HeldRecords(ws).closes():
+        return False, f"{ask_id} is closed already; the next reconcile applies it to the row", True
+    ok, msg = _close_row(ws, ask_id, "Resolved", {"how": "superseded", "why": why})
+    return ok, msg, ok or msg.startswith(REFUSED_PREFIX)
 
 
 def _retire_closed_cards(ws: Path, store, manager, gone: list) -> None:
@@ -319,7 +336,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
     if how == "chat" and answer.get("chose"):
         return f"{ANSWERED_IN_CHAT}{answer['chose']}"
     if not answer.get("label"):
-        return HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        said = HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        return f"{said}. {answer['why']}" if answer.get("why") else said
     at = answer.get("at")
     when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
         if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
@@ -621,7 +639,8 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None, store=None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
-              options=(), priority: str = "Medium") -> dict:
+              options=(), priority: str = "Medium", kind: Optional[str] = None,
+              pr: Optional[str] = None) -> dict:
     """Hold (core), row, card or text, bounded reconcile, notify — each step reported, none raising.
     `store` is this adapter's store; None leaves the question in the outbox. No outbox record,
     no row: the question is still queued to the owner, and the report says it was not held. A
@@ -639,7 +658,7 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
                  "open it any time from that room. Questions are sent to you as they come up, not on a schedule.")
     link = getattr(store, "link", None) if store is not None else None
     out = core_ask.queue_question(question, context, task_file, ws, host, now, link, intro,
-                                  default_action, reason, options, priority)
+                                  default_action, reason, options, priority, kind=kind, pr=pr)
     out.update({"reconcile": rec, "record": None, "db_error": out["outbox_error"], "link": link,
                 "macos": None, "macos_fix": None, "history_error": None})
     if (out["proactive_file"] or out["card"]) and intro:
@@ -867,7 +886,16 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
         raise ValueError(f"{question_id} is not shown to be the question {ask_id}'s own operation posted"
                          + ("" if state == room_q.ABSENT else " (its records could not all be read; a later "
                                                               "reconcile pass links it once they can)"))
-    return _link(ws, ask_id, found)
+    out = _link(ws, ask_id, found)
+    _withdraw_replaced(ws)
+    return out
+
+
+def _withdraw_replaced(ws: Path) -> None:
+    """A room question that has just been posted takes the place of an older one like it. What fails here is
+    done, or reported, by the next pass, which also does this for a card once it is posted."""
+    with suppress(Exception):
+        withdraw_ended(ws, _close_for_good, only_replaced=True)
 
 
 def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:

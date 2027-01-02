@@ -40,6 +40,7 @@ NEEDED = (
     "src/agent/core-window.sh",
     "src/agent/core-monitor.sh",
     "src/agent/launch-path.sh",
+    "src/agent/host-proc.sh",
     "src/core_runtime_record.py",
     "src/result_publish.py",
     "src/agent/task-event-handler-lookup.sh",

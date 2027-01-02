@@ -87,6 +87,11 @@ def session_asker(environ=None) -> str:
     return env.get("SUTANDO_WORKER_ID") or env.get("SUTANDO_INSTANCE_ID") or CORE
 
 
+def asker_of(subject: dict) -> str:
+    """The session a card's subject names: the one that sent it."""
+    return subject.get("asker") or subject.get("by_worker") or CORE
+
+
 def asker_gone(workspace, asker: str) -> bool:
     """A valid roster shows the worker that asked as retired, or no longer has it. A stopped worker is still
     in it, and a missing or unreadable roster proves nothing: each keeps its answers, however long."""
@@ -247,7 +252,7 @@ def answered_cards(manager) -> list:
                     "question": req.message, "tapped_at": req.updated_at,
                     "words": redact_chat_body(words_with(req, req.chosen_action, req.answer)) or None,
                     "room": req.room or None,
-                    "asker": subject.get("asker") or subject.get("by_worker") or CORE,
+                    "asker": asker_of(subject),
                     "claim": dict(subject.get("claim") or {})})
     return out
 
@@ -311,14 +316,15 @@ def _save_unhanded(manager, hitl_id: str, change) -> Optional[dict]:
         return new if new == claim or stamp_claim(manager, hitl_id, new) else None
 
 
-def cancel_if_pending(manager, hitl_id: str) -> bool:
-    """Cancel the card only while it is still unclicked, re-read under the store lock a click takes."""
+def cancel_if_pending(manager, hitl_id: str, note: str = "") -> bool:
+    """Cancel the card, with `note` as its last line, only while it is still unclicked, re-read under the store
+    lock a click takes."""
     from hitl.schema import STATUS_PENDING  # noqa: PLC0415
     with manager.store.locked():
         req = manager.get(hitl_id)
         if req is None or req.status != STATUS_PENDING:
             return False
-        manager.cancel(hitl_id)
+        manager.cancel(hitl_id, *([note] if note else []))
         return True
 
 

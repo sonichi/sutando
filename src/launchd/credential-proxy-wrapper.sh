@@ -103,6 +103,13 @@ kill_stale_holder() {
 
 kill_stale_holder
 
+# Clean up old proxy logs, once per file, in the background: the proxy starts without waiting for it.
+(
+    . "$REPO_ROOT/scripts/python-binary.sh"
+    _PY="$(resolve_python "$REPO_ROOT")"
+    [ -z "$_PY" ] || exec "$_PY" "$REPO_ROOT/src/proxy_log_cleanup.py"
+) < /dev/null &
+
 # G1.5 node-bundle (Codex re-review F1b): the wrapper enforces the SAME
 # resolver + fail-closed + mode contract as startup.sh. node-bin exits 1 on a
 # set-but-invalid SUTANDO_NODE — that is a desktop packaging error and the

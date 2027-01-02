@@ -268,11 +268,15 @@ def _when(at: float, now: float) -> str:
     return core_quota_notice.reset_from_epoch(at, now)
 
 
-def owner_line(left: str, reset: str, to: str, refused: list, stays: str = "") -> str:
-    """`stays`: what may keep the core from going back: a sign-in left unsaved, workers still on that account."""
+MAY_NOT_WORK = "{label}'s saved sign-in may no longer work; sign in again if switching to it fails."
+
+
+def owner_line(left: str, reset: str, to: str, refused: list, stays: str = "", unsure: str = "") -> str:
+    """`unsure`: the accounts whose renewed sign-in was lost on the way (MAY_NOT_WORK). `stays`: what may keep the core from going back: a sign-in left unsaved, workers still on that account."""
     said = f"{left} hit its usage limit{f' (resets {reset})' if reset else ''}, so I switched to {to}."
     for label in refused:
         said += f" {label}'s saved sign-in no longer works; sign in again to use it."
+    said += f" {unsure}" if unsure else ""
     return f"{said} {stays}" if stays else said
 
 
@@ -372,7 +376,7 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
         # Kept before the switch: one cut off part-way is not made again inside the gap.
         led["last"] = {"at": now, "from": current, "to": "", "by": seat or "core"}
         _keep(ws, led, now)
-        refused, to, words = [], None, ""
+        refused, to, words, unsure = [], None, "", ""
         for row in tries:
             if signins.current_key(cdir) != current:
                 break
@@ -380,11 +384,13 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             if ok is True:
                 to = row
                 break
+            if signins.said_renewal(words):
+                unsure = f"{unsure} {MAY_NOT_WORK.format(label=row['label'])}".strip()
             if signins.said_moved(words) or signins.current_key(cdir) != current:
                 break
             if not signins.left_unchanged(ok, str(words)):
                 # The folder may be part-way: the ledger keeps the try, and the card shows what is there.
-                return {"status": UNCONFIRMED, "refused": len(refused)}
+                return {"status": UNCONFIRMED, "refused": len(refused), **({"note": unsure} if unsure else {})}
             if signins.said_locked(words):
                 break  # every other account's copy is in the same Keychain, and each read waits as long
             if any(r["key"] == row["key"] and r["dead"] for r in signins.saved(ws, cdir, current)):
@@ -394,12 +400,12 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             led["last"] = last
             _keep(ws, led, now)
             gone = signins.current_key(cdir) != current or signins.said_moved(words)
-            return {"status": MOVED if gone else NONE, "refused": len(refused)}
+            return {"status": MOVED if gone else NONE, "refused": len(refused), **({"note": unsure} if unsure else {})}
         led["last"]["to"] = to["key"]
         _keep(ws, led, now)
         moves()
         said = reset or (_when(float(reset_at), now) if reset_at else "")
         stays = signins.no_way_back(left, signins.workers_on(ws, cdir, current), left=True)
         kept = " ".join(w for w in (signins.said_left_unsaved(str(words)), stays) if w)
-        told = tell(ws, owner_line(left, said, to["label"], refused, kept), now)
+        told = tell(ws, owner_line(left, said, to["label"], refused, kept, unsure), now)
         return {"status": SWITCHED, "from": current, "to": to["key"], "refused": len(refused), "told": bool(told)}

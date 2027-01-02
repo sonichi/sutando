@@ -58,6 +58,7 @@ stop_child_say() { printf '%s\n' "$*" >&2; }
 
 # stop_child_group <pid> [<seconds>] [<log function>]: TERM each second to a child of this shell and the group it
 # leads until it is reaped; KILL after <seconds> (30), which must outlast its slowest cleanup. 1: still there.
+# With STOP_LEADER_ONLY set the child alone gets the TERMs, and its group only the KILL.
 # One loop here, not a sender beside `wait`: a second process could still signal the pid after bash reaped it.
 stop_child_group() {
   local pid="$1" limit=$((${2:-30} * 10)) say="${3:-stop_child_say}" pass=0 sig=TERM
@@ -70,7 +71,9 @@ stop_child_group() {
       return 1
     fi
     # The leader alone in the short time before it has a group of its own.
-    [ $((pass % 10)) -ne 0 ] || kill "-$sig" "-$pid" 2>/dev/null || kill "-$sig" "$pid" 2>/dev/null || true
+    if [ $((pass % 10)) -ne 0 ]; then :
+    elif [ -n "${STOP_LEADER_ONLY:-}" ] && [ "$sig" = TERM ]; then kill -TERM "$pid" 2>/dev/null || true
+    else kill "-$sig" "-$pid" 2>/dev/null || kill "-$sig" "$pid" 2>/dev/null || true; fi
     pass=$((pass + 1))
     sleep 0.1
   done

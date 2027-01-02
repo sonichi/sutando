@@ -7,7 +7,7 @@ Usage:
       [--task-file <workspace>/tasks/task-<id>.txt] \
       [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA" \
        --acts-on-answer self] \
-      [--kind merge|other --users-get-it "next release" --work-together "<why>"] \
+      [--kind merge|other --pr <link or owner/repo#N> --users-get-it "next release" --work-together "<why>"] \
       [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
   python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
   python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
@@ -256,6 +256,13 @@ def follow_up(ap, args) -> int:
     return 0
 
 
+def _pr(text: str) -> str:
+    m = re.fullmatch(r"(?:https?://github\.com/)?([\w.-]+/[\w.-]+)(?:/pull/|#)(\d+)/?", text.strip(), re.I)
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a pull request: {text!r}; use its full link or owner/repo#N")
+    return f"{m[1]}#{m[2]}"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Send a pending question to the owner and record it.")
     ap.add_argument("question", nargs="?", default="")
@@ -274,7 +281,12 @@ def main(argv=None) -> int:
     ap.add_argument("--kind", choices=("merge", "other"), default=None,
                     help="merge: this card asks to merge a pull request; ask as soon as the change exists, in "
                          "parallel with its reviews, and say on the card that it merges only once approved. "
-                         "other: it does not")
+                         "other: it does not. With --pr, a merge card is withdrawn once that pull request is merged or "
+                         "has been closed for an hour")
+    ap.add_argument("--pr", type=_pr, default=None, metavar="LINK",
+                    help="the pull request this question is about, as its link or owner/repo#N. The same question with "
+                         "the same context and choices asked again about it for the same task closes the older one. With "
+                         "--work-together it withdraws nothing: the other pull requests may still be open")
     ap.add_argument("--users-get-it", default=None,
                     help="when users get the change, e.g. 'live on merge', 'next release'")
     ap.add_argument("--work-together", metavar="WHY", default=None,
@@ -343,6 +355,11 @@ def main(argv=None) -> int:
         return 0
     kw = dict(context=args.context, urgency=args.urgency, task_file=args.task_file, workspace=ws,
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
+    if args.kind and "kind" in inspect.signature(mod.ask_owner).parameters:
+        kw["kind"] = args.kind
+    # One about several pull requests isn't over when this one is.
+    if args.pr and args.work_together is None and "pr" in inspect.signature(mod.ask_owner).parameters:
+        kw["pr"] = args.pr
     store, where = mod.room_store(ws)
     if store is None:
         print(f"room database: not used ({where}); the question is held in the outbox")

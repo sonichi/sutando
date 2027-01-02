@@ -83,6 +83,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`codex_host_instructions.py`** — Give a Codex core the instructions its desktop host ships beside the checkout.
 - **`codex_project_trust.py`** — Record the Codex core's own checkout as a trusted project before launch.
 - **`codex_rpc.py`** — JSON-RPC 2.0 over a child's stdio, the client every Codex app-server caller uses (the seat, the account lookup): one JSON object per line, responses matched to requests by id.
+- **`composer-keys.sh`** — Guard tmux keys for Claude Code and Codex against changes to the pane, cursor or input text.
 - **`connections.py`** — Connections: the install's directory of homeserver gateways, one row per bridge instance.
 - **`context-drop.sh`** — Sutando context drop — triggered by macOS hotkey via Automator Quick Action.
 - **`context_resume.py`** — Extract recent conversation turns from a Claude Code transcript (.jsonl).
@@ -252,6 +253,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`progress_route.py`** — Where a task-progress update may be delivered: one provider-neutral verdict.
 - **`progress_stream.py`** — Progress-streaming helpers for the messaging bridges (issue: Hermes-style streaming tool output, 2026-06-05).
 - **`prompt_excerpt.py`** — What the owner must read from a blocked terminal pane: the prompt minus the chrome around it.
+- **`proxy_log_cleanup.py`** — Clean up old credential-proxy logs, once per file: entries in the form of an earlier version are blanked.
 - **`python-binary.ts`** — Resolve a python3 interpreter that will actually run.
 - **`quiet_args.py`** — argparse without the words that were typed: a line it refuses can hold a login or a message, and its output can end in a start log.
 - **`quota_availability.py`** — Shared authority for whether Claude quota telemetry is usable.
@@ -427,6 +429,8 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`web-voice-transport.ts`** — web-voice-transport — the framework-agnostic browser voice-client CORE.
 - **`wedge_probes.py`** — Watcher and standby wedge signatures for the shared wedge detector: pure probes that publish nothing.
 - **`window-rows.sh`** — Sourced: a taller tmux window while one line is typed and confirmed.
+- **`windows_file_holders.py`** — Which of a process's files it holds open, on Windows: what `lsof -p` answers elsewhere.
+- **`windows_process.py`** — What Windows records about a process, read through the system's own calls.
 - **`work-request-check.ts`** — The relay agent's text-model decisions.
 - **`work-request-rules.ts`** — The relay agent's default check on a `work` request: local rules, no model call.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?
@@ -525,6 +529,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`codex_pickup.py`** — Codex idle pickup: correlate a completed parent turn and keep bounded local timing evidence.
 - **`codex_recovery.py`** — Bounded Codex liveness probes; terminal errors never acknowledge or replay an owner task.
 - **`disposal.py`** — Terminal disposal of a result file: claim the generation read, verify it, quarantine it once; recover the claims a crashed owner left behind.
+- **`notifier_batch.py`** — Several of the Codex notifier's read-only questions answered in ONE interpreter start.
 - **`nudge_gate.py`** — Whether a supervisor with no session-role watcher should nudge, alert, or arm.
 - **`pane_gate.py`** — Pane idle-gate and line delivery for a core CLI pane — the consumer-side policy every external task-notifier shares.
 - **`readiness.py`** — Readiness of a `results/<task-id>.txt` file, for every delivery consumer.

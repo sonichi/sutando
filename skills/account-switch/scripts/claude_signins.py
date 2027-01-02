@@ -28,10 +28,14 @@ An account added from the card (claude_add.py) is signed in in a folder of its o
 folder's sign-in as its account's saved one (replacing a saved copy: it is known to be the owner's new
 sign-in) and `drop_staging` deletes that folder's item and the folder. Neither reads the core's folder.
 
-Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
+Secrets: the live item is read only by `_live_blob` (to save, switch, and word a refusal: `no_room`, `on_card`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
 `security -i`, the command and the secret on its stdin, never on any argv: a printable-ASCII secret (every
-Claude Code sign-in, compact JSON) quoted as `-w "…"`, anything else as hex (`-X`), which takes twice the room. A secret is never
+Claude Code sign-in, compact JSON) quoted after `-w`, anything else as hex (`-X`), which takes twice the room.
+One such line holds about 4 KB. Nothing else writes that item: a replacement by another program, through the
+Security framework too, makes macOS reset the item's partition list to that program's, and then
+`/usr/bin/security`, with which Claude Code reads it, is no longer let in. So a record that does not fit is
+refused before anything is written, and the words say what to do on the computer. A secret is never
 written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
 The access token travels only as the bearer of the profile request, to Anthropic's own API over HTTPS.
 
@@ -72,9 +76,9 @@ CREDENTIALS_FILE = ".credentials.json"
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 NOT_FOUND = 44  # security's exit code for errSecItemNotFound
 TIMEOUT_S = 20
-# `security -i` reads its stdin in 4096-byte lines; a longer line would run as two commands.
-LINE_MAX = 4000
-# What `security -i` takes inside double quotes as itself, with `\` and `"` escaped: printable ASCII.
+# `security -i` reads its stdin into 4096 bytes, one of them the end mark; a longer line would run as two commands.
+LINE_MAX = 4095
+# What `security -i` takes inside quotes as itself, with `\` and the quote escaped: printable ASCII.
 # Anything else (a tab, a non-ASCII letter) goes as hex.
 _QUOTABLE = re.compile(r"[\x20-\x7e]*")
 _SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
@@ -127,6 +131,23 @@ UNKNOWN_FOLDER = "I can't tell which accounts are in use here, so I kept it. It 
 LEFT_ANOTHER = " Another sign-in is there now, so I left that one in place; ask me for the account card to check."
 MAY_BE_LOCKED = ("The Mac's Keychain didn't answer and may be locked. Look for a password window on that Mac, "
                  "then try again.")
+SIGN_IN_THERE = ("sign in to {label} on the computer itself: type /login in the terminal this agent runs in. In any other "
+                 "Claude Code, it changes nothing here.")
+_APPS_AT = "the sign-in of a tool you no longer use"
+CLEAR_APPS = f" Or use /mcp in that terminal to clear {_APPS_AT}, then pick {{label}} here again."
+# A record's key for a connected app: its name as set up in Claude Code (a plugin's ends with it), then 16 hex.
+_APP_KEY = re.compile(r"(?:plugin:[^|]*:)?([A-Za-z][A-Za-z0-9 _-]{0,23})\|[0-9a-f]{16}")
+# A name that may be an id: five digits, or a run of eight hex ones with a digit in it.
+_ID_LIKE = re.compile(r"(?:\d.*){5}|(?=[a-f]*\d)[0-9a-f]{8}", re.I)
+APPS_NAMED = 3
+IF_AGAIN = " Try again. If it fails again, " + SIGN_IN_THERE
+ADD_AGAIN = " Tap \"Add account\" to sign {label} in again."
+NOT_NOW = "Couldn't switch: {why}. Nothing changed. Try again in a moment."
+AS_WAS = "The switch was not made."
+RENEWAL_LOST = (" But {label}'s saved sign-in was renewed just now and I couldn't save the new one, so the saved copy may no "
+                "longer work." + ADD_AGAIN)
+RENEWAL_UNSURE = (" But {label}'s saved sign-in was renewed just now and I couldn't confirm that the new one was saved. If "
+                  "switching to it fails again," + ADD_AGAIN.replace(" Tap", " tap"))
 KEY_IN_USE = " This folder is set to use an API key, so its sessions keep using that until the key is taken out."
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), " + KEPT + ". "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
@@ -142,6 +163,26 @@ class Unanswered(KeychainError):
 
 class Unwritable(KeychainError):
     """Refused before `security` was asked: nothing was written."""
+
+    def way(self, label: str) -> str:
+        """What the person can do instead, for the end of a refusal."""
+        return " To use it, " + SIGN_IN_THERE.format(label=label)
+
+
+class TooLarge(Unwritable):
+    """The record does not fit one `security -i` line; sizes only, never content."""
+
+    def __init__(self, size: int, fits: int, apps: int = 0):
+        of = f", {_kb(apps)} of it sign-ins made with /mcp" if apps else ""
+        if _kb(size) == _kb(fits):      # in bytes, or the two would read the same
+            super().__init__(f"slightly too large to write safely (it is {size:,} bytes{of}; about {fits:,} fit)")
+        else:
+            super().__init__(f"too large to write safely (it is {_kb(size)}{of}; about {_kb(fits)} fits)")
+        self.apps = apps
+
+    def way(self, label: str) -> str:
+        return (" Trying again won't help." + super().way(label)
+                + (CLEAR_APPS.format(label=label) if self.apps else ""))
 
 
 # ── the Keychain, through the `security` command ──────────────────────────────────────────────────
@@ -177,22 +218,72 @@ def _account_attr(service: str) -> str:
     return m.group(1) if m else getpass.getuser()
 
 
-def _write(service: str, account: str, secret: str, new: bool = False) -> None:
-    """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`. `new`: there
-    was none, so one that is there by now is a sign-in made meanwhile and is not replaced."""
+def _line(service: str, account: str, secret: str, new: bool = False) -> str:
+    """The one `security -i` line that writes the item; Unwritable when it cannot be made."""
     if not (_SAFE_ATTR.fullmatch(service) and _SAFE_ATTR.fullmatch(account)):
         raise Unwritable("an item name it cannot quote")
     line = f'add-generic-password {"" if new else "-U "}-a "{account}" -s "{service}" {_secret_arg(secret)}\n'
     over = len(line.encode("utf-8")) - LINE_MAX
     if over > 0:
-        # Sizes only, never content, so whoever meets this can say by how much it missed. What fits
-        # is an estimate: it assumes each byte cut saves one, and a cut quote or backslash saves two.
+        # What fits is an estimate: it assumes each byte cut saves one, and a cut escaped one saves two.
         size = len(secret.encode("utf-8"))
-        fits = size - (over if _QUOTABLE.fullmatch(secret) else -(-over // 2))
-        raise Unwritable(f"too large to write safely (it is {_kb(size)}; about {_kb(fits)} fits)")
-    _security(["-i"], stdin=line)
+        raise TooLarge(size, size - (over if _QUOTABLE.fullmatch(secret) else -(-over // 2)), _apps_size(secret))
+    return line
+
+
+def _apps_size(secret: str) -> int:
+    """The bytes of a Claude Code record that are its connected apps' sign-ins (`mcpOAuth`), 0 when none."""
+    data = _parsed(secret)
+    apps = data.get("mcpOAuth") if isinstance(data, dict) else None
+    return len(json.dumps(apps, separators=(",", ":"))) if apps else 0
+
+
+def _apps_named(blob: Optional[str]) -> str:
+    """The connected apps with the largest sign-ins in the record, biggest first, names only and only safe ones; "" when none."""
+    data = _parsed(blob)
+    apps = data.get("mcpOAuth") if isinstance(data, dict) else None
+    names, unnamed = [], False
+    for key in sorted(apps, key=lambda k: -len(json.dumps(apps[k]))) if isinstance(apps, dict) else ():
+        m = _APP_KEY.fullmatch(key)
+        name = m.group(1).strip() if m and not _ID_LIKE.search(m.group(1)) else ""
+        unnamed = unnamed or not name
+        if name and name not in names:
+            names.append(name)
+        if len(names) == APPS_NAMED:
+            break
+    return f"{'among the largest' if unnamed else 'the largest'}: {', '.join(names)}" if names else ""
+
+
+def on_card(words: str, cdir: Optional[Path]) -> str:
+    """A refusal's `words` for the owner's own card: one that says to clear an app also names the largest. Kept apart
+    from `words`, which are also printed, so the names are in no output or log."""
+    if _APPS_AT not in words or cdir is None:
+        return words
+    try:
+        named = _apps_named(_live_blob(cdir))
+    except KeychainError:
+        return words
+    return words.replace(_APPS_AT, f"{_APPS_AT} ({named})") if named else words
+
+
+def _write(service: str, account: str, secret: str, new: bool = False) -> None:
+    """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`. `new`: there
+    was none, so one that is there by now is a sign-in made meanwhile and is not replaced."""
+    _security(["-i"], stdin=_line(service, account, secret, new))
     if _read(service, account) != secret:
         raise KeychainError("it did not read back")
+
+
+def _with(base: dict, oauth: dict) -> str:
+    """The folder's record `base` with `oauth` as its Claude sign-in and all else kept, as it is written."""
+    return json.dumps({**base, "claudeAiOauth": oauth}, separators=(",", ":"))
+
+
+def _fit(service: str, account: str, before: Optional[str], after: str) -> None:
+    """Unwritable unless `after` can be written and `before` put back over it, asked before either is."""
+    _line(service, account, after, new=before is None)
+    if before is not None:
+        _line(service, account, before)
 
 
 def _kb(n: int) -> str:
@@ -201,10 +292,11 @@ def _kb(n: int) -> str:
 
 
 def _secret_arg(secret: str) -> str:
-    """The secret as `security -i` reads it on one line: quoted as itself when it is printable ASCII
-    (a Claude Code sign-in), which takes half the room hex does; else as hex. Neither is ever an argv."""
+    """The secret as `security -i` reads it on one line: printable ASCII (a Claude Code sign-in) as itself, in the
+    quotes it holds fewer of, so JSON needs few escapes; else as hex, twice the room. Neither is ever an argv."""
     if _QUOTABLE.fullmatch(secret):
-        return '-w "' + secret.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        q = "'" if secret.count('"') > secret.count("'") else '"'
+        return "-w " + q + secret.replace("\\", "\\\\").replace(q, "\\" + q) + q
     return f"-X {secret.encode('utf-8').hex()}"
 
 
@@ -622,7 +714,7 @@ def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_mo
                 return False, REWORDED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
             moved = _switch(ws, cdir, key, by, approve, unsaved)
     except OSError as e:
-        return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
+        return False, NOT_NOW.format(why=type(e).__name__)
     if moved[0] is True and by == signin_moves.TAP:
         _release_hold(ws, key)
     return moved
@@ -640,7 +732,7 @@ def _release_hold(ws: Path, key: str) -> None:
 def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=(), unsaved: str = "") -> tuple:
     entry = _index(ws).get(key)
     if entry is None:
-        return False, "That account is no longer saved here. Nothing changed."
+        return False, ("That account is no longer saved here. Nothing changed. Tap \"Add account\" to sign in to it.")
     label = entry["label"]
     own = core_of(cdir) is not None
     if blocked(cdir):
@@ -659,7 +751,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     except KeychainError:
         want = None
     if want is None:
-        return _in_use(ws, cdir, key, entry) or (False, unread)
+        return _in_use(ws, cdir, key, entry) or (False, unread + ADD_AGAIN.format(label=label))
     try:
         before = _live_blob(cdir)
         # A signed-out core names no account. One that does, with no item, may have its sign-in elsewhere.
@@ -670,14 +762,14 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         base = {} if before is None else _parsed(before)
         if not isinstance(base, dict):
             return False, (f"Couldn't switch to {label}: the folder's current sign-in record is not one I can "
-                           "read, so I left it in place. Nothing changed.")
+                           "read, so I left it in place. Nothing changed. To use it, " + SIGN_IN_THERE.format(label=label))
         ask = _unsaved(ws, cdir, before, unsaved, UNSAVED) if own else ""
         if ask:
             return False, ask
         was = _let_go(ws, cdir, before, unsaved) if own else _settle(ws, cdir, before, add=True)
         account = _account_attr(service)
     except KeychainError as e:
-        return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed.{_locked_hint(e)}"
+        return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed.{_locked_hint(e) or IF_AGAIN.format(label=label)}"
     if was["kept"] and not was.get("newer") and was["current"] == key and current_key(cdir) == key:
         return None, f"Already using {label} — nothing to change."
     # The folder already holds a sign-in for `key` that no saved copy knows: only Replace may save it, and only
@@ -685,6 +777,10 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if (was["fp"] and not was["kept"] and was["current"] == key and current_key(cdir) == key
             and not (own and unsaved == "leave")):
         return None, IN_USE_UNSAVED.format(label=label)
+    try:
+        _fit(service, account, before, _with(base, want))   # before the checks that ask, renew a token or wait
+    except Unwritable as e:
+        return False, _not_written(label, e)
     if own:
         ask = _unkept(before, was, unsaved)
     else:
@@ -701,41 +797,49 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if fresh is None:
         _mark_dead(ws, key)
         return False, _kept(EXPIRED.format(label=label), in_use)
+    unkept = None
     if fresh is not want:
         try:
             _keep(ws, _index(ws), key, entry["account"], fresh, renewed=True)
         except (KeychainError, OSError):
-            pass  # the switch still carries it; the next card offers to save it
+            unkept = fresh  # the switch still carries it; the next card offers to save it
         want = fresh
     left = "" if was["kept"] or not _signed_in(before) else " " + LEFT_UNSAVED.format(label=_left_label(ws, was, key))
-    after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
+    after = _with(base, want)
+    try:
+        _fit(service, account, before, after)
+    except Unwritable as e:
+        return False, _renewal_told(_not_written(label, e), key, label, unkept)
     try:
         still = _live_blob(cdir) == before
     except Unanswered as e:
-        return False, (f"Couldn't switch to {label}: the sign-in in use could not be checked again. Nothing changed."
-                       f"{_locked_hint(e)}")
+        return False, _renewal_told(f"Couldn't switch to {label}: the sign-in in use could not be checked again. "
+                                    f"Nothing changed.{_locked_hint(e)}", key, label, unkept)
     except KeychainError:
         still = False
     # The checks above may have waited on the network: a sign-in Claude Code refreshed meanwhile is not replaced.
     if not still:
-        return False, MOVED.format(label=label)
+        return False, _renewal_told(MOVED.format(label=label), key, label, unkept)
     # So may a sign-in made in another folder, which takes no lock.
-    other = held_by(ws, cdir, key)
+    try:
+        other = held_by(ws, cdir, key)
+    except OSError as e:
+        return False, _renewal_told(NOT_NOW.format(why=type(e).__name__), key, label, unkept)
     if other and _key_in(_index(ws), cdir) != key:
-        return False, HELD.format(label=label, who=_named(other))
+        return False, _renewal_told(HELD.format(label=label, who=_named(other)), key, label, unkept)
     try:
         _write(service, account, after, new=before is None)
-    except Unwritable as e:
-        return False, f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed."
     except KeychainError as e:
-        return False, _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).",
-                            after) + _locked_hint(e)
+        words = _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).", after)
+        again = IF_AGAIN.format(label=label) if words.endswith("Nothing changed.") else ""
+        return False, _renewal_told(words + (_locked_hint(e) or again), key, label, unkept)
     was_acct = _identity(oauth_account(str(cdir)))
     try:
         _put_identity(cdir, entry["account"])
     except (OSError, ValueError) as e:
-        return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
-                          f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+        ok, words = _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
+                               f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+        return ok, words if ok else _renewal_told(words, key, label, unkept)
     left_key = account_digest(was_acct) or ""
     if signin_moves.record(ws, cdir, key, by, left={"key": left_key} if left_key else None,
                             confirmed=bool(approve) and by == signin_moves.TAP) and approve:
@@ -747,6 +851,49 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         pass  # only the saved time is missed; the switch is made
     adopt = KEY_IN_USE if own and api_key_helper(str(cdir)) else f" {ADOPT}"
     return True, f"Switched to {label}.{adopt}{left}"
+
+
+def _not_written(label: str, e: Unwritable) -> str:
+    """The refusal of a switch to `label` whose record can't be written, and what the person can do."""
+    return f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed.{e.way(label)}"
+
+
+def _renewal_told(words: str, key: str, label: str, unkept: Optional[dict]) -> str:
+    """A refusal's `words`, saying so when a sign-in renewed on the way, whose save failed (`unkept`, else None), is not
+    in `key`'s saved copy or can't be looked up there: the token it replaced may be spent."""
+    if unkept is None:
+        return words
+    try:
+        saved = _usable(_parsed(_read(SAVED_SERVICE, key)))
+    except KeychainError:
+        return words.replace("Nothing changed.", AS_WAS) + RENEWAL_UNSURE.format(label=label)
+    if saved is not None and _fp(saved) == _fp(unkept):
+        return words
+    return words.replace("Nothing changed.", AS_WAS).replace(" Tap it again.", "") + RENEWAL_LOST.format(label=label)
+
+
+def said_renewal(words: str) -> bool:
+    """Whether a refusal says that a renewed sign-in was not saved, or may not have been."""
+    return "saved sign-in was renewed just now" in str(words)
+
+
+def no_room(ws: Path, cdir: Optional[Path], key: str) -> str:
+    """The refusal a switch of `cdir` to `key` would end in because the record can't be written, so that it is told
+    before the owner is asked to confirm; "" when it can, or when only the switch itself can tell. Writes nothing."""
+    entry = _index(ws).get(key)
+    if entry is None or cdir is None or blocked(cdir) or current_key(cdir) == key:
+        return ""
+    service = keychain_service(str(cdir))
+    try:
+        want, before = _usable(_parsed(_read(SAVED_SERVICE, key))), _live_blob(cdir)
+        base = _parsed(before)
+        if want is not None and isinstance(base, dict):
+            _fit(service, _account_attr(service), before, _with(base, want))
+    except Unwritable as e:
+        return _not_written(entry["label"], e)
+    except KeychainError:
+        pass
+    return ""
 
 
 def _kept(words: str, in_use: bool) -> str:
@@ -855,7 +1002,7 @@ def _has_settings(cdir: Path) -> bool:
 def left_unchanged(ok, words: str) -> bool:
     """Whether a `switch` answer says the folder is as it was: already there, or refused in words that
     say nothing changed. A failed switch that could not confirm its own undo is not."""
-    return ok is None or (ok is False and ("Nothing changed." in words or "so I kept the account in use" in words))
+    return ok is None or (ok is False and ("Nothing changed." in words or AS_WAS in words or "so I kept the account in use" in words))
 
 
 def said_reworded(words: str) -> bool:
@@ -1193,15 +1340,16 @@ def _put_in_use(ws: Path, cdir: Path, key: str, fp: str, start: str) -> tuple:
         return False, NOT_IN_USE.format(label=label, why=f"the Keychain could not be read ({e})")
     if not still:
         return False, NOT_IN_USE.format(label=label, why="the sign-in in use changed while I was saving it")
-    after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
+    after = _with(base, want)
     # As in a switch: saving the one being left may have waited on the network.
     other = held_by(ws, cdir, key)
     if other and _key_in(_index(ws), cdir) != key:
         return False, NOT_IN_USE.format(label=label, why=f"{_named(other)} is using that account")
     try:
+        _fit(service, account, before, after)
         _write(service, account, after, new=before is None)
     except Unwritable as e:
-        return False, NOT_IN_USE.format(label=label, why=f"the sign-in is {e}")
+        return False, f"{label}'s new sign-in is saved, but I couldn't put it in use: the sign-in is {e}.{e.way(label)}"
     except KeychainError as e:
         return False, _undo(service, account, before, NOT_IN_USE.format(label=label, why=f"the write failed ({e})"),
                             want)

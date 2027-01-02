@@ -18,6 +18,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "src" / "agent" / "codex" / "cli" / "task-notifier.sh"
+sys.path.insert(0, str(REPO / "src"))
+from host_bash import bash_exe  # noqa: E402  (`bash`; on Windows the Git for Windows shell by path)
 
 
 def _function_text(name: str, text: str) -> str:
@@ -39,7 +41,7 @@ class CodexNotifierGuardsTest(unittest.TestCase):
         self.ws = ws
 
     def _check(self, fn_name: str, filename: str) -> int:
-        text = SCRIPT.read_text()
+        text = SCRIPT.read_text(encoding="utf-8")
         fn = _function_text(fn_name, text)
         harness = fn + f'\n{fn_name} "{filename}"\n'
         env = {**os.environ,
@@ -47,7 +49,7 @@ class CodexNotifierGuardsTest(unittest.TestCase):
                "CLAIMS_DIR": str(self.ws / "state" / "task-event-handler-claims"),
                "NOTIFIER_PY": sys.executable,
                "DISPATCH_PY": str(REPO / "src" / "delivery" / "task_dispatch.py")}
-        r = subprocess.run(["bash", "-c", harness], env=env, timeout=30)
+        r = subprocess.run([bash_exe(), "-c", harness], env=env, timeout=30)
         return r.returncode
 
     def test_shipped_worker_held_check_blocks_the_held_task(self):

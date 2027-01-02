@@ -133,6 +133,9 @@ def main(argv=None):
     parser.add_argument("home", nargs="?", help="child: the prepared Codex home")
     parser.add_argument("name", nargs="?", help="child: the directory in it")
     args = parser.parse_args(argv)
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        # Windows would print CRLF in the ANSI code page; the shell adapter reads UTF-8 lines.
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     if args.command == "child":
         if not args.home or not args.name:
             parser.error("child needs <home> <name>")

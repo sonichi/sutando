@@ -49,13 +49,16 @@ class WindowsIdentityPolicy(unittest.TestCase):
                 )
 
     def test_open_and_wait_outcomes(self):
-        for error, state in (
-            (87, outbox.OwnerState.DEAD),
-            (5, outbox.OwnerState.UNKNOWN),
+        for error, listed, state in (
+            (87, None, outbox.OwnerState.DEAD),
+            (5, (None, None), outbox.OwnerState.UNKNOWN),
+            (5, (True, 7), outbox.OwnerState.ALIVE),
+            (5, (False, None), outbox.OwnerState.DEAD),
         ):
             api = Mock()
             api.OpenProcess.return_value = None
             with patch.object(outbox, "_windows_api", return_value=api), \
+                    patch.object(outbox, "_listed", return_value=listed), \
                     patch.object(ctypes, "get_last_error", return_value=error, create=True):
                 self.assertEqual(outbox._windows_process_identity(123).state, state)
 

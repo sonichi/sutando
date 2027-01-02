@@ -6,6 +6,7 @@ so a launcher can never stamp its runtime over a core of the other runtime.
 import argparse
 import json
 import math
+import os
 import subprocess
 from pathlib import Path
 
@@ -43,6 +44,24 @@ def argv_runtime(args):
     return None
 
 
+def _windows_pane_runtimes(socket, session, tmux):
+    """Windows has no `ps`; there the multiplexer starts the CLI as the pane's own process and
+    records its command line, so each pane's start command names what it runs."""
+    from sutando_platform import windows_pane_program
+    listed = subprocess.run([tmux, "-S", socket, "list-panes", "-s", "-t", f"={session}",
+                             "-F", "#{pane_dead} #{pane_start_command}"],
+                            capture_output=True, text=True, timeout=10,
+                            encoding="utf-8", errors="replace")
+    if listed.returncode != 0:
+        return set()
+    found = set()
+    for row in listed.stdout.splitlines():
+        dead, _, command = row.strip().partition(" ")
+        if dead == "0":
+            found.add(argv_runtime(windows_pane_program(command)))
+    return found - {None}
+
+
 def _process_table():
     rows = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True,
                           text=True, timeout=10, check=True).stdout
@@ -63,7 +82,13 @@ def pane_runtimes(socket, session, tmux="tmux"):
                              "-F", "#{pane_pid}"], capture_output=True, text=True, timeout=10)
     if listed.returncode != 0:
         return set()
-    children, argv = _process_table()
+    try:
+        children, argv = _process_table()
+    except (OSError, subprocess.SubprocessError):
+        if os.name != "nt":
+            raise
+        # No `ps -axo` there: the panes' own start commands name what they run.
+        return _windows_pane_runtimes(socket, session, tmux)
     found = set()
     for pane in listed.stdout.split():
         if not pane.isdigit():

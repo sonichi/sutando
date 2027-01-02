@@ -350,6 +350,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'process-mark-windows.test.sh failed' }
           & 'C:\Program Files\Git\bin\bash.exe' tests/watcher-windows-task-shell.test.sh
           if ($LASTEXITCODE -ne 0) { $failures += 'watcher-windows-task-shell.test.sh failed' }
+          & 'C:\Program Files\Git\bin\bash.exe' tests/local-services-windows-port.test.sh
+          if ($LASTEXITCODE -ne 0) { $failures += 'local-services-windows-port.test.sh failed' }
           python tests/skill-scripts-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'skill-scripts-windows.test.py failed' }
           python tests/connect-apps-precheck-windows.test.py
@@ -388,6 +390,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'windows-fswatch-native.test.py failed' }
           python tests/watcher-native-pid.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'watcher-native-pid.test.py failed' }
+          python tests/windows-process.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process.test.py failed' }
+          python tests/windows-process-list.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-list.test.py failed' }
+          python tests/windows-file-holders.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-file-holders.test.py failed' }
+          python tests/windows-process-readers.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-readers.test.py failed' }
+          python tests/core-monitor-windows-socket.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-monitor-windows-socket.test.py failed' }
+          python tests/codex-home.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'codex-home.test.py failed' }
+          python tests/codex-host-instructions.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'codex-host-instructions.test.py failed' }
+          python tests/codex-project-trust.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'codex-project-trust.test.py failed' }
+          python tests/codex-recovery.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'codex-recovery.test.py failed' }
+          python tests/codex-windows-port.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'codex-windows-port.test.py failed' }
+          python tests/notifier-batch.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'notifier-batch.test.py failed' }
+          python tests/task-dispatch-unsent-line.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'task-dispatch-unsent-line.test.py failed' }
+          python tests/codex-task-notifier-worker-holds.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'codex-task-notifier-worker-holds.test.py failed' }
+          python tests/forced-stop-start-time.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'forced-stop-start-time.test.py failed' }
           python tests/watch-tasks-stream-announces-while-running.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'watch-tasks-stream-announces-while-running.test.py failed' }
           python tests/quota-projection.test.py RecordSample.test_cross_process_acks_all_survive RecordSample.test_concurrent_writers_lose_no_acknowledged_sample
@@ -419,6 +449,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'tmux-pane-keys-windows-direct.test.py failed' }
           python tests/tmux-pane-keys-psmux-live.test.py
           if ($LASTEXITCODE -ne 0) { throw 'tmux-pane-keys-psmux-live.test.py failed' }
+          python tests/codex-core-windows-live.test.py
+          if ($LASTEXITCODE -ne 0) { throw 'codex-core-windows-live.test.py failed' }
 
       - name: Run Windows TypeScript integrations
         if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}

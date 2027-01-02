@@ -238,7 +238,7 @@ A **Claude core** (any; "self-run" below means the same) keeps its saved sign-in
   (0600) keeps per key the label ("email · organisation", the email alone without an organisation name;
   never an id) and the non-secret `oauthAccount` identity. No token is ever in a file, a log, an output or
   any process's arguments: reads use `security find-generic-password -w` (stdout to a pipe), writes use
-  `security -i` with the command and the secret (hex) on stdin.
+  `security -i` with the command and the secret on stdin.
 - **Use.** Made at once, no restart: the current sign-in is saved first (so a switch can always be undone
   with "Use" on the previous account), the saved one replaces `claudeAiOauth` in the folder's item (the
   rest of the item kept) and is read back, then `.claude.json` `oauthAccount` takes the saved identity
@@ -309,7 +309,14 @@ A **Claude core** (any; "self-run" below means the same) keeps its saved sign-in
 - **Refused** when `<folder>/.credentials.json` exists (sessions read that file, not the Keychain, so a
   switch would not reach them); the card says so, and that file is never read or changed. Refused too
   when the folder has no Claude Code Keychain item (none is created), and when a record is too large for
-  one `security -i` line; nothing changed.
+  one `security -i` line (4095 bytes, so about 4 KB); nothing changed. That record is Claude Code's sign-in and, beside
+  it, the sign-ins of its connected apps (`mcpOAuth`), which belong to this computer, not to the account: they are
+  kept as they are and never dropped to make room. It is told at the tap, before any confirmation, with its size and what to
+  do: `/login` in the terminal this agent runs in (another Claude Code signs in another folder), or `/mcp` there to clear an app's sign-in. The card, and nothing else (not its
+  fallback line, the script's output or a log), names up to three apps with the largest sign-ins, read from the record's keys. No other writer is used:
+  another program's write (the Security framework from Python, say) makes macOS reset the item's partition list from
+  `apple-tool:` to that program's own, and `security`, which Claude Code reads the item with, is then no longer on it. Each
+  saved sign-in holds `claudeAiOauth` alone (under 1 KB), so it always fits and is not kept in parts.
 - **Forget.** A third row, "Saved", has a "Forget" menu of the saved accounts other than the one in use;
   each asks to confirm, then deletes that account's Keychain item and index entry. When the item is gone
   but the list could not be updated, the answer says so, and Forget again finishes it.

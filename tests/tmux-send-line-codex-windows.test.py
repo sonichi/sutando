@@ -251,6 +251,35 @@ class TextBelowAnEmptyRow(unittest.TestCase):
             mark = pane_gate.below_mark(box, pane_gate.CODEX, 60)
             self.assertEqual(pane_gate.may_key(box, pane_gate.CODEX, "", 60, below="dialog", below_was=mark)[0], want, box)
 
+    def test_such_a_draft_is_pending_before_anything_is_typed(self):
+        codex, claude = "\u203a \n\n  my draft\n\n  gpt-5 \u00b7 ~/x", "\u2500" * 60 + "\n\u276f \n\n  my draft\n" + "\u2500" * 60
+        for box, adapter, draft in ((codex, pane_gate.CODEX, "my draft"), (codex.replace("my draft", ""), pane_gate.CODEX, ""),
+                                    (claude, pane_gate.CLAUDE, "my draft"), (claude.replace("my draft", ""), pane_gate.CLAUDE, "")):
+            self.assertEqual(pane_gate.pending_text(box, adapter, 60), "")      # the first row alone, as other callers need it
+            self.assertEqual(pane_gate.classify_pane(box, adapter).state == "pending", bool(draft) and adapter is pane_gate.CODEX)
+            self.assertEqual(pane_gate.what_stands(box, adapter, 60), "text" if draft else "empty")
+        self.assertEqual(pane_gate.classify_pane("\u203a \n\n  my draft", pane_gate.CODEX).state, "unknown")     # no footer seen
+
+    @unittest.skipUnless(TMUX, "needs tmux")
+    def test_the_sender_types_nothing_into_such_a_box_on_any_system(self):
+        tmp = tempfile.TemporaryDirectory(prefix="cdx")
+        self.addCleanup(tmp.cleanup)
+        top = tmp.name
+        sock, screen = top + "/s", Path(top, "screen")
+        screen.write_text("\u203a \n\n  my draft\n\n  gpt-5 \u00b7 ~/x", encoding="utf-8")
+        tmux = lambda *args: subprocess.run([TMUX, "-S", sock, *args], capture_output=True, text=True, timeout=20).stdout
+        self.addCleanup(tmux, "kill-server")
+        tmux("-f", "/dev/null", "new-session", "-d", "-s", "c", "-x", "90", "-y", "20", f"cat {screen}; exec cat > {top}/typed")
+        end = time.monotonic() + 15
+        while "gpt-5" not in tmux("capture-pane", "-p", "-t", "c") and time.monotonic() < end:
+            time.sleep(0.05)
+        start = time.monotonic()
+        done = subprocess.run(["bash", str(REPO / "scripts/tmux-send-line.sh"), "c", "hello", "--socket", sock, "--runtime", "codex",
+                               "--refuse-if-pending"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 5, done.stderr)
+        self.assertLess(time.monotonic() - start, 8)        # not the 10 s a program may take to draw
+        self.assertNotIn("hello", tmux("capture-pane", "-p", "-t", "c"))
+
     def test_a_code_no_terminal_writes_is_no_text_below(self):
         self.assertFalse(pane_gate.pane_composer.typed_below("\u203a \x1b[38:5:232:1m\n  mine\n\n  gpt-5 \u00b7 ~/x", pane_gate.CODEX))
 
@@ -301,4 +330,5 @@ class OnTheAccountItWasStartedWith(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

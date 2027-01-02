@@ -336,6 +336,29 @@ def _retire_locked(workspace, runner: Callable, dry_run: bool, wait_s: float, sl
     return f"turned off: {reason}"
 
 
+def _served() -> bool:
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
+def clean_old_logs(workspace, popen: Callable = subprocess.Popen, served: Callable[[], bool] = _served) -> bool:
+    """Start the one-time clean-up of old proxy logs in the background while no proxy runs (one that starts does it
+    itself); whether it was started. The launch never waits for it: once all files are done, it reads how each begins."""
+    import proxy_log_cleanup
+    ws = Path(workspace)
+    if not proxy_log_cleanup.pending(ws) or served():
+        return False
+    log = proxy_log_cleanup.files(ws)[0]
+    with open(log if log.is_file() else os.devnull, "ab") as out:
+        popen([sys.executable, str(cfg.REPO / "src" / "proxy_log_cleanup.py"), "--workspace", str(ws)],
+              stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
+
 def _install() -> bool:
     script = cfg.REPO / "src" / "install-credential-proxy-launchd.sh"
     try:

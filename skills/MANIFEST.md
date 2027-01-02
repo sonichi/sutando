@@ -321,7 +321,7 @@ The gate itself must let the same text through the next time. Unlike a `result_g
 (its script missing or outside the skill, a load failure, or it raises) holds nothing: one line on
 stderr, and the message goes out. A script that sends through this command line passes
 `--machine-notice`, which skips the gates. Only the command line runs them, not the Python functions
-behind it. `skills/late-date-check` declares one.
+behind it. No shipped skill declares one.
 
 ## Orphan reaper (`orphan_reaper`)
 
