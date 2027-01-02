@@ -12,6 +12,13 @@ case "$0" in
 esac
 REPO="$(cd "$_self_dir/../.." && pwd)"
 unset _self_dir
+# Windows-only helpers. A tree without the file (macOS, Linux) launches as it always did.
+if [ -r "$REPO/src/agent/host-proc.sh" ]; then
+  # shellcheck source=host-proc.sh
+  . "$REPO/src/agent/host-proc.sh"
+else
+  sutando_host_windows() { return 1; }
+fi
 # The tmux guard below runs before either runtime launcher; it needs the same PATH they get.
 . "$REPO/src/agent/launch-path.sh"
 sutando_append_launch_path "$REPO"
@@ -143,6 +150,14 @@ fi
 # tmux session. Detect it before delegation and turn a normal start into a
 # restart; otherwise the selected launcher could attach to/reuse the wrong CLI.
 tmux_socket="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"
+if sutando_host_windows; then
+  # One spelling for the comparison below; the launcher exports its own for its helpers.
+  tmux_socket="$(sutando_native_path "$tmux_socket")"
+  desktop_socket="$(sutando_native_path "$desktop_socket")"
+  export PSMUX_NO_WARM=1
+  # Native helpers this launch starts spawn the shell it runs under (src/host_bash.py).
+  export SUTANDO_BASH="${SUTANDO_BASH:-$(sutando_bash_exe)}"
+fi
 session="${SUTANDO_TMUX_SESSION:-sutando-core}"
 . "$REPO/src/agent/tmux-socket-guard.sh"
 sutando_tmux_socket_guard "$tmux_socket" "$REPO" || exit "$SUTANDO_EXIT_SOCKET_REFUSED"

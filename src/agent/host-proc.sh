@@ -24,9 +24,9 @@ _SUTANDO_PROC_PS='[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInst
 # Fails when the table cannot be read.
 sutando_proc_table() {
   local table
-  table="$(powershell -NoProfile -NonInteractive -Command "$_SUTANDO_PROC_PS" 2>/dev/null </dev/null | tr -d '\r')"
+  table="$(powershell -NoProfile -NonInteractive -Command "$_SUTANDO_PROC_PS" 2>/dev/null </dev/null)" || return 1
   [ -n "$table" ] || return 1
-  printf '%s\n' "$table"
+  printf '%s\n' "$table" | tr -d '\r'
 }
 
 # sutando_owner_look_in <watcher> <owner> <task shell> <owner began> <shell began>, rows on stdin: which of them is
@@ -95,4 +95,235 @@ sutando_port_listening() {
   else
     lsof -nP -iTCP:"$1" -sTCP:LISTEN > /dev/null 2>&1
   fi
+}
+
+# sutando_bash_exe: the running bash, spelled for a native launcher; `bash` alone on POSIX.
+# A bare `bash` handed to a Windows program can resolve to the WSL launcher in System32.
+sutando_bash_exe() {
+  if sutando_host_windows; then
+    cygpath -m "${BASH:-/usr/bin/bash}"
+  else
+    printf '%s\n' bash
+  fi
+}
+
+# sutando_pane_exec <cli>: sets SUTANDO_PANE_EXEC, the leading words of a pane command that runs <cli>. On
+# Windows a program goes by its path after `--`, and a script through env, which reads its interpreter line.
+sutando_pane_exec() {
+  local bin
+  SUTANDO_PANE_EXEC=("$1")
+  sutando_host_windows || return 0
+  bin="$(command -v "$1" 2>/dev/null)" || bin=""
+  case "$bin" in */*) ;; *) return 0 ;; esac
+  if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
+  case "$bin" in
+    *.[eE][xX][eE]) SUTANDO_PANE_EXEC=(-- "$(sutando_native_path "$bin")") ;;
+    *) SUTANDO_PANE_EXEC=(-- "$(sutando_native_path /usr/bin/env.exe)" "$(sutando_native_path "$bin")") ;;
+  esac
+}
+
+# sutando_proc_alive <pid>: 0 while a process with this native pid runs.
+sutando_proc_alive() {
+  if sutando_host_windows; then
+    { sutando_proc_rows || true; } | awk -v p="$1" '$4 == p {f = 1} END {exit !f}'
+  else
+    kill -0 "$1" 2>/dev/null
+  fi
+}
+
+# sutando_proc_kill <TERM|KILL> <pid>. Windows has no signals: TERM is a close request, which a
+# console program without a window refuses, and KILL ends the process and its children.
+sutando_proc_kill() {
+  if sutando_host_windows; then
+    case "$1" in
+      KILL) taskkill //PID "$2" //T //F >/dev/null 2>&1 ;;
+      *)    taskkill //PID "$2" >/dev/null 2>&1 ;;
+    esac
+  else
+    kill -"$1" "$2" 2>/dev/null
+  fi
+}
+
+# sutando_proc_marks <python> <pid>...: `<pid>:<start time>` per process, one word each; the bare
+# pid when its start time can't be read. Windows gives the number of an ended process to a new one.
+sutando_proc_marks() {
+  local py="$1" pid mark
+  shift
+  for pid in "$@"; do
+    mark=""
+    [ -z "$py" ] || mark="$("$py" "$(dirname "${BASH_SOURCE[0]}")/../process_incarnation.py" "$pid" 2>/dev/null | tr -d '\r' | tr ' ' _)" || mark=""
+    printf '%s\n' "${mark:-$pid}"
+  done
+}
+
+# sutando_proc_marks_listed <python> <lister>...: marks for the pids each lister prints; fails when a lister does.
+# A pid the lister no longer names once the start times are read keeps none, so nothing stops it.
+sutando_proc_marks_listed() {
+  local py="$1" lister pids mark marks again
+  shift
+  for lister in "$@"; do
+    pids="$("$lister")" || return 1
+    marks="$(sutando_proc_marks "$py" $pids)"
+    [ -n "$marks" ] || continue
+    again="$("$lister")" || return 1
+    again=" $(printf '%s' "$again" | tr '\r\n' '  ') "
+    for mark in $marks; do
+      case "$again" in *" ${mark%%:*} "*) printf '%s\n' "$mark" ;; *) printf '%s\n' "${mark%%:*}" ;; esac
+    done
+  done
+}
+
+# _sutando_proc_seen <pid>: 0 while a process has this number, 1 when none has, 2 when the list can't be read.
+_sutando_proc_seen() {
+  local rows missing=1
+  sutando_host_windows || { sutando_proc_alive "$1"; return; }
+  rows="$(sutando_proc_rows)" || missing=2
+  printf '%s\n' "$rows" | awk -v p="$1" -v m="$missing" '$4 == p {f = 1} END {exit f ? 0 : m}'
+}
+
+# sutando_proc_mark_state <python> <mark>: `same` while that very process runs, `gone` once it
+# ended, `unproven` when that can't be told: a start time is missing, or the process list.
+sutando_proc_mark_state() {
+  local pid="${2%%:*}" now rc=0
+  _sutando_proc_seen "$pid" || rc=$?
+  case "$rc" in 0) ;; 1) echo gone; return 0 ;; *) echo unproven; return 0 ;; esac
+  now="$(sutando_proc_marks "$1" "$pid")"
+  case "$now|$2" in
+    *:*"|"*:*) if [ "$now" = "$2" ]; then echo same; else echo gone; fi; return 0 ;;
+  esac
+  rc=0; _sutando_proc_seen "$pid" || rc=$?
+  if [ "$rc" = 1 ]; then echo gone; else echo unproven; fi
+}
+
+# sutando_proc_marks_left <python> <mark>...: the marks not known to have ended. The caller keeps
+# only these, so a number given away after its process ended is not asked about again.
+sutando_proc_marks_left() {
+  local py="$1" mark
+  shift
+  for mark in "$@"; do
+    [ "$(sutando_proc_mark_state "$py" "$mark")" = gone ] || printf '%s\n' "$mark"
+  done
+}
+
+# sutando_proc_kill_marked <python> <mark>...: the forced stop, for the very processes marked. All are
+# looked at before the first is stopped; it fails, and goes no further, when one can't be verified.
+sutando_proc_kill_marked() {
+  local py="$1" mark pass left=""
+  shift
+  for pass in check stop; do
+    for mark in "$@"; do
+      case "$pass-$(sutando_proc_mark_state "$py" "$mark")" in
+        check-same) left="$left $mark" ;;
+        stop-same) sutando_proc_kill KILL "${mark%%:*}" || true ;;
+        *-unproven)
+          echo "  ⚠ process ${mark%%:*} may be the old core, but that can't be verified — not stopping it" >&2
+          return 1 ;;
+      esac
+    done
+    set -- $left
+  done
+}
+
+# sutando_bash_path_list <PATH-style list>: a native ;-separated list respelled for bash.
+sutando_bash_path_list() {
+  if sutando_host_windows; then
+    case "$1" in *\;*|[A-Za-z]:[\\/]*) cygpath -u -p "$1"; return 0 ;; esac
+  fi
+  printf '%s\n' "$1"
+}
+
+# sutando_proc_find <ERE>: pids whose command line matches, as `pgrep -f`.
+sutando_proc_find() {
+  if sutando_host_windows; then
+    sutando_proc_table | SUTANDO_PROC_RE="$1" awk -F '\t' '
+      {cmd = $0; sub(/^[^\t]*\t[^\t]*\t[^\t]*\t/, "", cmd)}
+      cmd ~ ENVIRON["SUTANDO_PROC_RE"] {print $1}'
+  else
+    pgrep -f "$1" 2>/dev/null
+  fi
+  return 0
+}
+
+# sutando_proc_table | sutando_proc_named_cli <cli> <name>: Windows pids running <cli> as `--name <name>`: the CLI's
+# own image, or a script of that name under the interpreter that runs it.
+sutando_proc_named_cli() {
+  SUTANDO_PROC_CLI="$1" SUTANDO_PROC_NAME="$2" awk -F '\t' '
+    function base(p) {
+      gsub(/\\/, "/", p); sub(/.*\//, "", p); p = tolower(p)
+      sub(/\.(exe|cmd|bat)$/, "", p); return p
+    }
+    # Whether s carries --name <name> as arguments of its own, not inside a quoted text.
+    function named(s, name,   i, n, c, arg, quoted, any, prev, run) {
+      s = s " "; n = length(s); arg = ""; quoted = any = 0; prev = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") {     # before a quote: each pair is one backslash, an odd one makes the quote text
+          for (run = 0; substr(s, i + run, 1) == "\\"; run++);
+          if (substr(s, i + run, 1) != "\"") { arg = arg substr(s, i, run); i += run - 1 }
+          else { arg = arg substr(s, i, int(run / 2)); i += run - 1; if (run % 2) { arg = arg "\""; i++ } }
+          any = 1; continue
+        }
+        if (c == "\"") { quoted = !quoted; any = 1; continue }
+        if ((c != " " && c != "\t") || quoted) { arg = arg c; any = 1; continue }
+        if (!any) continue
+        if (arg == "--") return 0
+        if (arg == "--name=" name || (prev == "--name" && arg == name)) return 1
+        prev = arg; arg = ""; any = 0
+      }
+      return 0
+    }
+    # Sets ARG to the first argument of s and REST to what follows it.
+    function shift_arg(s,   i) {
+      sub(/^ +/, "", s)
+      if (substr(s, 1, 1) == "\"") {
+        s = substr(s, 2); i = index(s, "\"")
+        if (!i) { ARG = s; REST = ""; return }
+        ARG = substr(s, 1, i - 1); REST = substr(s, i + 1); return
+      }
+      i = index(s, " ")
+      if (!i) { ARG = s; REST = ""; return }
+      ARG = substr(s, 1, i - 1); REST = substr(s, i + 1)
+    }
+    {
+      cmd = $0; sub(/^[^\t]*\t[^\t]*\t[^\t]*\t/, "", cmd)
+      cli = ENVIRON["SUTANDO_PROC_CLI"]; name = ENVIRON["SUTANDO_PROC_NAME"]
+      if (base($3) != cli && base($3) !~ /^(env|bash|sh|node|python[0-9.]*)$/) next
+      if (!named(cmd, name)) next
+      if (base($3) == cli) { print $1; next }
+      shift_arg(cmd); shift_arg(REST)
+      if (base(ARG) == cli) print $1
+    }'
+  return 0
+}
+
+# sutando_core_pane_pids: the pids of either CLI in $SESSION's panes on $TMUX_SOCKET. The Windows multiplexer
+# starts the CLI as the pane's own process. Fails when the panes can't be read.
+sutando_core_pane_pids() {
+  local rows pid dead cmd
+  rows="$(tmux -S "$TMUX_SOCKET" list-panes -s -t "=$SESSION" -F '#{pane_pid} #{pane_dead} #{pane_start_command}' 2>/dev/null)" || return 1
+  printf '%s\n' "$rows" | while read -r pid dead cmd; do
+    [ "$dead" = 0 ] || continue
+    case "$(sutando_windows_pane_program "$cmd")" in codex|claude) ;; *) continue ;; esac
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    echo "$pid"
+  done
+  return 0
+}
+
+# Runs the command after $1 (socket) and $2 (session), which opens that session. On Windows a session
+# can end at once (no console left): checked for a moment, opened once more, then a warning.
+sutando_open_lasting_session() {
+  local socket="$1" name="$2" try i
+  shift 2
+  if ! sutando_host_windows; then "$@"; return; fi
+  for try in 1 2; do
+    "$@" || true
+    for i in 1 2 3; do
+      sleep "${SUTANDO_SESSION_CHECK_S:-0.5}"
+      tmux -S "$socket" has-session -t "=$name" 2>/dev/null || continue 2
+    done
+    return 0
+  done
+  echo "  ⚠ $name did not stay up; new tasks wait until the next start" >&2
+  return 0
 }
