@@ -73,7 +73,9 @@ python3 skills/commitments/scripts/commitments.py due
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
 commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
 `config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
-and prints each due row. That mention is one plain sentence with what was promised and by when; the text
+and prints each due row. That mention is one plain sentence with what was promised and by when. When one
+pass reminds a holder of several rows recorded on this computer, they go as one message: a line for each
+summary (10 at most, then how many more), and only a count of the rows without one. The text
 with the id and commands is for agents and is never posted. A holder on this computer finds the row's id with
 `commitments.py list --holder <its id>`, to close it. When the commitments room is the owner's own DM
 nothing is posted there at all: `due` prints the whole reminder once, as a line starting `PASS ON to <holder>`,
