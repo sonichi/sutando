@@ -52,6 +52,7 @@ import result_publish
 import pending_questions_store as pqs
 import pq as pq_cli
 from ag2_sparrow import task_attempts
+from hitl.schema import ActionReply
 
 _spec = importlib.util.spec_from_file_location("ask_owner_cli_rq", REPO / "scripts" / "ask-owner.py")
 ask_owner_cli = importlib.util.module_from_spec(_spec)
@@ -2260,6 +2261,60 @@ class AboutAPullRequest(_Ws):
         self.out("Rotate the key?", qid="rq_5", now=NOW - 9000 + 5000)
         room_db.reconcile_pass(self.ws)
         self.assertEqual(self.platform.sent, [])
+
+    def test_the_same_words_about_two_pull_requests_are_two_questions(self):
+        """As room questions and as cards, in either order of asking, with and without a declared kind."""
+        other, plain = LINK[:-1] + "3", task_text(rule=False)
+        for kind in ("merge", None, "other"):
+            with self.subTest(kind):
+                self.setUp()
+                words = "Merge the fix for slow syncs?" if kind == "merge" else "Is this pull request ready (12, 13)?"
+                for n, context in enumerate((LINK, other)):
+                    self.out(words, qid=f"rq_{n}", now=NOW - 9000 + n, context=context, kind=kind)
+                self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                self.assertEqual(self.platform.sent, [])
+                both = [self.out(words, text=plain, context=c, kind=kind)["ask_id"] for c in (LINK, other)]
+                self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                self.assertEqual(sorted(self.live()), sorted(both))
+                again = self.out(words, text=plain, context=LINK, kind=kind)["ask_id"]
+                self.assertEqual(sorted(self.live()), sorted([both[1], again]), "only the one about the same one goes")
+
+    def test_a_link_to_another_pull_request_than_the_one_named_says_nothing(self):
+        plain = task_text(rule=False)
+        for q in ("Merge #13?", "Merge #12, #13?", "Merge other#13?"):
+            self.assertEqual((self.about(q), self.about(q, kind="merge")), ({}, {}), q)
+        both = [self.out(q, text=plain, kind="merge")["ask_id"] for q in ("Merge #13?", "Merge #14?")]
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(sorted(self.live()), sorted(both))
+
+    def test_a_card_pressed_during_the_look_up_is_left_to_its_press(self):
+        out = self.out(text=task_text(rule=False))
+        manager = room_db.cards.manager_for(self.ws)
+        [card] = [r for r in manager.active() if r.subject.get("ask_id") == out["ask_id"]]
+
+        def pressed(_):
+            manager.apply_action(ActionReply(hitl_id=card.id, expected_revision=card.revision, action_id="approve",
+                                             guard=card.guard))
+            return time.time() + 60
+
+        with mock.patch.object(pull, "ended_at", side_effect=pressed):
+            done, errors = room_db.withdraw_ended(self.ws, room_db._close_for_good)
+        self.assertEqual((done, errors, self.cells(out).get("closed")), ([], [], None))
+        self.assertEqual(manager.get(card.id).chosen_action, "approve")
+
+    def test_a_close_recorded_here_keeps_its_own_reason(self):
+        out = self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        self.platform.close("rq_1", "answered_in_chat")
+        self.platform.prs["acme/app#12"] = NOW
+        held = room_db.HeldRecords(self.ws)
+        held.close(out["ask_id"], "Answered", answer="Answered in chat")
+        with mock.patch.object(room_db, "room_store", return_value=(None, "offline")):
+            done, errors = room_db.withdraw_ended(self.ws, room_db._close_for_good)
+        self.assertEqual((len(done), errors), (1, []))
+        kept = held.closes()[out["ask_id"]]
+        self.assertEqual((kept["status"], kept["answer"]), ("Answered", "Answered in chat"))
+        self.assertIsNone(room_db.RoomAsks(self.ws).get(out["ask_id"]))
 
     def test_a_merged_or_closed_pull_request_ends_its_question_and_its_card(self):
         out = self.out(qid="rq_1", now=NOW - 9000 + 1000)

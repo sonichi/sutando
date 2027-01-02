@@ -5,6 +5,8 @@ it, a newer question repeats them, or the pull request they ask to merge was mer
   closed there as `no_longer_needed` and its row is closed with it.
 - A decision card on a task the server serves ends only when the owner stopped that task. Its task
   publishes a result while the card still waits, so any other end says nothing about the question.
+- A card the owner pressed is left to its press, also when that comes while this pass looks things up: `ack`,
+  or the result of the task the press started, closes it.
 - A task the server does not name as ended is not known to be over, and its question stays open. A
   published result file is never read as an end.
 - The server lists only the tasks of the agent that asks it, so a pass acts on its own agent's questions.
@@ -68,6 +70,13 @@ def _waiting_cards(manager) -> list:
     from hitl.schema import STATUS_PENDING  # noqa: PLC0415
     return [r for r in manager.active() if r.runtime == cards.CARD_RUNTIME and r.status == STATUS_PENDING
             and (r.subject or {}).get("ask_id") and (r.subject.get("platform_task") or r.subject.get("about"))]
+
+
+def _unpressed(manager, hitl_id: str) -> bool:
+    """Whether the card still waits now: the look-ups since it was listed can take minutes."""
+    from hitl.schema import STATUS_PENDING  # noqa: PLC0415
+    req = manager.get(hitl_id)
+    return req is not None and req.status == STATUS_PENDING
 
 
 def _close_question(ws: Path, ask_id: str, rec: dict, now: float) -> tuple:
@@ -161,7 +170,7 @@ def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: b
     for req in live:
         ask_id = req.subject["ask_id"]
         # The row first: a card cancelled before a failed close would leave a row nothing looks at again.
-        if ask_id in over and _row_closed(ws, close_row, ask_id, over[ask_id], errors) \
+        if ask_id in over and _unpressed(manager, req.id) and _row_closed(ws, close_row, ask_id, over[ask_id], errors) \
                 and cards.cancel_if_pending(manager, req.id):
             done.append(f"{ask_id}: withdrawn, {over[ask_id]}")
     return done, errors

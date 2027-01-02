@@ -215,7 +215,10 @@ def _room_question_pass(ws: Path, out: dict, manager=None) -> dict:
 
 
 def _close_for_good(ws: Path, ask_id: str, status: str, how: Optional[str] = None) -> tuple:
-    """`_close_row`, and whether nothing is left to do: closed, or not open any more."""
+    """`_close_row`, and whether nothing is left to do: closed, or not open any more. A close recorded here
+    that no row has yet stays as it is, with its own reason."""
+    if ask_id in HeldRecords(ws).closes():
+        return True, f"{ask_id} is closed already; the next reconcile applies it to the row", True
     ok, msg = _close_row(ws, ask_id, status, {"how": how} if how else None)
     return ok, msg, ok or msg.startswith(REFUSED_PREFIX)
 

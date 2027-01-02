@@ -1,7 +1,8 @@
 """Which pull request a question is about, and what GitHub says became of it.
 
 A question is about a pull request when it links exactly one on github.com and either says its number
-or is declared a merge ask. A link that is only mentioned beside the question is not enough.
+or is declared a merge ask. A link that is only mentioned beside the question is not enough, and a
+question that names another number (#N) is about no pull request here: it may ask about that one.
 
 Only a question that merging answers ends with the pull request: declared `--kind merge`, or asking
 nothing but whether to merge it, approve it or let it go in. Any other stays open, since a question
@@ -16,6 +17,7 @@ from datetime import datetime
 from typing import Optional
 
 PR_LINK = re.compile(r"https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?!\d)", re.I)
+NAMED = re.compile(r"#(\d+)(?!\d)")
 # Something is asked beside the merge, or for later: merging does not answer it.
 MORE = re.compile(r"\b(?:and|then|also|after|once|when|before|until|or)\b|[&+;]", re.I)
 MAY_I = r"^\W*(?:(?:ok(?:ay)? to|(?:shall|should|can|may) (?:i|we)|admin)\s+)?"
@@ -45,6 +47,8 @@ def about(question: str, context: Optional[str], kind: Optional[str] = None, on_
     if len(links) != 1:
         return {}
     [(repo, number)] = links
+    if set(NAMED.findall(question)) - {number}:
+        return {}
     if kind != "merge" and not re.search(rf"(?<!\d){number}(?!\d)", question):
         return {}
     only = kind if kind else _asks_only(question, on_yes or "", repo, number)
