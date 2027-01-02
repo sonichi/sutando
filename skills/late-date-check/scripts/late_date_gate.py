@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """One question before a late date goes out; the second send always passes.
 
-Three callers, one rule (late_date.py):
+What the owner alone reads is asked about any time well ahead (late_date.ahead), the rest by the narrower
+late_date.late. The callers:
   check(path, text)          this skill's `result_gate`, run by src/result_publish.py
+  check_message(room, thread, text, workspace)    this skill's `message_gate`, run by the room command line
   late_date_gate.py hook     PreToolUse: a `room.message.send` made through the room tools
   late_date_gate.py ask --where <room or thread> < body    any other sender; exit 4 and the question
   late_date_gate.py report [--days 7]                      what was asked, and what became of it
@@ -21,7 +23,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]  # lint-workspace-resolution: allow-repo-root
@@ -36,8 +38,16 @@ LOCK_S = 2
 SEND_TOOL = re.compile(r"room_action_execute(?:_safe)?$")
 
 
-def _question(found) -> str:
+def _question(found, to_owner: bool = False) -> str:
     more = f" (and {len(found) - 1} more)" if len(found) > 1 else ""
+    if to_owner:
+        return (f"This tells the owner a time well ahead{more}: \"{found[0][:200]}\" Ask yourself, in this order: "
+                "(a) Is it work only an agent has to do? Start it now and leave the date out. "
+                "(b) Does it wait for somebody else's pause, release or answer? Have you yourself asked them "
+                "whether it can be sooner, or for an exception? If not, ask now. "
+                "(c) Will it need the owner's yes? Ask for it now, in parallel with the reviews, not as the last "
+                "step. (d) If it is a meeting or an outside event, or the date is right as it is, send the same "
+                "text again: it goes out, and you are not asked about it again.")
     return (f"This sets a date well ahead{more}: \"{found[0][:200]}\" "
             "If only an agent has to do it, start it now or ask for it now, and leave the date out. "
             "If it waits for something, say what. Then send it again. If the date is right as it is, "
@@ -115,8 +125,31 @@ def _answered(rows: dict, where: str, body: str, kind: str, now: float):
     return None, kind == "task" and any(row["where"] == where for row in rows.values())
 
 
+def _result_to_owner(path: Path, text: str, workspace: Path) -> bool:
+    """Whether the owner alone reads this result. A proactive one that names no room goes to his DM; a task
+    that cannot be found is not his."""
+    import connections, local_task_protocol as protocol, task_archive as archive  # noqa: PLC0415,E401
+    from policy.egress import account_identity as account  # noqa: PLC0415
+    headers = {"channel_kind": "dm"}
+    if not path.name.startswith("proactive-"):
+        task_id = archive.task_id_from_filename(path.name)
+        tasks = connections.task_home(task_id, workspace)["tasks"]
+        found = archive.find_task_file(tasks, task_id) or protocol.find_archived_task(tasks, task_id)
+        if not found:
+            return False
+        headers, _ = account.sender_asked(found.read_text(encoding="utf-8", errors="replace"))
+    return account.owner_only(text, headers, lambda room: connections.is_owner_dm(room, workspace))
+
+
+def _for_owner(to_owner: Callable[[Path], bool], workspace: Path) -> bool:
+    try:
+        return bool(to_owner(workspace))
+    except Exception:  # noqa: BLE001 - who reads it cannot be told: not the owner
+        return False
+
+
 def ask(where: str, text: str, *, kind: str, workspace: Optional[Path] = None,
-        now: Optional[float] = None) -> str:
+        now: Optional[float] = None, to_owner: Callable[[Path], bool] = lambda workspace: False) -> str:
     """The question to put to the sender, or "" to let the text go. The same text is never asked about
     twice in a day, wherever it goes; a task's result never twice, whatever it says later; elsewhere the
     next send to the same place is the answer."""
@@ -124,10 +157,12 @@ def ask(where: str, text: str, *, kind: str, workspace: Optional[Path] = None,
         if not _on():
             return ""
         from file_lock import locked_file  # noqa: PLC0415
-        from late_date import late  # noqa: PLC0415
+        from late_date import ahead, late  # noqa: PLC0415
         now = time.time() if now is None else now
-        found = late(text, dt.datetime.fromtimestamp(now).astimezone(), _minutes())
-        asked_path, log_path = _files(_workspace(workspace))
+        workspace = _workspace(workspace)
+        owners = _for_owner(to_owner, workspace)
+        found = (ahead if owners else late)(text, dt.datetime.fromtimestamp(now).astimezone(), _minutes())
+        asked_path, log_path = _files(workspace)
         with locked_file(asked_path.with_suffix(".lock"), create_mode=0o600, timeout=LOCK_S):
             rows = _load(asked_path, now)
             place, body = _hash(f"{kind}\0{where}"), _hash(" ".join(text.split()))
@@ -144,7 +179,7 @@ def ask(where: str, text: str, *, kind: str, workspace: Optional[Path] = None,
             rows[ident] = {"id": ident, "at": now, "where": place, "bodies": [body], "sent": False}
             _save(asked_path, rows)
             _log(log_path, at=now, event="asked", kind=kind, id=ident, sentence=found[0][:300])
-        return _question(found)
+        return _question(found, owners)
     except Exception as exc:  # noqa: BLE001 - a fault here must never hold a message
         print(f"late-date-check: not checked ({type(exc).__name__})", file=sys.stderr)
         return ""
@@ -164,9 +199,20 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     except Exception:  # noqa: BLE001
         return "", text
     name = Path(path).name
+
+    def owners(ws: Path) -> bool:
+        return _result_to_owner(Path(path), text, ws)
     if name.startswith("proactive-"):  # a retry often carries a new time in its file name
-        return ask(re.sub(r"\d+", "#", name), text, kind="proactive", workspace=workspace), text
-    return ask(name, text, kind="task", workspace=workspace), text
+        return ask(re.sub(r"\d+", "#", name), text, kind="proactive", workspace=workspace, to_owner=owners), text
+    return ask(name, text, kind="task", workspace=workspace, to_owner=owners), text
+
+
+def check_message(room_id, thread_root, text: str, workspace: Optional[Path] = None) -> str:
+    """The question for a message into a room, or "". Every path that sends one shares the record."""
+    def owners(ws: Path) -> bool:
+        import connections  # noqa: PLC0415
+        return connections.is_owner_dm(room_id, ws)
+    return ask(f"{room_id}\0{thread_root or ''}", text, kind="room", workspace=workspace, to_owner=owners)
 
 
 def hook(payload, workspace: Optional[Path] = None) -> str:
@@ -180,8 +226,7 @@ def hook(payload, workspace: Optional[Path] = None) -> str:
     body = args.get("body")
     if not isinstance(body, str):
         return ""
-    where = f"{call.get('room_id')}\0{args.get('thread_root') or ''}"
-    return ask(where, body, kind="room", workspace=workspace)
+    return check_message(call.get("room_id"), args.get("thread_root"), body, workspace)
 
 
 def report(workspace: Path, days: float, now: Optional[float] = None) -> str:
