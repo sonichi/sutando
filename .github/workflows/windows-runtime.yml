@@ -348,6 +348,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'line-lock-windows-helper.test.sh failed' }
           & 'C:\Program Files\Git\bin\bash.exe' tests/process-mark-windows.test.sh
           if ($LASTEXITCODE -ne 0) { $failures += 'process-mark-windows.test.sh failed' }
+          & 'C:\Program Files\Git\bin\bash.exe' tests/watcher-windows-task-shell.test.sh
+          if ($LASTEXITCODE -ne 0) { $failures += 'watcher-windows-task-shell.test.sh failed' }
+          & 'C:\Program Files\Git\bin\bash.exe' tests/local-services-windows-port.test.sh
+          if ($LASTEXITCODE -ne 0) { $failures += 'local-services-windows-port.test.sh failed' }
           python tests/skill-scripts-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'skill-scripts-windows.test.py failed' }
           python tests/connect-apps-precheck-windows.test.py
@@ -382,6 +386,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'signal-room-tasks.test.py failed' }
           python tests/voice-lock-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'voice-lock-windows.test.py failed' }
+          python tests/windows-fswatch-native.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-fswatch-native.test.py failed' }
+          python tests/watcher-native-pid.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'watcher-native-pid.test.py failed' }
+          python tests/windows-process.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process.test.py failed' }
+          python tests/windows-process-list.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-list.test.py failed' }
+          python tests/windows-process-readers.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows-process-readers.test.py failed' }
+          python tests/core-monitor-windows-socket.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-monitor-windows-socket.test.py failed' }
+          python tests/watch-tasks-stream-announces-while-running.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'watch-tasks-stream-announces-while-running.test.py failed' }
           python tests/quota-projection.test.py RecordSample.test_cross_process_acks_all_survive RecordSample.test_concurrent_writers_lose_no_acknowledged_sample
           if ($LASTEXITCODE -ne 0) { $failures += 'quota-projection.test.py failed' }
           python -c "import sys; sys.path.insert(0, 'src'); import quota_projection"
@@ -389,6 +407,28 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'src'); import task_workstreams"
           if ($LASTEXITCODE -ne 0) { $failures += 'task_workstreams Windows import failed' }
           if ($failures.Count) { throw ($failures -join "; ") }
+
+      # The multiplexer the desktop app ships as tmux.exe, at the same version and checksum.
+      - name: Run guarded sends in a real psmux pane
+        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          PSMUX_VERSION: 3.4.0
+          PSMUX_SHA256: a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721
+          PSMUX_REQUIRED: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'psmux.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'psmux'
+          Invoke-WebRequest "https://github.com/psmux/psmux/releases/download/v$env:PSMUX_VERSION/psmux-v$env:PSMUX_VERSION-windows-x64.zip" -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 5
+          $sum = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($sum -ne $env:PSMUX_SHA256) { throw "psmux $env:PSMUX_VERSION has checksum $sum" }
+          Expand-Archive $zip $dir
+          $env:PATH = "$dir;$env:PATH"
+          python tests/tmux-pane-keys-windows-direct.test.py
+          if ($LASTEXITCODE -ne 0) { throw 'tmux-pane-keys-windows-direct.test.py failed' }
+          python tests/tmux-pane-keys-psmux-live.test.py
+          if ($LASTEXITCODE -ne 0) { throw 'tmux-pane-keys-psmux-live.test.py failed' }
 
       - name: Run Windows TypeScript integrations
         if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}

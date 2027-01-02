@@ -42,6 +42,13 @@ case "$mutant_out" in
 	*) : ;;
 esac
 
+# --- a resolved path is read as it is, in either host's absolute spelling ----
+for given in "/w/tasks/task-1.txt" "C:/w/tasks/task-1.txt" "task-1.txt"; do
+	got="$(TASKS_DIR=/inbox bash -c 'source "$1"; _activity_task_file "$2"' _ "$UNIT" "$given")"
+	case "$given" in task-*) want="/inbox/$given" ;; *) want="$given" ;; esac
+	[ "$got" = "$want" ] || fail "activity file for $given is $got, not $want"
+done
+
 printf 'ok: emit survives one command-substitution deep (shipped)\n'
 printf 'ok: without >&9 the same call is swallowed by the capture (mutant)\n'
 printf 'ALL PASS\n'

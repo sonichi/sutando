@@ -27,7 +27,7 @@ kill "$b" 2>/dev/null; wait 2>/dev/null
 w="$SRC/src/watch-tasks-stream.sh"
 grep -q '^WATCHER_MARK="\$(process_mark "\$WATCHER_PID")"$' "$w"; check $? "the watcher marks itself for its owner check"
 n="$(grep -c 'term_until_gone "\$WATCHER_PID" "\$WATCHER_MARK" 20 3' "$w")"
-[ "$n" = 1 ]; check $? "owner gone stops it by that mark" "$n"
+[ "$n" = 2 ]; check $? "owner gone and tool call ended both stop it by that mark" "$n"
 
 echo "process-mark-windows: $pass passed, $fail failed"
 [ "$fail" = 0 ]

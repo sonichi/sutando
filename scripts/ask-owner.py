@@ -38,7 +38,8 @@ with its script missing, a load failure, or it raises) holds the question: nothi
 recorded and the exit is 4, retryable once the gate is fixed. With no skill declaring a gate, nothing
 changes. --question-gate adds one more gate; it never replaces a declared one. A gate whose `refusal` takes a third argument also gets the whole card: the choices, the
 reason, and what --kind, --users-get-it, --work-together and --acts-on-answer say. --kind merge marks
-a card that asks to merge a pull request; --users-get-it says when users get the change and
+a card that asks to merge a pull request. Ask as soon as the change exists, in parallel with its
+reviews, and say on the card that it merges only once approved. --users-get-it says when users get the change and
 --work-together why several pull requests share the card, and both are shown to the owner as lines
 of the context.
 Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
@@ -271,8 +272,10 @@ def main(argv=None) -> int:
     ap.add_argument("--acts-on-answer", metavar="self|AGENT_ID", default=None,
                     help="who acts on the answer: self, or another agent's id (refused, exit 5)")
     ap.add_argument("--kind", choices=("merge", "other"), default=None,
-                    help="merge: this card asks to merge a pull request; other: it does not. A merge "
-                         "card is withdrawn when its pull request is merged or closed; any other stays open")
+                    help="merge: this card asks to merge a pull request; ask as soon as the change exists, in "
+                         "parallel with its reviews, and say on the card that it merges only once approved. "
+                         "other: it does not. A merge card is withdrawn when its pull request is merged or "
+                         "closed; any other stays open")
     ap.add_argument("--users-get-it", default=None,
                     help="when users get the change, e.g. 'live on merge', 'next release'")
     ap.add_argument("--work-together", metavar="WHY", default=None,

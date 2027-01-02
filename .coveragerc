@@ -43,6 +43,7 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/tried_time.py
     packages/ag2-sparrow/ag2_sparrow/lane_dedupe.py
     packages/ag2-sparrow/ag2_sparrow/file_lock.py
+    packages/ag2-sparrow/ag2_sparrow/host_bash.py
     packages/ag2-sparrow/ag2_sparrow/at_fd.py
     packages/ag2-sparrow/ag2_sparrow/workspace_lock.py
     packages/ag2-sparrow/ag2_sparrow/chat_secret_filter.py
@@ -53,6 +54,7 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/send_failure_policy.py
     packages/ag2-sparrow/ag2_sparrow/proactive_recovery.py
     packages/ag2-sparrow/ag2_sparrow/bridge_args.py
+    packages/ag2-sparrow/ag2_sparrow/windows_process.py
     packages/ag2-sparrow/ag2_sparrow/outbox.py
     packages/ag2-sparrow/ag2_sparrow/outbox_adapter.py
     packages/ag2-sparrow/ag2_sparrow/proactive_routing.py

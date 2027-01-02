@@ -1037,7 +1037,7 @@ def compose_state(pane, base_health, gateway_alive, process=True, prev_pane=None
         kind = _HOOK_KIND.get(hook[1], "permission")
         tail = "\n".join([ln for ln in pane.splitlines() if ln.strip()][-14:])
         return "blocked-human", f"awaiting user: {kind} (hook)", tail or None, kind
-    if not gateway_alive:
+    if gateway_alive is False:
         return "gateway-down", "core up but relay gateway not running", None, None
     state, detail = _BASE_TO_STATE.get(base_health, _BASE_TO_STATE["unknown"])
     if state == "hung":
@@ -1088,7 +1088,19 @@ def still_step(pane, prev, now):
 
 
 # ---- Bundled-context probes (NOT part of runtime-health's coarse health). --- #
+_WINDOWS_PGREP = {}  # pattern -> (monotonic time, answer)
+
+
 def _pgrep(pattern):
+    if os.name == "nt":
+        # No pgrep there, and the native query costs a second: one answer serves 15 s of ticks.
+        seen = _WINDOWS_PGREP.get(pattern)
+        if seen is None or time.monotonic() - seen[0] > 15:
+            from sutando_platform import process_snapshot
+            table = process_snapshot()
+            found = None if table is None else pattern.lower() in table.lower()  # None: unknown
+            seen = _WINDOWS_PGREP[pattern] = (time.monotonic(), found)
+        return seen[1]
     try:
         return subprocess.run(["pgrep", "-f", pattern],
                               capture_output=True, timeout=6).returncode == 0
@@ -1456,6 +1468,21 @@ def _name_seat(req, session, seat):
     return req
 
 
+def _plain_seat(req, session, seat, runtime, workspace, model, prompt, note=""):
+    """A worker's card for one model's limit, in its owner's words: no id, session name, state or gate."""
+    import limit_auto_switch
+    import recovery_actions as ra
+    now = time.time()
+    note = note.split(limit_auto_switch.UNREAD)[0].strip()  # what was tried; not how a menu read
+    name, reset = ra.seat_name(workspace, session, seat), core_limit_hold.parse_reset(prompt or "", now)
+    plain = {"name": name, "model": model, "until": ra.until_words(reset, now) if reset else ""}
+    req.message, req.actions = ra.plain_limit(plain, req.actions, ra.model_names(workspace, runtime, session), note)
+    req.title = f"{name} has used up its {model} limit"
+    req.device = {"id": session, "name": name}
+    req.subject = {**(req.subject or {}), "seat": name, ra.PLAIN: plain}
+    return req
+
+
 #: A limit episode's automatic-switch memo outlives a pane that stopped showing the limit this long.
 AUTO_SWITCH_KEEP_S = 120.0
 
@@ -1575,7 +1602,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
                                               if kind == sag.KIND else
                                               core_card.episode_guard(session, state, kind, prompt)),
                                        controls=controls, history=history, command=command,
-                                       model_names=recovery_actions.model_names(workspace, runtime) if controls else None)
+                                       model_names=recovery_actions.model_names(workspace, runtime, session if seat else None) if controls else None)
         if kind == sag.KIND:
             req.title, req.message = account_card_copy(account or {})
             pair = (account or {}).get("account") or {}
@@ -1587,12 +1614,14 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             line = recovery_actions.models_line(workspace, runtime, prompt)
             if line:
                 req.message = f"{req.message}\n\n{line}"
-        if note and limit:
+        import limit_auto_switch
+        capped = limit_auto_switch.named_model(workspace, runtime, prompt)[0] if seat and limit and controls else None
+        if note and limit and not capped:
             req.message = f"{note}\n\n{req.message}"
         if queued:
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
-            req = _name_seat(req, session, seat)
+            req = _plain_seat(req, session, seat, runtime, workspace, capped, prompt, note) if capped else _name_seat(req, session, seat)
         got = manager.create(req)
         if got.id == req.id:
             if kind == sag.KIND and workspace is not None:

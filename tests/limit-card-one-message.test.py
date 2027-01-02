@@ -40,6 +40,10 @@ class Harness(S.Base):
     def setUp(self):
         super().setUp()
         self.sent = []
+        # How a worker's menu is read has its own tests (core-recovery-actions); here only the message counts.
+        read = mock.patch.object(RA, "_refresh_seat", lambda *a: ("done", None, RA.REFRESHING, {}))
+        read.start()
+        self.addCleanup(read.stop)
 
     def sender(self, payload):
         self.sent.append(payload)
@@ -151,7 +155,7 @@ class OneMessage(Harness):
                                               "started_at": now - 60, "set_at": now - 60,
                                               "source": core_limit_hold.PANE_SOURCE}, S.SEAT_SESSION)
         dead = RA.Target(self.ws, S.SOCK, S.SEAT_SESSION, seat=S.SEAT, retry_cmd=["pool", "retry", "w1"])
-        screen = dict(kind="turn-rejected", prompt=S.FABLE_REFUSED)
+        screen = dict(kind="turn-rejected", prompt=S.WEEK_REFUSED)
         card, _ = self.tick(**screen)
         self.project()
         self.assertEqual(self.tap(card, "retry_now"), "applied")
@@ -184,7 +188,7 @@ class OneMessage(Harness):
         self.assertEqual(self.tap(kept, "refresh_options"), "applied", "the current revision still takes a tap")
 
     def test_a_replayed_hand_off_of_an_answered_tap_never_runs_again(self):
-        screen = dict(kind="turn-rejected", prompt=S.FABLE_REFUSED)
+        screen = dict(kind="turn-rejected", prompt=S.WEEK_REFUSED)
         card, _ = self.tick(**screen)
         self.project()
         self.tap(card, "retry_now")
@@ -284,7 +288,7 @@ class TapIdentity(Harness):
     """A kept card takes the same button more than once, so a hand-off is run and answered as the
     tap it is (the card revision it answered), never as whichever tap the card is on now."""
 
-    SCREEN = dict(kind="turn-rejected", prompt=S.FABLE_REFUSED)
+    SCREEN = dict(kind="turn-rejected", prompt=S.WEEK_REFUSED)
 
     def lost_then_tapped_again(self, aid, keep_receipt=True):
         """Tap 1's hand-off goes missing and its card asks again; the owner taps the same button.
@@ -471,7 +475,7 @@ class ReceiptNamesItsTap(Harness):
     """The receipt and the tap it answers are one atomic file, so a monitor that stops right after
     saving it finds, on restart, a completed action: not run again, not turned into a failure."""
 
-    SCREEN = dict(kind="turn-rejected", prompt=S.FABLE_REFUSED)
+    SCREEN = dict(kind="turn-rejected", prompt=S.WEEK_REFUSED)
 
     def stop_after_the_receipt_is_saved(self, aid, owed):
         """Run the pending tap with the monitor stopping as soon as its receipt file is written."""
@@ -695,7 +699,7 @@ class DetachedRestartAfterAStop(S.Base):
         S.core_limit_hold._write_hold(self.ws, {"status": "held", "kind": "usage-limit", "until": now + 3600,
                                                 "started_at": now - 60, "set_at": now - 60,
                                                 "source": S.core_limit_hold.PANE_SOURCE}, S.SEAT_SESSION)
-        card = self.card(kind="turn-rejected", prompt=S.FABLE_REFUSED, seat=S.SEAT)
+        card = self.card(kind="turn-rejected", prompt=S.WEEK_REFUSED, seat=S.SEAT)
         self.click(card, "retry_now")
         target = RA.Target(self.ws, S.SOCK, S.SEAT_SESSION, seat=S.SEAT, retry_cmd=["pool", "retry", "w1"],
                            send_key=lambda k: True)
@@ -734,7 +738,7 @@ class EscapeWithARestartOwed(S.Base):
         S.core_limit_hold._write_hold(self.ws, {"status": "held", "kind": "usage-limit", "until": self.now + 3600,
                                                 "started_at": self.now - 60, "set_at": self.now - 60,
                                                 "source": S.core_limit_hold.PANE_SOURCE}, S.SEAT_SESSION)
-        card = self.card(kind="turn-rejected", prompt=S.FABLE_REFUSED, seat=S.SEAT)
+        card = self.card(kind="turn-rejected", prompt=S.WEEK_REFUSED, seat=S.SEAT)
         self.click(card, "retry_now")
         self.seat = RA.Target(self.ws, S.SOCK, S.SEAT_SESSION, seat=S.SEAT, retry_cmd=self.RETRY,
                               send_key=lambda k: self.keys.append(k) or True)

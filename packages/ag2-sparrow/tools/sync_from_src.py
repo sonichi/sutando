@@ -50,6 +50,8 @@ MAP = {
     "src/dedup_recovery.py": "dedup_recovery.py",
     "src/file_lock.py": "file_lock.py",
     "src/at_fd.py": "at_fd.py",
+    # what Windows records about a process; outbox asks it
+    "src/windows_process.py": "windows_process.py",
     # one-process exclusion per work root (flock + holder record); builds on file_lock
     "src/holder_lock.py": "holder_lock.py",
     # where the gateway credentials come from and which source wins; parsing and masking are
@@ -114,6 +116,8 @@ MAP = {
     # the tmux tri-state probe and the guarded pane-key send with its two shell scripts
     "src/tmux_probe.py": "tmux_probe.py",
     "src/tmux_pane_keys.py": "tmux_pane_keys.py",
+    # the shell tmux_pane_keys spawns: Git for Windows bash by path, `bash` elsewhere
+    "src/host_bash.py": "host_bash.py",
     "src/pane_key_policy.py": "pane_key_policy.py",
     # what typing /model into Claude Code relies on, shared with the core's model-switch skill
     "src/claude_model_switch.py": "claude_model_switch.py",
@@ -149,6 +153,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def main() -> int:
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):  # the check mark is not in a Windows code page
+        sys.stdout.reconfigure(encoding="utf-8")
     check = "--check" in sys.argv
     drift = []
     for src_rel, pkg_name in MAP.items():

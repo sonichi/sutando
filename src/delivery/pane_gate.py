@@ -37,6 +37,8 @@ CLI:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -50,6 +52,7 @@ from typing import Callable, List, Optional, Tuple
 
 _SRC = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_SRC))
+from host_bash import bash_exe  # noqa: E402
 from cli_wedge import (PROVIDER_LIMIT_PATTERNS, FrameAbnormal, capture_pane,  # noqa: E402
                        core_target, frame_abnormal, frame_working, needs_login_line, normalize,
                        state_id)
@@ -60,7 +63,7 @@ from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 import pane_composer  # noqa: E402
 from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
                            SGR_STRIP, TIP_ROW, PromptLine, _SGR, _prompt_glyph, after_prompt,
-                           composer_boxed, composer_frame_visible, composer_text, frame_plain,
+                           composer_boxed, composer_frame_visible, composer_text, frame_plain, without_spent_resets,
                            pending_text, prompt_line, self_contained)
 from quota_availability import provider_allows_now  # noqa: E402
 from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
@@ -254,6 +257,9 @@ CLAUDE = RuntimeAdapter(
     gate_signatures=tuple(CLAUDE_GATE_SIGNATURES), spinner_turns=True,
 )
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
+# The key hints Codex draws below its box come and go with the first letter typed (0.167, 0.179), whatever keys they
+# name and wherever they stand in their row: they say nothing about a change there.
+_CODEX_HINT = re.compile(r"(?:^| · | {2,})[^\s·+]+(?: ?\+ ?[^\s·+]+)* (?:for agents|for shortcuts|to queue(?: message)?)(?= · | {2,}|$)", re.M)
 CODEX = RuntimeAdapter(
     name="codex", glyph="›", idle_ready=CODEX_IDLE,
     gate_signatures=(("session-limit", _LIMIT_TITLE),) + tuple(
@@ -410,12 +416,12 @@ def _without_command_list(capture: str, adapter: RuntimeAdapter) -> str:
     return "\n".join([*rows[:at + 1], *below[:end + 1], *kept])
 
 
-def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optional[str]:
+def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0, frame: bool = True) -> Optional[str]:
     """Why keys may not go to the composer although it is the last prompt line: the dialog or picker drawn
     below it, or that its frame is not on screen. None when only the runtime's own chrome stands there,
     whose clocks, counters and list of helpers change all the time and say nothing."""
     capture = _without_command_list(capture, adapter)
-    if not composer_frame_visible(frame_plain(capture, adapter), adapter):       # a coloured rule is read as one too
+    if frame and not composer_frame_visible(frame_plain(capture, adapter), adapter):       # a coloured rule is read as one too
         return "its frame is not on the screen"
     # The banner of a limit it waits out by itself carries a key hint of its own, and is no dialog.
     below = "\n".join(ln for ln in after_prompt(capture, adapter, width).splitlines() if not LIMIT_WAIT.search(ln))
@@ -430,13 +436,17 @@ _MODES = ("bypass permissions on", "accept edits on", "auto mode on", "plan mode
 # Only right below the box: the status line Sutando sets, the model first, else a share of a limit or the account.
 _STATUS_ROW = re.compile(r"(?:Opus|Sonnet|Haiku|Fable) ?(?:\d.*|…)|claude-[a-z]+-\d.*|(?:[^·?:]{2,40} · )?(?:5h|7d) [\d.]+%.*"
                          r"|previous account\b.*|[^\s@]+@[^\s@]+(?: · .*)?")
+_LIMIT_ROW = re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I)
+# The end of that row where the window is too narrow for it: known only right under it.
+_LIMIT_ROW_END = re.compile(r"(?:/ )?/usage-credits to keep using Claude Code")
 _BELOW_ROWS = (
     re.compile(r"─+"),
-    re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I),
+    _LIMIT_ROW,
     re.compile(r"(?:⎿\s+)?Automatic continue stopped · your login changed or ended · send a prompt to continue"),
     re.compile(r"⧉\s+\S.*"),
     re.compile(r"(?:[✔✗✘⚠] ?)?(?:Update (?:installed|available)|Auto-update failed|Checking for updates|Updating"
                r"|\d+ MCP servers? \w+|\d+% until auto-compact|Context left until auto-compact)\b.*"),
+    re.compile(r"⚠ task-watch: \d+ (?:tasks? )?waiting — type (?:anything|once more) to resume"),  # the task-watch Mod's own row
     re.compile(r"tmux focus-events off · add 'set -g focus-events on' to ~/\.tmux\.conf and reattach for focus tracking"),
 )
 # What a known row may not carry, to its right either: a choice or a question. One hint of its own ends in a question mark.
@@ -453,9 +463,12 @@ def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0
     why = dialog_below(capture, adapter, width)
     if why:
         return why
-    helpers, first = False, True
+    helpers, first, over = False, True, ""
     for raw in after_prompt(capture, adapter, width).splitlines():
-        row = _SGR.sub("", raw).strip()
+        above, row = over, _SGR.sub("", raw).strip()
+        over = row
+        if _LIMIT_ROW_END.fullmatch(row) and _LIMIT_ROW.fullmatch(above):
+            continue
         asks = bool(_ASKS.search(row))
         if not row or not asks and any(rx.fullmatch(row) for rx in _BELOW_ROWS):
             continue
@@ -514,10 +527,12 @@ def _is_wrapped_footer(rows: List[str], folder: Optional[str]) -> bool:
     if not dot or not _FOOTER_MODEL.fullmatch(model):
         return False
     folder, home = os.path.normpath(folder), os.path.normpath(os.path.expanduser("~"))
-    names = [folder] + (["~" + folder[len(home):]] if folder == home or folder.startswith(home + os.sep) else [])
+    inside = os.path.normcase(folder + os.sep).startswith(os.path.normcase(home + os.sep))
+    names = [folder] + (["~" + folder[len(home):]] if inside else [])
 
     def bare(text: str) -> str:
-        return "".join(text.split()).replace(os.sep, "/")
+        # Windows takes a path in any case and either slash; elsewhere normcase changes nothing.
+        return os.path.normcase("".join(text.split()))
     return any(bare("".join(rows)) == bare(f"{model}·{name}") for name in names)
 
 
@@ -533,6 +548,7 @@ def automation_leftover(capture: Optional[str], adapter: RuntimeAdapter, workspa
     v = verdict or classify_pane(capture, adapter, workspace, socket, session)
     if v.state != "pending" or v.pending not in adapter.automation_leftovers:
         return None
+    capture = without_spent_resets(capture)     # the rest of the styling tells a draft from the frame
     if dialog_below(capture, adapter):
         return None
     if composer_boxed(capture, adapter):
@@ -940,21 +956,31 @@ def _unstaged(capture: Optional[str], adapter: RuntimeAdapter, staged: str, widt
     return "\n".join(rows)
 
 
+# The last row of a Claude Code dialog that came up while text stood in the input box: once the text is gone, keys answer it.
+_WAITS_FOR_THE_BOX = re.compile(r"\bSend or clear your message to answer\b")
 #: What may_key answers when a key may go; every other word is a state no key goes in.
 MAY = "may"
 
 
 def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", width: int = 0, limit: bool = False,
-            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None) -> tuple:
+            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None,
+            below_was: str = "") -> tuple:
     """(state, why, row, text): the one answer to whether a sender's key may go to the composer now, off one screen.
     MAY: it holds exactly `holds`, the pane still waits on the limit (asked with `limit`), below it stands only what
-    Claude Code is known to draw (`below` "known"; "dialog": no dialog) and the `cursor` (x, y) is in it. Else "unread",
+    Claude Code is known to draw (`below` "known"; "dialog": no dialog; "clear", to take the text out: none that waits for that either), or what stood there before (`below_was`, a
+    below_mark), and the `cursor` (x, y) is in it. Else "unread",
     "empty", "part" (a beginning of `holds`), "more" (`holds` and letters behind it), "other", "ended" (the pane waits no
     more), "away" (the cursor is elsewhere) or "below"."""
+    capture, wrapped, rows = pane_composer.joined(capture, adapter, holds, width)
+    width = 0 if wrapped else width
     line, row = prompt_line(capture, adapter, width), prompt_row(capture, adapter)
     if line is None or row is None:
         return "unread", "no input box is seen", None, ""
+    if cursor is not None and row < cursor[1] <= row + rows:
+        cursor = (cursor[0], row)
     text = line.text
+    if not text and pane_composer.typed_below(capture, adapter):
+        return "other", "the input box holds other text below an empty row", row, text
     if text != holds:
         state = ("other" if not holds else "empty" if not text else "more" if text.startswith(holds)
                  else "part" if holds.startswith(text) else "other")
@@ -962,7 +988,13 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
     if limit and not (staged_stop_holds(capture, adapter, holds, or_sign_in_stop, width) if holds else
                       limit_holds(capture, adapter) or (or_sign_in_stop and stopped_by_sign_in(capture, adapter))):
         return "ended", "the pane no longer waits on the usage limit alone", row, text
-    why = unknown_below(capture, adapter, width, holds) if below == "known" else dialog_below(capture, adapter, width)
+    # Compared with what stood there before, Codex needs no footer: it can be switched off.
+    why = (unknown_below(capture, adapter, width, holds) if below == "known" else
+           dialog_below(capture, adapter, width, frame=not below_was))
+    if not why and below == "clear" and _WAITS_FOR_THE_BOX.search(" ".join(_SGR.sub("", "\n".join(capture.splitlines()[:row])).split())):
+        why = "a dialog waits for the box to be empty"
+    if not why and below_was and below_mark(capture, adapter, width) != below_was:
+        why = "what stands below it has changed"
     if why:
         return "below", why, row, text
     if cursor is not None and cursor[1] != row:
@@ -1000,6 +1032,29 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
     return pane_composer.prompt_index((capture or "").splitlines(), adapter)
 
 
+def codex_below(below: str) -> str:
+    """What stands below Codex's box (after_prompt), without the key hints that change as a line is typed."""
+    return "\n".join(_CODEX_HINT.sub("", row).strip(" ·") for row in below.splitlines()).rstrip()
+
+
+def below_mark(capture: str, adapter: RuntimeAdapter, width: int = 0) -> str:
+    """What stands below the composer as one short word, for a later look to compare."""
+    below = after_prompt(capture, adapter, width)
+    return hashlib.sha256((codex_below(below) if adapter is CODEX else below).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def asked_again(token: str, capture: str, cursor: tuple) -> bool:
+    """A may-key answer's question (its token), asked once more of a newer screen."""
+    token, with_account, account = token.partition(".")
+    runtime, holds, width, limit, or_stop, below, was = json.loads(base64.urlsafe_b64decode(token))
+    if may_key(capture, ADAPTERS[runtime], holds, width, limit, or_stop, below, cursor, was)[0] != MAY:
+        return False
+    if not with_account:
+        return True
+    from core_limit_hold import still_signed_in
+    return bool(account) and still_signed_in(account)
+
+
 def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
     """The last prompt row opens Claude Code's own input box: its glyph stands in the first column, right under a rule
     (which may carry the session's name) and over another one. A dialog takes the box's place, and its caret row
@@ -1010,6 +1065,26 @@ def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> 
     at = prompt_row(capture, adapter)
     return bool(at and rows[at].startswith(adapter.glyph) and rows[at - 1].endswith("─")
                 and any(row.startswith("──") and BORDER_LINE.match(row) for row in rows[at + 1:]))
+
+
+def box_holds(capture: Optional[str], staged: str, width: int = 0, below: str = "") -> str:
+    """What Codex's input box holds next to the line `staged`: "exact", "part" (a beginning of it), "more" (it and something
+    else), "other", "empty" or "unread" (no box seen), as may_key reads it. A row under the box that did not stand in
+    `below`, the rows there before the typing, is something else too. A paste over Codex's limit shows as its length."""
+    capture = capture or ""
+    for line in (staged, "[Pasted Content %d chars]" % len(staged)):
+        if may_key(capture, CODEX, line, width, below="dialog")[0] == MAY:
+            shown, wrapped, _rows = pane_composer.joined(capture, CODEX, line, width)
+            now, before = (codex_below(text).splitlines()
+                           for text in (after_prompt(shown, CODEX, 0 if wrapped else width), below))
+            if not any(CODEX.idle_ready.search(row) for row in before):      # a starting Codex draws its box before its footer
+                last = max((i for i, row in enumerate(now) if row and not pane_composer.box_hint_row(row)), default=None)
+                if last is not None and CODEX.idle_ready.search(now[last]):
+                    now = now[:last]
+            now, before = ({re.sub(r"\d+", "#", row) for row in rows} for rows in (now, before))
+            return "more" if now - before - {""} else "exact"
+    state = may_key(capture, CODEX, staged, width, below="dialog")[0]
+    return "more" if state == "below" else state
 
 
 def what_stands(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE, width: int = 0) -> str:
@@ -1052,7 +1127,7 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
     `read_back`: Enter only while Claude Code's composer holds exactly `line`, else it is taken out again."""
     if runtime not in ADAPTERS:
         raise ValueError(f"unknown runtime {runtime!r} (expected one of {sorted(ADAPTERS)})")
-    argv = ["bash", str(script), session, line, "--runtime", runtime]
+    argv = [bash_exe(), str(script), session, line, "--runtime", runtime]
     if socket_path:
         argv += ["--socket", socket_path]
     if refuse_if_pending:
@@ -1071,7 +1146,7 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv += ["--expected-pid", str(expected_pid)]
     if dry_run:
         argv.append("--dry-run")
-    proc = runner(argv, capture_output=True, text=True, timeout=60)
+    proc = runner(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     code = int(getattr(proc, "returncode", 1))
     message = ((getattr(proc, "stderr", "") or "") + (getattr(proc, "stdout", "") or "")).strip()
     return Outcome(EXIT_STATUS.get(code, "failed"), code, message)
@@ -1189,15 +1264,21 @@ def idle_stalls(workspace) -> dict:
     return out
 
 
+def _joined(a, adapter: RuntimeAdapter) -> tuple:
+    """The capture on stdin for a command that was told the line a sender typed: its wrapped rows put together."""
+    capture, wrapped, _rows = pane_composer.joined(_read_stdin(), adapter, a.staged, a.width)
+    return capture, adapter, 0 if wrapped else a.width
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe", "in-box", "what-stands"):
+    for name in ("classify", "pending", "after", "below-mark", "dialog-below", "unknown-below", "safe", "in-box", "what-stands"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
-        if name == "unknown-below":
+        if name in ("pending", "after", "unknown-below"):
             p.add_argument("--staged", default="", help="the line already typed into the composer")
         if name == "classify":
             p.add_argument("--json", action="store_true")
@@ -1206,6 +1287,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             p.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
             p.add_argument("--session", default=None, help="the seat the record must vouch for")
             p.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
+    bh = sub.add_parser("box-holds", help="what Codex's input box holds next to --staged")
+    bh.add_argument("--staged", required=True)
+    bh.add_argument("--width", type=int, default=0)
+    bh.add_argument("--below", default="", help="the rows under the box before the typing")
+    bo = sub.add_parser("box-only", help="exit 0 when Codex's input box holds nothing but --staged, or what came through of it")
+    bo.add_argument("--staged", required=True)
+    bo.add_argument("--cursor-row", type=int, required=True)
     lo = sub.add_parser("leftover")
     lo.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
@@ -1237,7 +1325,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     mk.add_argument("--width", type=int, default=0)
     mk.add_argument("--limit", action="store_true", help="the pane must still wait on a usage limit")
     mk.add_argument("--or-sign-in-stop", action="store_true")
-    mk.add_argument("--below", choices=("known", "dialog"), default="known")
+    mk.add_argument("--below", choices=("known", "dialog", "clear"), default="known")
+    mk.add_argument("--below-was", default="", help="what `below-mark` said before the typing")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -1273,6 +1362,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "idle-ok":
         clear_idle_timeouts(a.workspace, a.seat)
         return 0
+    if a.cmd == "box-holds":
+        print(box_holds(_read_stdin(), a.staged, a.width, a.below))
+        return 0
+    if a.cmd == "box-only":
+        return 0 if pane_composer.holds_only(_read_stdin(), CODEX, a.staged, a.cursor_row) else 1
     adapter = ADAPTERS[a.runtime]
     if a.cmd == "classify":
         v = classify_pane(_read_stdin(), adapter, getattr(a, "workspace", None),
@@ -1283,7 +1377,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "pending":
         # None (no prompt line) and "" (empty composer) are opposite answers; printing
         # both as "" let a caller's `[ -n "$PENDING" ]` authorize a send. Unknown exits 3.
-        text = pending_text(_read_stdin(), adapter, getattr(a, "width", 0))
+        text = pending_text(*_joined(a, adapter))
         if text is None:
             print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
             return EXIT_UNSAFE
@@ -1345,8 +1439,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             return EXIT_UNSAFE
         print(v.state)
         return 0
+    if a.cmd == "below-mark":
+        print(below_mark(_read_stdin(), adapter, a.width))
+        return 0
     if a.cmd == "after":
-        print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
+        below = after_prompt(*_joined(a, adapter))
+        print(codex_below(below) if adapter is CODEX else below)
         return 0
     if a.cmd in ("dialog-below", "unknown-below"):
         text = _read_stdin()
@@ -1359,8 +1457,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         at = at.split()
         cursor = (int(at[2]), int(at[3])) if len(at) == 5 and at[2].isdigit() and at[3].isdigit() else None
         state, why, _, held = (("unread", "the pane did not answer", None, "") if cursor is None else
-                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor))
-        print(state, len(held), why)
+                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor, a.below_was))
+        asked = [a.runtime, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, a.below_was]
+        print(state, len(held), base64.urlsafe_b64encode(json.dumps(asked).encode()).decode(), why)
         return 0 if state == MAY else EXIT_UNSAFE
     if a.cmd == "limit-holds":
         text = _read_stdin()
@@ -1380,4 +1479,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":     # its code page may lack what a draft holds, and then nothing is printed
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     sys.exit(main())

@@ -85,7 +85,6 @@ STARTED = "started"
 UNDER_WAY = (ASKED, STARTED, UNAVAILABLE, HELD)
 #: Something typed into the session, as its transcript shows it; a menu's focused row is not.
 _TYPED = re.compile(r"^\s*[❯>]\s+(?!\d+\.\s)(\S.*?)\s*$")
-_RULE = re.compile(r"^\s*[─━]{10,}")
 _SET = re.compile(r"^\s*⎿\s+Set model to\b")
 
 
@@ -300,14 +299,23 @@ def _keep(workspace: Path, session: str, row: Optional[dict], now: float) -> boo
         return False
 
 
-def _give_up(memo: Dict, workspace: Path, session: str, seat: Optional[str], note: str, now: float) -> str:
-    """Settled with nothing changed. Once the menu was opened the refusal is off the screen and no card follows it, so
-    the owner is told here, unless the account changed meanwhile."""
+def _give_up(memo: Dict, workspace: Path, session: str, seat: Optional[str], note: str, now: float, again: bool = False) -> str:
+    """Nothing was changed: with `again` the menu is read once more later, up to TRIES for one limit, else it is settled.
+    Once the menu was opened the refusal is off the screen and no card follows it, so the owner is told here, once per
+    limit, unless the account changed meanwhile."""
     change = account_change(workspace, session, seat, now) if memo.get("mine") else {}
     if change.get("waits"):
         return _stand_back(memo, workspace, session, None, None, change, now) or NONE
-    memo.update(settled=True, note=" ".join(filter(None, (memo.get("note"), note))))
-    if memo.get("mine"):
+    tries = memo.get("tries", 0) + 1 if again else TRIES
+    settled = tries >= TRIES
+    memo.update(settled=settled, tries=tries, note=" ".join(filter(None, (memo.get("note"), note))))
+    row = spent(workspace, session, now)
+    if row and row.get("result") == ASKED:      # only a switch that was tried spends the window
+        _keep(workspace, session, {**row, "result": HELD, "tries": tries}, now)
+    if not settled:
+        memo.update(asked_at=0.0, unread=True, again=now + RETRY_S)
+        return NONE
+    if memo.get("mine") and not (row or {}).get("told"):
         who, what = (f"{seat} hit", "its") if seat else ("I hit", "my")
         limit = f"{what} {memo['limited']} limit" if memo.get("limited") else "a usage limit"
         if tell_owner(workspace, f"{who} {limit}. {memo['note']} The session waits for you.", now):
@@ -346,6 +354,16 @@ def _stand_back(memo: Dict, workspace: Path, session: str, pane: Optional[str], 
     return MOVED if mine and not change.get("continued") else WAITS if change.get("quiet") else None
 
 
+def _last_turn(pane: Optional[str]) -> tuple:
+    """(the line that began the newest turn on the screen, "" when it is out of view, whether that turn was answered
+    with no limit standing at its end). A command is no turn."""
+    from delivery.pane_gate import limit_standing, signed_in_since
+    lines = model_menu.transcript(pane or "")
+    at = max((i for i, ln in enumerate(lines) if (m := _TYPED.match(ln)) and m.group(1)[0] != "/"), default=-1)
+    turn = "\n".join(lines[at + 1:])
+    return lines[at].strip() if at >= 0 else "", bool(turn.strip()) and not limit_standing(turn, "claude") and signed_in_since(turn, "claude")
+
+
 def _told(workspace: Path, session: str, now: float) -> None:
     """The owner heard how this session's switch ended: a monitor that starts later has nothing to add."""
     row = spent(workspace, session, now)
@@ -356,9 +374,7 @@ def _told(workspace: Path, session: str, now: float) -> None:
 def _last_typed(pane: Optional[str]) -> tuple:
     """(the last thing typed into the session, whether a model was set right below it), off its transcript: what stands
     in the input box is not sent yet, and what stands above that line belongs to something older."""
-    lines = (pane or "").splitlines()
-    rules = [i for i, ln in enumerate(lines) if _RULE.match(ln)]
-    lines = lines[:rules[-2] if len(rules) > 1 else len(lines)]
+    lines = model_menu.transcript(pane or "")
     at = max((i for i, ln in enumerate(lines) if _TYPED.match(ln)), default=None)
     if at is None:
         return "", False
@@ -370,7 +386,7 @@ def cut_short(workspace: Path, session: str, seat: Optional[str], pane: Optional
     switch, after the menu took the refusal off the screen, so that no card follows. The owner is told once that the
     session waits, while the last thing typed there is still that monitor's own /model. Nothing is typed or switched."""
     row = spent(workspace, session, now)
-    if not row or row.get("told") or row.get("result") not in UNDER_WAY + (SWITCHED,):
+    if not row or row.get("told") or row.get("unsent") or row.get("result") not in UNDER_WAY + (SWITCHED,):
         return False
     (typed, was_set), to = _last_typed(pane), str(row.get("to") or "")
     ours = {ASKED: ("/model",), HELD: ("/model", f"/model {to}"), UNAVAILABLE: ("/model", f"/model {to}")}.get(row["result"], (f"/model {to}",))
@@ -402,14 +418,16 @@ def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: O
     tries = memo.get("tries", 0) + 1
     memo.update(settled=tries >= TRIES, tries=tries, again=now + RETRY_S, note=f"I could not {what} by myself yet: {why}.")
     if not memo.get("mine"):
-        _keep(workspace, session, had, now)
+        _keep(workspace, session, {"at": now, "seat": seat or "", "unavailable": _avoid(memo, had), **(had or {}), "tries": tries,
+                                   "from": memo.get("limited") or memo.get("current"), "result": HELD, "told": _told_before(memo, had),
+                                   "unsent": not had or bool(had.get("unsent"))}, now)     # no /model of ours to tell about
         return HELD
     change = account_change(workspace, session, seat, now)
     if change.get("waits"):
         return _stand_back(memo, workspace, session, None, None, change, now) or HELD
     limited, avoid, told = memo.get("limited"), _avoid(memo, had), _told_before(memo, had)
     _keep(workspace, session, {"at": had["at"] if told else now, "from": limited or memo.get("current"), "seat": seat or "", "result": HELD,
-                               "to": (spent(workspace, session, now) or {}).get("to") or "", "unavailable": avoid, "told": told}, now)
+                               "to": (spent(workspace, session, now) or {}).get("to") or "", "unavailable": avoid, "told": told, "tries": tries}, now)
     if tries >= TRIES and not told:
         who, its = (f"{seat} hit its", f"{seat}'s") if seat else ("I hit my", "my")
         if tell_owner(workspace, f"{who} {f'{limited} limit' if limited else 'usage limit'}, and the automatic switch to another model did not "
@@ -448,10 +466,11 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
             memo.pop("note", None)
             return OFF
         if not _keep(workspace, session, {"at": now, "from": memo.get("limited") or memo.get("current"), "seat": seat or "",
-                                          "result": ASKED, "unavailable": _avoid(memo, had), "told": _told_before(memo, had)}, now):
+                                          "result": ASKED, "unavailable": _avoid(memo, had), "told": _told_before(memo, had), "tries": memo["tries"]}, now):
             memo["settled"] = True
             return FAILED       # unrecorded, it could repeat
         memo["before"] = look()
+        memo.setdefault("turn", _last_turn(memo["before"]))
         try:
             _mark_opened(_state_dir(workspace), session)
         except OSError:
@@ -477,7 +496,7 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         if runtime_models.menu_fence(pane):
             press("Escape")     # the menu this opened, in a shape that is not understood
         self_opened_gate.clear(_state_dir(workspace), session)
-        return MOVED if _give_up(memo, workspace, session, seat, UNREAD, now) == MOVED else READ
+        return MOVED if _give_up(memo, workspace, session, seat, UNREAD, now, again=True) == MOVED else READ
     began = time.monotonic()
 
     def pick_row(rows):
@@ -493,11 +512,11 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         return NONE
     if got["rows"] is None:
         unknown = quoted(got["why"])
-        said = _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now)
+        said = _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now,
+                        again=got["closed"] is not False)       # a menu that stays open is never idle again: said now
         return MOVED if said == MOVED else READ
     memo.update(rows=runtime_models.entries_of(got["rows"]), read_at=now + time.monotonic() - began)
-    if not seat:
-        runtime_models.record(workspace, "claude", memo["rows"], now)
+    runtime_models.record(workspace, "claude", memo["rows"], now, seat=session if seat else None)
     return READ
 
 
@@ -599,8 +618,20 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         memo["escaped"] = True
         send_key("Escape")
         return ESCAPED
+    if "tries" not in memo:
+        memo["tries"] = had.get("tries", 0) if had and had.get("from") == (limited or memo["current"]) else 0
+        if memo["tries"] >= TRIES:
+            memo["settled"] = True
+            return SPENT
     if now < memo.get("again", 0):
-        return None
+        return WAITS if memo.get("unread") else None
+    if memo.get("mine") and ready and (not memo.get("asked_at") or "rows" in memo):
+        turn = _last_turn(pane)
+        if turn[1] and turn != memo.get("turn"):
+            memo["settled"] = True      # it works again on the model it has: there is no limit to move it for
+            memo.pop("note", None)
+            _keep(workspace, session, had, now)
+            return NONE
     if "rows" not in memo:
         if not memo.get("asked_at") and not ready:
             return None
@@ -622,7 +653,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         _keep(workspace, session, had, now)
         return OFF
     arg, name = choice["arg"], choice.get("label") or choice["arg"]
-    row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": STARTED, "unavailable": avoid}
+    row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": STARTED, "unavailable": avoid, "tries": memo["tries"]}
     memo["settled"] = True
     if not _keep(workspace, session, row, now):
         return FAILED           # unrecorded, a switch could repeat: none is made
@@ -673,9 +704,11 @@ def status(workspace: Path, run=subprocess.run, now: Optional[float] = None) -> 
             continue
         current = recovery_actions.session_model(workspace, seat)
         had = spent(workspace, session, now)
+        if had and had["at"] < account_change(workspace, session, seat, now).get("since", 0):
+            had = None
         choice = pick(workspace, "claude", current, None, (had or {}).get("unavailable") or (), run) if current and seen else None
         does = ("nothing, its model is not known" if not current else f"nothing until {time.strftime('%H:%M', time.localtime(had['at'] + WINDOW_S))}, it had its one switch"
-                if had and had.get("result") not in OPEN else "reads the menu, then switches"
+                if had and had.get("result") not in OPEN else "nothing for this limit, the menu or its box could not be used" if had and had.get("tries", 0) >= TRIES else "reads the menu, then switches"
                 + (f" (by the menu last read: {choice['arg']})" if choice else ""))
         said.append(f"{session} (on {current or 'unknown'}): {does}"
                     + ("" if started >= code else "; ITS MONITOR IS OLDER THAN THE CODE, restart it"))
@@ -700,34 +733,40 @@ def monitor_started(session: str, run=subprocess.run) -> Optional[float]:
     return max(at, default=None)
 
 
-def read_menu_by_hand(socket: str, session: str, workspace: Path, run=subprocess.run, sleep=time.sleep) -> int:
-    """Open, read, print, close; nothing is chosen. 0 when the menu was read whole and the model was kept."""
+def open_and_read(socket: str, session: str, workspace: Path, run=subprocess.run, sleep=time.sleep) -> tuple:
+    """(model_menu.read's answer, ""), or (None, why nothing was opened). Nothing is chosen."""
     import runtime_models
 
     def look() -> str:
         return _screen(socket, session, run)
     state_dir = _state_dir(workspace)
     if not os.path.isdir(state_dir):
-        print(f"no state folder in {workspace}: nothing opened")
-        return 2
+        return None, f"no state folder in {workspace}: nothing opened"
     before = look()
     if re.search(r"esc to interrupt", before, re.I):
-        print("the session is working: nothing opened")
-        return 2
+        return None, "the session is working: nothing opened"
     _mark_opened(state_dir, session)
     try:
         sent = run(["bash", str(REPO / "scripts" / "tmux-send-line.sh"), session, "/model", "--socket", socket,
                     "--refuse-if-pending"], capture_output=True, text=True, timeout=60)
         if sent.returncode:
-            print(f"nothing opened: {(sent.stderr or '').strip()}")
-            return 2
+            return None, f"nothing opened: {(sent.stderr or '').strip()}"
         for _ in range(40):
             if runtime_models.menu_open(look()):
                 break
             sleep(0.25)
-        got = model_menu.read(look, lambda key: press_in_menu(socket, session, key), before, sleep)
+        return model_menu.read(look, lambda key: press_in_menu(socket, session, key), before, sleep), ""
     finally:
         self_opened_gate.clear(state_dir, session)
+
+
+def read_menu_by_hand(socket: str, session: str, workspace: Path, run=subprocess.run, sleep=time.sleep) -> int:
+    """Open, read, print, close; nothing is chosen. 0 when the menu was read whole and the model was kept."""
+    import runtime_models
+    got, why = open_and_read(socket, session, workspace, run, sleep)
+    if got is None:
+        print(why)
+        return 2
     for number, text in sorted((got["rows"] or {}).items()):
         kind = "free" if runtime_models._free_row(text) else "paid" if runtime_models._PAID_ROW.fullmatch(text.strip()) \
             else "known, never picked by itself"

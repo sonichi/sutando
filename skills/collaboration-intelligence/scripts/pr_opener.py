@@ -503,7 +503,7 @@ def deliver_once(pr_key: str, kind: str, room: str, digest: str, path: Path, sen
 def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post: Callable,
                 lookup: Callable = _lookup, acting: Callable = acting_agent) -> int:
     """Post the untagged claim ask once per PR."""
-    argv = [sys.executable, str(ROOM_OPS), "say", room, body]
+    argv = [sys.executable, str(ROOM_OPS), "say", room, body, "--machine-notice"]
     return deliver_once(pr_key, "ask", room, _digest(body), path, send, shlex.join(argv),
                         lambda: post(argv), lookup, acting)
 

@@ -103,6 +103,8 @@ the **web voice session only** (`VoiceSurfaceContribution`):
 | `tools` | declared on the voice session and listed in its prompt; never on the phone tool table. Return `[]` when the install cannot serve them, so the tool is gated at exposure |
 | `promptRules` | lines added to the voice prompt's RULES block |
 | `contextLines()` | lines added to the voice context, re-evaluated at every prompt build |
+| `answeringTools` | names of tools that fetch the whole answer: a turn handled with one is not also sent to the core |
+| `actionTools` | names of tools that act on this computer: the relay's turn check is told each one's outcome and sends the core only the rest. A result counts as done only when its `status` is one of `WORKED_STATUSES` (`src/voice-answering-tools.ts`); an `error`, any other word or no `status` is told as not done |
 
 With no contribution the voice prompt is byte-identical to the default.
 
@@ -202,10 +204,12 @@ refuses their fields on a developer-only skill. Which directories depends on the
   when set, each `$SUTANDO_EXTERNAL_PLUGIN_DIRS` entry's `skills/`, and sibling checkouts' `skills/`;
 - `documented_for_core` (`src/inline-tools.ts`): `<repo>/skills`, `<workspace>/skills` and
   `$SUTANDO_MEMORY_DIR/skills`;
-- `pending_questions_store`, `owner_question_gate`, `result_gate`, `on_launch`, `on_stop_requested`, `on_session_config`,
+- `pending_questions_store`, `owner_question_gate`, `result_gate`, `message_gate`, `on_launch`, `on_stop_requested`, `on_session_config`,
   `on_session_route`, `platform_card_taps` and `known_accounts` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
-  `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
+  `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only. A `hooks` entry may carry
+  `"only_when": "<CONFIG_KEY>"`: it is registered only while that key reads as on (environment, then
+  the checkout's `.env`, then the manifest's `config`), looked at when hooks are installed.
 
 ## Launch hook (`on_launch`)
 
@@ -304,6 +308,20 @@ exit 5. `"result_gate_results": ["task", "proactive"]` lists which results the g
 list `proactive`, with the same refusal and hold outcomes; a script that publishes machine-written
 notices through the CLI passes `--machine-notice`, which skips them. With none declared the CLI publishes as it always has. `skills/commitments` declares one: an
 answer to an owner's message records whether it made a commitment.
+
+## Message gate (`message_gate`)
+
+`"message_gate": "scripts/<gate>.py"` declares a script whose
+`check_message(room_id, thread_root, text, workspace)` returns a question to put to the sender before a
+message goes out, or `""`. `room_ops.py say` and `mention` (`skills/agent-room-ops`) resolve every
+declaration across both installed roots (`src/skill_roots.py`) and run them in skill-name order, only
+when the room is the owner's DM (`connections.is_owner_dm`). The first question is printed as the usual
+JSON (`"ok": false`, `"state": "not_sent"`, the question as `reason`) with exit 4, and nothing is sent.
+The gate itself must let the same text through the next time. Unlike a `result_gate`, one that cannot run
+(its script missing or outside the skill, a load failure, or it raises) holds nothing: one line on
+stderr, and the message goes out. A script that sends through this command line passes
+`--machine-notice`, which skips the gates. Only the command line runs them, not the Python functions
+behind it. `skills/late-date-check` declares one.
 
 ## Orphan reaper (`orphan_reaper`)
 

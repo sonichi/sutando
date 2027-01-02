@@ -123,7 +123,10 @@ class WindowsOutbox(unittest.TestCase):
             self.assertNotEqual(ob.process_identity(4).state, ob.OwnerState.DEAD)
         else:
             self.assertEqual(ctypes.get_last_error(), 5)
-            self.assertEqual(ob.process_identity(4).state, ob.OwnerState.UNKNOWN)
+            # Refused, but the system list names it: alive. UNKNOWN only when that list cannot be read.
+            listed = ob._listed(4)[0]
+            self.assertEqual(ob.process_identity(4).state,
+                             ob.OwnerState.UNKNOWN if listed is None else ob.OwnerState.ALIVE)
 
     def test_input_validation_precedes_binding(self):
         with patch.object(ob, "_windows_api", side_effect=AssertionError) as api:
@@ -142,10 +145,30 @@ class WindowsOutbox(unittest.TestCase):
             api = Mock()
             api.OpenProcess.return_value = None
             with patch.object(ob, "_windows_api", return_value=api), \
+                    patch.object(ob, "_listed", return_value=(None, None)), \
                     patch.object(ctypes, "get_last_error", return_value=error):
                 self.assertEqual(ob.process_identity(123).state, state)
             api.OpenProcess.assert_called_once_with(0x101000, False, 123)
             api.CloseHandle.assert_not_called()
+
+    def test_a_refused_open_is_settled_by_the_system_process_list(self):
+        for listed, state in (((True, 7), ob.OwnerState.ALIVE), ((False, None), ob.OwnerState.DEAD)):
+            for error in (5, 6, 0):
+                api = Mock()
+                api.OpenProcess.return_value = None
+                with patch.object(ob, "_windows_api", return_value=api), \
+                        patch.object(ob, "_listed", return_value=listed), \
+                        patch.object(ctypes, "get_last_error", return_value=error):
+                    seen = ob.process_identity(123)
+                self.assertEqual((seen.state, seen.start_usec), (state, listed[1]))
+                api.CloseHandle.assert_not_called()
+        # No such process (87) is dead without asking the list.
+        api = Mock()
+        api.OpenProcess.return_value = None
+        with patch.object(ob, "_windows_api", return_value=api), \
+                patch.object(ob, "_listed", side_effect=AssertionError), \
+                patch.object(ctypes, "get_last_error", return_value=87):
+            self.assertEqual(ob.process_identity(123).state, ob.OwnerState.DEAD)
 
     def test_wait_and_times_failures_close_handles(self):
         for wait, state in ((0, ob.OwnerState.DEAD), (0xFFFFFFFF, ob.OwnerState.UNKNOWN),

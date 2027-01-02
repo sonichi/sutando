@@ -22,7 +22,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -65,6 +67,10 @@ class AnnouncedEntry(_Workspace):
         self.assertEqual(td.announced_entry(self.inbox, str(self.payload), payload_dir=self.ws / "tasks"),
                          ("task-abc.txt", self.payload))
         self.assertIsNone(td.announced_entry(self.inbox, str(self.payload)))
+        with unittest.mock.patch.object(td, "os", types.SimpleNamespace(name="nt")):   # only a drive makes a path absolute there
+            self.assertEqual(td.announced_entry(self.inbox, "task-abc.txt"), ("task-abc.txt", self.inbox / "task-abc.txt"))
+            self.assertIsNone(td.announced_entry(self.inbox, "/nowhere/task-abc.txt", payload_dir=self.ws / "tasks"))
+            self.assertIsNone(td.announced_entry(self.inbox, "C:\\nowhere\\task-abc.txt", payload_dir=self.ws / "tasks"))
 
     def test_only_the_owning_workspaces_tasks_dir_is_accepted(self):
         elsewhere = self.ws / "elsewhere" / "tasks"

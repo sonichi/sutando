@@ -742,6 +742,8 @@ def case_n2_mentioning_the_script_is_not_running_it() -> list[str]:
 def case_o_trees_excludes_our_own_pid() -> list[str]:
     """Guards the self-match trap: a caller whose argv happens to contain the
     search string must not count itself as a watcher."""
+    if sys.platform == "win32":
+        return []  # the listing there holds MSYS pids, and none of them is this process
     ps = f"  {os.getpid()}     1 bash src/watch-tasks-stream.sh\n"
     trees = hc._watcher_trees(ps)
     if trees:

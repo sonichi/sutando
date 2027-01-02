@@ -1,0 +1,32 @@
+{
+  "name": "late-date-check",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "One question before a late date goes out: when an agent is about to tell its owner any time more than two hours from now, or to write to others that work is due then and name nothing it waits for, it is asked once to start it now, ask for it now, or keep the date. Sent again, changed or not, the text goes out. Off until a computer turns it on (LATE_DATE_CHECK=on). LATE_DATE_CHECK_ONLY limits it to the listed instance ids (`core` for the core); empty means every agent of the computer. LATE_DATE_MINUTES is how far ahead a date may be without a question.",
+  "permissions": {
+    "network": false,
+    "filesystem": "read-write",
+    "secrets": "none"
+  },
+  "result_gate": "scripts/late_date_gate.py",
+  "result_gate_results": ["task", "proactive"],
+  "message_gate": "scripts/late_date_gate.py",
+  "hooks": [
+    {
+      "event": "PreToolUse",
+      "command": "./hooks/late-date-hook.sh",
+      "only_when": "LATE_DATE_CHECK",
+      "description": "Asks the same question before a message is sent straight into a room."
+    }
+  ],
+  "config": {
+    "LATE_DATE_CHECK": "off",
+    "LATE_DATE_CHECK_ONLY": "",
+    "LATE_DATE_MINUTES": "120"
+  },
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}

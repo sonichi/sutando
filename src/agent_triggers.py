@@ -54,6 +54,8 @@ EVENT_PLAYBOOKS = {
     "email.received": "email",
     "onboarding.welcome": "guided-setup",
     "onboarding.step": "guided-setup",
+    "owner.mentioned_by_human": "owner-mention",
+    "owner.mentioned_by_agent": "owner-mention",
 }
 EVENT_TYPES = frozenset(EVENT_PLAYBOOKS)
 # A well-formed event type: two to four dotted lowercase segments, e.g. "commons.summon".
@@ -68,6 +70,8 @@ UNADDRESSED_PLAYBOOK = "room-watch"
 WATCH_ANSWER, WATCH_OBSERVE = "answer", "observe"
 _NO_WORD = "unknown"     # stands for a watch_mode that came empty
 OBSERVE_PLAYBOOK = "room-observe"
+# The one playbook for a mention of the owner, whether it arrives as a message or as an event.
+OWNER_MENTION_PLAYBOOK = "owner-mention"
 # Any of these exactly "true" means the message is a reply, thread turn or owner mention to answer.
 _ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread", "owner_mentioned")
 
@@ -130,6 +134,14 @@ def resolve_playbook(event_type, playbook, skills_root: Path) -> Optional[Path]:
         if path is not None:
             return path
     return None
+
+
+def owner_mention_message(headers) -> bool:
+    """A room message that mentioned the owner and neither tags this agent nor replies to it."""
+    def flag(key):
+        return str(headers.get(key) or "").strip().lower()
+    return (headers.get("event_type") in (None, "", "room.mention") and flag("owner_mentioned") == "true"
+            and "true" not in (flag("mentions_you"), flag("reply_to_me"), flag("replied_to_you")))
 
 
 def unaddressed_room_message(headers) -> bool:
@@ -210,6 +222,8 @@ def resolve_task(headers, skills_root: Path) -> Optional[Path]:
     if read_only_message(headers):
         return _skill_file(skills_root, OBSERVE_PLAYBOOK)
     path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
+    if path is None and owner_mention_message(headers):
+        path = _skill_file(skills_root, OWNER_MENTION_PLAYBOOK)
     if path is None and unaddressed_room_message(headers):
         path = _skill_file(skills_root, UNADDRESSED_PLAYBOOK)
     return path

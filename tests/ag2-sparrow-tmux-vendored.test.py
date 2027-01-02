@@ -25,7 +25,8 @@ sys.path.insert(0, str(REPO / "src"))
 import tmux_pane_keys as src_keys  # noqa: E402
 sys.path.remove(str(REPO / "src"))
 
-VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "pane_key_policy.py", "tmux-pane-keys.sh", "bounded-wait.sh")
+VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "host_bash.py", "pane_key_policy.py",
+            "tmux-pane-keys.sh", "bounded-wait.sh")
 NONCE = "0123456789abcdef0123456789abcdef"
 
 
@@ -59,10 +60,14 @@ class Packaging(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "OK"), r.stderr)
 
     def test_argv_passes_this_interpreter_explicitly(self):
-        self.assertEqual(vk.argv("/s", "=c:0", "Enter")[:5], ["bash", str(vk.SCRIPT), "--tmux", "tmux", "--python"])
-        self.assertEqual(vk.argv("/s", "=c:0", "Enter")[5], sys.executable)
+        # POSIX starts the script; Windows starts the module, which then runs the script (no shell hop for keys).
+        entry = (["bash", str(vk.SCRIPT)] if sys.platform != "win32"
+                 else [sys.executable, str(Path(vk.__file__).resolve()), "run", "/s"])
+        n = len(entry)
+        self.assertEqual(vk.argv("/s", "=c:0", "Enter")[:n + 3], [*entry, "--tmux", "tmux", "--python"])
+        self.assertEqual(vk.argv("/s", "=c:0", "Enter")[n + 3], sys.executable)
         self.assertEqual(vk.fence_argv("/s", "%3", "#{==:1,1}", "kill-session -t '$1'", tmux="/t"),
-                         ["bash", str(vk.SCRIPT), "--tmux", "/t", "--python", sys.executable, "-S", "/s", "-t", "%3",
+                         [*entry, "--tmux", "/t", "--python", sys.executable, "-S", "/s", "-t", "%3",
                           "--fence", "#{==:1,1}", "kill-session -t '$1'"])
 
 
@@ -71,8 +76,9 @@ class Builder(unittest.TestCase):
     k = vk
 
     def test_argv_and_fence_argv_take_this_interpreter(self):
-        self.assertEqual(self.k.argv("/s", "=c:0", "Enter")[5], sys.executable)
-        self.assertEqual(self.k.fence_argv("/s", "%3", "#{==:1,1}", "x", tmux="/t")[3:6], ["/t", "--python", sys.executable])
+        for argv in (self.k.argv("/s", "=c:0", "Enter", tmux="/t"), self.k.fence_argv("/s", "%3", "#{==:1,1}", "x", tmux="/t")):
+            at = argv.index("--tmux")
+            self.assertEqual(argv[at:at + 4], ["--tmux", "/t", "--python", sys.executable])
 
     def test_predicate_is_pane_local_with_the_nonce_glob_and_no_pane_id_term(self):
         got = self.k.predicate(NONCE, 4242, "$7", 1792361131)

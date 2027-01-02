@@ -50,6 +50,7 @@ it holds nothing unless its text names a usage limit or a time to retry. The CLI
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import json
 import math
@@ -424,11 +425,14 @@ def _served_turn(entry: dict) -> Optional[str]:
 
 # ---- the hold record ----------------------------------------------------------
 
+_WORKER_SESSION = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
 def _seat_file(base: str, seat: Optional[str] = None) -> str:
     """`base` for the core, or a worker seat's own copy of it, named by its tmux session."""
     if not seat:
         return base
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", seat):
+    if not _WORKER_SESSION.fullmatch(seat):
         raise ValueError(f"not a seat session name: {seat!r}")
     return f"{base[:-len('.json')]}.{seat}.json"
 
@@ -695,6 +699,7 @@ def _is_core_folder(config_dir: Optional[str]) -> bool:
 # The account the running core was launched with, recorded when the gate lets it launch: a limit its
 # screen shows is that account's, even after the config names another one before a restart.
 LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
+CORE_SESSION = "sutando-core"
 
 
 def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
@@ -706,7 +711,10 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
     the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`).
     It also keeps the id of the folder's switch record as it stood (`switch_epoch`, None when none)
     and the id of that record's whole history (`history_epoch`, None when there was no record)."""
-    record = {"account": account or None, "at": time.time() if now is None else now}
+    if seat is not None and not seat:
+        return
+    record = {"account": account or None, "at": time.time() if now is None else now,
+              "session": seat or os.environ.get("SUTANDO_TMUX_SESSION") or CORE_SESSION}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
         if run:
@@ -734,7 +742,7 @@ def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
         return {}
     except (OSError, ValueError):
         return {"unread": True}
-    return data if isinstance(data, dict) else {"unread": True}
+    return data if isinstance(data, dict) and data else {"unread": True}
 
 
 class Unread(ValueError):
@@ -1832,6 +1840,37 @@ def signed_in(workspace: Path, seat: Optional[str] = None) -> str:
         return "none"
 
 
+def on_launch_account(workspace: Path, session: str) -> str:
+    """A token for still_signed_in while the folder of tmux session `session` is signed in to the very account that session
+    was launched with. "" too when either cannot be read or was never recorded: for a caller that must not guess."""
+    try:
+        if not session:
+            return ""
+        seat = session
+        record = _launch_record(workspace, seat) if _WORKER_SESSION.fullmatch(seat) else {}
+        if not record:
+            # A worker's watcher can start before its launch record is published.
+            if os.environ.get("SUTANDO_INSTANCE_ID") or os.environ.get("SUTANDO_WORKER_ID"):
+                return ""
+            seat = None
+            record = _launch_record(workspace)
+        if record.get("session", seat or CORE_SESSION) != session:
+            return ""
+        launched, folder = _record_account(record), _record_folder(record, seat)
+        folder = os.path.abspath(folder) if folder else None
+        if not (launched and folder) or account_fingerprint(folder) != launched:
+            return ""
+        return base64.urlsafe_b64encode(json.dumps([folder, launched]).encode()).decode()
+    except Exception:  # noqa: BLE001 - not known is a no
+        return ""
+
+
+def still_signed_in(token: str) -> bool:
+    """on_launch_account's answer checked once more, from the token alone: the tmux server has another environment."""
+    folder, launched = json.loads(base64.urlsafe_b64decode(token))
+    return bool(launched) and account_fingerprint(folder) == launched
+
+
 def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:
     if not seat:
         return _launch_config_dir()
@@ -1862,7 +1901,7 @@ def session_seat(env=None) -> tuple:
     env = os.environ if env is None else env
     if env.get("SUTANDO_WORKER_ID"):
         seat = env.get("SUTANDO_TMUX_SESSION") or ""
-        return (True, seat) if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", seat) else (False, None)
+        return (True, seat) if _WORKER_SESSION.fullmatch(seat) else (False, None)
     if env.get("SUTANDO_CORE_SESSION") == "1" and not env.get("SUTANDO_INSTANCE_ID"):
         return True, None
     return False, None
@@ -2974,6 +3013,9 @@ def main(argv=None) -> int:
     who = sub.add_parser("signed-in", help="print the fingerprint of the account a session's folder is signed in to, or none")
     who.add_argument("--workspace", required=True)
     who.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
+    same = sub.add_parser("on-launch-account", help="exit 0 only while a session's folder is signed in to the account it was launched with")
+    same.add_argument("--session", required=True, help="the tmux session")
+    same.add_argument("--workspace", default="", help="the workspace to read (default: the resolved one)")
     sub.add_parser("clear", help="lift the hold now")
     rel = sub.add_parser("relaunch", help="restart a live core from outside it (the monitor's action)")
     rel.add_argument("--workspace", required=True)
@@ -2996,6 +3038,11 @@ def main(argv=None) -> int:
     if args.cmd == "signed-in":
         print(signed_in(Path(args.workspace), args.seat or None))
         return 0
+    if args.cmd == "on-launch-account":
+        signed_in_as = on_launch_account(Path(args.workspace) if args.workspace else resolve_workspace(), args.session)
+        if signed_in_as:
+            print(signed_in_as)
+        return 0 if signed_in_as else 1
     if args.cmd == "held":
         hold = active_hold(Path(args.workspace) if args.workspace else resolve_workspace())
         if hold:

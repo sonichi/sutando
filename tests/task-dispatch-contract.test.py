@@ -1410,12 +1410,12 @@ class PartialPasteLeftoverTest(unittest.TestCase):
 
         def run(*args, stdin_text=None):
             return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True,
-                                   input=stdin_text)
+                                   encoding="utf-8", input=stdin_text)
         self.assertEqual(1, run("partial-leftover", str(self.dir), "task-c.txt", "1").returncode)
-        marked = run("partial-mark", str(self.dir), "task-c.txt", "1", stdin_text="g@rbled")
+        marked = run("partial-mark", str(self.dir), "task-c.txt", "1", stdin_text="g@rbled ─ Álvaro 你")
         self.assertEqual(0, marked.returncode, marked.stderr)
         got = run("partial-leftover", str(self.dir), "task-c.txt", "1")
-        self.assertEqual((0, "g@rbled"), (got.returncode, got.stdout))
+        self.assertEqual((0, "g@rbled ─ Álvaro 你"), (got.returncode, got.stdout))
         self.assertEqual(1, run("partial-leftover", str(self.dir), "task-c.txt", "2").returncode,
                           "a different incarnation never sees another core's leftover")
         empty_mark = run("partial-mark", str(self.dir), "task-e.txt", "1", stdin_text="")

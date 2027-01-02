@@ -17,13 +17,18 @@
 # · 75 another sender busy, or a person's remote turn left text unsent there: retry; once it has not changed
 #   for LEFT_S (src/tmux_pane_keys.py) it is cut and the line sent · 124 send timed out and revoked (both: before the line was typed)
 # · 125 send may have applied (fenced), or any failure after the line was typed (Enter not taken).
+# On Windows a line goes only into an input box that is seen and empty (else 5, 7 or 11), and 0 means that the box was seen
+#   empty after the Enter; without that it is 125.
 set -u -o pipefail
+WINDOWS=""; case "${OSTYPE:-}" in msys*|cygwin*) WINDOWS=1 ;; esac
 SESSION="${1:?session}"; LINE="${2:?line}"; shift 2; RUNTIME=claude
 SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=(); CLEAROWN=""; ONLY_WHILE=""
 while [ $# -gt 0 ]; do case "$1" in
   --socket) SOCK="${2:?}"; shift;; --refuse-if-pending) REFUSE=1;; --skip-if-queued) SKIPWORD="${2:?}"; shift;;
   --require-limit) NEEDLIMIT=1;; --require-stopped) NEEDLIMIT=1; ORSTOP=(--or-sign-in-stop);; --expected-pid) EXPECT=(--expected-pid "${2:?}"); shift;;
   --runtime) RUNTIME="${2:?}"; shift;; --dry-run) DRY=1;; --only-while) ONLY_WHILE="${2:?}"; shift;; --clear-own) CLEAROWN=1;; *) echo "tmux-send-line: unknown flag $1" >&2; exit 2;; esac; shift; done
+# The plain sends at the end press Enter without a last look at the screen, so on Windows they never go.
+[ -z "$WINDOWS" ] || [ -n "$CLEAROWN" ] || REFUSE=1
 case "$RUNTIME" in claude|codex) ;; *) echo "tmux-send-line: unknown --runtime '$RUNTIME' (claude|codex)" >&2; exit 2;; esac
 # A launchd-launched caller (the menu-bar app) has a bare PATH; path_helper
 # restores /etc/paths.d, where Homebrew registers itself — no literal prefix.
@@ -85,16 +90,27 @@ fi
 if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} >/dev/null 2>&1; then
   echo "tmux-send-line: pane no longer waits on the usage limit alone — not sent" >&2; exit 8
 fi
-TYPED=""; MAYBE=""; SEEN=""; WHY=""; AT=""
+OUT=dialog; [ -z "$WINDOWS" ] || OUT=clear     # what may stand there as our line is taken out again
+TYPED=""; MAYBE=""; SEEN=""; WHY=""; AT=""; BELOW_WAS=""
 source "$REPO/src/bounded-wait.sh"
 # The lock's descriptor is closed for it: a check that hangs must not keep the line from everybody.
+# Claude Code asks about another account only after a sign-in changed, and there an Enter answers. On Windows no last look is
+# sure to see that, so no key goes unless the session is still on the account it was started with.
+account() {
+  ACCOUNT=""; [ "$RUNTIME$WINDOWS" = claude1 ] || return 0
+  ACCOUNT="$(run_bounded 10 -- "$PY" "$REPO/src/core_limit_hold.py" on-launch-account --session "$SESSION" 2>/dev/null 8>&- 9>&-)" || ACCOUNT=""
+  ACCOUNT="${ACCOUNT%$'\r'}"; [ -z "$ACCOUNT" ] || return 0      # the last look asks about it once more
+  echo "tmux-send-line: no key sent: the account $SESSION was started with is not the one signed in now, or is not known" >&2
+  [ -z "$MAYBE$TYPED" ] || { echo "tmux-send-line: '$LINE' may still be in the composer" >&2; exit 125; }
+  exit 12
+}
 still() { [ -z "$ONLY_WHILE" ] || run_bounded 5 -- bash -c "$ONLY_WHILE" > /dev/null 2>&1 8>&- 9>&-; }
 no_longer() { ONLY_WHILE=""; echo "tmux-send-line: no key sent: the caller's condition no longer holds, or could not be checked" >&2
   [ -z "$MAYBE" ] || { unstage part; echo "tmux-send-line: something of '$LINE' may still be in the composer" >&2; exit 125; }
   [ -n "$TYPED" ] || exit 12
   clear_own && exit 12; echo "tmux-send-line: '$LINE' may still be in the composer" >&2; exit 125; }
 PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev/null)"
-DRAW_S=10  # how long Claude Code may take to draw a key it was given
+DRAW_S=10  # how long a program may take to draw a key it was given
 STEP=0.25
 send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" "$@"; }
 # on_row <text> <printf format>: the tmux query for the first screen row that reads <text> behind nothing but a prompt glyph.
@@ -104,29 +120,32 @@ on_row() {
   local s="${1//\[/[[]}"; s="${s//\$/[\$]}"
   printf "$2" "#{C/r:^[^A-Za-z0-9/]*${s//./[.]}\$}"
 }
-# look <text the composer must hold> <known|dialog> [limit]: whether a key may go now, off ONE fresh screen and its cursor
-# (pane_gate.py may_key). SEEN is its word, "may" for yes; WHY, COUNT (characters held) and AT (pane, pid, cursor, mode) go with it.
+# look <text the composer must hold> <known|dialog|clear> [limit]: whether a key may go now, off ONE fresh screen and its cursor
+# (pane_gate.py may_key). SEEN is its word, "may" for yes; WHY, COUNT (characters held), ASKED (this question, for a last look) and AT (pane, pid, cursor, mode) go with it.
 look() {
   local out first said args=()
   [ -z "${3:-}" ] || args=(--limit ${ORSTOP[@]+"${ORSTOP[@]}"})
-  SEEN=unread; WHY="the pane did not answer"; COUNT=0; AT=""; ROW=""
+  [ -z "$BELOW_WAS" ] || args+=(--below-was "$BELOW_WAS")
+  SEEN=unread; WHY="the pane did not answer"; COUNT=0; ASKED=""; AT=""; ROW=""
   # One command list, so that the cursor belongs to the screen; bounded, since a server in trouble may not answer.
   out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
   first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW <<< "$first"; AT="${first%"${ROW:+ $ROW}"}"
-  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" --holds "$1" --below "$2" ${args[@]+"${args[@]}"})"
+  # Git Bash would rewrite a line such as /clear as a path on its way to a native program.
+  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | MSYS2_ARG_CONV_EXCL=--holds= "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" "--holds=$1" --below "$2" ${args[@]+"${args[@]}"})"
   [ -n "$said" ] || { AT=""; return 1; }
-  read -r SEEN COUNT WHY <<< "$said"
+  read -r SEEN COUNT ASKED WHY <<< "$said"
   [ "${AT%% *}" = "$PANE0" ] || { SEEN=away; WHY="another pane stands in its place"; }
   [ "$SEEN" = may ]
 }
-# key_when <text> <known|dialog> <limit|""> <key...>: EVERY key of this script goes through here, but for the plain sends at
+# key_when <text> <known|dialog|clear> <limit|""> <key...>: EVERY key of this script goes through here, but for the plain sends at
 # its end. The caller's condition, then the look, then at once the key; the server compares pane, process, cursor and the row of
 # the text with the look as the key goes: what a person typed in between can end
 # where our line ended. 0: sent. 1: nothing went (SEEN and WHY say why; "moved" when the screen did). Else as tmux-pane-keys.sh.
 key_when() {
-  local holds="$1" below="$2" limit="$3" id pid x y mode pred rc; shift 3
+  local holds="$1" below="$2" limit="$3" id pid x y mode pred rc again=(); shift 3
   still || no_longer
   look "$holds" "$below" "$limit" || return 1
+  account
   read -r id pid x y mode <<< "$AT"
   [ -z "${EXPECT[1]:-}" ] || [ "$pid" = "${EXPECT[1]}" ] || { SEEN=away; WHY="another process runs in the pane"; return 1; }
   pred="#{&&:#{==:#{pane_id} #{pane_pid},$id $pid},#{==:#{cursor_x} #{cursor_y},$x $y}}"
@@ -137,25 +156,27 @@ key_when() {
     [ "$mode" = 0 ] || { SEEN=away; WHY="the pane is being scrolled"; return 1; }
     pred="#{&&:$pred,#{==:#{pane_in_mode},0}}"
   fi
-  send_keys --fence-keys "$pred" -- "$@"; rc=$?
+  # Between this look and the key, Windows starts several programs: the same is asked once more right before it.
+  [ -z "$WINDOWS" ] || again=(--look-again "$ASKED${ACCOUNT:+.$ACCOUNT}")
+  send_keys ${again[@]+"${again[@]}"} --fence-keys "$pred" -- "$@"; rc=$?
   [ "$rc" != 1 ] || { SEEN=moved; WHY="the pane changed as the key went, or it was not sent"; }
   return "$rc"
 }
 # Takes out what stands in a composer: the whole line, or with `part`, only right after this run's own write failed part-way
 # in a composer that was empty, a beginning of it too. 1 when nothing was removed, with why in WHY.
 unstage() {
-  local held="$LINE" n bs=()
+  local held="$LINE" n bs=() BELOW_WAS=""
   [ "$PRC" = 0 ] && [ -z "$PENDING" ] || { WHY="it held other text before"; return 1; }
-  look "$LINE" dialog
+  look "$LINE" "$OUT"
   if [ "$SEEN" = part ] && [ "${1:-}" = part ]; then held="${LINE:0:$COUNT}"; elif [ "$SEEN" != may ]; then return 1; fi
   n="$COUNT"; while [ "${#bs[@]}" -lt "$n" ]; do bs+=(BSpace); done
-  key_when "$held" dialog "" "${bs[@]}" || return 1
+  key_when "$held" "$OUT" "" "${bs[@]}" || return 1
   echo "tmux-send-line: removed '${held:0:60}' from the composer" >&2
 }
 # Takes the line out of a composer that holds exactly it: 0 once our keys took it out, 1 with why (WHY) when it does or
 # may. Looked at again only while the whole line is there: what else stands in the box, a beginning of it too, is a person's.
 clear_own() {
-  local t0=$SECONDS went="" last="it could not be read"
+  local t0=$SECONDS went="" last="it could not be read" BELOW_WAS=""
   PRC=0; PENDING=""
   while [ $((SECONDS - t0)) -lt "$DRAW_S" ]; do
     look "$LINE" dialog
@@ -176,11 +197,25 @@ clear_own() {
 }
 # Strict: Enter only while the box holds exactly the line. Always into Claude Code's empty box, where an Enter alone could
 # run a grey suggestion. BELOW is stricter for a line with a condition of its own: nothing unknown, not only no dialog.
+# 0 once the box itself is seen empty after the Enter, its cursor there or not. A menu that stands there instead may have taken it.
+taken() {
+  local t0=$SECONDS BELOW_WAS=""
+  until look "" dialog || { [ "$SEEN" = away ] && [ "${AT%% *}" = "$PANE0" ]; }; do
+    [ $((SECONDS - t0)) -lt "$DRAW_S" ] || return 1
+    sleep "$STEP"
+  done
+}
 STRICT=""; BELOW=dialog; LIMIT=""; [ -z "$NEEDLIMIT" ] || LIMIT=limit
-[ "$RUNTIME" = claude ] && [ "$PRC" = 0 ] && [ -z "$PENDING" ] && STRICT=1
+# Codex on Windows too: there the time between a look and its key is long enough for another screen.
+{ [ "$RUNTIME" = claude ] || [ -n "$WINDOWS" ]; } && [ "$PRC" = 0 ] && [ -z "$PENDING" ] && STRICT=1
+if [ "$RUNTIME$WINDOWS$STRICT" = codex11 ]; then  # nor may anything else have changed below it, as in the plain sends
+  BELOW_WAS="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" below-mark --runtime codex --width "${WIDTH:-0}")"
+  [ -n "$BELOW_WAS" ] || { echo "tmux-send-line: prompt unknown or unparseable — not sending" >&2; exit 7; }
+fi
 [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT$ONLY_WHILE" ] && STRICT=1 BELOW=known
 refused() {  # nothing was typed: the exit says what stood in the way
   echo "tmux-send-line: not sent: $WHY" >&2
+  [ "$RUNTIME$WINDOWS$SEEN" != claude1away ] || echo "tmux-send-line: on Windows, Claude Code keeps its cursor there only when started with CLAUDE_CODE_NATIVE_CURSOR=1" >&2
   case "$SEEN" in other) exit 5 ;; ended) exit 8 ;; unread|away|moved) exit 7 ;; *) exit 11 ;; esac
 }
 if [ -n "$DRY" ]; then
@@ -191,6 +226,9 @@ if [ -n "$CLEAROWN" ]; then
   clear_own && { echo "'$LINE' is out of the composer of $SESSION"; exit 0; }
   echo "tmux-send-line: the composer is left as it is: $WHY" >&2; exit 5
 fi
+# tmux reads a ';' at the very end as its command separator; '\;' is how one sends it.
+TYPE=(-l "$LINE"); case "$LINE" in *';') TYPE=(-l "${LINE%;}\;") ;; esac
+case "$LINE" in -*) TYPE=(-l -- "${TYPE[1]}") ;; esac      # else it is read as an option
 # A write that failed: what it may have left in a composer that was empty is taken out again.
 write_failed() { echo "tmux-send-line: send-keys failed" >&2; MAYBE=1
   case "$1" in 75|124) exit "$1" ;; esac
@@ -200,7 +238,7 @@ if [ -n "$STRICT" ]; then
   # Looked at anew, in full, for a moment: a screen is read while it is drawn too, and a growing list of helpers moves it.
   # Exit 1 of a fenced write is that nothing went, so what stands in the box then is somebody else's.
   T0=$SECONDS; tries=0
-  until key_when "" "$BELOW" "$LIMIT" -l "$LINE"; do
+  until key_when "" "$BELOW" "$LIMIT" "${TYPE[@]}"; do
     RC=$?; tries=$((tries + 1))
     [ "$RC" = 1 ] || write_failed "$RC"
     case "$SEEN" in
@@ -211,6 +249,7 @@ if [ -n "$STRICT" ]; then
     sleep 0.3
   done
   TYPED=1
+  [ "$RUNTIME" != codex ] || sleep 0.25  # see the plain sends below
   person() { echo "tmux-send-line: somebody types behind '$LINE': no Enter, and nothing is removed" >&2; exit 9; }
   withheld() {
     # After a look that got no answer too: clear_own looks for itself, and removes only a box that holds exactly the line.
@@ -242,6 +281,12 @@ if [ -n "$STRICT" ]; then
     done
     # The first one may have gone or not, and nothing tells: never a "nothing sent" exit. Of a later one the look decides.
     [ "$RC" = 0 ] || [ "$e" -gt 1 ] || { echo "tmux-send-line: send-keys failed" >&2; exit 125; }
+    # On Windows no key follows the Enter, a Backspace neither: a program that hangs has it still to read, and may then open a
+    # dialog that the next key would answer.
+    if [ -n "$WINDOWS" ]; then
+      taken && { echo "sent '$LINE' to $SESSION"; exit 0; }
+      echo "tmux-send-line: Enter went, but the input box was not seen to take '$LINE' ($SEEN: $WHY): not known whether it arrived" >&2; exit 125
+    fi
     # Without a limit to wait on, whoever sent the line looks for what became of it.
     [ -n "$LIMIT" ] || { echo "sent '$LINE' to $SESSION"; exit 0; }
     T0=$SECONDS; REDREW=""; gone=0
@@ -268,7 +313,7 @@ fi
 # The plain sends: Codex, looked at again before its Enter; and for Claude a line behind a text that stands there already,
 # or into a pane that shows no input box.
 plain() { still || no_longer; send_keys ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; }
-plain -l "$LINE" || write_failed "$?"
+plain "${TYPE[@]}" || write_failed "$?"
 TYPED=1
 # Codex reads an Enter within 120ms of a typed burst as a pasted newline (PASTE_ENTER_SUPPRESS_WINDOW), not a submit.
 [ "$RUNTIME" = codex ] && sleep 0.25
@@ -282,12 +327,21 @@ enter_withheld() {
   echo "tmux-send-line: '$LINE' may still be in the composer: $WHY" >&2; exit 9
 }
 if [ "$RUNTIME" = codex ]; then
-  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "=$SESSION:" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
-  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  # A busy Codex draws the line late. A box that is still empty is looked at again; once the line stands there, the time for
+  # the Enter starts anew, as Codex has only just read it. Anything else in the box is a "no" at once.
+  T0=$SECONDS; LATE=""
+  while
+    RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "=$SESSION:" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
+    RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}" --staged="$LINE")" || { enter_withheld "prompt unknown or unparseable"; }
+    [ $((SECONDS - T0)) -lt "$DRAW_S" ] && [ "$LATE$RECHECK" != "$LINE" ]
+  do
+    case "$RECHECK" in '') LATE=$'\n' ;; "$LINE") LATE="" ;; *) break ;; esac
+    sleep 0.25
+  done
   if [ "$RECHECK" != "$LINE" ]; then enter_withheld "pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE')"; fi
   # A matching prompt LINE is not proof the composer is still live: it can be a stale line
   # from before a gate/dialog appeared beneath it. Nothing may have changed below it either.
-  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}" --staged="$LINE")" || { enter_withheld "prompt unknown or unparseable"; }
   if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then enter_withheld "pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}')"; fi
 fi
 # Once the line is in the composer, a failure leaves it there: never a "nothing sent" exit.

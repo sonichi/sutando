@@ -16,7 +16,7 @@
 # an absolute one to TASKS_DIR would read an existing payload as missing.
 _activity_task_file() {
 	case "$1" in
-		/*) printf '%s\n' "$1" ;;
+		/*|[A-Za-z]:/*) printf '%s\n' "$1" ;;  # C:/x/y is Git Bash's absolute path
 		*) [ -n "${TASKS_DIR:-}" ] && printf '%s\n' "$TASKS_DIR/$1" ;;
 	esac
 }

@@ -70,7 +70,7 @@ did).
    untagged standby watcher. The inbox is now announced through the pane.
 3. **Stand down.** The moment the verdict is `yes` (a session watcher has proved readiness), stop the
    notifier and its watcher. The session watcher does not kill anything itself; it waits up to
-   `SUTANDO_STANDBY_STOP_TIMEOUT` (15 s) for the standby to be gone, then runs its startup sweep.
+   `SUTANDO_STANDBY_STOP_TIMEOUT` (15 s; 45 s on Windows) for the standby to be gone, then runs its startup sweep.
 4. **Re-arm.** If the verdict returns to `no` for `GRACE_PERIOD` again (the session watcher died, the
    `Monitor` expired), arm again. The supervisor is the recovery owner; its pid does not change
    across handoffs.
@@ -150,14 +150,24 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   `/proactive-loop`, `task-notification` or `plugin`) does not clear the engine's Stop, so it never
   lifts the hold. Any other main turn, or one with no origin, may try the held tasks once per hold;
   refused for the Stop again, the hold stays until the person's input, so a recurring cron cannot
-  make it resubmit and re-hold on every fire. A hold that keeps tasks waiting for more than 5 minutes
+  make it resubmit and re-hold on every fire. A line the person had queued before they stopped the
+  turn runs next, but the engine does not count it as input after the Stop: at the next refusal the
+  Mod types the held announcement for them, as it does for a line typed during a turn. A Stop with
+  nothing queued is held as above. A hold that keeps tasks waiting for more than 5 minutes
   (`SUTANDO_TASK_WATCH_HOLD_NOTICE_S` sets another number of seconds) writes one owner message,
   `results/proactive-<ms>.txt` through `result_publish.py`, saying messages are held and that typing
   anything into the core terminal releases them; nothing more is sent for that hold, and nothing
   once it ends. The notice is sent at most once per hold per Mod process; a plugin reload or
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
-  still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
-  engine that has the event, and naming it there stops the Mod loading.
+  still resent). `session.stop` is heard through the group `session.*` and counts from
+  `STOP_EVENT_VERSION` on: an engine without the event refuses a Mod that names it, wherever it does so.
+- **A turn that ended by itself is no Stop.** The engine can refuse input with the same words after a turn it
+  ended on an error. Where the last turn ended as `error` and no Stop stands, the Mod types the
+  held announcement once, through the shared sender; nothing more is typed until a turn has answered again.
+  If that does not help, or the turn was `aborted` with no Stop heard, the owner's notice says that the turn was
+  cut off and that nobody was seen pressing Esc or Stop. On an older engine, and after a reload until a turn
+  of the person's or an accepted submit shows that no earlier Stop stands, every such refusal counts as a person's
+  Stop, as before. The trail records how the last turn ended and whether a Stop was heard.
 - **A Stop of our own is no person's.** `stop_interrupt.py` (agent-activity) presses Escape for a cancelled
   task and then types the next announcement itself, which ends the engine's Stop as a person's input does,
   so the hold above is over in seconds. If that line can't be typed, the hold stays, and the owner is told

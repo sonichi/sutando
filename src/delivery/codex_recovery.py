@@ -12,7 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from delivery.codex_pickup import paths, send_keys
-from delivery.pane_gate import CODEX, classify_pane, composer_text
+from delivery.pane_gate import CODEX, classify_pane, composer_text, without_spent_resets
 from file_lock import locked_file
 from runtime_observation import load
 from workspace_default import write_status
@@ -47,6 +47,10 @@ def same_incarnation(incarnation):
     pid, _, _ = incarnation.partition(":")
     if not pid.isdigit():
         return False
+    if os.name == "nt":
+        # No ps for a native pid there; the same text comes from the process creation time.
+        from process_incarnation import incarnation as current
+        return current(pid) == incarnation
     result = subprocess.run(["ps", "-o", "lstart=", "-p", pid], capture_output=True,
                             text=True, timeout=5, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
     return result.returncode == 0 and incarnation == pid + ":" + " ".join(result.stdout.split())
@@ -86,7 +90,7 @@ def recover(workspace, session, incarnation, socket, target, now=None):
         if classify_pane(pane, CODEX, workspace, socket, session).state != "idle-ready":
             return False
         # The paste is submitted only if it reads back, so a box that cannot be read is left alone.
-        if composer_text(pane, CODEX) != "":
+        if composer_text(without_spent_resets(pane), CODEX) != "":
             print("codex recovery refused: composer not readable as empty", file=sys.stderr)
             return False
         write_status("codex-recovery.json", {"incarnation": incarnation, "claimed_at": now,
@@ -102,7 +106,7 @@ def recover(workspace, session, incarnation, socket, target, now=None):
             if not same_incarnation(incarnation):
                 print("codex recovery refused: post-paste incarnation changed", file=sys.stderr)
                 return False
-            text = composer_text(capture(socket, target), CODEX)
+            text = composer_text(without_spent_resets(capture(socket, target)), CODEX)
             if text == BOOTSTRAP_PROMPT:
                 current = candidate(workspace, session, incarnation, time.time() if supplied_now is None else now)
                 if not current or current["failed_task"] != record["failed_task"]:

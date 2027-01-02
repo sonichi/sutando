@@ -922,7 +922,7 @@ class SendBoundary(unittest.TestCase):
         k = tmux_pane_keys
         shapes = [[s] for s in self.SPELLINGS] + [["-H", "1b"], ["-H", "0d"], ["-l", "\x1b"], ["-l", "x\r"],
                                                   ["-N", "2", "escape"], ["-K", "Escape"], ["-X", "cancel"],
-                                                  ["-Z", "x"], ["-F", "#{e|:x}"]]
+                                                  ["-F", "#{e|:x}"]]
         for keys in shapes:
             for rows, later in ((DIALOG_ROWS, None), (IDLE_ROWS, DIALOG_ROWS)):
                 self.screen(rows, later)
@@ -931,6 +931,9 @@ class SendBoundary(unittest.TestCase):
                 self.assertEqual(self.sent(), [], keys)
             self.screen(IDLE_ROWS)
             self.assertEqual(self.run_argv(k.argv(self.sock, "%3", *keys)).returncode, 0, keys)
+        self.screen(IDLE_ROWS)
+        r = self.run_argv(k.argv(self.sock, "%3", "-Z", "x"))      # no option of tmux: refused on any screen
+        self.assertEqual((r.returncode, self.sent()), (2, []), r.stderr)
 
     def test_the_key_reading_follows_tmux_and_fails_closed(self):
         from pane_key_policy import key_needs_guard, send_needs_guard
@@ -943,6 +946,11 @@ class SendBoundary(unittest.TestCase):
         self.assertFalse(send_needs_guard(["-N", "3", "BSpace"]))
         self.assertFalse(send_needs_guard(["-N3", "BSpace"]))
         self.assertFalse(send_needs_guard(["-lN", "2", "typed"]))
+        for key in ("Enter;", "Escape;", "C-m;"):   # the sender drops a last ';', as tmux does
+            self.assertTrue(send_needs_guard([key]), key)
+        for key in ("Up;", "Enter;;", ";" * 5000):
+            self.assertFalse(send_needs_guard([key]), key[:9])
+        self.assertFalse(send_needs_guard(["-l", "--", "Enter;"]))
         for args in (["-N"], ["-N", "x", "Up"], ["-Nx", "Up"], ["-l", "a\nb"], ["-R"], ["-M"], ["-c", "c", "x"],
                      ["-t", "%1", "x"], ["-", "Enter"]):
             self.assertTrue(send_needs_guard(args), args)
