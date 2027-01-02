@@ -211,7 +211,7 @@ class TestHeartbeatWrite(unittest.TestCase):
         import subprocess as _sp
         _orig = core_heartbeat._tmux
         core_heartbeat._tmux = lambda sock, *a: _sp.CompletedProcess(
-            a, 0, stdout="sutando-core\n", stderr="")
+            a, 0, stdout="1 sutando-core\n", stderr="")
         env = {"TMUX": "/tmp/sutando-tmux.sock,1,0", "TMUX_PANE": "%0",
                "SUTANDO_TMUX_SESSION": "custom-core-does-not-exist"}
         try:
@@ -223,7 +223,7 @@ class TestHeartbeatWrite(unittest.TestCase):
         finally:
             core_heartbeat._tmux = _orig
 
-    def _session_seen_from(self, pane, answers):
+    def _session_seen_from(self, pane, answers, server="1"):
         """What a heartbeat in `pane` records; `answers` maps a pane to its session, and an
         untargeted question gets the newest session, as tmux does when the pane is gone."""
         import core_heartbeat
@@ -233,7 +233,8 @@ class TestHeartbeatWrite(unittest.TestCase):
             if a[0] != "display-message":
                 return _sp.CompletedProcess(a, 1, "", "")
             at = a[a.index("-t") + 1] if "-t" in a else None
-            return _sp.CompletedProcess(a, 0, (answers.get(at, "") if at else "some-worker-input") + "\n", "")
+            name = answers.get(at) if at else "some-worker-input"
+            return _sp.CompletedProcess(a, 0, f"{server} {name}\n" if name else "\n", "")
 
         env = {"TMUX": "/tmp/s.sock,1,0"}
         if pane:
@@ -255,6 +256,9 @@ class TestHeartbeatWrite(unittest.TestCase):
 
     def test_a_heartbeat_started_in_the_standby_pane_records_the_core(self):
         self.assertEqual(self._session_seen_from("%2", {"%2": "sutando-core-watcher"}), "sutando-core")
+
+    def test_a_pane_id_reused_by_a_restarted_server_is_not_our_pane(self):
+        self.assertEqual(self._session_seen_from("%0", {"%0": "some-worker"}, server="2"), "sutando-core")
 
     def test_a_live_pane_still_names_its_own_session(self):
         self.assertEqual(self._session_seen_from("%3", {"%3": "my-core"}), "my-core")
