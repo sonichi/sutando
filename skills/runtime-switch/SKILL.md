@@ -27,7 +27,8 @@ both runtimes; only the live conversation does not.
 
 ## A tap
 
-`src/agent_card.py click` routes a tap to `runtime_card.py reply` (the recorded handler). Only the
+The task watcher runs a tap itself, whatever the core is doing (`src/switch_card_intercept.py`), once per tap; for one it
+did not take, `src/agent_card.py click` routes it to `runtime_card.py reply` (the recorded handler). Only the
 owner's tap, in the DM the card was posted in, on a card this agent posted, acts
 (`agent_card.click_verdict`). A tap on the runtime in use changes nothing; a second switch while one
 is under way is refused.

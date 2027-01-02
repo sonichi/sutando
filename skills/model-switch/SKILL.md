@@ -187,7 +187,8 @@ card shows up to six models as buttons; a longer list (up to 60) is a row per fa
 its levels ("High", "Low") the row's taps, the family in use tagged "In use", so every model is one tap. With no readable list the menu is not posted (`{"status": "failed", "why": …}`: say
 the `why`). It goes only to the owner's checked DM. `status` prints the same reading as JSON.
 
-A tap is matched by the core's one command (CLAUDE.md, "Card clicks"); when it prints `run:
+The task watcher runs a tap on this card itself, whatever the core is doing (`src/switch_card_intercept.py`), once
+per tap (`src/card_tap_outcome.py`). One it did not take is matched by the core's one command (CLAUDE.md, "Card clicks"); when it prints `run:
 skills/model-switch/scripts/model_card.py reply`, run that with `--task-file <task file>`:
 
 - `{"status": "started", "event_id": …}`: the switch was started detached (`switch-model.sh <id>

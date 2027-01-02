@@ -38,6 +38,10 @@ that waiter brings the request back as a task once the app is connected.
 
 ## Clicks
 
+**Which card still acts:** a card takes a press for three days after it was posted; once a newer card of the same
+kind is in that room, a press on the older one counts only if the newer one offers the same choice, and otherwise
+nothing is done and the owner is told so (`src/issued_cards.py`, `agent_card.click_verdict`).
+
 Every card click is matched by the core's one command (CLAUDE.md, "Card clicks"):
 `python3 src/agent_card.py click --task-file <task file>`. When it prints `run:
 skills/agent-cards/scripts/cards.py reply`, run that with `--task-file <task file>` and answer from what

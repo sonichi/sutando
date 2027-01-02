@@ -1,7 +1,7 @@
 """A card tap the task watcher ran in the core's place, recorded so it never runs twice.
 
-The watcher acts on the owner's tap on the account card itself (switch_card_intercept.tap), and a core that
-reaches the tap first acts under the same claim (`act`). The watcher
+The watcher acts on the owner's tap on the account, model and runtime cards itself (switch_card_intercept.tap),
+and a core that reaches the tap first acts under the same claim (`act`). The watcher
 claims the tap here before it runs the card's handler and records the handler's answer once it has it.
 Whoever reaches the same task later (a retry of the watcher, or the core once it is back) answers from
 this record and runs nothing: the recorded answer, or, for a claim whose outcome was never recorded (a
@@ -39,7 +39,7 @@ MARGIN_S = 30.0
 LEASE_S = 60.0
 WAIT_S = 60.0      # shorter than the time a core gives one command
 UNCONFIRMED = ("I started acting on that tap but couldn't confirm how it ended, so I won't run it again. "
-               "Ask me for the account card to see where things stand now.")
+               "Ask me for that card again to see where things stand now.")
 _TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_~-]{0,199}")
 
 
@@ -216,7 +216,7 @@ def answer_of(stdout) -> str:
     if not isinstance(out, dict):
         return ""
     # A handler that posted its own answer already showed its line there: saying it too is a second copy.
-    if out.get("event_id") or out.get("status") in ("posted", "asked"):
+    if out.get("event_id") or out.get("status") in ("posted", "asked", "superseded"):
         return "[no-send]"
     return str(out.get("say") or out.get("why") or "").strip()
 
@@ -237,6 +237,19 @@ def act(workspace, task: str, run: Callable[[], int]) -> tuple:
         finish(workspace, task, nonce, answer_of(said.getvalue()))      # broken off with no answer: unconfirmed
         print(said.getvalue(), end="")
     return code, ""
+
+
+def run_once(workspace, task_file, run: Callable[[], int]) -> int:
+    """The exit code of `run`, a card handler's `reply`, run once per tap; a tap another run has is answered
+    from its record."""
+    task = Path(task_file).stem
+    told = owned_elsewhere(workspace, task)
+    if told is None:
+        code, told = act(workspace, task, run)
+        if code is not None:
+            return code
+    print(json.dumps({"status": "say", "say": told or UNCONFIRMED}, ensure_ascii=False))
+    return 0
 
 
 def _prune(folder: Path, now: float) -> None:
