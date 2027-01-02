@@ -17,6 +17,7 @@ import importlib.util
 import pathlib
 import sys
 import tempfile
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 fail = 0

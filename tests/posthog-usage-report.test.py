@@ -12,6 +12,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from unittest.mock import call, patch
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "posthog-usage-report.py"

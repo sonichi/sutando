@@ -19,6 +19,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import claude_setup_token as cst  # noqa: E402
 
 fails = 0

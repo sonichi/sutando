@@ -29,6 +29,7 @@ SKILL = REPO / "skills" / "skill-usage-report"
 sys.path.insert(0, str(SKILL / "scripts"))
 
 import importlib.util
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 _spec = importlib.util.spec_from_file_location(
     "report_usage", SKILL / "scripts" / "report-usage.py"

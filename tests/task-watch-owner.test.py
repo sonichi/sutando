@@ -14,6 +14,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import task_watch_owner as two  # noqa: E402
 from task_envelope import load_or_create_key, stamp_text  # noqa: E402
 

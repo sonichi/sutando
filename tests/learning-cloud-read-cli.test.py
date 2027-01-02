@@ -12,6 +12,7 @@ ENTRY = Path(__file__).resolve().parents[1] / 'skills/learning-window/scripts/cl
 
 
 sys.path.insert(0, str(ENTRY.parent))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import cloud_person_read
 
 

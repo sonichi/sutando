@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 # src/ on path for vault_intercept.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import vault_intercept
 
 # secret-vault.py is hyphenated — load via importlib and register as "vault"

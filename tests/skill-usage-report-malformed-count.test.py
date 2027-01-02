@@ -214,6 +214,7 @@ check("workspace fallback: exit 0, no POST", rc == 0 and not urlopen.posted)
 # old code this patch fires at final claim-release instead and the raced
 # record misses the report — the case discriminates the two behaviors.
 import pathlib
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 _real_unlink = pathlib.Path.unlink
 _race = {"fired": False}

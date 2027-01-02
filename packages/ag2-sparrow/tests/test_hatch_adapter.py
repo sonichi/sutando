@@ -29,6 +29,7 @@ from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
+from _helpers.fake_security import rests_on_a_missing_key  # noqa: E402
 
 from _helpers.process_group import wait_exited  # noqa: E402
 
@@ -1621,6 +1622,7 @@ class Cli(Base):
         executable(d / hatch_cli.REPLY_COMMAND, "#!/bin/sh\n")
         return str(d / hatch_cli.REPLY_COMMAND)
 
+    @rests_on_a_missing_key("REMOTE_TASK_TOKEN")
     def test_bare_entry_still_starts_the_bridge(self):
         env = py_env(self.home)
         env["AGENT_CONNECT_STATE_DIR"] = str(self.home / "state")

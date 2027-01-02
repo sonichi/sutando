@@ -14,6 +14,7 @@ Run: python3 tests/discord-token-delegation.test.py
 """
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.fake_security import keychain  # noqa: E402
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -107,8 +108,10 @@ def main() -> int:
 
             # 4. Empty everywhere -> falsy, and read_discord_channel keeps its
             #    None-on-absent API (callers do `if not token`/`is None` checks).
-            check("read_discord_channel absent -> None", rdc._bot_token() is None)
-            check("discord-read absent -> ''", dread._load_token(envf) == "")
+            with keychain() as asked:
+                check("read_discord_channel absent -> None", rdc._bot_token() is None)
+                check("discord-read absent -> ''", dread._load_token(envf) == "")
+                check("both asked the vault first", asked() == ["DISCORD_BOT_TOKEN"] * 2)
 
             # 5. dm-result: shared resolution first, repo/.env only as a
             #    legacy tier (redirected claude_home_path; no real config).
@@ -129,8 +132,10 @@ def main() -> int:
             check("dm-result: channel .env wins over workspace .env",
                   dmr._load_token() == "tok-chan")
             chan_env.write_text("DISCORD_BOT_TOKEN=\n")
-            check("dm-result: workspace .env legacy tier still reachable",
-                  dmr._load_token() == "tok-repo")
+            with keychain() as asked:
+                check("dm-result: workspace .env legacy tier still reachable",
+                      dmr._load_token() == "tok-repo")
+                check("dm-result: after the vault had none", asked() == ["DISCORD_BOT_TOKEN"])
             # divergence: resolved wins AND the flip is logged (values never).
             chan_env.write_text("DISCORD_BOT_TOKEN=tok-chan\n")
             import contextlib

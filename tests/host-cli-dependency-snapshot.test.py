@@ -33,6 +33,7 @@ Read-only static analysis + one Python unit call. Runs in <200ms.
 import re
 import sys
 from pathlib import Path
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 REPO = Path(__file__).resolve().parent.parent
 SRC  = REPO / "src"

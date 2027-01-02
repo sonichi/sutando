@@ -16,6 +16,7 @@ this case fails; that is the point.
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.fake_security import keychain  # noqa: E402
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -169,7 +170,9 @@ def main() -> int:
         # Linux has no `security` binary at all ("cannot verify") — and the
         # invariant under test is neither string: it is that the check DECLINED to
         # assert divergence and said why. Assert the property, not the platform.
-        real = hc.check_vault_manifest_integrity(_manifest(tmp, ["ZZ_NO_SUCH_KEY_88131"]))
+        with keychain() as asked:
+            real = hc.check_vault_manifest_integrity(_manifest(tmp, ["ZZ_NO_SUCH_KEY_88131"]))
+            check("the probe asked for that key", asked() == ["ZZ_NO_SUCH_KEY_88131"], repr(asked()))
         check("real keychain probe runs without raising",
               real["status"] == "ok", repr(real))
         check("  ...and declines to assert divergence, with a reason",

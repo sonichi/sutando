@@ -18,6 +18,7 @@ import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import auth_preflight  # noqa: E402
 
 check_auth_state = auth_preflight.check_auth_state
@@ -105,11 +106,21 @@ class TestDecision(unittest.TestCase):
             self.assertTrue(any("oauthAccount" in x for x in r["reasons"]))
 
     def test_oauth_without_any_credentials_requires_login(self):
+        """The registered token is looked up in a Keychain of the test's own: missing, then there."""
+        from _helpers.fake_security import keychain
         with tempfile.TemporaryDirectory() as td:
             _mkconfig(td, oauth=True)
-            r = check_auth_state(td, keychain_check=lambda _cd: False, env={})
+            with keychain() as asked:
+                r = check_auth_state(td, keychain_check=lambda _cd: False, env={})
+                (name,) = asked()
+            self.assertTrue(name.startswith("CLAUDE_CODE_OAUTH_TOKEN_"), name)
             self.assertEqual(r["verdict"], "login_required")
             self.assertTrue(any("no credentials" in x for x in r["reasons"]))
+            with keychain(**{name: "made up"}) as asked:
+                there = check_auth_state(td, keychain_check=lambda _cd: False, env={}, direct_check=lambda: True)
+                self.assertEqual(asked(), [name])
+            self.assertEqual(len(there["reasons"]), 1)
+            self.assertIn("a setup token is stored", there["reasons"][0])
 
     def test_empty_oauth_account_counts_as_absent(self):
         with tempfile.TemporaryDirectory() as td:

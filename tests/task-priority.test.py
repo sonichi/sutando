@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 from task_priority import (  # noqa: E402
     default_priority_for_source,
     is_valid_priority,

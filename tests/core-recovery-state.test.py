@@ -21,6 +21,7 @@ SRC = REPO / "src"
 sys.path.insert(0, str(SRC))
 os.environ["SUTANDO_TEST_MODE"] = "1"
 
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import cli_wedge
 import core_recovery_state as crs
 from hitl.replies import REPLY_FIELD

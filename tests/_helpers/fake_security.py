@@ -8,10 +8,13 @@ is appended to `argv.log`.
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -86,6 +89,42 @@ def install(bindir, store) -> None:
     program.write_text(f"#!{sys.executable} -IS\nimport sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
                        f"import fake_security\nsys.exit(fake_security.main(sys.argv, {str(store)!r}))\n")
     program.chmod(0o755)
+
+
+def asked(store) -> list:
+    """What the installed stand-in was asked, one argv each: a test whose assertion rests on its answer checks that too."""
+    log = Path(store) / "argv.log"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+@contextlib.contextmanager
+def keychain(**items: str):
+    """A Keychain of the test's own, first on PATH, that holds `items` ({name: value}). For a test whose assertion rests on
+    a key being there, missing or refused: it yields a function that says which names were asked for, so that an answer
+    nobody asked for doesn't pass for the one meant."""
+    with tempfile.TemporaryDirectory(prefix="keychain-") as d:
+        store = Path(d) / "store"
+        install(Path(d) / "bin", store)
+        for name, value in items.items():
+            item(store, "sutando", name).write_text(value, encoding="utf-8")
+        before = os.environ.get("PATH", os.defpath)
+        os.environ["PATH"] = f"{d}/bin{os.pathsep}{before}"
+        try:
+            yield lambda: [opt(argv, "-s") for argv in asked(store) if argv[0].startswith("find-")]
+        finally:
+            os.environ["PATH"] = before
+
+
+def rests_on_a_missing_key(name: str):
+    """For a whole test method: it runs with an empty `keychain()` of its own, and must have led to a look for `name`."""
+    def wrap(test):
+        @functools.wraps(test)
+        def run_it(self, *args):
+            with keychain() as names:
+                test(self, *args)
+                self.assertIn(name, names(), "nobody asked the Keychain for it")
+        return run_it
+    return wrap
 
 
 def item(store, account: str, service: str) -> Path:

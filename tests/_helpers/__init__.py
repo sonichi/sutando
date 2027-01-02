@@ -5,5 +5,7 @@ import os as _os
 ORIGINAL_ENVIRON = _os.environ
 
 from . import temp_cleanup as _temp_cleanup  # noqa: E402
+from .passwd_home import no_keychain as _no_keychain  # noqa: E402
 
 _temp_cleanup.install()
+_no_keychain.install()
