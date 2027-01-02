@@ -186,6 +186,8 @@ DEPRECATED_HOOKS=(
   # firing killed the live Monitor watcher every turn). Cleanup-by-re-run
   # added in #1083 follow-up.
   "Stop|watch-tasks-stream.pid"
+  # The late-date-check skill is gone; until this runs, its `[ -f <script> ] || exit 0` keeps a left registration silent.
+  "PreToolUse|/skills/late-date-check/hooks/late-date-hook.sh"
 )
 
 # This PR changed the archiver's command: phase 0 cannot migrate the old one (it
