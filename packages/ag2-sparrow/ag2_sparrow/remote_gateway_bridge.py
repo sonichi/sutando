@@ -4188,8 +4188,8 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 "room_agent_members", "room_members", "room_member_count", "channel_kind",
                 # The broker's agent-chain run for an agent-sent message (branch below).
                 "agent_chain_run",
-                # The app the message was sent from, and the browser beside `web` (branch below). Above "task":
-                # a body cannot claim either.
+                # Where the message was sent from: every `sent_*` field (branch below). Above "task":
+                # a body cannot claim them.
                 "sent_from", "sent_browser",
                 "task",
                 # Context enrichment (AG2 broker writer side): human room/sender
@@ -4209,6 +4209,26 @@ TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
 
 # The apps the server may name as the one a message was sent from.
 SENT_FROM = ("web", "desktop", "iphone")
+
+
+# Every other `sent_*` field the server names is written if its value fits; a new one needs no release.
+_SENT_KEY = re.compile(r"sent_[a-z]{1,16}").fullmatch
+_SENT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}").fullmatch
+_SENT_OTHERS_MAX = 5
+_SENT_SHAPES = {"sent_app": re.compile(r"[A-Za-z][A-Za-z0-9 .]{0,31}").fullmatch,
+                "sent_version": re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,6}){0,3}").fullmatch,
+                "sent_build": re.compile(r"[0-9]{1,10}").fullmatch}
+
+
+def _sent_lines(task: dict) -> list:
+    """The `sent_*` facts beyond `sent_from` and `sent_browser`: the shaped ones, then a few others."""
+    named = [k for k in _SENT_SHAPES if k in task]
+    # A header another part of the platform already owns is never written from here.
+    other = sorted(k for k in task if isinstance(k, str) and _SENT_KEY(k) and k not in _SENT_SHAPES
+                   and k not in local_task_protocol.KNOWN_HEADER_KEYS)
+    fits = [k for k in other if isinstance(task[k], str) and _SENT_VALUE(task[k])][:_SENT_OTHERS_MAX]
+    named = [k for k in named if isinstance(task[k], str) and _SENT_SHAPES[k](task[k])]
+    return [f"{k}: {task[k]}" for k in named + fits]
 
 
 def _sent_browser(value) -> bool:
@@ -9067,6 +9087,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         elif f == "sent_browser":
             if task.get("sent_from") == "web" and _sent_browser(task.get(f)):
                 lines.append(f"sent_browser: {task[f]}")
+            lines.extend(_sent_lines(task))
         elif f in ("watch_mode", "room_watch", "sender_may_ask"):
             lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
             if f == "sender_may_ask" and agent_triggers.read_only_served(task):
