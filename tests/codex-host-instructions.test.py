@@ -1030,6 +1030,29 @@ class WindowsLinks(Base):
         self.assertEqual(os.listdir(self.owner), ["sub"])
         self.assertEqual(os.listdir(self.root / "real" / "mid"), [])
 
+    def drive_for(self, folder):
+        """A free drive letter that stands for `folder`, as `subst` makes it, until the test ends."""
+        for letter in "ZYXWVUTSRQPONMLKJIHG":
+            if not os.path.exists(f"{letter}:\\") and \
+                    subprocess.run(["subst", f"{letter}:", str(folder)], capture_output=True).returncode == 0:
+                self.addCleanup(subprocess.run, ["subst", f"{letter}:", "/D"], capture_output=True)
+                return f"{letter}:\\"
+        self.skipTest("no free drive letter")
+
+    def test_a_drive_that_stands_for_a_folder_of_the_owners_is_refused(self):
+        below = self.owner / "below"
+        below.mkdir(parents=True)
+        drive = self.drive_for(below)
+        self.assert_refused_unchanged(drive + "app", "owner-home")
+        self.assertEqual(chi.create_home(drive + "app", self.home), "owner-home")
+        self.assertEqual(os.listdir(below), [])
+
+    def test_a_drive_that_stands_for_another_folder_is_used(self):
+        plain = self.root / "plain"
+        plain.mkdir()
+        self.assertEqual(self.link(codex_home=self.drive_for(plain) + "app"), "linked")
+        self.assertEqual((plain / "app" / "AGENTS.md").read_text(), "host\n")
+
     def test_an_owners_codex_home_that_is_a_junction_is_refused_at_its_target(self):
         real = self.root / "real-codex"
         real.mkdir()

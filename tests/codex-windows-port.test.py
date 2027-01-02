@@ -50,6 +50,52 @@ class PaneExecTests(unittest.TestCase):
             self.assertTrue(os.path.samefile(words[1], exe))
 
 
+class ObserverFolderTests(unittest.TestCase):
+    """The launcher's own functions, with a multiplexer that only keeps what it is told."""
+
+    def launch(self, *steps, windows=True):
+        text = (REPO / "src/agent/codex/cli/start-cli.sh").read_text(encoding="utf-8")
+        block = text[text.index("note_core_folder() {"):text.index("# Keep the same core-supervisor signal")]
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp).as_posix()
+            script = f"""cd '{top}'; REPO='{REPO.as_posix()}'; SESSION=core; OBSERVER_SESSION=core-observer; TMUX_SOCKET=s; _HB_PY=""
+sutando_host_windows() {{ return {0 if windows else 1}; }}
+sutando_native_path() {{ printf 'N:%s\\n' "$1"; }}
+node() {{ :; }}
+session_exists() {{ [ -e "$1.version" ]; }}
+tmux() {{
+  shift 2
+  case "$1" in
+    set-environment) printf '%s=%s\\r\\n' "$4" "$5" > core.folder ;;
+    show-environment) if [ "$4" = SUTANDO_CODEX_CORE_FOLDER ]; then cat core.folder; else cat core-observer.version; fi ;;
+    kill-session) rm core-observer.version; echo ended ;;
+    new-session) printf '%s\\n' "$6" > core-observer.version; shift 6; echo "started $*" ;;
+  esac
+}}
+{block}
+""" + "\n".join(steps)
+            run = subprocess.run([bash_exe(), "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout.splitlines()
+
+    def test_the_observer_gets_the_folder_the_running_core_was_started_in(self):
+        out = self.launch("WORKING_DIR=/a; note_core_folder; ensure_codex_observer",
+                          "echo again; WORKING_DIR=/b; ensure_codex_observer",            # only attached
+                          "echo restarted; note_core_folder; ensure_codex_observer")
+        self.assertEqual([line.split(" ")[0] for line in out], ["started", "again", "restarted", "ended", "started"], out)
+        self.assertIn(" --working-dir N:/a", out[0])
+        self.assertIn(" --working-dir N:/b", out[-1])
+
+    def test_a_core_without_a_noted_folder_has_the_one_set_now(self):
+        out = self.launch("WORKING_DIR=/a; ensure_codex_observer")
+        self.assertIn(" --working-dir N:/a", out[-1])
+
+    def test_elsewhere_nothing_is_noted_or_passed(self):
+        out = self.launch("WORKING_DIR=/a; note_core_folder; [ ! -e core.folder ] || exit 9; ensure_codex_observer", windows=False)
+        self.assertEqual(len(out), 1, out)
+        self.assertNotIn("--working-dir", out[0])
+
+
 class SeatChoiceOnWindowsTests(unittest.TestCase):
     """Each launcher's own resolution of CODEX_SEAT_ON, run with the host and the saved choice faked."""
     LAUNCHERS = ("src/agent/codex/cli/start-cli.sh",)

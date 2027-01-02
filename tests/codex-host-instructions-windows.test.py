@@ -84,6 +84,8 @@ class Kernel:
             self.error = errno.EIO
             return 0
         buf.value = self.paths[fd]
+        if buf.value.startswith("S:"):  # a `subst` drive, here a link: its handle names the real folder
+            buf.value = NtPath.realpath(buf.value)
         return len(buf.value)
 
     def CloseHandle(self, handle):
@@ -162,6 +164,24 @@ class Drive(unittest.TestCase):
             os.makedirs(APP)
             self.assertEqual(self.link(), "owner-home")
         self.assertEqual(os.listdir(APP), [])
+
+    def test_a_drive_that_stands_for_a_folder_is_judged_by_that_folder(self):
+        for folder, answer in ((f"{HOME}/.codex/below", "owner-home"), (f"{HOME}/.codex", "owner-home"),
+                               (HOME, "owner-home"), (f"{HOME}/plain", "linked")):
+            os.makedirs(folder, exist_ok=True)
+            os.symlink(os.path.abspath(folder), "S:")
+            before = sorted(os.listdir(folder))
+            home = "S:/.codex/app" if folder == HOME else "S:/app"
+            with self.subTest(folder):
+                self.assertEqual(self.link(home), answer)
+                if answer == "owner-home":
+                    self.assertEqual(chi.create_home(home, HOME), answer)
+                    self.assertTrue(chi.is_owner_codex_home(home, HOME))
+                    self.assertEqual(sorted(os.listdir(folder)), before)
+            os.unlink("S:")
+        os.symlink(os.path.abspath(HOME), "S:")             # a share of this PC, mapped to a drive
+        with mock.patch.object(chi, "win_path", return_value="//localhost/below"):
+            self.assertEqual(self.link("S:/app"), "invalid-home")
 
     def test_spellings_windows_would_rewrite_are_invalid(self):
         for home in ("//server/share/codex", "relative/codex", "C:codex", "C:/app./codex", "C:/app /codex",

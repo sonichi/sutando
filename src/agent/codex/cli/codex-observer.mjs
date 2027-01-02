@@ -375,9 +375,10 @@ export function parseArgs(argv) {
   // The seat the record is written for: the core, or a pool worker by its 32-hex id.
   const seat = out.seat || 'core';
   if (!/^(core|[0-9a-f]{32})$/.test(seat)) throw new Error('bad --seat');
-  // codex-home and python: given by a Windows launcher, where neither lsof nor a bare bash answers.
+  // The last three are given by a Windows launcher, where neither lsof nor a bare bash answers.
   return {engine: out.engine, tmuxSocket: out['tmux-socket'], session: out.session, workspace: out.workspace || '', seat,
-    ...(out['codex-home'] ? {codexHome: out['codex-home']} : {}), ...(out.python ? {python: out.python} : {})};
+    ...(out['codex-home'] ? {codexHome: out['codex-home']} : {}), ...(out.python ? {python: out.python} : {}),
+    ...(out['working-dir'] ? {workingDir: out['working-dir']} : {})};
 }
 
 // partialOk: exit 1 with output is a result (lsof exits 1 when one listed pid has gone).
@@ -439,8 +440,9 @@ export function sessionRollouts(codexHome, since, io = fs) {
 //
 // The core is given `foreign(path)` instead: a rollout a worker's launcher opened is passed over
 // wherever it falls, so a worker that opens its thread before the core opens its own (a core
-// restart beside a running pool) is never read as the core's.
-export async function rolloutsSinceStart(codexHome, incarnation, readMeta, io = fs, names = null, foreign = null) {
+// restart beside a running pool) is never read as the core's. `elsewhere(meta)` passes over a
+// thread of another folder: a Codex a person runs in the same home can write its rollout first.
+export async function rolloutsSinceStart(codexHome, incarnation, readMeta, io = fs, names = null, foreign = null, elsewhere = null) {
   const since = incarnationStart(incarnation);
   if (!since) return [];
   const out = [];
@@ -453,11 +455,28 @@ export async function rolloutsSinceStart(codexHome, incarnation, readMeta, io = 
       if (meta && topLevel && names(p)) return [p];
       continue;
     }
+    if (elsewhere) {
+      if (!meta) return [];  // still being written: whose it is can't be told, so the next tick asks again
+      if (elsewhere(meta)) continue;
+    }
     if (foreign && foreign(p)) continue;
     out.push(p);
     if (topLevel) break;
   }
   return out;
+}
+
+// True when two Windows paths name one folder: drive, slashes, case, a device prefix, and a link
+// or a mapped drive where the folder can still be opened.
+export function sameWindowsFolder(a, b, real = fs.realpathSync.native) {
+  const key = (folder) => {
+    let name = String(folder || '');
+    if (!name) return '';
+    try { name = real(name); } catch { /* compared as written */ }
+    name = name.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
+    return path.win32.normalize(name).replace(/\\+$/, '').toLowerCase();
+  };
+  return key(a) !== '' && key(a) === key(b);
 }
 
 // The line a worker's launcher opens its session with (launch-codex-worker-session.sh), which
@@ -615,7 +634,8 @@ export function fileDeps(opts, io = fs, platform = process.platform) {
     // a worker's boot prompt opened.
     openRollouts: (panePid, incarnation) => (opts.seat && opts.seat !== 'core'
       ? rolloutsSinceStart(codexHome, incarnation, deps.readMeta, io, (file) => headHolds(file, workerBootMarker(opts.seat), io))
-      : rolloutsSinceStart(codexHome, incarnation, deps.readMeta, io, null, (file) => openedByWorker(file, io))),
+      : rolloutsSinceStart(codexHome, incarnation, deps.readMeta, io, null, (file) => openedByWorker(file, io),
+        opts.workingDir ? (meta) => !sameWindowsFolder(meta.cwd, opts.workingDir) : null)),
   };
 }
 

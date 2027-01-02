@@ -295,7 +295,11 @@ def _win_is_link(path):
 
 def _win_link_text(path):
     """Windows: os.readlink without the device prefix it puts on an absolute target."""
-    target = os.readlink(path)
+    return _win_undevice(os.readlink(path))
+
+
+def _win_undevice(target):
+    """Windows: `target` without its `\\\\?\\` prefix."""
     device, unc = "\\\\?\\", "\\\\?\\UNC\\"
     if target.startswith(unc):
         return "\\\\" + target[len(unc):]
@@ -321,6 +325,13 @@ def _win_walk(parts, home, anchor, missing, create):
     """_walk for Windows: the same descent, from the drive root `parts[0]`, through win_open."""
     fd = win_open(parts[0] + os.sep, _WIN_DIR_FLAGS)
     try:
+        # A `subst` drive is a folder of another one: judge that path. A network drive is refused like a
+        # UNC path, since a share can lead back into a folder of this PC.
+        top = _win_undevice(win_path(fd))
+        if top.startswith(os.sep * 2):
+            return "invalid-home", None
+        if _lexically_owner([p for p in top.split(os.sep) if p] + parts[1:], home):
+            return "owner-home", None
         for i in range(1, len(parts) + 1):
             if _at_owner(fd, anchor, missing, parts[i:]):
                 return "owner-home", None

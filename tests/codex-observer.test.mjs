@@ -8,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   Observer, TAIL_BYTES, apply, buildRecord, descendants, fileDeps, headHolds, incarnationStart, isEntrypoint, lineChange, lsofRollouts, newState, parseArgs,
-  openedByWorker, pickRollout, rolloutPaths, rolloutsSinceStart, runLoop, sessionRollouts, taskTouched, toolStep, workerBootMarker,
+  openedByWorker, pickRollout, rolloutPaths, rolloutsSinceStart, runLoop, sameWindowsFolder, sessionRollouts, taskTouched, toolStep, workerBootMarker,
 } from '../src/agent/codex/cli/codex-observer.mjs';
 
 const ev = (type, extra = {}, ts = '2026-10-06T02:57:50.000Z') => ({timestamp: ts, type: 'event_msg', payload: {type, ...extra}});
@@ -918,6 +918,70 @@ test('the core passes over a rollout a worker opened, wherever it falls', async 
   delete tree['H/sessions/2026/10/08/rollout-core.jsonl'];
   delete tree['H/sessions/2026/10/08/rollout-core-sub.jsonl'];
   assert.deepEqual(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), null, foreign), []);
+});
+
+test('the core passes over a Codex in another folder that wrote its session first', async () => {
+  const inc = '42:Thu Oct 8 02:00:00 2026';
+  const start = incarnationStart(inc);
+  const tree = {
+    'H/sessions/2026/10/08/rollout-other.jsonl': start + 1,
+    'H/sessions/2026/10/08/rollout-other-sub.jsonl': start + 2,
+    'H/sessions/2026/10/08/rollout-no-folder.jsonl': start + 3,
+    'H/sessions/2026/10/08/rollout-core.jsonl': start + 300,
+  };
+  const metas = {'rollout-other.jsonl': {cwd: 'C:\\work'}, 'rollout-other-sub.jsonl': {cwd: 'C:\\work', parent_thread_id: 't'},
+    'rollout-no-folder.jsonl': {}, 'rollout-core.jsonl': {cwd: 'C:\\App\\engine'}};
+  const readMeta = async (p) => metas[path.basename(p)] ?? null;
+  const elsewhere = (meta) => !sameWindowsFolder(meta.cwd, 'c:/app/engine');
+  const core = 'H/sessions/2026/10/08/rollout-core.jsonl';
+  assert.deepEqual(norm(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), null, null, elsewhere)), [core]);
+  // Before the core's first turn there is no session to follow, and the next tick asks again.
+  delete tree[core];
+  assert.deepEqual(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), null, null, elsewhere), []);
+  // One that is still being written may be anybody's: nothing is taken, not even a later one.
+  tree[core] = start + 300;
+  delete metas['rollout-other.jsonl'];
+  assert.deepEqual(await rolloutsSinceStart('H', inc, readMeta, dirIo(tree), null, null, elsewhere), []);
+});
+
+test('two Windows spellings of one folder are the same folder', () => {
+  const real = (name) => {
+    if (/^s:/i.test(name)) return 'C:\\App\\engine' + name.slice(2);
+    throw new Error('absent');
+  };
+  for (const same of ['C:\\App\\engine', 'c:/app/ENGINE/', '\\\\?\\C:\\App\\engine', 'C:\\App\\x\\..\\engine', 'S:']) {
+    assert.equal(sameWindowsFolder(same, 'C:/App/engine', real), true, same);
+  }
+  assert.equal(sameWindowsFolder('\\\\?\\UNC\\host\\share\\a', '//host/share/a', real), true);
+  for (const other of ['C:\\App', 'C:\\App\\engine2', 'D:\\App\\engine', '', undefined, null]) {
+    assert.equal(sameWindowsFolder(other, 'C:/App/engine', real), false, String(other));
+  }
+  assert.equal(sameWindowsFolder('', '', real), false);
+});
+
+test('the Windows deps compare the folder the launcher gives with the one in the session file', async () => {
+  const opts = parseArgs(['--engine', 'E', '--tmux-socket', 'S', '--session', 'c', '--working-dir', 'C:/App/engine']);
+  assert.equal(opts.workingDir, 'C:/App/engine');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+  try {
+    const day = path.join(home, 'sessions', '2099', '01', '01');
+    fs.mkdirSync(day, {recursive: true});
+    const write = (name, cwd) => {
+      fs.writeFileSync(path.join(day, name), JSON.stringify({type: 'session_meta', payload: {id: name, cwd}}) + '\n');
+      return path.join(day, name);
+    };
+    const other = write('rollout-a.jsonl', 'C:\\work');
+    const core = write('rollout-b.jsonl', 'C:\\App\\engine');
+    const born = fs.statSync(other).birthtimeMs;
+    const at = new Date(born - 5000).toUTCString().split(/[ ,]+/);
+    const since = `42:${at[0]} ${at[2]} ${Number(at[1])} ${at[4]} ${at[3]}`;
+    const open = (extra) => fileDeps({engine: REPO, codexHome: home, ...extra}, fs, 'win32').openRollouts(42, since);
+    // birthtime is not kept on every filesystem; where it reads as zero the listing is empty by design.
+    assert.deepEqual(await open({workingDir: opts.workingDir}), born > 0 ? [core] : []);
+    assert.deepEqual(await open({}), born > 0 ? [other] : [], 'a launcher that gives no folder');
+  } finally {
+    fs.rmSync(home, {recursive: true, force: true});
+  }
 });
 
 test('a thread is a worker\'s when a user message of its first turn starts with a seat\'s boot line', () => {
