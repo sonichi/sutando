@@ -21,7 +21,8 @@ $S ready PR                                  # finished, though still a draft or
 $S add PR    |    $S drop PR                 # not opened with `gh pr create`  |  not yours
 ```
 
-**Before you tell anybody a time, read `status`.** A date may come only from an answer shown there.
+**Before you tell anybody a time, read `status`.** A date may come only from an answer
+shown there. The date of a pause doesn't count until an exception was refused.
 
 ## What is recorded for you
 

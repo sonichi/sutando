@@ -336,7 +336,7 @@ def step(key: str, name: str, who: str, st: dict, now: float) -> str:
                 f"The owner still waits for the outcome. Open one now. If one exists: {COMMAND} answer {key} {name} "
                 "yes --link <pull request>")
     if name == "owner":
-        return (f"{name}: not asked. Send him one card now: python3 scripts/ask-owner.py --kind merge --pr {key} ... "
+        return (f"{name}: not asked. Send the owner one card now: python3 scripts/ask-owner.py --kind merge --pr {key} ... "
                 "It says that the change is merged only once approved. One card may cover several changes of one "
                 "outcome: repeat --pr.")
     if name == "review":
@@ -403,7 +403,10 @@ def status(ws: Path, now: Optional[float] = None) -> str:
                                     if not is_ready(key, entry, ledgers) else "no ask needed")
         out.append(f"{key} ({'?' if not facts else facts['state'].lower()}"
                    f"{' draft' if facts and facts['draft'] else ''}) {what}")
-    return "\n".join(out + ["A date may be told to somebody only if an answer above gave it."]) if out else "no open change"
+    if not out:
+        return "no open change"
+    return "\n".join(out) + ("\nTell somebody a date only if an answer above gave it. The date of a pause doesn't count: "
+                             "ask for an exception first.")
 
 
 # --- the hooks ----------------------------------------------------------------------------------
