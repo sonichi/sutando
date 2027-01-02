@@ -19,7 +19,8 @@ trap - HUP INT TERM
 unset SECONDS; SECONDS=0             # a plain variable from here on: the clock no longer moves it
 : > "$WORK/asked"
 VERDICT=no
-session_role_verdict() { echo x >> "$WORK/asked"; echo "$VERDICT"; }
+STAMPS_NOW=""
+session_role_verdict() { echo x >> "$WORK/asked"; [ -z "$STAMPS_NOW" ] || echo "$$" > "$STAMPS_NOW"; echo "$VERDICT"; }
 # Git Bash's `ln -s` copies, so a junction there.
 link_to() { case "$OSTYPE" in msys*|cygwin*) cmd //c mklink //J "$(cygpath -w "$2")" "$(cygpath -w "$1")" > /dev/null ;; *) ln -s "$1" "$2" ;; esac; }
 asked() { local n; n="$(wc -l < "$WORK/asked")"; echo $((n)); : > "$WORK/asked"; }
@@ -34,7 +35,7 @@ SECONDS=1300; look_at_role; check "Windows: then it is asked again" 1 "$(asked)"
 echo "0$gone" > "$S/watch-tasks-stream-a.pid"; look_at_role; check "Windows: another stamp of a dead process is asked about at once" 1 "$(asked)"
 link_to "$WORK/ws/tasks" "$WORK/inbox"; TASKS_DIR="$WORK/inbox"; look_at_role; check "Windows: the same inbox through a link" 0 "$(asked)"
 TASKS_DIR="$WORK"; look_at_role; look_at_role; check "Windows: the link leads elsewhere now: asked each time" 2 "$(asked)"
-TASKS_DIR="$WORK/ws/tasks"
+TASKS_DIR="$WORK/ws/tasks"; look_at_role; look_at_role; check "Windows: the link is back: that answer was not kept" 1 "$(asked)"
 
 sleep 100 & helper=$!; echo "$helper" > "$S/watch-tasks-stream.pid"
 START=1400; minute; check "Windows: no beside a live stamp: twice a minute, not at each of 30 looks" 2 "$(asked)"
@@ -49,6 +50,13 @@ rm "$S/watch-tasks-stream-b.pid"; look_at_role; asked > /dev/null
 VERDICT=no; kill "$helper"; wait "$helper" 2>/dev/null
 look_at_role; check "Windows: its watcher gone, the stamp left behind: asked at once" "no 1" "$ROLE_NOW $(asked)"
 rm "$S"/*.pid
+
+# A watcher that stamps itself while the question is asked, beside another inbox's, and is gone at the next look.
+sleep 100 & helper=$!; echo "$helper" > "$S/watch-tasks-stream-b.pid"
+VERDICT=yes; SECONDS=2000; ROLE_LOOK_AT=0; STAMPS_NOW="$S/watch-tasks-stream.pid"
+look_at_role; STAMPS_NOW=""; rm "$S/watch-tasks-stream.pid"
+VERDICT=no; SECONDS=2002; look_at_role; check "Windows: a yes from a watcher that came and went is not kept" "no 2" "$ROLE_NOW $(asked)"
+kill "$helper"; wait "$helper" 2>/dev/null; rm "$S"/*.pid
 
 START=3000; VERDICT=unknown; ROLE_LOOK_AT=0
 minute; check "Windows: an unknown answer is asked again each time" 30 "$(asked)"

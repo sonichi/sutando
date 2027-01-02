@@ -221,6 +221,9 @@ look_at_role() {
     unknown*) ROLE_LOOK_AT=0 ;;
     *) ROLE_LOOK_AT=$((SECONDS + ${ROLE_POLL%%.*})) ;;
   esac
+  # Asking takes a while: an answer from while a watcher stamped itself, or for a moved inbox, is not kept.
+  read_watcher_stamps "$ROLE_STATE_DIR"
+  if [ "$WATCHER_STAMPS/$alive" != "$ROLE_STAMPS" ] || ! [ "$TASKS_DIR" -ef "$ROLE_INBOX" ]; then ROLE_LOOK_AT=0; fi
 }
 session_watcher_took_over() { look_at_role; [ "$ROLE_NOW" = yes ]; }
 ROLE_STATE_DIR="" ROLE_STAMPS="" ROLE_LOOK_AT=0 ROLE_NOW="" ROLE_INBOX="" STOP_FILE=""
