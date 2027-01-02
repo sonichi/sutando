@@ -75,6 +75,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
         sys.path.insert(0, _p)
 
 import agent_card as ac  # noqa: E402
+import card_tap_outcome  # noqa: E402
 import issued_cards  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-runtime-switch", "runtime", "core"
@@ -1264,7 +1265,8 @@ def cmd_switch(ws: Path, args, *, core=None, execute=None, restart=restart_core,
 
 
 def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subprocess.run, codex_read=None,
-         restart=restart_core, sleep=time.sleep, clock=time.time) -> int:
+         restart=restart_core, sleep=time.sleep, clock=time.time,
+         once=lambda ws, task_file, run: run()) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--workspace", default=None)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1307,7 +1309,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     if args.cmd == "post":
         return cmd_post(ws, args, core=core, execute=execute)
     if args.cmd == "reply":
-        return cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run, codex_read=codex_read, now=clock)
+        return once(ws, args.task_file, lambda: cmd_reply(ws, args, core=core, execute=execute, popen=popen, run=run,
+                                                          codex_read=codex_read, now=clock))
     if args.cmd == "switch":
         return cmd_switch(ws, args, core=core, execute=execute, restart=restart, sleep=sleep, clock=clock, run=run)
     if args.cmd == "await-sign-in":
@@ -1324,4 +1327,4 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(once=card_tap_outcome.run_once))

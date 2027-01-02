@@ -506,7 +506,7 @@ class Settle(Base):
             self.assertTrue(f"exit {code}" in switch, f"switch-model.sh no longer exits {code}")
             rc, out = self.settle("fable", code)
             reason = mc.REASONS[code]
-            want = f"Couldn't switch to Fable: {reason}. I'm still using Opus."
+            want = f"Couldn't switch to Fable: {reason}. I'm still using Opus." + (f" {mc.MAY_STILL}" if code == 8 else "")
             self.assertEqual((rc, out["outcome"], out["say"]), (0, "error", want), code)
             card = self.fake.cards()[-1]
             self.assertEqual((card["id"], card["state"], card["text"]), (mc.NOTE_ID, "error", want))
@@ -817,7 +817,7 @@ class Manifest(Base):
         self.assertEqual(self.fake.edits()[0][1], "Model: " + say)
         rc, told = self.run_(["settle", "--room", DM, "--model", argv[6], "--attempt", argv[13], "--rc", "8"])
         self.assertEqual(told["say"], "Couldn't switch to Sonnet (1M context): the core did not accept the switch "
-                                      "in time. I'm still using Fable (1M context).")
+                                      "in time. I'm still using Fable (1M context). " + mc.MAY_STILL)
         self.assertEqual(self.fake.edits()[1][1], "Model: " + told["say"])
         self.using("sonnet[1m]")
         self.assertEqual(self.run_(["settle", "--room", DM, "--model", "sonnet[1m]", "--rc", "0"])[1]["say"],

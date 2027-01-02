@@ -75,6 +75,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "skills" / "worker-pool" / "scripts")
 import agent_card as ac  # noqa: E402
 import codex_core_model  # noqa: E402
 import core_session_model  # noqa: E402
+import card_tap_outcome  # noqa: E402
 import issued_cards  # noqa: E402
 
 CARD_ID, KIND, TARGET = "core-model-switch", "model", "core"
@@ -133,6 +134,9 @@ WORKER_REASONS = {**REASONS,
 # Exit 12: a Codex seat saved the pick; it is not switched until Codex runs a turn on it.
 # Exit 13: no core is running; the pick applies at the next core start.
 PENDING_RC, NEXT_START_RC = 12, 13
+# The typed command stays queued behind a turn that outlasts the wait, so it may be taken after this.
+NOT_IN_TIME_RC = 8
+MAY_STILL = "If I was on a long task, it can still switch when that ends: ask me for the model card to check."
 # The detached line: the switch in its turn (`turn` runs it only for the newest attempt), then always
 # the outcome card with the exit code.
 DETACHED = ('"$5" "$6" --workspace "$7" turn --attempt "$9" -- '
@@ -456,7 +460,9 @@ def outcome(ws: Path, alias: str, rc: int) -> tuple:
                            f"Codex has run it I'm still using {still_using(ws, alias)}. I'll tell you "
                            "here when it has switched, or why it could not.")
     reason = (WORKER_REASONS if WORKER else REASONS).get(rc, UNFINISHED)
-    return "error", f"Couldn't switch to {name_of(alias)}: {refusal_reason(reason)}. I'm still using {still_using(ws, alias)}."
+    later = f" {MAY_STILL}" if rc == NOT_IN_TIME_RC else ""
+    return "error", (f"Couldn't switch to {name_of(alias)}: {refusal_reason(reason)}. "
+                     f"I'm still using {still_using(ws, alias)}.{later}")
 
 
 def refusal_reason(reason: str) -> str:
@@ -827,7 +833,8 @@ def cmd_settle(ws: Path, args, *, core=None, execute=None, now=time.time, sleep=
     return _emit(out, 1 if out["status"] in ("failed", "skipped") else 0)
 
 
-def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=time.sleep) -> int:
+def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=time.sleep,
+         once=lambda ws, task_file, run: run()) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--workspace", default=None)
     p.add_argument("--worker", default=None, help="a pool worker's own card (default: the worker whose DM the room is)")
@@ -863,7 +870,7 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=ti
     if args.cmd == "post":
         return cmd_post(ws, args, core=core, execute=execute)
     if args.cmd == "reply":
-        return cmd_reply(ws, args, core=core, execute=execute, popen=popen)
+        return once(ws, args.task_file, lambda: cmd_reply(ws, args, core=core, execute=execute, popen=popen))
     if args.cmd == "settle":
         return cmd_settle(ws, args, core=core, execute=execute, sleep=sleep)
     if args.cmd == "turn":
@@ -872,4 +879,4 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, sleep=ti
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(once=card_tap_outcome.run_once))

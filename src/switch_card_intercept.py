@@ -7,7 +7,7 @@ its limit. So the core's task watcher (watch-tasks-stream.sh) asks this module f
 announces a task: a request it recognises gets its card posted here and a `[no-send]` result, and
 the core never sees it. Anything else, or any failure, goes to the core as before.
 
-The owner's tap on the account card is acted on here too, always (`tap`): its handler runs once, whatever the
+The owner's tap on any of the three cards is acted on here too, always (`tap`): its handler runs once, whatever the
 core is doing. While the core cannot answer (out of usage, signed out, or under a limit hold), a click that
 answers no card of this agent's is refused here in the card's fixed words; else the core answers it. The card's
 Retry is plain words, which the limit hold acts on.
@@ -368,9 +368,11 @@ def core_waits(workspace: Path, now=time.time) -> bool:
         return False
 
 
-# The card handlers a tap runs here whatever the core is doing: the account card's (which hands a "Runs on"
-# pick to the runtime card's). Any other card's tap waits for the core.
-TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",)
+# The card handlers a tap runs here whatever the core is doing. They put "Switching" on the card at once and
+# start the switch detached, which keeps its own safe moment. Any other card's tap waits for the core.
+TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",
+                "skills/model-switch/scripts/model_card.py reply",
+                "skills/runtime-switch/scripts/runtime_card.py reply")
 # A worker's own model card: its tap runs here whatever the worker is doing.
 WORKER_TAP_HANDLERS = ("skills/model-switch/scripts/model_card.py reply",
                        "skills/account-switch/scripts/account_card.py reply")
@@ -426,15 +428,16 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
     verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
                                        platform_taps=agent_card.declared_platform_taps(workspace))
     handlers = WORKER_TAP_HANDLERS if worker else TAP_HANDLERS
-    if worker and (verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers
-                   or not _worker_lane(workspace, verdict.lane)):
+    # STALE: a press on an older card that the newest one does not take; the card's handler answers it.
+    mine = verdict.verdict in (agent_card.COMMAND, agent_card.STALE) and verdict.handler in handlers
+    if worker and (not mine or not _worker_lane(workspace, verdict.lane)):
         return ""       # anything else, a forged click or a card posted on another lane included, is the worker's
     if verdict.verdict == agent_card.FORGED:
         if not core_waits(workspace):
             return ""
         log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
         return ANSWERED if say_in_room(results_dir, name, verdict.say) else HELD
-    if verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers:
+    if not mine:
         return ""
     if _hold(task_file, workspace, [] if held is None else held) == HELD:
         log(f"{name}: another holder has this tap; not acted on here")
@@ -469,7 +472,7 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         log(f"{name}: the tap's outcome was not recorded; held, its retry tells it as unconfirmed")
         return HELD
     failed = f" (exit {done.returncode}: {last_error(done)})" if done and done.returncode else ""
-    log(f"{name}: a tap on the {verdict.command.kind} card acted on in code{failed}")
+    log(f"{name}: a tap on the {verdict.command.kind if verdict.command else 'older'} card acted on in code{failed}")
     return reply(line)
 
 
