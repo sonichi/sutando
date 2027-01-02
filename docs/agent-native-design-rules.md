@@ -289,6 +289,25 @@ item N; "§N" is a section of this note.
 28. Is the click check the shared one?
 29. Is a click that fails the check refused, never treated as chat?
 
+**Independent MCP acceptance**
+
+30. Did at least one non-Sutando agent complete the core user journey through the public MCP
+    interface for each new or changed agent-native feature?
+
+    Start with the user's goal and use an agent's normal permissions. The agent must reach the
+    intended result without Sutando helpers, a direct backend call or someone finishing the
+    task in the UI. A person still makes any required approval or person-only decision. For a
+    held operation, show the hold, the person's decision and the agent resuming the same
+    operation. Check the result from the user's perspective. Read back changed state when
+    applicable. Discovery, a successful tool response alone and a pending approval fall short.
+
+    Record the agent and host, the environment and revision, the goal, the MCP calls, the
+    observed outcome and a sanitized run link or reproducible test. One run can support
+    several PRs that deliver the same journey. Identify an isolated test agent as such.
+    Keep live verification pending until tested on the real host. Never include credentials
+    or private room content. For a person-only boundary, test the agent's safe handoff or
+    refusal. Explain any genuinely out-of-scope change. Missing evidence leaves acceptance open.
+
 ## Open questions
 
 These are not rules yet.
@@ -300,7 +319,7 @@ These are not rules yet.
 ## What this means here (agent engine)
 
 The engine writes the card content and the text the owner reads, so §2, §3, §5, §7, §8, §10
-and §11 land here. Lines that usually apply in this repo: 2 to 4, 8 to 22 and 25 to 29.
+and §11 land here. Lines that usually apply in this repo: 2 to 4, 8 to 22 and 25 to 30.
 Lines 23 and 24 are for the web client.
 
 - High-impact is defined by §2 of this note. `CLAUDE.md` "Identity" (confirm irreversible
