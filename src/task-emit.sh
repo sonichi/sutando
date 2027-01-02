@@ -56,17 +56,27 @@ queued_activity_row() { activity_transition QUEUED "$1"; activity_cancel_target 
 # The TASK_FILE line above it is byte-identical either way; the Monitor batches both into one
 # notification. Synchronous (the count belongs to this dispatch), but never fatal and never a line
 # it cannot vouch for: no counter, no python, a non-number — nothing is printed.
+# With `again`, a core task that a session was told about before and that is still open gets a NOTE line first: a
+# standby and the session's own watcher both announce it. A worker's router marks a task before the worker hears of it.
 queue_line() {
-	local filename="$1" task_file n
+	local filename="$1" task_file n ask=()
 	task_file="$(_activity_task_file "$filename")"
 	[ -n "$task_file" ] && [ -f "$task_file" ] || return 0
+	[ -z "${2:-}" ] || [ -n "${SUTANDO_INSTANCE_ID:-}" ] || ask=(--again)
 	local q="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/task_queue.py"
 	[ -f "$q" ] || return 0
 	# The count is what waits in THIS watcher's inbox: a worker's delivery folder holds its own
 	# queue, while the payload it resolved to lives in the core's tasks/ beside everyone's.
 	local inbox=()
 	[ -z "${TASKS_DIR_ABS:-}" ] || inbox=(--inbox "$TASKS_DIR_ABS")
-	n="$("${SUTANDO_PY_BIN:-python3}" "$q" waiting --task-file "$task_file" ${inbox[@]+"${inbox[@]}"} 2>/dev/null)" || return 0
+	n="$("${SUTANDO_PY_BIN:-python3}" "$q" waiting --task-file "$task_file" ${inbox[@]+"${inbox[@]}"} ${ask[@]+"${ask[@]}"} 2>/dev/null)" || return 0
+	n="${n%$'\r'}"
+	case "$n" in
+		*' again')
+			# The task-watch Mod passes on exactly this line (AGAIN_LINE in its register.ts).
+			printf 'NOTE: you may already be working on this task. If you are, go on and do not start it a second time. If not, do it now.\n'
+			n="${n% again}" ;;
+	esac
 	case "$n" in ''|*[!0-9]*) return 0 ;; esac
 	[ "$n" -gt 0 ] && printf 'QUEUE: %s pending after this\n' "$n"
 	return 0
@@ -109,7 +119,7 @@ emit_dispatch_task_file() {
 	generation_line "$filename" || exit 0
 	note_announced "$filename"
 	printf 'TASK_FILE: %s\n' "$filename" || exit 0
-	queue_line "$filename"
+	queue_line "$filename" again
 	activity_transition RUNNING "$filename"
 }
 
