@@ -83,7 +83,7 @@ from connections import task_home  # noqa: E402
 import cron_task_id  # noqa: E402
 from loop_completion import completion_path, read_completion  # noqa: E402
 from cron_loop_policy import (  # noqa: E402
-    _cron_field_values, _cron_can_never_fire, main_loop_problem, core_loop_is_parked, entry_is_paused,
+    _cron_field_values, _cron_can_never_fire, main_loop_problem, core_loop_is_parked, entry_is_paused, needs_os_runner,
 )
 from sutando_config import resolve_core_runtime, resolve_down_bridge_action  # noqa: E402
 import process_pins  # noqa: E402
@@ -1199,20 +1199,11 @@ def check_cron_runner(
     if not isinstance(crons, list):
         return {"name": name, "status": "fail", "detail": "crons.json is not a list"}
 
-    def eligible(entry: dict) -> bool:
-        if entry.get("execution") == "codex-task" or entry.get("launchd") is True:
-            return False
-        if entry.get("loop") == "dynamic" or not entry.get("cron"):
-            return False
-        if entry.get("name") == "main-loop" or entry.get("prompt_skill") == "proactive-loop":
-            return False
-        return str(entry.get("prompt") or "").strip() != "/proactive-loop"
-
     launchd_count = sum(
         1 for entry in crons if isinstance(entry, dict) and entry.get("launchd") is True
     )
     runtime = runtime or resolve_core_runtime(repo_root=REPO_DIR)
-    orphaned = sum(1 for entry in crons if isinstance(entry, dict) and eligible(entry))
+    orphaned = sum(1 for entry in crons if isinstance(entry, dict) and needs_os_runner(entry))
     if runtime == "codex" and orphaned:
         return {
             "name": name,
@@ -1225,7 +1216,11 @@ def check_cron_runner(
     if not launchd_count:
         return {"name": name, "status": "ok", "detail": "no launchd-owned schedules"}
 
-    probe = (launchd_check or check_launchd)("com.sutando.cron-runner")
+    if os.name == "nt" and launchd_check is None:
+        # No launchd here. The scheduled task writes the state file on every tick, so its age is the check.
+        probe = {"status": "ok"}
+    else:
+        probe = (launchd_check or check_launchd)("com.sutando.cron-runner")
     state_file = workspace / "state" / "cron-runner-state.json"
     try:
         age = (float(time.time() if now is None else now) - state_file.stat().st_mtime)

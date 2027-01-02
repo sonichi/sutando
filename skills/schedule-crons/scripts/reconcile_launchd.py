@@ -9,7 +9,6 @@ the durable runner cannot replay a backlog of old actions.
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import sys
@@ -19,19 +18,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-
-def launchd_eligible(entry: dict[str, Any]) -> bool:
-    """Return whether Codex should move this entry to the launchd runner."""
-    if entry.get("launchd") is True or entry.get("execution") == "codex-task":
-        return False
-    if entry.get("loop") == "dynamic" or not entry.get("cron"):
-        return False
-    if entry.get("name") == "main-loop" or entry.get("prompt_skill") == "proactive-loop":
-        return False
-    prompt = str(entry.get("prompt") or "").strip()
-    if prompt == "/proactive-loop":
-        return False
-    return True
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'src'))
+from file_lock import locked_file
+from cron_loop_policy import needs_os_runner as launchd_eligible
 
 
 def runner_required(crons: list[Any]) -> bool:
@@ -65,13 +54,8 @@ def _state_lock(state_file: Path) -> Iterator[None]:
     the two read-modify-write sections mutually exclusive so the boundary
     always survives. Peer: ``cron-runner._state_lock``."""
     lock_path = state_file.parent / (state_file.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    with locked_file(lock_path):
+        yield
 
 
 def _atomic_json(path: Path, value: Any) -> None:

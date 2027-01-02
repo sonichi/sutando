@@ -90,6 +90,23 @@ class DurableCronReconcileTest(unittest.TestCase):
                 {"sync-workspace": 555, "digest": 555},
             )
 
+    def test_worker_and_monitor_ownership_is_preserved(self):
+        self.assertFalse(reconcile_launchd.launchd_eligible({
+            'name': 'worker', 'owner': 'worker-id', 'cron': '* * * * *', 'prompt': 'x',
+        }))
+        self.assertFalse(reconcile_launchd.launchd_eligible({
+            'name': 'monitor', 'monitor': {'command': 'x'}, 'cron': '* * * * *',
+        }))
+
+    def test_paused_entries_and_every_loop_form_stay_with_the_session(self):
+        for entry in (
+            {'name': 'digest', 'cron': '0 8 * * *', 'prompt': 'x', 'disabled': True},
+            {'name': 'digest DISABLED', 'cron': '0 8 * * *', 'prompt': 'x'},
+            {'name': 'loop', 'cron': '*/5 * * * *', 'prompt': 'Run /proactive-loop now'},
+        ):
+            with self.subTest(entry=entry):
+                self.assertFalse(reconcile_launchd.launchd_eligible(entry))
+
     def test_second_run_is_idempotent(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -185,6 +185,20 @@ def _mark_core_alive(root: Path, now: int) -> None:
     os.utime(cr.CORE_ALIVE_FILE, (now, now))
 
 
+def test_heartbeat_written_after_the_tick_started_is_fresh():
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        root, started = Path(d), int(time.time())
+        cr.CRONS_FILE = root / "crons.json"
+        cr.CRONS_FILE.write_text('[{"name": "proof", "cron": "* * * * *", "launchd": true, "prompt": "x"}]')
+        cr.STATE_FILE, cr.TASKS_DIR = root / "state" / "cron.json", root / "tasks"
+        _mark_core_alive(root, started + 2)
+        first = iter([started])
+        with mock.patch.object(cr, "WORKSPACE", root), \
+                mock.patch.object(cr.time, "time", side_effect=lambda: next(first, started + 5)):
+            check(cr.run() == ["proof"], "a heartbeat newer than the tick's start releases the prompt")
+
+
 def test_due_since_catchup():
     fire = _epoch(2026, 7, 2, 6, 2)  # 06:02 digest fire
     # Machine "woke" at 06:10; last recorded fire was yesterday 06:03.

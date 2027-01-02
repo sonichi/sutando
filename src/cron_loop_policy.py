@@ -113,6 +113,15 @@ def loop_ignores_pause(entry: dict) -> bool:
             and not _cron_can_never_fire(str(entry.get("cron", ""))))
 
 
+def needs_os_runner(entry: dict) -> bool:
+    """Whether a schedule of the core session can move to the OS-level runner."""
+    if entry_owner(entry) != CORE or entry.get("monitor") or entry.get("loop") == "dynamic":
+        return False
+    if entry.get("launchd") is True or entry.get("execution") == "codex-task" or not entry.get("cron"):
+        return False
+    return not (is_main_loop(entry) or entry_is_paused(entry))
+
+
 def main_loop_problem(entries: list, runtime: str) -> Optional[str]:
     if runtime != "codex":
         return None

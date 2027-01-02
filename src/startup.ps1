@@ -218,6 +218,32 @@ Write-Host ""
 Write-Host "Installing Sutando skills..."
 & pwsh -NoProfile -File (Join-Path $REPO 'skills\install.ps1')
 
+# --- Durable schedules ------------------------------------------------------
+
+# Same pattern as Get-CorePids in scripts/start-cli.ps1.
+function Test-CoreRunning {
+    [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -match 'claude' -and $_.CommandLine -match 'sutando-core'
+    })
+}
+
+function Install-WindowsSchedules($repo, [bool]$skipDispatcher) {
+    $reconciler = Join-Path $repo 'skills\schedule-crons\scripts\reconcile_launchd.py'
+    if (-not (Test-Path -LiteralPath $reconciler)) {
+        Write-Warning 'schedule-crons is not installed; durable schedules are unavailable.'
+        return
+    }
+    # Without the dispatcher, no one would run a moved prompt. A running core has already registered its
+    # schedules, so moving them now would run each one twice; they move at the next start without a core.
+    $arguments = if ($skipDispatcher -or (Test-CoreRunning)) { @{} } else { @{ ReconcileScript = $reconciler } }
+    try {
+        & (Join-Path $repo 'src\install-cron-runner-task.ps1') @arguments
+    } catch {
+        Write-Warning "Durable schedules are unavailable: $_"
+    }
+}
+Install-WindowsSchedules $REPO $SkipDispatcher
+
 # --- Core services -----------------------------------------------------------
 
 # 1. Voice agent (port 9900)
