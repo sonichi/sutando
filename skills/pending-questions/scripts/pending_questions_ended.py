@@ -1,22 +1,19 @@
-"""Questions that no longer need an answer are withdrawn: their task is over, by the server's own record of
-it, a newer question repeats them, or the pull request they ask to merge was merged or closed.
+"""Questions that no longer need an answer are withdrawn. A question stays open unless
 
-- A room question ends when the server says its task ended while the question is still open. It is
-  closed there as `no_longer_needed` and its row is closed with it.
-- A decision card on a task the server serves ends only when the owner stopped that task. Its task
-  publishes a result while the card still waits, so any other end says nothing about the question.
-- A card the owner pressed is left to its press, also when that comes while this pass looks things up: `ack`,
-  or the result of the task the press started, closes it.
-- A task the server does not name as ended is not known to be over, and its question stays open. A
-  published result file is never read as an end.
-- The server lists only the tasks of the agent that asks it, so a pass acts on its own agent's questions.
-- A question about a pull request (`pending_questions_pr.about`) ends when the same agent asks the same
-  thing about it again. One that asks only to merge or approve it ends too when GitHub says it was merged
-  or closed after the question was asked.
+- the owner stopped its task, by the server's own record (`NO_ANSWER_NEEDED`). Any other end of a task says
+  nothing: an agent asks, ends its task with a reply, and carries on when the answer comes;
+- the same session asked the same thing with the same choices again about the same pull request, and that one is
+  posted; or
+- it asks to merge a pull request that was merged after it was asked, or closed then and over an hour ago.
 
-Only asks recorded with a `withdraw` part, and cards that name their task or their pull request, take
-part: the ones made before are left as they are. Each refused or lost close is counted on the ask's record before it is
-sent, waits longer each time, and after `MAX_TRIES` is reported by every pass until somebody closes it.
+A press wins. A card is cancelled first, under the store lock a press takes, and its row is closed only after
+that; a note on disk (`Withdrawals`) lets a later pass finish what this one could not. The server decides between a
+press and the close of a room question, which goes out as `no_longer_needed`. The card and the row say why.
+
+The server lists only the tasks of the agent that asks it, so a pass acts on its own agent's questions. Only asks
+recorded with a `withdraw` part, and cards that name their task or their pull request, take part: the ones made
+before are left as they are. Each refused or lost close is counted on the ask's record before it is sent, waits
+longer each time, and after `MAX_TRIES` is reported by every pass until somebody closes it.
 """
 from __future__ import annotations
 
@@ -28,22 +25,27 @@ from pathlib import Path
 import pending_questions_clicks as cards
 import pending_questions_pr as pull
 import pending_questions_room_question as room_q
-from pending_questions_outbox import RoomAsks
+from file_lock import LockTimeout, locked_file
+from pending_questions_outbox import RoomAsks, Withdrawals
 
 TASK_LIST, CLOSE, NO_LONGER_NEEDED = "room.task.list", "room.question.close", "no_longer_needed"
-# A consolidated task is left out: another task carries on with what it waited for.
 ENDED_PHASES = ("responded", "suppressed", "dead")
-STOPPED_BY_OWNER = frozenset({"cancelled_by_user", "owner_forced_close_outcome_unknown"})
 PAGE, MAX_PAGES = 200, 5
 PR_READS, PR_TURN_SEC = 20, 600
-TASK_OVER, TASK_STOPPED = "its task is over", "the owner stopped its task"
-REPLACED, PR_OVER = "a newer question repeats it", "its pull request was merged or closed"
+# What the server calls a question closed with no answer: no longer needed, or its task was stopped.
+WITHDRAWN = frozenset({NO_LONGER_NEEDED, "asker_stopped"})
+# The states of a close that surely did not happen; any other may still land, under the id it was sent with.
+NOT_DONE = frozenset({"refused", "failed", "not_sent"})
+REASON = "No longer needed: "
+TASK_STOPPED, REPLACED = "its task was stopped", "a newer question replaced it"
+# The server's reasons for a task's end that mean no answer is needed any more, with the words for the owner.
+NO_ANSWER_NEEDED = {"cancelled_by_user": TASK_STOPPED, "owner_forced_close_outcome_unknown": TASK_STOPPED}
 MAX_TRIES, FIRST_WAIT_SEC = 5, 600.0
 
 
-def ended_tasks(ws: Path, room: str, wanted: set) -> dict:
-    """{task id: why it ended} for each of `wanted` the server lists as ended in `room`. One that is
-    not found, or a list that cannot be read, is simply absent."""
+def tasks_needing_no_answer(ws: Path, room: str, wanted: set) -> dict:
+    """{task id: the words} for each of `wanted` the server lists in `room` with an end in `NO_ANSWER_NEEDED`. One
+    that is not found, or in a list that cannot be read, is not known to have such an end."""
     found, cursor = {}, None
     for _ in range(MAX_PAGES):
         args = {"status": "all", "phases": list(ENDED_PHASES), "limit": PAGE, **({"cursor": cursor} if cursor else {})}
@@ -57,7 +59,7 @@ def ended_tasks(ws: Path, room: str, wanted: set) -> dict:
         cursor = result.get("next_cursor") if isinstance(result, dict) else None
         if not cursor or wanted <= set(found):
             break
-    return found
+    return {t: NO_ANSWER_NEEDED[why] for t, why in found.items() if why in NO_ANSWER_NEEDED}
 
 
 def _waiting_asks(ws: Path) -> list:
@@ -72,11 +74,9 @@ def _waiting_cards(manager) -> list:
             and (r.subject or {}).get("ask_id") and (r.subject.get("platform_task") or r.subject.get("about"))]
 
 
-def _unpressed(manager, hitl_id: str) -> bool:
-    """Whether the card still waits now: the look-ups since it was listed can take minutes."""
-    from hitl.schema import STATUS_PENDING  # noqa: PLC0415
-    req = manager.get(hitl_id)
-    return req is not None and req.status == STATUS_PENDING
+def _withdrawn(question: dict) -> bool:
+    """Closed with no answer. One closed as answered in chat is left to the agent, which records the answer."""
+    return question.get("status") == "cancelled" and question.get("cancel_reason") in WITHDRAWN
 
 
 def _close_question(ws: Path, ask_id: str, rec: dict, now: float) -> tuple:
@@ -86,21 +86,22 @@ def _close_question(ws: Path, ask_id: str, rec: dict, now: float) -> tuple:
     if state != room_q.FOUND:
         return False, ""
     if rcpt["status"] != "pending":
-        return rcpt["status"] == "cancelled", ""
+        return _withdrawn(rcpt), ""
     tries, last = int(rec["withdraw"].get("tries") or 0), float(rec["withdraw"].get("last") or 0)
+    op = int(rec["withdraw"].get("op") or 1)
     if tries >= MAX_TRIES:
         return False, f"not withdrawn after {tries} tries ({rec['withdraw'].get('why') or 'no answer'})"
     if tries and now - last < FIRST_WAIT_SEC * 4 ** (tries - 1):
         return False, ""
     asks, tries = RoomAsks(ws), tries + 1
-    asks.withdrawing(ask_id, tries, now)
+    asks.withdrawing(ask_id, tries, now, op)
     got = room_q.platform_execute(ws, rec["room"], CLOSE, {"question_id": rec["question_id"], "reason": NO_LONGER_NEEDED},
-                                  f"pqw-{ask_id}-{tries}")
+                                  f"pqw-{ask_id}-{op}")
     result = got.get("result") if got.get("ok") else None
     if isinstance(result, dict) and result.get("status"):
-        return result["status"] == "cancelled", ""
+        return bool(result.get("closed")) or _withdrawn(result), ""
     why = str(got.get("reason") or got.get("state") or "no answer")
-    asks.withdrawing(ask_id, tries, now, why)
+    asks.withdrawing(ask_id, tries, now, op + (got.get("state") in NOT_DONE), why)
     return False, f"not withdrawn, try {tries} of {MAX_TRIES} ({why})"
 
 
@@ -117,45 +118,57 @@ def _mine(ws: Path, rec: dict) -> bool:
 
 
 def _replaced(items: list) -> set:
-    """The ask ids that a newer waiting question of the same agent repeats about the same pull request."""
+    """The ask ids that a newer waiting question of the same session repeats: the same about the same pull
+    request with the same choices. Only one the owner can see takes an older one's place."""
+    def key(who, on):
+        return who, on["pr"], on["asks"], tuple(on["choices"])
+
     newest: dict = {}
-    for ask_id, at, who, on in items:
-        if on:
-            key = (who, on["pr"], on["asks"])
-            newest[key] = max(newest.get(key, (0.0, "")), (at, ask_id))
-    return {a for a, at, who, on in items if on and newest[(who, on["pr"], on["asks"])] != (at, a)}
+    for ask_id, at, who, on, posted in items:
+        if on and posted:
+            newest[key(who, on)] = max(newest.get(key(who, on), (0.0, "")), (at, ask_id))
+    return {a for a, at, who, on, _ in items if on and newest.get(key(who, on), (0.0, "")) > (at, a)}
 
 
-def _settled_prs(items: list, now: float) -> set:
-    """The ask ids whose pull request was merged or closed after they were asked. `PR_READS` are looked up at
-    a time, the next ones on a later pass; GitHub not answering at all ends the look-up."""
-    items = [i for i in items if i[3] and i[3]["ends"]]
-    prs = sorted({on["pr"] for *_, on in items})
+def _ended_prs(items: list, now: float) -> dict:
+    """{ask id: the reason} for each that asks to merge a pull request merged or closed after it was asked.
+    `PR_READS` are looked up at a time, the next ones on a later pass; GitHub not answering at all ends the look-up."""
+    items = [i for i in items if i[3] and i[3]["asks"] == "merge"]
+    prs = sorted({i[3]["pr"] for i in items})
     at = int(now // PR_TURN_SEC) * PR_READS % len(prs) if len(prs) > PR_READS else 0
     ended = {}
     for pr in (prs[at:] + prs[:at])[:PR_READS]:
         try:
-            ended[pr] = pull.ended_at(pr)
+            ended[pr] = pull.ended(pr, now)
         except (OSError, subprocess.TimeoutExpired):
             break
-    return {a for a, asked, _, on in items if (ended.get(on["pr"]) or 0) > asked}
+    return {a: ended[on["pr"]][1] for a, asked, _, on, _ in items if ended.get(on["pr"]) and ended[on["pr"]][0] > asked}
 
 
 def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: bool = False) -> tuple:
-    """(withdrawn, errors), a line each. `close_row(ws, ask_id, status, how)` closes the row: (ok, message,
-    whether the row is closed or refused, so that nothing is left to do). `only_replaced` asks neither the
-    server about tasks nor GitHub: it is for the moment a new question has gone out."""
+    """(withdrawn, errors), a line each. `close_row(ws, ask_id, line)` closes the row with `line` as its reason:
+    (whether this closed it, message, whether nothing is left to do). `only_replaced` asks neither the server
+    about tasks nor GitHub: it is for the moment a new question has gone out."""
     now = datetime.now(timezone.utc).timestamp() if now is None else now
     manager = manager or cards.manager_for(ws)
-    asks, live = _waiting_asks(ws), _waiting_cards(manager)
-    items = [(a, float(r["question"].get("asked_at") or 0), r["question"].get("asked_by") or "", r.get("about"))
+    if not (_waiting_asks(ws) or _waiting_cards(manager) or Withdrawals(ws).entries()):
+        return [], []  # and nothing is written
+    try:
+        with locked_file(Withdrawals(ws).dir / ".lock", timeout=0):
+            return _withdraw(ws, close_row, manager, now, only_replaced)
+    except LockTimeout:
+        return [], []  # another pass is at it
+
+
+def _withdraw(ws: Path, close_row, manager, now: float, only_replaced: bool) -> tuple:
+    notes, asks, live = Withdrawals(ws), _waiting_asks(ws), _waiting_cards(manager)
+    items = [(a, float(r["question"].get("asked_at") or 0), r.get("asker") or cards.CORE, r.get("about"), True)
              for a, r in asks if _mine(ws, r)]
-    items += [(r.subject["ask_id"], r.created_at, r.subject.get("by_worker") or "", r.subject.get("about"))
-              for r in live]
+    items += [(r.subject["ask_id"], r.created_at, cards.asker_of(r.subject), r.subject.get("about"),
+               bool(manager.projection_target(r.id))) for r in live]
     over = dict.fromkeys(_replaced(items), REPLACED)
     if not only_replaced:
-        for ask_id in _settled_prs([i for i in items if i[0] not in over], now):
-            over[ask_id] = PR_OVER
+        over.update(_ended_prs([i for i in items if i[0] not in over], now))
         _add_ended_tasks(ws, asks, live, over)
     done, errors = [], []
     for ask_id, rec in asks:
@@ -164,35 +177,50 @@ def withdraw_ended(ws: Path, close_row, manager=None, now=None, only_replaced: b
         closed, why = _close_question(ws, ask_id, rec, now)
         if why:
             errors.append(f"question {ask_id}: {over[ask_id]}, but it is {why}")
-        if closed and _row_closed(ws, close_row, ask_id, over[ask_id], errors):
-            RoomAsks(ws).delete(ask_id)
-            done.append(f"{ask_id}: withdrawn, {over[ask_id]}")
+        if closed:
+            _, msg, settled = close_row(ws, ask_id, f"{REASON}{over[ask_id]}.")
+            if settled:
+                RoomAsks(ws).delete(ask_id)
+                done.append(f"{ask_id}: withdrawn, {over[ask_id]}")
+            else:
+                errors.append(_row_open(ask_id, over[ask_id], msg))
     for req in live:
         ask_id = req.subject["ask_id"]
-        # The row first: a card cancelled before a failed close would leave a row nothing looks at again.
-        if ask_id in over and _unpressed(manager, req.id) and _row_closed(ws, close_row, ask_id, over[ask_id], errors) \
-                and cards.cancel_if_pending(manager, req.id):
-            done.append(f"{ask_id}: withdrawn, {over[ask_id]}")
+        if ask_id in over:
+            notes.save(ask_id, {"card": req.id, "reason": over[ask_id]})
+    for ask_id, note in notes.entries():
+        if _finish(ws, close_row, manager, ask_id, note, errors):
+            done.append(f"{ask_id}: withdrawn, {note['reason']}")
     return done, errors
 
 
+def _row_open(ask_id: str, reason: str, msg: str) -> str:
+    return f"question {ask_id}: {reason}, but its row is still open ({msg})"
+
+
+def _finish(ws: Path, close_row, manager, ask_id: str, note: dict, errors: list) -> bool:
+    """Whether the card was withdrawn. Its note stays while the row cannot be closed."""
+    line = f"{REASON}{note['reason']}."
+    cards.cancel_if_pending(manager, note["card"], line)
+    req = manager.get(note["card"])
+    withdrawn = req is not None and req.closed_note() == line  # else pressed first, or closed for another reason
+    if withdrawn:
+        _, msg, settled = close_row(ws, ask_id, line)
+        if not settled:
+            errors.append(_row_open(ask_id, note["reason"], msg))
+            return False
+    Withdrawals(ws).delete(ask_id)
+    return withdrawn
+
+
 def _add_ended_tasks(ws: Path, asks: list, live: list, over: dict) -> None:
-    served = [r for r in live if r.subject.get("platform_task") and r.subject.get("task_room")]
+    of = [(a, r["room"], r["task_id"]) for a, r in asks]
+    of += [(r.subject["ask_id"], r.subject["task_room"], r.subject["platform_task"]) for r in live
+           if r.subject.get("platform_task") and r.subject.get("task_room")]
     wanted: dict = {}
-    for room, task in [(r["room"], r["task_id"]) for _, r in asks] + \
-            [(r.subject["task_room"], r.subject["platform_task"]) for r in served]:
+    for _, room, task in of:
         wanted.setdefault(room, set()).add(task)
-    ended = {room: ended_tasks(ws, room, tasks) for room, tasks in wanted.items()}
-    for ask_id, rec in asks:
-        if rec["task_id"] in ended[rec["room"]]:
-            over.setdefault(ask_id, TASK_OVER)
-    for req in served:
-        if ended[req.subject["task_room"]].get(req.subject["platform_task"]) in STOPPED_BY_OWNER:
-            over.setdefault(req.subject["ask_id"], TASK_STOPPED)
-
-
-def _row_closed(ws: Path, close_row, ask_id: str, why: str, errors: list) -> bool:
-    _, msg, settled = close_row(ws, ask_id, "Resolved", "superseded" if why == REPLACED else None)
-    if not settled:
-        errors.append(f"question {ask_id}: {why}, but its row is still open ({msg})")
-    return settled
+    ended = {room: tasks_needing_no_answer(ws, room, tasks) for room, tasks in wanted.items()}
+    for ask_id, room, task in of:
+        if task in ended[room]:
+            over.setdefault(ask_id, ended[room][task])

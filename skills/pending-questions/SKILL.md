@@ -181,24 +181,22 @@ is a room question, for the core and every pool worker alike:
   task that may have posted, with the same last line, and only while its row is open: one answered in chat
   meanwhile is not asked again. When that cannot be told, the request stays the ask with no text
   beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
-- **The task is over.** Every reconcile pass asks the server which of the tasks that asked have ended
-  (`room.task.list`, this agent's own tasks). An open question of an ended task is closed there with
-  `room.question.close` and the reason `no_longer_needed`, and its row is closed as Resolved. A decision
-  card on a task the server serves is withdrawn only when the owner stopped that task. A published result
-  file of the task that asked ends nothing, because a task writes one while its question still waits (the
-  result of the task a press started is another matter: it settles that pressed card, see `clicks`). A card
-  the owner pressed is left to its press. A task the server does not name as ended keeps its question. A close
-  that fails is tried five times over about 14 hours; after that every pass reports it. Questions asked before this was recorded are left as they are, and so are
-  those of another agent (a pool worker's), whose tasks this session cannot read.
-- **Its pull request is over, or it is asked again.** A question is about a pull request when it links
-  exactly one on github.com and says its number, or is sent with `--kind merge`. One that names another
-  number (`#N`) is about none, and the same words about two pull requests are two questions. When the same
-  agent asks the same about it again, the older question is closed once the new one is out ("superseded"). A question
-  that merging answers is closed too when GitHub says the pull request was merged or closed after it was
-  asked: one sent with `--kind merge`, or whose words ask only that ("Merge #12?", "Approve #12?", "May #12
-  go in?"). Everything else stays open ("Announce #12?", "Merge #12 and deploy it?"), and so does any
-  question sent with `--kind other`. Send `--kind merge` when the words do not make it plain. GitHub not readable
-  (`gh`) closes nothing. The server's reason is `no_longer_needed` in each case.
+- **The owner stopped its task.** Every reconcile pass asks the server which of the tasks that asked were
+  stopped by the owner (`room.task.list`, this agent's own tasks). An open question of such a task is closed
+  with the reason `no_longer_needed`, and its row as Resolved; its decision card is cancelled. A task that
+  ended in any other way keeps its question: you may ask, end the task with a reply and carry on when the
+  answer comes. A close that fails is tried five times over about 14 hours; after that every pass reports it.
+  Questions asked before this was recorded are left as they are, and so are those of another agent (a pool
+  worker's), whose tasks this session cannot read.
+- **It is asked again, or its pull request is merged.** Name the pull request a question is about with `--pr`;
+  none is ever read from its words or its links. When the same session asks the same about it again with the same
+  choices, the older question is closed once the new one has been posted. One sent with `--kind merge` is closed
+  too once GitHub (`gh`) says the pull request was merged after it was asked, or was closed then without a
+  merge over an hour ago.
+- **What a withdrawn question shows.** The card's last line and the row's Answer say why ("No longer needed:
+  #12 is merged."); the server words the last line of a room question itself. A press wins: the card is
+  cancelled first, only while nobody has pressed it, and its row is closed after that, by a later pass if this
+  one cannot. No answer is not a yes.
 - **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
   [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
   `room.question.inspect`: question id, room, status, who created it, when it expires, its target

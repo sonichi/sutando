@@ -198,7 +198,8 @@ def reconcile_pass(workspace: Path, environ=None, manager=None) -> dict:
 
 def _room_question_pass(ws: Path, out: dict, manager=None) -> dict:
     """The pass's room-question part: requested questions never linked are looked up, confirmed
-    answers still held are applied, and then questions whose task is over are withdrawn. `out["room_questions"]` lists what changed; a failure is an error."""
+    answers still held are applied, and then questions that need no answer any more are withdrawn.
+    `out["room_questions"]` lists what changed; a failure is an error."""
     try:
         out["room_questions"] = [f"{a}: {msg}" for a, verdict, msg in reconcile_room_asks(ws) if verdict != "waiting"]
         out["room_questions"] += [f"{r['ask_id']}: {r['message']}" for r in apply_room_answers(ws)]
@@ -210,16 +211,16 @@ def _room_question_pass(ws: Path, out: dict, manager=None) -> dict:
         out["room_questions"] += done
         out["errors"] += errors
     except Exception as e:  # noqa: BLE001
-        out["errors"].append(f"questions of ended tasks: {type(e).__name__}: {e}")
+        out["errors"].append(f"questions no longer needed: {type(e).__name__}: {e}")
     return out
 
 
-def _close_for_good(ws: Path, ask_id: str, status: str, how: Optional[str] = None) -> tuple:
-    """`_close_row`, and whether nothing is left to do: closed, or not open any more. A close recorded here
-    that no row has yet stays as it is, with its own reason."""
+def _close_for_good(ws: Path, ask_id: str, why: str) -> tuple:
+    """Close a withdrawn question's row: (whether this closed it, message, whether nothing is left to do). A
+    close recorded here that no row has yet stays as it is, with its own reason."""
     if ask_id in HeldRecords(ws).closes():
-        return True, f"{ask_id} is closed already; the next reconcile applies it to the row", True
-    ok, msg = _close_row(ws, ask_id, status, {"how": how} if how else None)
+        return False, f"{ask_id} is closed already; the next reconcile applies it to the row", True
+    ok, msg = _close_row(ws, ask_id, "Resolved", {"how": "superseded", "why": why})
     return ok, msg, ok or msg.startswith(REFUSED_PREFIX)
 
 
@@ -335,7 +336,8 @@ def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
     if how == "chat" and answer.get("chose"):
         return f"{ANSWERED_IN_CHAT}{answer['chose']}"
     if not answer.get("label"):
-        return HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        said = HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+        return f"{said}. {answer['why']}" if answer.get("why") else said
     at = answer.get("at")
     when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
         if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
@@ -637,7 +639,8 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None, store=None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
-              options=(), priority: str = "Medium", kind: Optional[str] = None) -> dict:
+              options=(), priority: str = "Medium", kind: Optional[str] = None,
+              pr: Optional[str] = None) -> dict:
     """Hold (core), row, card or text, bounded reconcile, notify — each step reported, none raising.
     `store` is this adapter's store; None leaves the question in the outbox. No outbox record,
     no row: the question is still queued to the owner, and the report says it was not held. A
@@ -655,7 +658,7 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
                  "open it any time from that room. Questions are sent to you as they come up, not on a schedule.")
     link = getattr(store, "link", None) if store is not None else None
     out = core_ask.queue_question(question, context, task_file, ws, host, now, link, intro,
-                                  default_action, reason, options, priority, kind=kind)
+                                  default_action, reason, options, priority, kind=kind, pr=pr)
     out.update({"reconcile": rec, "record": None, "db_error": out["outbox_error"], "link": link,
                 "macos": None, "macos_fix": None, "history_error": None})
     if (out["proactive_file"] or out["card"]) and intro:
@@ -689,8 +692,6 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
             except Exception as e:  # noqa: BLE001
                 rec = {"flushed": [], "closed": [], "moved": [], "errors": [f"{type(e).__name__}: {e}"]}
     out["reconcile"] = rec
-    if out["card"]:
-        _withdraw_replaced(ws)
     if urgency == "live":
         out["macos"], out["macos_fix"] = core_ask.notify_macos(f"Question: {question}")
     return out
@@ -891,8 +892,8 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
 
 
 def _withdraw_replaced(ws: Path) -> None:
-    """A question that has just gone out takes the place of an older one like it. What fails here is done, or
-    reported, by the next pass."""
+    """A room question that has just been posted takes the place of an older one like it. What fails here is
+    done, or reported, by the next pass, which also does this for a card once it is posted."""
     with suppress(Exception):
         withdraw_ended(ws, _close_for_good, only_replaced=True)
 

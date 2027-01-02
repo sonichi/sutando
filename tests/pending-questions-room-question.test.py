@@ -45,6 +45,7 @@ for p in (REPO / "src", REPO / "skills" / "pending-questions" / "scripts", REPO 
 import connections as C
 import pending_questions_ask as pqa
 import pending_questions_pr as pull
+from pending_questions_outbox import Withdrawals
 import pending_questions_reader as reader
 import pending_questions_room_db as room_db
 import pending_questions_room_question as room_q
@@ -59,7 +60,7 @@ ask_owner_cli = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ask_owner_cli)
 PLATFORM_READ = room_q.platform_read
 PLATFORM_EXECUTE = room_q.platform_execute
-PR_ENDED_AT = pull.ended_at
+PR_ENDED = pull.ended
 
 ANSWERED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 HOST = "test-host"
@@ -84,7 +85,7 @@ class Platform:
         # The real server answers NOT_FOUND to operation.inspect for a question card.
         self.operations_known = True
         self.prs, self.pr_reads = {}, []
-        self.tasks, self.page, self.sent, self.refuses = [], 200, [], None
+        self.tasks, self.page, self.sent, self.refuses, self.state = [], 200, [], None, "refused"
 
     def post(self, call, qid, op=None, created_at=None):
         a = call["arguments"]
@@ -105,7 +106,7 @@ class Platform:
         if q["status"] != "pending":
             return {"closed": False, "status": q["status"]}
         q.update(status="cancelled", cancel_reason=reason)
-        return {"closed": True, "status": "cancelled"}
+        return {"closed": True, "status": "cancelled", "cancel_reason": reason}
 
     def answer(self, qid, option="approve", by=OWNER, status="answered", when=None, text=None):
         q = self.questions[qid]["question"]
@@ -134,20 +135,24 @@ class Platform:
         return {"ok": False, "state": "refused", "code": "NOT_FOUND", "reason": "operation is not available"}
 
 
+    def stopped(self, tid, room=DM):
+        self.ended(tid, "dead", "cancelled_by_user", room)
+
     def ended(self, tid, phase="responded", reason=None, room=DM):
         self.tasks.append({"task_id": tid, "room_id": room, "execution_phase": phase, "terminal": phase in (
             "responded", "suppressed", "consolidated", "dead"), "terminal_reason": reason})
 
-    def pr_ended_at(self, pr):
+    def pr_ended(self, pr, now):
+        """`prs` holds when each was merged."""
         self.pr_reads.append(pr)
         if self.prs is None:
             raise FileNotFoundError("gh")
-        return self.prs.get(pr)
+        return (self.prs[pr], f"#{pr.partition('#')[2]} is merged") if pr in self.prs else None
 
     def execute(self, workspace, room, name, arguments, operation_id, **_):
         self.sent.append((room, name, arguments, operation_id))
         if self.refuses:
-            return {"ok": False, "state": "refused", "reason": self.refuses}
+            return {"ok": False, "state": self.state, "reason": self.refuses}
         return {"ok": True, "state": "done", "result": self.close(arguments["question_id"], arguments["reason"])}
 
 
@@ -208,7 +213,7 @@ class _Ws(unittest.TestCase):
         for p in (mock.patch.object(room_db, "room_store", return_value=(self.store, "the fixture room")),
                   mock.patch.object(room_q, "platform_read", self.platform),
                   mock.patch.object(room_q, "platform_execute", self.platform.execute),
-                  mock.patch.object(pull, "ended_at", self.platform.pr_ended_at)):
+                  mock.patch.object(pull, "ended", self.platform.pr_ended)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -2030,7 +2035,7 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
 
 
 class TaskIsOver(_Ws):
-    """A question whose task is over is withdrawn, on the server's word about the task and on nothing else."""
+    """A question is withdrawn when the owner stopped its task, on the server's word and on nothing else."""
 
     def closed(self):
         return self.row()["cells"].get("closed")
@@ -2045,20 +2050,34 @@ class TaskIsOver(_Ws):
     def live(self):
         return [r.id for r in room_db.cards.manager_for(self.ws).active() if r.status == "pending"]
 
-    def test_the_question_and_its_row_close_when_the_server_says_the_task_ended(self):
-        for phase in ("responded", "suppressed", "dead"):
-            with self.subTest(phase):
+    def test_the_question_and_its_row_close_when_the_owner_stopped_the_task(self):
+        for reason in ("cancelled_by_user", "owner_forced_close_outcome_unknown"):
+            with self.subTest(reason):
                 self.setUp()
                 out = self.posted("rq_1")
-                self.platform.ended(TID, phase)
+                self.platform.ended(TID, "dead", reason)
                 got = room_db.reconcile_pass(self.ws)
                 self.assertEqual(got["errors"], [])
                 self.assertEqual(self.platform.sent, [(DM, "room.question.close", {
                     "question_id": "rq_1", "reason": "no_longer_needed"}, f"pqw-{out['ask_id']}-1")])
                 self.assertTrue(self.closed().startswith("Resolved"))
-                self.assertIn(f"{out['ask_id']}: withdrawn, its task is over", got["room_questions"])
+                self.assertEqual(self.row()["cells"]["answer"],
+                                 "superseded, no answer given. No longer needed: its task was stopped.")
+                self.assertIn(f"{out['ask_id']}: withdrawn, its task was stopped", got["room_questions"])
                 room_db.reconcile_pass(self.ws)
                 self.assertEqual(len(self.platform.sent), 1, "nothing is sent twice")
+
+    def test_a_question_outlives_its_task_when_the_owner_did_not_stop_it(self):
+        """The agent asked and ended its task with a reply, or the task ended in another way: the answer is
+        still wanted, and it still reaches the agent."""
+        for phase, reason in (("responded", None), ("suppressed", None), ("dead", None), ("dead", "agent_reported_failed"),
+                              ("dead", "deadline_exceeded")):
+            with self.subTest(phase=phase, reason=reason):
+                self.setUp()
+                self.posted("rq_1")
+                self.platform.ended(TID, phase, reason)
+                self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                self.assertEqual((self.platform.sent, self.closed()), ([], None))
 
     def test_a_published_result_ends_nothing(self):
         self.posted("rq_1")
@@ -2067,10 +2086,26 @@ class TaskIsOver(_Ws):
         self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
         self.assertEqual((self.platform.sent, len(self.live())), ([], 1))
 
+    def test_a_read_that_fails_for_a_moment_withdraws_nothing(self):
+        """The list of tasks or the question itself: the next pass that can read both withdraws it, once."""
+        self.posted("rq_1")
+        self.platform.stopped(TID)
+        nothing = {"ok": False, "state": "unavailable", "reason": "offline"}
+        with mock.patch.object(room_db.room_q, "platform_read", return_value=nothing):
+            room_db.reconcile_pass(self.ws)
+        with mock.patch.object(room_db.room_q, "inspect_question", return_value=("unreadable", None, "offline")):
+            room_db.reconcile_pass(self.ws)
+        self.assertEqual((self.platform.sent, self.closed()), ([], None))
+        room_db.reconcile_pass(self.ws)
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(len(self.platform.sent), 1)
+        self.assertTrue(self.closed().startswith("Resolved"))
+
     def test_a_task_not_known_to_be_over_keeps_its_question(self):
         """Still waiting, handed to another task, another task's end, another room's, not terminal, or offline."""
-        for name, row in {"waiting": (TID, "waiting_input"), "consolidated": (TID, "consolidated"),
-                          "another": ("task-other", "responded"), "room": (TID, "responded", None, "!other:x"),
+        stop = "cancelled_by_user"
+        for name, row in {"waiting": (TID, "waiting_input", stop), "consolidated": (TID, "consolidated", stop),
+                          "another": ("task-other", "dead", stop), "room": (TID, "dead", stop, "!other:x"),
                           "none": None}.items():
             with self.subTest(name):
                 self.setUp()
@@ -2079,7 +2114,7 @@ class TaskIsOver(_Ws):
                     self.platform.ended(*row)
                 room_db.reconcile_pass(self.ws)
                 self.assertEqual((self.platform.sent, self.closed()), ([], None))
-        self.platform.ended(TID)
+        self.platform.stopped(TID)
         self.platform.tasks[-1]["terminal"] = False
         room_db.reconcile_pass(self.ws)
         self.platform.tasks[-1]["terminal"], self.platform.down = True, True
@@ -2091,7 +2126,7 @@ class TaskIsOver(_Ws):
         self.platform.page = 2
         for n in range(3):
             self.platform.ended(f"task-{n}")
-        self.platform.ended(TID)
+        self.platform.stopped(TID)
         room_db.reconcile_pass(self.ws)
         self.assertEqual(len(self.platform.sent), 1)
 
@@ -2109,7 +2144,7 @@ class TaskIsOver(_Ws):
 
     def test_a_tap_that_came_first_stands(self):
         self.posted("rq_1", answered=OWNER)
-        self.platform.ended(TID)
+        self.platform.stopped(TID)
         self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
         self.assertEqual((self.platform.sent, self.closed()), ([], None))
 
@@ -2123,7 +2158,7 @@ class TaskIsOver(_Ws):
 
     def test_a_refused_close_waits_longer_each_time_then_stops_and_stays_visible(self):
         out = self.posted("rq_1")
-        self.platform.ended(TID)
+        self.platform.stopped(TID)
         self.platform.refuses = "not now"
         t0, errors, tried = time.time(), [], []
         for minutes in range(0, 60 * 24, 5):
@@ -2132,7 +2167,7 @@ class TaskIsOver(_Ws):
             tried += [minutes] * (len(self.platform.sent) - before)
         self.assertEqual(tried, [0, 10, 50, 210, 850])
         self.assertEqual([op for *_, op in self.platform.sent], [f"pqw-{out['ask_id']}-{n}" for n in range(1, 6)])
-        self.assertEqual(errors, [f"question {out['ask_id']}: its task is over, but it is "
+        self.assertEqual(errors, [f"question {out['ask_id']}: its task was stopped, but it is "
                                   "not withdrawn after 5 tries (not now)"])
         self.assertIn(errors[0], room_db.reconcile_pass(self.ws)["errors"])
         self.assertIsNone(self.closed())
@@ -2140,9 +2175,29 @@ class TaskIsOver(_Ws):
         self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
         self.assertTrue(self.closed().startswith("Resolved"), "closed by hand, its row follows")
 
+    def test_a_held_or_lost_close_is_sent_again_under_the_same_id(self):
+        out = self.posted("rq_1")
+        self.platform.stopped(TID)
+        self.platform.refuses = "waiting for approval"
+        for n, state in enumerate(("held", "unknown", "unavailable", "failed", "held")):
+            self.platform.state = state
+            room_db.withdraw_ended(self.ws, room_db._close_for_good, now=time.time() + n * 10 ** 6)
+        self.assertEqual([op.rpartition("-")[2] for *_, op in self.platform.sent], ["1", "1", "1", "1", "2"])
+        self.assertTrue(all(op.startswith(f"pqw-{out['ask_id']}-") for *_, op in self.platform.sent))
+
+    def test_an_answer_in_words_is_recorded_by_the_agent_and_by_no_pass(self):
+        out = self.posted("rq_1")
+        self.platform.close("rq_1", "answered_in_chat")
+        self.platform.stopped(TID)
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertIsNone(self.closed())
+        ok, msg = room_db.resolve(self.ws, out["ask_id"], "Answered", how="chat")
+        self.assertTrue(ok, msg)
+        self.assertIn("answered in chat", self.row()["cells"]["answer"])
+
     def test_a_close_that_never_returns_still_counts(self):
         out = self.posted("rq_1")
-        self.platform.ended(TID)
+        self.platform.stopped(TID)
         with mock.patch.object(room_q, "platform_execute", side_effect=KeyboardInterrupt), \
                 self.assertRaises(KeyboardInterrupt):
             room_db.reconcile_pass(self.ws)
@@ -2173,16 +2228,14 @@ class TaskIsOver(_Ws):
 
 LINK = "https://github.com/acme/app/pull/12"
 NOW = time.time()
+PR = "acme/app#12"
 
 
 class AboutAPullRequest(_Ws):
     """A question about a pull request ends when it is asked again, or when the pull request is over."""
 
-    def about(self, question, context=LINK, kind=None):
-        return pull.about(question, context, kind)
-
     def out(self, question="Merge #12 now?", qid=None, text=None, **kw):
-        kw = {"default_action": "merge it", "options": [("Hold", "wait")], "context": LINK, **kw}
+        kw = {"default_action": "merge it", "options": [("Hold", "wait")], "pr": PR, **kw}
         out = room_db.ask_owner(question, urgency="durable", task_file=self.task(text), workspace=self.ws,
                                 host=HOST, store=self.store, **kw)
         if qid:
@@ -2199,53 +2252,114 @@ class AboutAPullRequest(_Ws):
     def live(self):
         return [r.subject["ask_id"] for r in room_db.cards.manager_for(self.ws).active() if r.status == "pending"]
 
-    def test_which_pull_request_a_question_is_about(self):
-        for no in (self.about("Merge #12?", ""), self.about("Merge #12?", None), self.about("Rotate the key?"),
-                   self.about("Merge #123?"), self.about("Merge #12?", LINK + " " + LINK[:-1] + "3"),
-                   self.about("Merge #12?", "https://example.test/acme/app/pull/12")):
-            self.assertEqual(no, {})
-        self.assertEqual(self.about("Publish #12 at 1a2b3c4?"), self.about("publish #12 at 9f8e7d6 ?"))
-        self.assertNotEqual(self.about("Publish #12?")["asks"], self.about("Revert #12?")["asks"])
+    def posted_card(self, out):
+        """The bridge posted this card: the owner can see it."""
+        room_db.cards.manager_for(self.ws).record_projection(out["card"], 1, f"$card-{out['ask_id']}")
+        return out["ask_id"]
 
-    def test_only_a_question_that_merging_answers_ends_with_the_pull_request(self):
-        merge = {"pr": "acme/app#12", "asks": "merge", "ends": True}
-        for q in ("Merge #12?", "Merge #12 despite the missing check?", "Merge the new login page, #12?", "merge app#12",
-                  "OK to merge acme/app#12 at 1a2b3c4?", "Shall I merge PR 12?", "Admin merge #12?", "May #12 go in?", "Can app #12 go in now?",
-                  f"Merge {LINK}?"):
-            self.assertEqual(self.about(q), merge, q)
-        for q in ("Approve #12?", "Approve the pull request #12?", "Approve acme/app#12?", f"Approve {LINK}?"):
-            self.assertEqual(self.about(q), {**merge, "asks": "approve"}, q)
-        self.assertFalse(pull.about("Merge #12?", LINK, None, "merge it, then deploy it")["ends"])
-        for q in ("Announce #12?", "Merge #12 and deploy it?", "Merge #12, then announce it?", "Merge #12 & tell them?",
-                  "After #12 is merged, announce it?", "Approve the announcement of #12?", "Who gets #12 first?",
-                  "Revert #12?", "Was it right to merge #12?", "Merge #12 or wait?", "Publish #12?"):
-            self.assertFalse(self.about(q)["ends"], q)
-        self.assertEqual(self.about("Ship the change and tell them?", kind="merge"), merge, "the agent's word decides")
-        self.assertFalse(self.about("Merge #12?", kind="other")["ends"])
+    def card_out(self, *a, **kw):
+        return self.posted_card(self.out(*a, text=task_text(rule=False), **kw))
+
+    def test_only_the_declared_pull_request_and_kind_say_what_a_question_is_about(self):
+        self.assertEqual(pull.about("Ship it, then tell them?", "merge", "Acme/App#12", ["Approve:  merge it"]),
+                         {"pr": "acme/app#12", "asks": "merge", "choices": ["approve: merge it"]})
+        self.assertEqual(pull.about(f"Merge {LINK}?", "merge", None), {})
+        for kind in (None, "other"):
+            self.assertEqual(pull.about("Merge  #12?", kind, PR), {"pr": PR, "asks": "merge #12?", "choices": []})
+
+    def command(self, question, kind, *more):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            code = ask_owner_cli.main([question, "--kind", kind, "--default", "ship it", "--urgency", "durable", *more,
+                                       "--task-file", self.task(task_text(rule=False)), "--workspace", str(self.ws),
+                                       "--store-adapter", room_db.__file__])
+        self.assertEqual(code, 0, said.getvalue())
+
+    def cards_about(self):
+        return [r.subject.get("about") for r in sorted(room_db.cards.manager_for(self.ws).active(), key=lambda r: r.created_at)
+                if r.status == "pending"]
+
+    def test_no_pull_request_is_read_from_the_words_or_the_context(self):
+        for q, kind in (("Merge PR 12?", "merge"), ("Merge the sync fix?", "merge"), ("Merge acme/other#12?", "merge"),
+                        ("Merge acme/other#12?", None), ("Merge #12?", None),
+                        ("Merge conflicts in #12: keep ours?", None)):
+            self.card_out(q, kind=kind, pr=None, context=LINK)
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual((len(self.live()), self.platform.pr_reads), (6, []))
 
     def test_the_command_passes_on_what_kind_of_question_it_is(self):
-        for kind in ("merge", "other"):
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                code = ask_owner_cli.main(["Ship the change?", "--context", LINK, "--kind", kind, "--default", "ship it",
-                                           "--urgency", "durable", "--task-file", self.task(), "--workspace", str(self.ws),
-                                           "--store-adapter", room_db.__file__])
-            self.assertEqual(code, 0)
-        self.assertEqual(sorted((str(r["about"]) for _, r in room_db.RoomAsks(self.ws).entries())),
-                         ["None", str({"pr": "acme/app#12", "ends": True, "asks": "merge"})])
+        self.command("Ship the change?", "merge", "--pr", LINK)
+        self.command("Ship the change?", "other", "--context", LINK)
+        merge, other = self.cards_about()
+        self.assertEqual(((merge["pr"], merge["asks"]), other), (("acme/app#12", "merge"), None))
+
+    def test_a_merge_ask_sent_by_the_command_is_withdrawn_once_its_pull_request_is_merged(self):
+        """`--pr` in both of its forms; what changes names another number, and the context links another."""
+        other = ("--context", "It follows " + LINK[:-1] + "1")
+        for ref in (LINK, "Acme/App#12"):
+            with self.subTest(ref):
+                self.setUp()
+                self.command("Merge the sync fix of #11?", "merge", "--pr", ref, *other)
+                self.platform.prs["acme/app#11"] = time.time() + 60
+                self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                self.assertEqual(len(self.live()), 1, "another pull request's end")
+                self.platform.prs["acme/app#12"] = time.time() + 60
+                self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                self.assertEqual(self.live(), [])
+                self.assertTrue(self.row()["cells"]["closed"].startswith("Resolved"))
+
+    def test_the_pull_request_it_is_sent_with_decides_not_the_words_or_another_link(self):
+        """The same words about two pull requests, each card with a link to a third: two questions. The first asked again replaces only the first."""
+        third = ("--context", "It follows " + LINK[:-1] + "1")
+        for ref in ("acme/app#12", "Acme/App#13"):
+            self.command("Merge the sync fix?", "merge", "--pr", ref, *third)
+        self.platform.prs["acme/app#11"] = time.time() + 60
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        self.assertEqual([a["pr"] for a in self.cards_about()], ["acme/app#12", "acme/app#13"])
+        self.command("Merge the sync fix?", "merge", "--pr", LINK, *third)
+        for r in room_db.cards.manager_for(self.ws).active():
+            self.posted_card({"card": r.id, "ask_id": r.subject["ask_id"]})
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual([a["pr"] for a in self.cards_about()], ["acme/app#13", "acme/app#12"])
+        self.platform.prs["acme/app#13"] = time.time() + 60
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual([a["pr"] for a in self.cards_about()], ["acme/app#12"])
 
     def test_the_same_question_asked_again_closes_the_older_one(self):
-        old = self.out(qid="rq_1", now=NOW - 9000 + 1000)
-        self.out("Merge #12 despite the missing check?", qid="rq_2", now=NOW - 9000 + 2000)
+        old = self.out(qid="rq_1", now=NOW - 9000 + 1000, kind="merge")
+        self.out("Merge #12 despite the missing check?", kind="merge", qid="rq_2", now=NOW - 9000 + 2000)
         self.assertEqual((self.pending("rq_1"), self.pending("rq_2")), (False, True))
         self.assertEqual(self.platform.sent[0][2], {"question_id": "rq_1", "reason": "no_longer_needed"})
         self.assertIn("superseded", self.cells(old)["answer"])
         self.assertEqual(self.platform.pr_reads, [], "a new question waits for no look-up")
 
-    def test_an_older_card_goes_when_the_new_card_is_there(self):
-        plain = task_text(rule=False)
-        self.out(text=plain)
-        new = self.out(text=plain)
+    def test_an_older_card_goes_only_when_the_new_card_is_posted(self):
+        old = self.card_out()
+        new = self.out(text=task_text(rule=False))
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(sorted(self.live()), sorted([old, new["ask_id"]]), "stored is not posted")
+        self.posted_card(new)
+        room_db.reconcile_pass(self.ws)
         self.assertEqual(self.live(), [new["ask_id"]])
+
+    def test_the_same_words_with_other_choices_are_two_questions(self):
+        self.card_out("Which way for #12?", default_action=None, options=[("A", "one"), ("B", "two")])
+        for options in ([("A", "one"), ("C", "two")], [("A", "one"), ("B", "three")], [("A", "one")]):
+            self.card_out("Which way for #12?", default_action=None, options=options)
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(len(self.live()), 4)
+        last = self.card_out("Which way  for #12?", default_action=None, options=[("A", "one"), ("B", "two")], context="More")
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual((len(self.live()), last in self.live()), (4, True))
+
+    def test_two_sessions_cards_never_replace_each_other(self):
+        """A worker with no agent of its own posts as the core does; its card is still its own."""
+        mine = self.card_out()
+        with mock.patch.object(pqa, "session_asker", return_value=W):
+            theirs = self.card_out()
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(sorted(self.live()), sorted([mine, theirs]))
 
     def test_the_older_question_stays_until_the_new_one_is_really_out(self):
         self.out(qid="rq_1", now=NOW - 9000 + 1000)
@@ -2256,56 +2370,106 @@ class AboutAPullRequest(_Ws):
     def test_another_question_or_another_pull_request_replaces_nothing(self):
         self.out(qid="rq_1", now=NOW - 9000 + 1000)
         self.out("Approve #12?", qid="rq_2", now=NOW - 9000 + 2000)
-        self.out("Merge #13?", qid="rq_3", now=NOW - 9000 + 3000, context=LINK[:-1] + "3")
-        self.out("Rotate the key?", qid="rq_4", now=NOW - 9000 + 4000)
-        self.out("Rotate the key?", qid="rq_5", now=NOW - 9000 + 5000)
+        self.out("Merge #13?", qid="rq_3", now=NOW - 9000 + 3000, pr="acme/app#13")
+        self.out("Rotate the key?", qid="rq_4", now=NOW - 9000 + 4000, pr=None)
+        self.out("Rotate the key?", qid="rq_5", now=NOW - 9000 + 5000, pr=None)
         room_db.reconcile_pass(self.ws)
         self.assertEqual(self.platform.sent, [])
 
     def test_the_same_words_about_two_pull_requests_are_two_questions(self):
         """As room questions and as cards, in either order of asking, with and without a declared kind."""
-        other, plain = LINK[:-1] + "3", task_text(rule=False)
+        other = "acme/app#13"
         for kind in ("merge", None, "other"):
             with self.subTest(kind):
                 self.setUp()
-                words = "Merge the fix for slow syncs?" if kind == "merge" else "Is this pull request ready (12, 13)?"
-                for n, context in enumerate((LINK, other)):
-                    self.out(words, qid=f"rq_{n}", now=NOW - 9000 + n, context=context, kind=kind)
+                words = "Is the fix for slow syncs ready?"
+                for n, pr in enumerate((PR, other)):
+                    self.out(words, qid=f"rq_{n}", now=NOW - 9000 + n, pr=pr, kind=kind)
                 self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
                 self.assertEqual(self.platform.sent, [])
-                both = [self.out(words, text=plain, context=c, kind=kind)["ask_id"] for c in (LINK, other)]
-                self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+                both = [self.card_out(words, pr=pr, kind=kind) for pr in (PR, other)]
+                room_db.reconcile_pass(self.ws)
                 self.assertEqual(sorted(self.live()), sorted(both))
-                again = self.out(words, text=plain, context=LINK, kind=kind)["ask_id"]
+                again = self.card_out(words, kind=kind)
+                room_db.reconcile_pass(self.ws)
                 self.assertEqual(sorted(self.live()), sorted([both[1], again]), "only the one about the same one goes")
 
-    def test_a_link_to_another_pull_request_than_the_one_named_says_nothing(self):
-        plain = task_text(rule=False)
-        for q in ("Merge #13?", "Merge #12, #13?", "Merge other#13?"):
-            self.assertEqual((self.about(q), self.about(q, kind="merge")), ({}, {}), q)
-        both = [self.out(q, text=plain, kind="merge")["ask_id"] for q in ("Merge #13?", "Merge #14?")]
-        self.platform.prs["acme/app#12"] = time.time() + 60
-        room_db.reconcile_pass(self.ws)
-        self.assertEqual(sorted(self.live()), sorted(both))
-
-    def test_a_card_pressed_during_the_look_up_is_left_to_its_press(self):
-        out = self.out(text=task_text(rule=False))
+    def press(self, ask_id):
         manager = room_db.cards.manager_for(self.ws)
-        [card] = [r for r in manager.active() if r.subject.get("ask_id") == out["ask_id"]]
+        [card] = [r for r in manager.active() if r.subject.get("ask_id") == ask_id]
+        manager.apply_action(ActionReply(hitl_id=card.id, expected_revision=card.revision, action_id="approve",
+                                         guard=card.guard, room=card.room))
+        return manager.get(card.id)
 
-        def pressed(_):
-            manager.apply_action(ActionReply(hitl_id=card.id, expected_revision=card.revision, action_id="approve",
-                                             guard=card.guard, room=card.room))
-            return time.time() + 60
+    def test_a_press_at_any_moment_of_the_pass_wins_or_comes_too_late(self):
+        """During the look-up it stands and nothing closes. During the close of the row the card is already
+        cancelled: the press is refused, and no row is closed under a press that was taken."""
+        ask_id, seen = self.card_out(kind="merge"), []
 
-        with mock.patch.object(pull, "ended_at", side_effect=pressed):
-            done, errors = room_db.withdraw_ended(self.ws, room_db._close_for_good)
-        self.assertEqual((done, errors, self.cells(out).get("closed")), ([], [], None))
-        self.assertEqual(manager.get(card.id).chosen_action, "approve")
+        def looked_up(pr, now):
+            seen.append(self.press(ask_id))
+            return now + 60, "#12 is merged"
+
+        with mock.patch.object(pull, "ended", side_effect=looked_up):
+            self.assertEqual(room_db.withdraw_ended(self.ws, room_db._close_for_good), ([], []))
+        self.assertEqual((seen[0].status, seen[0].chosen_action), ("in_progress", "approve"))
+        self.assertIsNone(self.row()["cells"].get("closed"))
+        self.assertEqual(Withdrawals(self.ws).entries(), [])
+
+        self.setUp()
+        ask_id, seen = self.card_out(kind="merge"), []
+        card = room_db.cards.manager_for(self.ws).active()[0].id
+        self.platform.prs["acme/app#12"] = time.time() + 60
+
+        def close_row(*a):
+            seen.append(room_db.cards.manager_for(self.ws).get(card).status)
+            return room_db._close_for_good(*a)
+
+        done, errors = room_db.withdraw_ended(self.ws, close_row)
+        self.assertEqual((seen, len(done), errors), (["cancelled"], 1, []))
+
+    def test_a_row_that_could_not_be_closed_is_closed_by_a_later_pass(self):
+        ask_id = self.card_out(kind="merge")
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        done, errors = room_db.withdraw_ended(self.ws, lambda *a: (False, "no room", False))
+        self.assertEqual((done, len(errors), self.live()), ([], 1, []))
+        self.assertIn("its row is still open (no room)", errors[0])
+        self.platform.prs = {}
+        done, errors = room_db.withdraw_ended(self.ws, room_db._close_for_good)
+        self.assertEqual((done, errors), ([f"{ask_id}: withdrawn, #12 is merged"], []))
+        self.assertTrue(self.row()["cells"]["closed"].startswith("Resolved"))
+        self.assertEqual(room_db.withdraw_ended(self.ws, room_db._close_for_good), ([], []), "once")
+
+    def test_a_pass_that_died_before_the_card_was_cancelled_is_finished(self):
+        self.card_out(kind="merge")
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        with mock.patch.object(room_db.cards, "cancel_if_pending", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            room_db.reconcile_pass(self.ws)
+        self.platform.prs = {}
+        room_db.reconcile_pass(self.ws)
+        self.assertEqual(self.live(), [])
+
+    def test_the_card_and_the_row_say_why(self):
+        self.card_out("Merge the sync fix?", kind="merge")
+        card = room_db.cards.manager_for(self.ws).active()[0].id
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
+        line = "No longer needed: #12 is merged."
+        self.assertEqual(room_db.cards.manager_for(self.ws).get(card).closed_note(), line)
+        self.assertEqual(self.row()["cells"]["answer"], f"superseded, no answer given. {line}")
+
+    def test_a_second_pass_at_the_same_time_does_nothing(self):
+        self.card_out(kind="merge")
+        self.platform.prs["acme/app#12"] = time.time() + 60
+        from file_lock import locked_file
+        with locked_file(Withdrawals(self.ws).dir / ".lock"):
+            self.assertEqual(room_db.withdraw_ended(self.ws, room_db._close_for_good), ([], []))
+        self.assertEqual(len(self.live()), 1)
 
     def test_a_close_recorded_here_keeps_its_own_reason(self):
-        out = self.out(qid="rq_1", now=NOW - 9000 + 1000)
-        self.platform.close("rq_1", "answered_in_chat")
+        out = self.out(qid="rq_1", now=NOW - 9000 + 1000, kind="merge")
+        self.platform.close("rq_1", "no_longer_needed")
         self.platform.prs["acme/app#12"] = NOW
         held = room_db.HeldRecords(self.ws)
         held.close(out["ask_id"], "Answered", answer="Answered in chat")
@@ -2317,26 +2481,26 @@ class AboutAPullRequest(_Ws):
         self.assertIsNone(room_db.RoomAsks(self.ws).get(out["ask_id"]))
 
     def test_a_merged_or_closed_pull_request_ends_its_question_and_its_card(self):
-        out = self.out(qid="rq_1", now=NOW - 9000 + 1000)
-        self.out("Approve #12?", text=task_text(rule=False))
+        out = self.out(qid="rq_1", now=NOW - 9000 + 1000, kind="merge")
+        self.out("Shall it go in?", text=task_text(rule=False), kind="merge")
         self.out("Announce #12?", qid="rq_2")
         self.platform.prs["acme/app#12"] = time.time() + 60
         got = room_db.reconcile_pass(self.ws)
         self.assertEqual(got["errors"], [])
         self.assertEqual((self.pending("rq_1"), self.pending("rq_2"), self.live()), (False, True, []))
         self.assertTrue(self.cells(out)["closed"].startswith("Resolved"))
-        self.assertFalse(self.cells(out).get("answer"))
+        self.assertIn("No longer needed: #12 is merged.", self.cells(out)["answer"])
         self.assertEqual(self.platform.pr_reads, ["acme/app#12"], "one look-up for both")
 
     def test_an_open_or_unreadable_one_and_one_over_before_the_question_keep_it(self):
-        self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        self.out(qid="rq_1", now=NOW - 9000 + 1000, kind="merge")
         for prs in ({}, None, {"acme/app#12": NOW - 8001}):
             self.platform.prs = prs
             self.assertEqual(room_db.reconcile_pass(self.ws)["errors"], [])
             self.assertTrue(self.pending("rq_1"))
 
     def test_another_agents_question_is_left_to_that_agent(self):
-        out = self.out(qid="rq_1", now=NOW - 9000 + 1000)
+        out = self.out(qid="rq_1", now=NOW - 9000 + 1000, kind="merge")
         asks = room_db.RoomAsks(self.ws)
         rec = asks.get(out["ask_id"])
         rec["question"]["asked_by"] = WORKER_AGENT
@@ -2351,22 +2515,31 @@ class AboutAPullRequest(_Ws):
 
     def test_many_pull_requests_are_looked_up_in_turns(self):
         for n in range(100, 125):
-            self.out(f"Merge #{n}?", qid=f"rq_{n}", now=NOW - 9000 + 1000 + n, context=f"https://github.com/acme/app/pull/{n}")
+            self.out(f"Merge #{n}?", qid=f"rq_{n}", now=NOW - 9000 + 1000 + n, kind="merge", pr=f"acme/app#{n}")
         for turn in range(2):
             room_db.withdraw_ended(self.ws, room_db._close_for_good, now=NOW + turn * 600)
             self.assertEqual(len(self.platform.pr_reads), 20 * (turn + 1))
         self.assertEqual(len(set(self.platform.pr_reads)), 25)
 
     def test_what_github_says(self):
-        def says(out, code=0):
-            return PR_ENDED_AT("acme/app#12", runner=lambda argv, **_: mock.Mock(returncode=code, stdout=out))
+        def says(out, code=0, now=10 ** 9):
+            return PR_ENDED("acme/app#12", now, runner=lambda argv, **_: mock.Mock(returncode=code, stdout=out))
 
-        for state in ("MERGED", "CLOSED"):
-            self.assertEqual(says(f'{{"state": "{state}", "closedAt": "1970-01-01T00:01:00Z"}}'), 60.0)
-        for out in ('{"state": "OPEN", "closedAt": null}', '{"state": "MERGED", "closedAt": null}',
-                    '{"state": "MERGED", "closedAt": ""}', '{"state": ""}', "", "[]", "not json"):
+        merged, closed = (f'{{"state": "{state}", "closedAt": "1970-01-01T00:01:00Z"}}' for state in ("MERGED", "CLOSED"))
+        self.assertEqual(says(merged, now=61), (60.0, "#12 is merged"), "at once")
+        self.assertIsNone(says(closed, now=60 + 3600))
+        self.assertEqual(says(closed, now=60 + 3601), (60.0, "#12 was closed without a merge"))
+        for out in ('{"state": "OPEN", "closedAt": null}', '{"state": "MERGED", "closedAt": ""}', "{}", "", "[]", "not json"):
             self.assertIsNone(says(out), out)
-        self.assertIsNone(says('{"state": "MERGED", "closedAt": "1970-01-01T00:01:00Z"}', code=1))
+
+    def test_a_pull_request_closed_and_opened_again_keeps_its_question(self):
+        self.card_out(kind="merge")
+        at = datetime.fromtimestamp(time.time() + 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for minutes, state, left in ((5, "CLOSED", 1), (90, "OPEN", 1), (100, "CLOSED", 0)):
+            said = mock.Mock(returncode=0, stdout=json.dumps({"state": state, "closedAt": at if state == "CLOSED" else None}))
+            with mock.patch.object(pull, "ended", lambda pr, now: PR_ENDED(pr, now, runner=lambda *a, **_: said)):
+                room_db.withdraw_ended(self.ws, room_db._close_for_good, now=time.time() + minutes * 60)
+            self.assertEqual(len(self.live()), left, (minutes, state))
 
 
 if __name__ == "__main__":

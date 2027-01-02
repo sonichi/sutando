@@ -41,6 +41,7 @@ ROOM_ASKS_DIR = "room-asks"
 ROOM_ANSWERS_DIR = "room-answers"
 ROOM_CHOICES_DIR = "room-choices"
 ROOM_CLOSERS_DIR = "room-closers"
+WITHDRAWN_DIR = "withdrawals"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -165,8 +166,9 @@ class RoomAsks:
     "owner", "task_id", "prompt", "options", "mark", "choices", "question_id", "linked_operation",
     "created_by"}; `mark` is this ask's own, in the ids of its options, and `choices` turns each id back;
     `question_id` is None until linked, and then `linked_operation` is the operation the server
-    says posted it. `withdraw` counts the closes sent once its task is over; a record from before it was
-    kept has none and is never withdrawn. `about` is the pull request it asks about, if any. The file stem is the ask id. Not a held question: nothing counts it."""
+    says posted it. `withdraw` counts the closes sent once it is not needed, and numbers the operation they go out
+    under; a record from before it was kept has none and is never withdrawn. `about` is the pull request it asks
+    about, if any, and `asker` the session that asks. The file stem is the ask id. Not a held question: nothing counts it."""
 
     def __init__(self, workspace):
         self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_ASKS_DIR
@@ -175,13 +177,14 @@ class RoomAsks:
     def save(self, question: dict, room: str, operation_id: str, link: Optional[str] = None,
              now: Optional[float] = None, owner: Optional[str] = None, task_id: Optional[str] = None,
              prompt: Optional[str] = None, options=None, mark: Optional[str] = None,
-             choices: Optional[dict] = None, about: Optional[dict] = None) -> Path:
+             choices: Optional[dict] = None, about: Optional[dict] = None, asker: Optional[str] = None) -> Path:
         ask_id = safe_ask_id((question or {}).get("ask_id"))
         return self._recs.write(ask_id, {
             "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
             "owner": owner, "task_id": task_id, "prompt": prompt, "options": list(options or []),
             "mark": mark, "choices": dict(choices or {}),
-            "question_id": None, "linked_operation": None, "created_by": None, "withdraw": {"tries": 0}, "about": about,
+            "question_id": None, "linked_operation": None, "created_by": None, "withdraw": {"tries": 0},
+            "about": about, "asker": asker,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
     def get(self, ask_id: str) -> Optional[dict]:
@@ -206,11 +209,12 @@ class RoomAsks:
             rec["checked_at"] = _iso(now)
             self._recs.write(safe_ask_id(ask_id), rec)
 
-    def withdrawing(self, ask_id: str, tries: int, now: float, why: str = "") -> None:
-        """Count a close before it is sent, so one that never returns still counts; `why` it failed."""
+    def withdrawing(self, ask_id: str, tries: int, now: float, op: int, why: str = "") -> None:
+        """Count a close before it is sent, so one that never returns still counts; `why` it failed, and
+        `op` the number of the operation the next one goes out under."""
         rec = self.get(ask_id)
         if rec is not None:
-            rec["withdraw"] = {"tries": tries, "last": now, "why": why}
+            rec["withdraw"] = {"tries": tries, "last": now, "op": op, "why": why}
             self._recs.write(safe_ask_id(ask_id), rec)
 
     def texted(self, ask_id: str, now: float) -> None:
@@ -245,6 +249,23 @@ class RoomAnswers:
         return self._recs.write(ask_id, {
             "ask_id": ask_id, "receipt": kept,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
+
+    def entries(self) -> list:
+        return [(name, rec) for name, rec, _ in self._recs.entries()]
+
+    def delete(self, ask_id: str) -> None:
+        self._recs.delete(safe_ask_id(ask_id))
+
+
+class Withdrawals:
+    """The decision cards being withdrawn, by ask id: {"card", "reason"}, kept until the row is closed."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / WITHDRAWN_DIR
+        self._recs = RecordDir(self.dir, lambda d: d.get("ask_id"))
+
+    def save(self, ask_id: str, rec: dict) -> Path:
+        return self._recs.write(safe_ask_id(ask_id), {**rec, "ask_id": ask_id})
 
     def entries(self) -> list:
         return [(name, rec) for name, rec, _ in self._recs.entries()]
