@@ -373,6 +373,9 @@ class HitlManager:
         repainted dialog — and mints a distinct record, so no click can release
         an interaction the human never saw. Auth is the one kind whose payload
         is invariant, so repeat detections collapse onto one refreshed card.
+
+        `req.replaces` names an open request of the same asker in the same room that nobody has
+        answered: it closes as cancelled, its blocked tasks move over. Any other is not replaced.
         """
         with self.store.locked():
             for existing in self.active():
@@ -392,10 +395,28 @@ class HitlManager:
                 req.chosen_action = choice
                 req.decided_by = POLICY_DECIDER
                 req.transition(STATUS_IN_PROGRESS)
+            old = self._replaceable(req)
+            req.replaces = old.id if old else ""
+            if old:
+                req.blocked_task_ids += [t for t in old.blocked_task_ids if t not in req.blocked_task_ids]
+            # The new one first: a stop in between leaves two cards, never none.
             self.store.save(req)
+            if old:
+                old.replaced_by = req.id
+                old.transition(STATUS_CANCELLED)
+                self.store.save(old)
         if req.decided_by != POLICY_DECIDER and req.status not in TERMINAL_STATUSES:
             _activity(req.blocked_task_ids, "WAITING", req.kind)  # policy-answered: nobody is waiting
         return req
+
+    def _replaceable(self, req: HumanRequirement) -> Optional[HumanRequirement]:
+        """The request `req` may take the place of. The caller holds the lock."""
+        if not self.store.valid_id(req.replaces) or req.replaces == req.id:
+            return None
+        old = self.store.load(req.replaces)
+        if old is None or old.status != STATUS_PENDING or old.room != req.room:
+            return None
+        return old if (old.subject or {}).get("by_worker") == (req.subject or {}).get("by_worker") else None
 
     def active(self) -> List[HumanRequirement]:
         return [r for r in self.store.all() if r.status not in TERMINAL_STATUSES]

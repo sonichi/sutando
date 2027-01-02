@@ -98,6 +98,51 @@ class Helper(unittest.TestCase):
         self.assertTrue((ws / "state" / "hitl" / "requirements" / f"{req.id}.json").is_file())
 
 
+class Replacing(unittest.TestCase):
+    """A newer question takes the place of an open one: that card closes, and its row only then."""
+
+    def setUp(self):
+        self.ws = _ws("ag2space")
+        self.old = _ask("Merge it?", workspace=self.ws, host="mini", options=OPTIONS)
+        spec = importlib.util.spec_from_file_location("ask_owner_cli", REPO / "scripts" / "ask-owner.py")
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+
+    def close(self, out, ask_id):
+        closed = []
+        with mock.patch.object(self.cli.reader, "resolve", lambda *a, **k: (closed.append((a[1:3], k)), (True, ""))[1]):
+            return closed, self.cli.close_replaced(self.ws, ask_id, out, None)
+
+    def test_the_older_card_closes_and_so_does_its_row(self):
+        new = _ask("Merge it now?", workspace=self.ws, host="mini", options=OPTIONS, replaces=self.old["ask_id"])
+        m = _manager(self.ws)
+        self.assertEqual(new["replaced_card"], self.old["card"])
+        self.assertEqual((m.get(self.old["card"]).status, m.get(self.old["card"]).replaced_by), (STATUS_CANCELLED, new["card"]))
+        self.assertEqual([r.id for r in m.active()], [new["card"]])
+        closed, line = self.close(new, self.old["ask_id"])
+        self.assertEqual(closed, [((self.old["ask_id"], "Resolved"), {"how": "superseded"})])
+        self.assertIn("is closed", line)
+
+    def test_an_answered_or_unknown_question_keeps_its_row(self):
+        m = _manager(self.ws)
+        card = m.get(self.old["card"])
+        m.apply_action(ActionReply(hitl_id=card.id, expected_revision=card.revision, action_id=card.actions[0].id, guard=card.guard))
+        for older in (self.old["ask_id"], "ask-0-0-none"):
+            with self.subTest(older):
+                new = _ask(f"Again after {older}?", workspace=self.ws, host="mini", options=OPTIONS, replaces=older)
+                self.assertFalse(new["replaced_card"])
+                closed, line = self.close(new, older)
+                self.assertEqual(closed, [])
+                self.assertIn("NOT DONE", line)
+        self.assertEqual(m.get(card.id).status, STATUS_IN_PROGRESS)
+
+    def test_a_question_asked_as_text_replaces_nothing(self):
+        new = _ask("Which one?", workspace=self.ws, host="mini", replaces=self.old["ask_id"])
+        closed, line = self.close(new, self.old["ask_id"])
+        self.assertEqual((closed, _manager(self.ws).get(self.old["card"]).status), ([], "pending"))
+        self.assertIn("NOT DONE", line)
+
+
 class Delegation(unittest.TestCase):
     FILES = ("skills/report-feedback/report-feedback.py", "skills/worker-pool/scripts/pool_wedge_cards.py",
              "skills/pending-questions/scripts/pending_questions_ask.py")

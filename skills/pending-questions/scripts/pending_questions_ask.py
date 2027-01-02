@@ -651,13 +651,14 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
                    workspace: Optional[Path] = None, host: Optional[str] = None, now: Optional[float] = None,
                    link: Optional[str] = None, intro: Optional[str] = None,
                    default_action: Optional[str] = None, reason: Optional[str] = None,
-                   options=(), priority: str = "Medium", manager=None) -> dict:
+                   options=(), priority: str = "Medium", manager=None, replaces: str = "") -> dict:
     """Hold the question in the outbox, naming how it is asked: by a card built here (a default or
     options, bound for AG2 Space) but NOT yet stored — the caller writes its row, then calls
     `create_card` — or by the proactive file, queued here. Nothing raises past here: `card_error`
     says why a card was not used, `send_error` why no file was queued, `outbox_error` why no
     record was saved — and a caller with a store must not write its row without `outbox`.
-    `manager` is the HITL store handle (tests); None uses the workspace's."""
+    `manager` is the HITL store handle (tests); None uses the workspace's. `replaces` is the ask id
+    whose open card this one's card takes the place of (`create_card`)."""
     from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
     ws = Path(workspace) if workspace else resolve_workspace(migrate=False)
     host = host or host_label()
@@ -701,6 +702,7 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
             card = None
         else:
             out["card"], out["_card"], out["_manager"] = card.id, card, manager
+            out["_replaces"] = replaces
             out["_text"] = (dest, link, intro)
             return out
     _ask_by_text(out, question, context, host, dest, link, intro)
@@ -850,13 +852,17 @@ def create_card(out: dict, link: Optional[str] = None) -> str:
     is unknown, and is kept as the card too. Only a card provably absent falls back to text."""
     card, manager = out.pop("_card", None), out.pop("_manager", None)
     dest, queued_link, intro = out.pop("_text", (Destination(), None, None))
+    older = out.pop("_replaces", "")
     link = link or queued_link  # the row's own link once it was written, not the one guessed before
     if card is None:
         return NO_CARD
     from hitl.cards import manager_for  # noqa: PLC0415
     try:
         manager = manager or manager_for(Path(out["workspace"]))
-        manager.create(card)
+        if older:
+            card.replaces = next((r.id for r in manager.active() if r.runtime == CARD_RUNTIME
+                                  and (r.subject or {}).get("ask_id") == older), "")
+        out["replaced_card"] = manager.create(card).replaces
         out["card_outcome"] = CARD_STORED
         return CARD_STORED
     except Exception as e:  # noqa: BLE001
@@ -896,10 +902,10 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
               task_file: Optional[str] = None, workspace: Optional[Path] = None,
               host: Optional[str] = None, now: Optional[float] = None,
               default_action: Optional[str] = None, reason: Optional[str] = None,
-              options=(), priority: str = "Medium") -> dict:
+              options=(), priority: str = "Medium", replaces: str = "") -> dict:
     """The whole ask with no room store: queue, hold in the outbox, notify."""
     out = queue_question(question, context, task_file, workspace, host, now, None, None,
-                         default_action, reason, options, priority)
+                         default_action, reason, options, priority, replaces=replaces)
     create_card(out)
     out.update({"record": f"outbox {out['outbox']}" if out["outbox"] else None,
                 "db_error": out["outbox_error"] or "no room database store", "link": None,

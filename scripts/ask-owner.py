@@ -282,6 +282,8 @@ def main(argv=None) -> int:
     ap.add_argument("--priority", choices=("High", "Medium", "Low"), default="Medium")
     ap.add_argument("--unless-open", action="store_true",
                     help="file nothing when an open question already has this title")
+    ap.add_argument("--replaces", metavar="ASK_ID", default="",
+                    help="an open question of yours that this one takes the place of: its card closes and says so")
     ap.add_argument("--store-adapter", default=None,
                     help="a store adapter file; default: the one an installed skill declares")
     ap.add_argument("--asked", metavar="ASK_ID", default=None,
@@ -343,6 +345,8 @@ def main(argv=None) -> int:
         return 0
     kw = dict(context=args.context, urgency=args.urgency, task_file=args.task_file, workspace=ws,
               default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
+    if args.replaces:
+        kw["replaces"] = args.replaces
     store, where = mod.room_store(ws)
     if store is None:
         print(f"room database: not used ({where}); the question is held in the outbox")
@@ -357,8 +361,19 @@ def main(argv=None) -> int:
     elif out.get("record") is None:
         print(f"ask-owner: NOT RECORDED ({out.get('db_error')}); the owner is asked but nothing holds the "
               "question — ask by hand if he does not answer", file=sys.stderr)
+    if args.replaces:
+        lines.append(close_replaced(ws, args.replaces, out, mod))
     print("\n".join(lines))
     return 0
+
+
+def close_replaced(ws, ask_id: str, out: dict, mod) -> str:
+    """The older question's row closes only when its card did: one already answered stays to be acted on."""
+    if not out.get("replaced_card"):
+        return (f"replaces: NOT DONE — {ask_id} has no open card this one could take the place of; that "
+                "question is as it was, and this one is asked beside it")
+    ok, msg = reader.resolve(ws, ask_id, "Resolved", mod, how="superseded")
+    return f"replaces: {ask_id} is closed" if ok else f"replaces: the card of {ask_id} is closed, its row is not ({msg})"
 
 
 if __name__ == "__main__":
