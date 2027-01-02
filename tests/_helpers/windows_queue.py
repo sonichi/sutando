@@ -98,18 +98,24 @@ class Queue(Steps):
             self.assertIn(f"until the input box is empty: {why}\n", self.said)
         self.assertEqual(self.sent(), ["in the box"], self.said)
 
-    def test_a_finished_task_takes_its_line_along(self):
+    def finished(self, restart):
+        """However the task is finished, its typed line goes out of the box and the urgent task goes."""
         for gone in (f"answered {TASK}", f'rm "{{ws}}/tasks/{TASK}"', f'rm "$queue_dir/{TASK}"'):
-            for restart in (False, True):
-                with self.subTest(gone=gone, restart=restart):
-                    self.begin()
-                    steps = ("allow", gone.format(ws=self.ws), "turn", "turn")
-                    if restart:
-                        self.stuck()
-                        self.deliver(*steps)
-                    else:
-                        self.stuck(*steps)
-                    self.assertEqual(self.sent(), ["taken out", URGENT], self.said)
+            with self.subTest(gone=gone):
+                self.begin()
+                steps = ("allow", gone.format(ws=self.ws), "turn", "turn")
+                if restart:
+                    self.stuck()
+                    self.deliver(*steps)
+                else:
+                    self.stuck(*steps)
+                self.assertEqual(self.sent(), ["taken out", URGENT], self.said)
+
+    def test_a_finished_task_takes_its_line_along(self):
+        self.finished(restart=False)
+
+    def test_a_finished_task_takes_its_line_along_after_a_restart(self):
+        self.finished(restart=True)
 
     def test_a_line_that_cannot_be_taken_out_yet_is_taken_out_later(self):
         self.begin()
