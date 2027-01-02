@@ -436,6 +436,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`work-request-rules.ts`** — The relay agent's default check on a `work` request: local rules, no model call.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?
 - **`worker_lane.py`** — A pool worker's own agent served by a gateway bridge: the wiring every bridge entry point installs.
+- **`worker_terminals.py`** — The terminals of the pool's workers: what each worker is called and the tmux session it runs in.
 - **`workspace_default.py`** — Canonical workspace-directory resolution for Sutando services.
 - **`workspace_default.ts`** — Canonical workspace-directory resolution for Sutando TS services.
 - **`workspace_layout.py`** — Spawn-time guard for the `<repo>/workspace` wiring: heals recoverable breaks to the durable symlink; a real directory HOLDING data is never touched.

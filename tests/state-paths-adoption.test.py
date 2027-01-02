@@ -156,6 +156,8 @@ ALLOWLIST = {
     "src/core_lineage.py",
     # roster_membership's "state" is a roster row's field name, not a path; it reads no file.
     "src/roster_membership.py",
+    # worker_terminals never resolves the workspace: read(workspace, …) takes it from its caller.
+    "src/worker_terminals.py",
     # work-request-rules' "notes" is a word in a spoken-request word list, not a path.
     "src/work-request-rules.ts",
     # the seat's host declaration: "results" and "state" are its JSON keys, and every

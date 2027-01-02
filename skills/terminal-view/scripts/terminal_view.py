@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """terminal-view: shows an agent's terminal to its owner on another device, who may also type into it.
 
-One outbound connection per configured session, to the relay of the agent it belongs to. The relay
-asks for a view; a read-only tmux client is attached on a private pty and its output is sent. While
+One outbound connection per agent credential, to that agent's relay. Several sessions may share one: the
+relay is then sent a list of them and names the one to show by its id (terminals.py). The relay asks for a view; a read-only tmux client is attached on a private pty and its output is sent. While
 TERMINAL_VIEW_TYPING is off nothing the relay sends reaches a terminal. While it is on, one view at a
 time may take the keyboard, and only runs of printable text and the keys `pane_typist` names get in.
 
@@ -29,6 +29,7 @@ from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 _REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(SKILL_DIR / "scripts"))
 for _d in ("shared", "src"):
     sys.path.insert(0, str(_REPO / _d))
 
@@ -38,6 +39,8 @@ from bounded_file_read import read_private
 from gateway_credential_sources import gateway_url_problem, raw_token_line
 from pane_typist import RENEW_S
 from terminal_session import TerminalSession
+from terminals import FIRST, MAX_TERMINALS, Pool, Terminals, clean
+from workspace_default import resolve_workspace
 
 MANIFEST = SKILL_DIR / "manifest.json"
 HOST_PATH = "/app/sutando/agent-terminal/host"
@@ -45,7 +48,9 @@ MAX_VIEWS = 4
 MAX_FRAME = 64 * 1024
 # A busy terminal is sent as one batch per PACE_S; tmux skips what a slower reader missed.
 BATCH, SETTLE_S, PACE_S = 4 * 1024, 0.005, 0.05
-CONFIG_S, SIZE_S, CREDENTIAL_S = 30.0, 2.0, 5.0
+# How long a view waits, sending nothing, for tmux to say which session its client is on, and one asking of it.
+CONFIRM_S, PROBE_S = 5.0, 2.0
+CONFIG_S, SIZE_S, CREDENTIAL_S, LIST_S = 30.0, 2.0, 5.0, 2.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
 IDLE_S = 300.0
@@ -60,8 +65,10 @@ def log(text: str) -> None:
     print(f"terminal-view: {text}", file=sys.stderr, flush=True)
 
 
-def desired() -> "dict[tuple[str, str], str]":
-    """{(tmux socket, session): token file} to serve now; {} while off or not readable."""
+def desired() -> "dict[tuple[str, str], tuple[tuple, ...]]":
+    """{(tmux socket, token file): ((session, the name to show), ...)} to serve now; {} while off or not readable.
+    A last (None, (every session the setting names, bool)) means: and the pool's other workers, those with an
+    agent of their own only if the bool is true."""
     if not skill_config.enabled("TERMINAL_VIEW_ENABLED", MANIFEST):
         return {}
     socket = skill_config.config_value("TERMINAL_VIEW_SOCKET", MANIFEST)
@@ -69,14 +76,35 @@ def desired() -> "dict[tuple[str, str], str]":
         named = json.loads(skill_config.config_value("TERMINAL_VIEW_SESSIONS", MANIFEST) or "{}")
         if not socket or not isinstance(named, dict):
             raise ValueError
-        for name, path in named.items():
+        groups: "dict[tuple[str, str], list]" = {}
+        following: "dict[tuple[str, str], bool]" = {}
+        for name, value in named.items():
             TerminalSession(socket, name)
-            if not isinstance(path, str) or not os.path.isabs(os.path.expanduser(path)):
+            path, shown = (value.get("token"), value.get("name", "")) if isinstance(value, dict) else (value, None)
+            if not isinstance(path, str) or not os.path.isabs(os.path.expanduser(path)) or not isinstance(
+                    shown, (str, type(None))):
                 raise ValueError
+            key = (socket, os.path.expanduser(path))
+            groups.setdefault(key, []).append((name, shown))
+            follow = value.get("workers", False) if isinstance(value, dict) else False
+            if not (isinstance(follow, bool) or follow == "all"):
+                raise ValueError
+            if follow:
+                following[key] = following.get(key, False) or follow == "all"
     except ValueError:
         log("TERMINAL_VIEW_SOCKET or TERMINAL_VIEW_SESSIONS is not usable; showing nothing")
         return {}
-    return {(socket, name): os.path.expanduser(path) for name, path in named.items()}
+    out = {}
+    for key, entries in groups.items():
+        if len(entries) > MAX_TERMINALS:
+            log(f"only the first {MAX_TERMINALS} sessions that share a token file are shown")
+        # A session named the first way, alone on its credential, is shown without a list.
+        alone = entries[0][1] is None and len(entries) == 1
+        out[key] = tuple((name, None if alone else clean(shown or "") or f"Terminal {n}")
+                         for n, (name, shown) in enumerate(entries[:MAX_TERMINALS], 1))
+        if key in following:
+            out[key] += ((None, (tuple(named), following[key])),)
+    return out
 
 
 def typing_allowed() -> bool:
@@ -169,8 +197,10 @@ async def _batch(fd: int) -> bytes:
     return data
 
 
-async def show(ws, session: TerminalSession, view: str) -> None:
-    """One view, from attach to the session's end; cancelled when the viewer leaves."""
+async def show(ws, session: TerminalSession, view: str, terminal: "str | None" = None) -> None:
+    """One view of one running session, from attach to that session's end; cancelled when the viewer leaves.
+    `terminal` is its id, for a viewer that chooses from a list. Whatever the client drew is sent only once tmux
+    has said, after it was read, that the client is on that session and was never on another."""
 
     async def tell(kind: str, **more) -> None:
         await ws.send(json.dumps({"type": kind, "view": view, **more}))
@@ -188,14 +218,33 @@ async def show(ws, session: TerminalSession, view: str) -> None:
                                       stderr=slave, start_new_session=True, env=_client_env())
         finally:
             os.close(slave)
+
+        async def confirmed() -> bool:
+            give_up = time.monotonic() + CONFIRM_S
+            while client.poll() is None and (left := give_up - time.monotonic()) > 0:
+                shown = await asyncio.to_thread(session.shown_by, client.pid, min(PROBE_S, left))
+                # An answer that comes after the limit is no answer, whatever it says.
+                if shown is not None or time.monotonic() > give_up:
+                    return shown is True and time.monotonic() <= give_up
+                await asyncio.sleep(0.05)
+            return False
+
+        if not await confirmed():
+            log(f"{session.name}: its session could not be confirmed; view ended")
+            await tell("exit")
+            return
         # Said only when it is so: a viewer offers the keyboard on this word alone.
-        await tell("ready", **({"typing": True} if await asyncio.to_thread(typing_allowed) else {}))
+        await tell("ready", **({"terminal": terminal} if terminal else {}), **({"typing": True} if await asyncio.to_thread(typing_allowed) else {}))
         await tell("size", cols=size[0], rows=size[1])
 
         async def follow_size(size) -> None:
             while True:
                 await asyncio.sleep(SIZE_S)
-                now = await asyncio.to_thread(session.client_size)
+                # First, and alone on its limit: a view that draws nothing ends here when tmux stops answering.
+                if not await confirmed():
+                    client.kill()
+                    return
+                now = await asyncio.to_thread(session.client_size, PROBE_S)
                 if now is not None and now != size:
                     size = now
                     _set_size(master, size)
@@ -207,7 +256,7 @@ async def show(ws, session: TerminalSession, view: str) -> None:
             head = bytes.fromhex(view)
             while True:
                 data = await _batch(master)
-                if not data:
+                if not data or not await confirmed():
                     break
                 # Awaited before the next read, so a slow relay slows tmux and nothing piles up here.
                 await ws.send(head + data)
@@ -225,7 +274,7 @@ async def show(ws, session: TerminalSession, view: str) -> None:
             await asyncio.to_thread(client.wait)
 
 
-LOOKS: "dict[TerminalSession, asyncio.Task]" = {}
+LOOKS: "dict[tuple, asyncio.Task]" = {}
 
 
 async def look(typist, *, sleep=asyncio.sleep, clock=time.monotonic) -> None:
@@ -237,19 +286,20 @@ async def look(typist, *, sleep=asyncio.sleep, clock=time.monotonic) -> None:
             return
 
 
-async def stop_looking(session: TerminalSession) -> None:
-    task = LOOKS.pop(session, None)
+async def stop_looking(key: tuple) -> None:
+    task = LOOKS.pop(key, None)
     if task is not None:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
 
 class Typing:
-    """Whose turn it is at the keyboard among one connection's views. What is typed is never logged."""
+    """Whose turn it is at one terminal's keyboard among the views of it. What is typed is never logged."""
 
     def __init__(self, ws, session: TerminalSession):
         self._ws, self._session, self._turn = ws, session, asyncio.Lock()
         self._view, self._typist, self._renewing, self._used = "", None, None, 0.0
+        self.key = session.key
 
     async def ask(self, view: str, do: str, value) -> None:
         async with self._turn:
@@ -327,8 +377,8 @@ class Typing:
         except Exception as e:  # noqa: BLE001 - the lease lapses by itself; the viewer must still hear "off"
             log(f"{self._session.name}: giving the pane back failed ({type(e).__name__})")
         # Kept apart from this connection: a lost link ends the turn, not the watch on what it left.
-        await stop_looking(self._session)
-        LOOKS[self._session] = asyncio.create_task(look(typist))
+        await stop_looking(self._session.key)
+        LOOKS[self._session.key] = asyncio.create_task(look(typist))
         log(f"{self._session.name}: typing off ({why})")
         if tell:
             await self._tell(view, "off", why=why)
@@ -351,21 +401,68 @@ def _request(message) -> "tuple[str, str, dict] | None":
     return None
 
 
-async def answer(ws, session: TerminalSession) -> None:
+async def tell_list(ws, terminals: Terminals, looked=None) -> None:
+    """Send the list now and whenever it changes. Nothing is sent while no session of it runs.
+    `looked` is awaited after each look, before the list of it is sent."""
+    last = None
+    while True:
+        try:
+            now = await asyncio.to_thread(terminals.list)
+        except Exception as e:  # noqa: BLE001 - the views do not need the list
+            log(f"{terminals.label}: the list could not be made ({type(e).__name__})")
+            now = None
+        if looked is not None:
+            await looked()
+        if now and now != last:
+            await ws.send(json.dumps({"type": "terminals", "list": now}))
+            last = now
+        await asyncio.sleep(LIST_S)
+
+
+async def answer(ws, terminals: Terminals) -> None:
     """Serve one connection's requests until it closes; its views end with it."""
     views: "dict[str, asyncio.Task]" = {}
-    typing = Typing(ws, session)
+    # Each view's own keyboard, set once it is open: one per running session, never changed.
+    keyboards: "dict[str, Typing]" = {}
+    showing: "dict[str, TerminalSession]" = {}
 
-    async def run(view: str) -> None:
+    async def end_unlisted() -> None:
+        """End each view of a terminal that is no longer one of these, and with it its turn at the keyboard."""
+        for view, session in list(showing.items()):
+            task = views.get(view)
+            if task is None or terminals.shows(session):
+                continue
+            log(f"{session.name}: no longer shown; view ended")
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            with contextlib.suppress(Exception):  # a closed connection is the receive loop's to report
+                await ws.send(json.dumps({"type": "exit", "view": view}))
+
+    async def run(view: str, asked) -> None:
+        name = terminals.label
         try:
-            await show(ws, session, view)
+            found = await asyncio.to_thread(terminals.open, asked)
+            if found is None:
+                await ws.send(json.dumps({"type": "exit", "view": view}))
+                return
+            session, ident = found
+            name = session.name
+            showing[view] = session
+            log(f"{name}: view opened")
+            keyboards[view] = next((k for k in keyboards.values() if k.key == session.key), None) or Typing(ws, session)
+            await show(ws, session, view, ident if terminals.listed else None)
         except Exception as e:  # noqa: BLE001 - one view's failure must not end the others
-            log(f"{session.name}: view failed ({type(e).__name__})")
+            log(f"{name}: view failed ({type(e).__name__})")
             with contextlib.suppress(Exception):
                 await ws.send(json.dumps({"type": "exit", "view": view}))
         finally:
             views.pop(view, None)
-            await typing.ended(view)
+            showing.pop(view, None)
+            keyboard = keyboards.pop(view, None)
+            if keyboard is not None:
+                await keyboard.ended(view)
+
+    listing = asyncio.create_task(tell_list(ws, terminals, end_unlisted)) if terminals.listed else None
 
     try:
         async for message in ws:
@@ -374,9 +471,9 @@ async def answer(ws, session: TerminalSession) -> None:
                 continue
             kind, view, frame = request
             if kind == "typing":
-                if view in views:
+                if view in keyboards:
                     # Awaited here, so keys land in the order they were pressed.
-                    await typing.ask(view, frame["do"], frame.get("v"))
+                    await keyboards[view].ask(view, frame["do"], frame.get("v"))
             elif kind == "close":
                 if view in views:
                     views[view].cancel()
@@ -384,10 +481,9 @@ async def answer(ws, session: TerminalSession) -> None:
                 if len(views) >= MAX_VIEWS:
                     await ws.send(json.dumps({"type": "exit", "view": view}))
                     continue
-                views[view] = asyncio.create_task(run(view))
-                log(f"{session.name}: view opened")
+                views[view] = asyncio.create_task(run(view, frame.get("terminal", FIRST)))
     finally:
-        left = list(views.values())
+        left = [*views.values(), *([listing] if listing else [])]
         for task in left:
             task.cancel()
         await asyncio.gather(*left, return_exceptions=True)
@@ -404,24 +500,25 @@ async def until_changed(token_file: str, used: "tuple[str, str]") -> None:
             return
 
 
-async def keep(session: TerminalSession, token_file: str, *, connect=dial, sleep=asyncio.sleep) -> None:
-    """Stay connected for one session, until cancelled."""
+async def keep(terminals: Terminals, token_file: str, *, connect=dial, sleep=asyncio.sleep) -> None:
+    """Stay connected for the terminals of one credential, until cancelled."""
     try:
-        await _connections(session, token_file, connect, sleep)
+        await _connections(terminals, token_file, connect, sleep)
     finally:
-        await stop_looking(session)
+        for key in [k for k in LOOKS if k[:2] in terminals.addresses]:
+            await stop_looking(key)
 
 
-async def _connections(session: TerminalSession, token_file: str, connect, sleep) -> None:
+async def _connections(terminals: Terminals, token_file: str, connect, sleep) -> None:
     failures, last = 0, None
     while True:
         code, why, began = None, "closed", time.monotonic()
         try:
             used = await asyncio.to_thread(credential, token_file)
             async with connect(*used) as ws:
-                log(f"{session.name}: connected")
+                log(f"{terminals.label}: connected")
                 last = None
-                serving = asyncio.create_task(answer(ws, session))
+                serving = asyncio.create_task(answer(ws, terminals))
                 changed = asyncio.create_task(until_changed(token_file, used))
                 try:
                     await asyncio.wait((serving, changed), return_when=asyncio.FIRST_COMPLETED)
@@ -443,7 +540,7 @@ async def _connections(session: TerminalSession, token_file: str, connect, sleep
         failures = 0 if time.monotonic() - began > SETTLED_S else failures + 1
         reason = f"{why}{f' {code}' if code else ''}"
         if reason != last:  # a relay that stays down is one line, not one per attempt
-            log(f"{session.name}: not connected ({reason})")
+            log(f"{terminals.label}: not connected ({reason})")
             last = reason
         await sleep(retry_after(code, failures))
 
@@ -459,9 +556,11 @@ async def serve(*, wanted=desired, hold=keep, sleep=asyncio.sleep) -> None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             for key in now - set(running):
-                (socket, name), token_file = key
-                session = TerminalSession(socket, name, tmux=tmux_probe.tmux_binary())
-                running[key] = asyncio.create_task(hold(session, token_file))
+                (socket, token_file), entries = key
+                pool = next((Pool(resolve_workspace(migrate=False), *of, log) for name, of in entries if name is None), None)
+                terminals = Terminals([(TerminalSession(socket, name, tmux=tmux_probe.tmux_binary()), shown)
+                                       for name, shown in entries if name is not None], pool)
+                running[key] = asyncio.create_task(hold(terminals, token_file))
             await sleep(CONFIG_S)
     finally:
         for task in running.values():

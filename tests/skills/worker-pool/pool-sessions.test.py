@@ -9,6 +9,8 @@ Run: python3 tests/skills/worker-pool/pool-sessions.test.py
 """
 from __future__ import annotations
 
+import io
+import contextlib
 import json
 import os
 import sys
@@ -481,6 +483,20 @@ class UnreadableRecordsDegradeToAbsent(unittest.TestCase):
                 (row,) = pool_sessions.sessions(ws, probe=EXISTS)
             self.assertEqual(row["agent_mxid"], "")
             self.assertTrue(row["live"])
+
+    def test_the_terminal_view_setting_lists_the_workers_on_one_socket(self):
+        rows = [{"tmux_socket": sock, "seat": seat, "session_name": f"w{n}", "label": f"Worker {n}"}
+                for n, (sock, seat) in enumerate(((SOCK, False), ("/other", False), (SOCK, True), (SOCK, False)))]
+        argv = ["terminal-view", "--workspace", "/none", "--socket", SOCK, "--token", "/t", "--first", "core=The agent"]
+        out = io.StringIO()
+        with mock.patch.object(pool_sessions, "sessions", return_value=rows), contextlib.redirect_stdout(out):
+            self.assertEqual(pool_sessions.main(argv), 0)
+        self.assertEqual(list(json.loads(out.getvalue()).items()), [
+            ("core", {"token": "/t", "name": "The agent"}), ("w0", {"token": "/t", "name": "Worker 0"}),
+            ("w3", {"token": "/t", "name": "Worker 3"})])
+        for bad in (["terminal-view"], [*argv, "--first", "no-name"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                pool_sessions.main(bad)
 
 
 if __name__ == "__main__":
