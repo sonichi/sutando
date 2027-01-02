@@ -240,7 +240,7 @@ class SeenOnTheCard(unittest.TestCase):
     def test_a_merge_ask_without_a_part_is_refused_with_no_gate_at_all(self):
         whole = {"--changes": "so that it is fast", "--code": "sync.py: slow -> fast", "--code-short": "sync.py is fast",
                  "--pr": "acme/shop#1", "--default": "I merge it"}
-        for part, wrong in (("--changes", None), ("--changes", "  "), ("--changes", "so that <after>, instead of <before>"),
+        for part, wrong in (("--changes", None), ("--changes", "  "), ("--changes", "."), ("--changes", "so that <after>, instead of <before>"),
                             ("--code", None), ("--code", "sync.py is fast"), ("--code", "sync.py: -> fast"),
                             ("--code", "<part>: <before> -> <after>"), ("--code", "sync.py: slow\n-> fast"),
                             ("--code-short", None), ("--code-short", " "), ("--code-short", "one\ntwo"),
@@ -303,11 +303,13 @@ class SeenOnTheCard(unittest.TestCase):
             "folder once\n- docs: nothing about it -> one line\nacme/shop#1: 16 files, +1,639 -45\n\nApproved and green."), card)
         self.ask("Merge both?", "--changes", "so that it is fast", "--pr", "acme/shop#2")
         self.assertIn("Code: 32 files, +3,278 -90 in 2 pull requests. ", self.wire["subject"]["effects"]["approve"])
+        self.ask("Merge #1?", "--changes", "so that it is fast", "--pr", "https://github.com/Acme/Shop/pull/1")
+        self.assertIn("Code: 16 files, +1,639 -45. ", self.wire["subject"]["effects"]["approve"], "named twice, counted once")
         self.pull = {}
         rc, out, card = self.ask("Merge #1?", "--changes", "so that it is fast")
         self.assertEqual(rc, 0, "a card never waits for GitHub")
-        self.assertIn("Code: size couldn't be read. sync.py", self.wire["subject"]["effects"]["approve"])
-        room = held.CLIENT_LINE_MAX - held.units("Code: size couldn't be read. . All parts under Details.")
+        self.assertIn("Code: size unknown. sync.py", self.wire["subject"]["effects"]["approve"])
+        room = held.CLIENT_LINE_MAX - held.units("Code: size unknown. . All parts under Details.")
         for length, rc in ((room, 0), (room + 1, 3)):
             got, out, card = self.ask("Merge #1?", "--changes", "so that it is fast", "--code-short", "x" * length)
             self.assertEqual(got, rc, out)
@@ -355,6 +357,29 @@ class SeenOnTheCard(unittest.TestCase):
         self.assertIsNone(self.ask(question, "--changes", other, "--unless-open", waiting=[asked])[2])
         longer = {"ask_id": "q2", "title": "Merge #1, #2 and #3?", "body": "acme/shop#1: 1 file\nacme/shop#2: 1 file"}
         self.assertIsNotNone(self.ask("Merge #1?", "--changes", other, "--unless-open", waiting=[longer])[2], "another card")
+
+    def test_a_card_about_another_pull_request_is_never_taken_for_this_one(self):
+        quiet = "which nobody notices yet and which prepares the next release"
+        ask = ("Merge the version bump?", "--changes", quiet)
+        self.ask(*ask)
+        for title in (self.asked, ask[0], self.asked[:120]):
+            there = {"ask_id": "q1", "title": title, "body": self.wire["message"].replace("shop#1:", "shop#12:")}
+            self.assertIsNotNone(self.ask(*ask, "--unless-open", waiting=[there])[2], title)
+
+    def test_questions_that_differ_only_after_120_characters_are_two(self):
+        long = "Merge the change that copies every folder of a workspace to the owner's other computer once per pass and not per file, "
+        self.assertGreaterEqual(len(long), 118)
+        self.ask(long + "for the Mac?", "--changes", "so that it is fast")
+        there = {"ask_id": "q1", "title": self.asked, "body": self.wire["message"]}
+        same = self.ask(long + "for the Mac?", "--changes", "so that it is fast", "--unless-open", waiting=[there])
+        self.assertIsNone(same[2], same[1])
+        self.assertIsNotNone(self.ask(long + "for Linux?", "--changes", "so that it is fast", "--unless-open", waiting=[there])[2])
+
+    def test_a_line_of_the_context_does_not_count_as_a_pull_request(self):
+        ask = ("Merge #1?", "--changes", "so that it is fast", "--context", "acme/shop#9: a later step")
+        self.ask(*ask)
+        there = {"ask_id": "q1", "title": self.asked, "body": self.wire["message"]}
+        self.assertIsNone(self.ask(*ask, "--unless-open", waiting=[there])[2])
 
     def test_no_title_or_text_loses_the_change(self):
         import pending_questions_outbox as outbox

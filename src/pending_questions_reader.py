@@ -627,13 +627,15 @@ def open_cards(workspace, adapter=None) -> list:
 
 
 def open_duplicate(workspace, question: str, adapter=None, same=None) -> Optional[dict]:
-    """The open item whose title is this question's (whitespace and case aside) or that `same(item)` says is
-    this question, or None — also None when the store cannot be read: an unread store proves no duplicate."""
+    """The open item that is this question: the one `same(item)` accepts when `same` is given, else the one with
+    its title (whitespace and case aside). None when there is none, and when the store cannot be read: an
+    unread store proves no duplicate."""
     g = gather(workspace, adapter)
     if g["unavailable"]:
         return None
     want = _norm_title(question)
-    return next((it for it in g["waiting"] if _norm_title(it.get("title", "")) == want or (same and same(it))), None)
+    return next((it for it in g["waiting"]
+                 if (same(it) if same else _norm_title(it.get("title", "")) == want)), None)
 
 
 def summary_line(g: dict) -> str:

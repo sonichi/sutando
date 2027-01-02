@@ -98,7 +98,8 @@ NO_SHORT = ("it has no short form of the code changes. Pass --code-short with th
 _CODE = re.compile(r"[^\n]*?\S[^\n]*?[:：]\s*\S[^\n]*?(?:->|→)\s*\S[^\n]*")
 _ENDS = "?？.。!！ "
 _PR = re.compile(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:/pull/|#)(\d+)(?:[/?#].*)?")
-_SIZED = re.compile(r"^([\w.-]+/[\w.-]+)#(\d+): ", re.M)  # the line of code_list that names a pull request
+# The line of code_list that names a pull request, and no line of --context that only starts like it.
+_SIZED = re.compile(r"^([\w.-]+/[\w.-]+)#(\d+): (?:size unknown|[\d,]+ files?, \+[\d,]+ -[\d,]+)\s*$", re.M)
 READ_LIMIT_S = 5.0  # the owner's card waits for this read
 # A line that starts a listed choice: "1." "2)" "A)" "(b)" "Option A:".
 _CHOICE = re.compile(r"^\s*(?:\(?(?:\d{1,2}|[A-Za-z])[.)]|option\s+\w+\s*[:.)-])\s+\S", re.I)
@@ -172,7 +173,7 @@ def line_problem(line: str) -> str:
 def pulls_size(refs, pulls) -> str:
     """The size of the change as GitHub counts it, never as the asker does."""
     if not refs or not all(pulls):
-        return "size couldn't be read"
+        return "size unknown"  # never longer than a real one, so that it can't make the line too long
     files, added, removed = (sum(p[k] for p in pulls) for k in ("files", "added", "removed"))
     many = f" in {len(refs)} pull requests" if len(refs) > 1 else ""
     return f"{files:,} file{'' if files == 1 else 's'}, +{added:,} -{removed:,}{many}"
@@ -192,7 +193,7 @@ def code_list(code, refs, pulls) -> str:
 def merge_problems(args) -> list:
     """What a merge card lacks, by its form only: every part, and a question that is shown whole."""
     out = []
-    if (args.changes or "").strip() in ("", PLACEHOLDER):
+    if (args.changes or "").strip(_ENDS + ",，\n") in ("", PLACEHOLDER):
         out.append(NO_CHANGES)
     bad = [c for c in args.code if not _CODE.fullmatch(c.strip()) or c.strip() == CODE_PLACEHOLDER]
     if bad or not args.code:
@@ -271,15 +272,18 @@ def read_pulls(refs, limit: float = READ_LIMIT_S) -> list:
         return list(pool.map(read, refs))
 
 
-def same_question(question: str, refs, item: dict) -> bool:
-    """An open card with this question: with nothing added, or about the same pull requests with its change in
-    any words. The pull requests must match, or "Merge #1?" would be taken for "Merge #1, #2 and #3?"."""
+def same_question(question: str, line: str, refs, item: dict) -> bool:
+    """An open card is this question if it is about the same pull requests and asks the same, with its change in
+    any words. A card that names none is matched by its title, whose first 120 characters are all an old one has."""
     def words(text):
-        return " ".join((text or "").split()).casefold()
-    title, stem = words(item.get("title")), words(question).rstrip(_ENDS)
+        return " ".join(neutralize_markers(text or "").split()).casefold()
+    title, asked, stem = words(item.get("title")), (words(question), words(line)), words(question).rstrip(_ENDS)
     there = {(repo.casefold(), int(n)) for repo, n in _SIZED.findall(item.get("body") or "")}
-    return title == words(question) or bool(refs) and there == {(repo.casefold(), n) for repo, n in refs} and (
-        title.startswith((stem + ",", stem + "，")))
+    if not there:
+        return title[:120] in [a[:120] for a in asked]
+    if refs and there != {(repo.casefold(), n) for repo, n in refs}:
+        return False
+    return title in asked or bool(refs) and title.startswith((stem + ",", stem + "，"))
 
 
 def _asker(name: str, ws: Path):
@@ -478,6 +482,7 @@ def main(argv=None) -> int:
         print(f"ask-owner: QUESTION GATE UNAVAILABLE: {e}. Nothing was sent or recorded; fix or "
               "reinstall the skill that declares it, then ask again.", file=sys.stderr)
         return 4
+    args.pr = list({(repo.casefold(), n): (repo, n) for repo, n in args.pr}.values())
     asked = args.question.strip()
     args.question = asked_line(asked, args.changes)
     problems = merge_problems(args) if args.kind == "merge" else []
@@ -503,7 +508,8 @@ def main(argv=None) -> int:
         print("\n".join(ask_without_store(args.question, args.context, ws, why, args.default,
                                            args.reason, args.option)))
         return 0
-    dup = (reader.open_duplicate(ws, args.question, mod, lambda item: same_question(asked, args.pr, item))
+    dup = (reader.open_duplicate(ws, args.question, mod, lambda item: same_question(
+        asked, args.question, args.pr, item))
            if args.unless_open else None)
     if dup is not None:
         print(f"already open: [{dup.get('ask_id')}] {dup.get('title')} — not filed again")
