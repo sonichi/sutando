@@ -43,7 +43,7 @@ A script that publishes results by itself can't answer a question. Machine notic
 In the checkout's `.env` or the environment:
 
 - `LATE_DATE_CHECK=on`
-- `LATE_DATE_CHECK_ONLY=<instance id> core` to try it on some agents first; empty means all.
+- `LATE_DATE_CHECK_ONLY=<instance id>,core` to try it on some agents first (commas, no spaces); empty means all.
 
 While the switch is off the hook isn't registered, so it costs nothing. Hooks are registered when the
 core launches: results are checked as soon as the line is in `.env`, room messages from the next launch.

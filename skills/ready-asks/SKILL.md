@@ -51,15 +51,17 @@ At the end of a turn, once for each ask and round, never the owner and never a r
 
 ## Turning it on
 
-In the checkout's `.env` or the environment; hooks are registered when the core launches:
+In the checkout's `.env` or the environment. Shell scripts read that file too, so write commas and no
+spaces. Hooks are registered when the core launches:
 
 ```
 READY_ASKS=on
-READY_ASKS_ONLY=                 # instance ids, `core` for the core; empty: every agent
-READY_ASKS_REPOS='acme/shop@main: review release=the-captain owner live; acme/shop: review'
+READY_ASKS_ONLY=<instance id>,core
+READY_ASKS_REPOS=acme/shop@main:review+release=the-captain+owner+live,acme/shop:review
 ```
 
-Each entry is `owner/repo[@branch]: ask[=who answers it] …`; the entry with the branch wins, and `live`
+Leave `READY_ASKS_ONLY` out for every agent; `core` is the core. Each entry of `READY_ASKS_REPOS` is
+`owner/repo[@branch]:ask[=who answers it]+ask…`, with a comma between entries; the entry with the branch wins, and `live`
 marks the branch users get. List `owner` only where he decides (the live site, money, his name, his own
 computers). A repository that isn't listed needs a review only. Who decides stays in this file on the
 computer, never in a repository. After a change, run `status`: it names an entry it can't read.

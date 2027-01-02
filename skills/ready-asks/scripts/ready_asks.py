@@ -59,13 +59,15 @@ def setting(key: str) -> str:
 
 
 def parse_rules(text: str) -> Dict[str, dict]:
-    """`owner/repo[@branch]: ask[=who] ... [live]`, entries separated by `;`."""
+    """`owner/repo[@branch]:ask[=who]+...[+live]`, entries separated by commas."""
     out = {}
-    for part in filter(None, (p.strip() for p in text.split(";"))):
+    for part in filter(None, (p.strip() for p in text.split(","))):
         m = re.fullmatch(r"([\w.-]+/[\w.-]+)(?:@([\w./-]+))?\s*:\s*(.*)", part, re.S)
         if not m:
             raise ValueError(f"READY_ASKS_REPOS: can't read {part!r}")
-        words = m[3].split()
+        words = [w.strip() for w in m[3].split("+") if w.strip()]
+        if any(re.search(r"\s", w) for w in words):
+            raise ValueError(f"READY_ASKS_REPOS: put `+` between the asks: {part!r}")
         asks = dict((w.partition("=")[0], w.partition("=")[2]) for w in words if w != "live")
         if "live" in words and not m[2]:
             raise ValueError(f"READY_ASKS_REPOS: `live` needs a branch: {part!r}")

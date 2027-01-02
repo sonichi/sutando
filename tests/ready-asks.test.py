@@ -31,7 +31,7 @@ sys.path.insert(0, str(SKILL / "scripts"))
 import owner_asks  # noqa: E402
 import ready_asks as ra  # noqa: E402
 
-RULES = "acme/shop@main: review release=the-captain owner live; acme/shop: review"
+RULES = "acme/shop@main:review+release=the-captain+owner+live,acme/shop:review"
 KEY = "acme/shop#12"
 LINK = "https://github.com/acme/shop/pull/12"
 CREATED = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
@@ -188,9 +188,17 @@ class Asks(Base):
         with mock.patch.dict(os.environ, {"READY_ASKS_REPOS": ""}):
             self.add()
             self.assertEqual(self.missing(), ["review"], "an unknown repository needs a review only")
-        for bad in ("acme/shop review", "acme/shop: review live"):
+        for bad in ("acme/shop review", "acme/shop:review+live", "acme/shop@main:review owner"):
             with self.assertRaises(ValueError):
                 ra.parse_rules(bad)
+
+    def test_the_settings_shown_survive_a_shell_that_sources_them(self):
+        lines = [x for x in (SKILL / "SKILL.md").read_text().splitlines() if x.startswith("READY_ASKS")]
+        env = self.dir / "env"
+        env.write_text("\n".join(lines).replace("<instance id>", "agent-a") + "\n")
+        out = subprocess.run(["bash", "-ec", f'. "{env}"; printf %s "$READY_ASKS_ONLY $READY_ASKS_REPOS"'],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual((out.returncode, out.stderr, out.stdout), (0, "", f"agent-a,core {RULES}"))
 
     def test_an_unanswered_ask_comes_back_once_per_round(self):
         self.add(baseRefName="dev")
