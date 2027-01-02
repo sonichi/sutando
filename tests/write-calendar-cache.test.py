@@ -136,6 +136,70 @@ def test_cli_stdin_events() -> None:
            rc == 0 and data.get("events") == [{"raw": "10am 1:1 w/ Sam", "calendar": ""}], f"rc={rc}")
 
 
+def test_cli_disconnected_flag() -> None:
+    """--disconnected replaces the day's record with the connector's connected:false; a real write replaces it back."""
+    with tempfile.TemporaryDirectory() as td:
+        cache = Path(td) / "state" / "calendar-today.json"
+        with unittest.mock.patch.object(wcc, "cache_path", lambda: cache):
+            wcc.main(["--events-json", json.dumps(["9am Standup"])])
+            rc = wcc.main(["--disconnected"])
+            data = json.loads(cache.read_text())
+            ok("CLI --disconnected: exit 0, today's record replaces the events, no events key",
+               rc == 0 and data.get("date") == datetime.now().strftime("%Y-%m-%d")
+               and data.get("state") == "disconnected" and "events" not in data and data.get("written_at"),
+               f"rc={rc} data={data}")
+            wcc.main(["--empty"])
+            data = json.loads(cache.read_text())
+        ok("a real cache write replaces the disconnected record",
+           data.get("state") == "events" and data.get("events") == [], f"data={data}")
+
+
+def test_overlapping_writers_never_share_a_temp() -> None:
+    """Event and disconnect writers racing on one record: every write lands whole, none fails,
+    and no temp is left. A shared fixed temp name lost files or raised FileNotFoundError here."""
+    import threading
+    with tempfile.TemporaryDirectory() as td:
+        cache = Path(td) / "state" / "calendar-today.json"
+        start, errors = threading.Barrier(2), []
+
+        def run(write):
+            start.wait()
+            for _ in range(200):
+                try:
+                    write()
+                except Exception as exc:  # noqa: BLE001 — the race outcome is what is measured
+                    errors.append(exc)
+
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            threads = [threading.Thread(target=run, args=(lambda: wcc.write_cache([{"raw": "9am A"}], path=cache),)),
+                       threading.Thread(target=run, args=(lambda: wcc.write_disconnected(cache),))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        data = json.loads(cache.read_text())
+        ok("overlapping writes: no writer failed", errors == [], f"errors={errors[:3]}")
+        ok("overlapping writes: the record is one whole answer",
+           data.get("state") in ("events", "disconnected") and data.get("date"), f"data={data}")
+        ok("overlapping writes: no temp left behind",
+           [p.name for p in cache.parent.iterdir()] == [cache.name])
+
+
+def test_a_failed_publish_leaves_no_temp_and_the_old_record() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        cache = Path(td) / "state" / "calendar-today.json"
+        wcc.write_disconnected(cache)
+        before = cache.read_text()
+        with unittest.mock.patch("os.replace", side_effect=OSError("disk full")):
+            try:
+                wcc.write_cache([{"raw": "9am A"}], path=cache)
+                raised = False
+            except OSError:
+                raised = True
+        ok("a failed publish raises, keeps the old record and leaves no temp",
+           raised and cache.read_text() == before and [p.name for p in cache.parent.iterdir()] == [cache.name])
+
+
 def test_cli_error_paths() -> None:
     """Every bad-input branch returns 2 and writes nothing (never a blank cache)."""
     with unittest.mock.patch.object(sys, "stdin", io.StringIO("   ")):
@@ -208,6 +272,9 @@ test_stale_cache_ignored()
 test_cli_empty_flag()
 test_cli_events_json_flag()
 test_cli_stdin_events()
+test_cli_disconnected_flag()
+test_overlapping_writers_never_share_a_temp()
+test_a_failed_publish_leaves_no_temp_and_the_old_record()
 test_cli_error_paths()
 test_nonempty_payload_no_usable_events_preserves_prior()
 test_missing_start_warns_and_present_start_is_quiet()

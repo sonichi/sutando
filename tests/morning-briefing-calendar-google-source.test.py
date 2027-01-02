@@ -168,10 +168,27 @@ class TestGoogleSourceGate(unittest.TestCase):
              patch.object(self.mod.subprocess, "run", side_effect=boom):
             events = self.mod.get_calendar_events()
         self.assertIsNone(events)
+        self.assertIsNone(self.mod.CALENDAR_UNREAD_NOTE, "no connector answer: the neutral line")
+
+    def test_google_source_with_a_disconnected_record_says_not_connected(self):
+        import datetime as _dt
+        import json
+        self.mod.CALENDAR_CACHE_FILE = self.mod.STATE_DIR / "calendar-today.json"
+        self.mod.CALENDAR_CACHE_FILE.write_text(
+            json.dumps({"date": _dt.datetime.now().strftime("%Y-%m-%d"), "state": "disconnected"}))
+        with patch.dict(os.environ, {"MORNING_BRIEFING_CALENDAR_SOURCE": "google"}), \
+             patch.object(self.mod.subprocess, "run", side_effect=AssertionError):
+            self.assertIsNone(self.mod.get_calendar_events())
+        self.assertEqual(self.mod.CALENDAR_UNREAD_NOTE, self.mod.NO_CALENDAR_SOURCE_NOTE)
 
     def test_no_env_reports_no_source_not_local(self):
-        """Without the env the local Calendar.app is NOT read (it prompts): None
-        plus the note that names the fix. osascript must not be consulted."""
+        """Without the env the local Calendar.app is NOT read (it prompts): None, and
+        the connect note only when the connector said disconnected. No osascript."""
+        import datetime as _dt
+        import json
+        self.mod.CALENDAR_CACHE_FILE = self.mod.STATE_DIR / "calendar-today.json"
+        self.mod.CALENDAR_CACHE_FILE.write_text(
+            json.dumps({"date": _dt.datetime.now().strftime("%Y-%m-%d"), "state": "disconnected"}))
         def boom(*a, **k):
             raise AssertionError("Local Calendar.app read without the macos opt-in")
 

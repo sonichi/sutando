@@ -38,7 +38,8 @@ class CountAndLinkOnly(unittest.TestCase):
         self.assertIn("Everything looks clean", zero)
         unknown = mod.synthesize(None, [], [], [], {"count": None, "link": None, "unavailable": True,
                                                     "reason": "room down"}, [])
-        self.assertIn("Pending questions: unknown — the room was unreachable (room down).", unknown)
+        self.assertIn("I couldn't check your pending questions just now.", unknown)
+        self.assertNotIn("room down", unknown)
         self.assertNotIn("Everything looks clean", unknown)
         self.assertNotIn("0 pending", unknown)
 
