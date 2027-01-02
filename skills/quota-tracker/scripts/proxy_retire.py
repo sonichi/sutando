@@ -347,7 +347,7 @@ def _served() -> bool:
 
 def clean_old_logs(workspace, popen: Callable = subprocess.Popen, served: Callable[[], bool] = _served) -> bool:
     """Start the one-time clean-up of old proxy logs in the background while no proxy runs (one that starts does it
-    itself); whether it was started. The launch never waits for it: a few stat calls, once all files are done."""
+    itself); whether it was started. The launch never waits for it: once all files are done, it reads how each begins."""
     import proxy_log_cleanup
     ws = Path(workspace)
     if not proxy_log_cleanup.pending(ws) or served():

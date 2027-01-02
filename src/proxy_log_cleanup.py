@@ -8,7 +8,8 @@ left as it is. Nothing is moved, cut or renamed, so the file keeps its owner and
 on appending to the same file, and no copy of the old content is made. Of each entry the rest is blanked before the
 words it is found by, with a sync between, so a run cut off anywhere is finished by the next one.
 
-A file is done once: `<workspace>/state/proxy-log-cleanup.json` keeps which (device and inode) and how many entries.
+A file is done once: `<workspace>/state/proxy-log-cleanup.json` keeps which (device, inode and a hash of how
+it begins, as a system may give a deleted file's inode to the next one) and how many entries.
 Started in the background by `src/launchd/credential-proxy-wrapper.sh`, by `src/startup.sh` where the proxy has no
 launchd job, and at a session launch while no proxy runs (skills/quota-tracker/scripts/install-statusline.py).
 
@@ -19,6 +20,7 @@ Prints one line with the count, and nothing of what the files hold.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -34,6 +36,7 @@ TMP_LOG = Path("/tmp") / NAME
 DONE = "proxy-log-cleanup.json"
 CHUNK = 4 << 20
 OVERLAP = 512
+BEGINS = 4096
 ENTRY_MAX = 2 << 20     # over the longest command line macOS runs
 BATCH = 256
 
@@ -63,8 +66,23 @@ def _done(ws: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _id(st: os.stat_result) -> str:
-    return f"{st.st_dev}:{st.st_ino}"
+def _mark(fd: int, size: int) -> dict:
+    """What tells this file again after it has grown or was renamed."""
+    st = os.fstat(fd)
+    return {"id": f"{st.st_dev}:{st.st_ino}", "begins": size, "hash": hashlib.sha256(os.pread(fd, size, 0)).hexdigest()[:16]}
+
+
+def _is_marked(path: Path, entry: object) -> bool:
+    if not isinstance(entry, dict) or not isinstance(entry.get("begins"), int):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        return _mark(fd, entry["begins"]).items() <= entry.items()
+    finally:
+        os.close(fd)
 
 
 def _wanted(path: Path, done: dict) -> bool:
@@ -73,14 +91,14 @@ def _wanted(path: Path, done: dict) -> bool:
         st = os.lstat(path)
     except OSError:
         return False
-    entry = done.get(str(path))
-    # A cleaned log that was rotated since is the same file under its new name.
-    seen = any(isinstance(e, dict) and e.get("id") == _id(st) for e in (entry, *done.values()))
-    return stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_size > 0 and not seen
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size == 0:
+        return False
+    # Every mark is looked at: a cleaned log that was rotated since is the same file under its new name.
+    return not any(_is_marked(path, e) for e in done.values())
 
 
 def pending(ws: Path) -> bool:
-    """Whether any file is left to clean; a few stat calls, no reading."""
+    """Whether any file is left to clean; reads at most how each file begins."""
     done = _done(ws)
     return any(_wanted(p, done) for p in files(ws))
 
@@ -159,8 +177,8 @@ def _finish(fd: int, batch: list) -> None:
         _blank(fd, start, head)
 
 
-def clean(path: Path) -> Tuple[str, int]:
-    """(the file's id, how many entries were blanked). Raises OSError or Changed when it is not finished."""
+def clean(path: Path) -> Tuple[dict, int]:
+    """(the file's mark, how many entries were blanked). Raises OSError or Changed when it is not finished."""
     fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
     try:
         st, count, batch = os.fstat(fd), 0, []
@@ -172,7 +190,7 @@ def clean(path: Path) -> Tuple[str, int]:
                 batch = []
         _finish(fd, batch)
         os.fsync(fd)
-        return _id(st), count
+        return _mark(fd, min(st.st_size, BEGINS)), count
     finally:
         os.close(fd)
 
@@ -196,11 +214,11 @@ def run(ws: Path) -> Optional[int]:
             if not _wanted(path, done):
                 continue
             try:
-                ident, count = clean(path)
+                mark, count = clean(path)
             except (OSError, Changed) as e:
                 print(f"proxy-log-cleanup: {path.name} left for the next start ({type(e).__name__})", flush=True)
                 continue
-            write_whole(marker, {**done, str(path): {"id": ident, "entries": count}})
+            write_whole(marker, {**done, str(path): {**mark, "entries": count}})
             total = (total or 0) + count
         return total
     finally:

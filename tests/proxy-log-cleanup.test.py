@@ -53,8 +53,7 @@ class Logs(unittest.TestCase):
         """The log made of `parts` after a run; a part in a tuple is one that is to be blanked."""
         whole = b"".join(p[0] if isinstance(p, tuple) else p for p in parts)
         want = b"".join(blank(p[0]) if isinstance(p, tuple) else p for p in parts)
-        self.log.unlink(missing_ok=True)
-        self.log.write_bytes(whole)
+        self.log.write_bytes(whole)     # the same inode each time, as a system may hand out again
         plc.status = plc.run(self.ws)
         self.assertEqual(self.log.read_bytes(), want)
         return want
@@ -126,6 +125,25 @@ class TheFile(Logs):
         self.tmp.rename(self.tmp.with_suffix(".old"))
         self.tmp.write_bytes(entry)
         self.assertEqual(plc.run(self.ws), 1, "another file in its place is a new one")
+
+    def test_a_cleaned_file_that_grew_is_still_done_and_one_rewritten_under_its_inode_is_not(self):
+        self.log.write_bytes(HEAD + ARGS + VALUE + b"\n" + PLAIN)
+        self.assertEqual(plc.run(self.ws), 1)
+        with open(self.log, "ab") as f:
+            f.write(PLAIN * 300)
+        self.assertFalse(plc.pending(self.ws))
+        inode = self.log.stat().st_ino
+        with open(self.log, "r+b") as f:
+            f.write(HEAD + ARGS + VALUE)
+        self.assertEqual((self.log.stat().st_ino, plc.pending(self.ws)), (inode, True))
+        self.assertEqual(plc.run(self.ws), 1)
+
+    def test_a_record_of_another_shape_marks_nothing(self):
+        self.log.write_bytes(PLAIN)
+        (self.ws / "state").mkdir()
+        for text in ("{cut", "[]", '{"a": 1}', '{"a": {"id": "1:2"}}'):
+            (self.ws / "state" / plc.DONE).write_text(text)
+            self.assertTrue(plc.pending(self.ws), text)
 
     def test_a_link_an_empty_and_a_missing_file_are_left_alone(self):
         other = self.ws / "other"
