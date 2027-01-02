@@ -108,7 +108,7 @@ def ahead(text: str, now: Optional[dt.datetime] = None, minutes: float = 120) ->
             at.date() != now.date() or bool(CLOCK.search(words)))
 
     return [line for line in sentences(text)
-            if not TOLD.search(line) and any(far(m[0]) for m in MOMENT.finditer(line))]
+            if any(far(m[0]) for m in MOMENT.finditer(line))]
 
 
 def late(text: str, now: Optional[dt.datetime] = None, minutes: float = 120) -> List[str]:

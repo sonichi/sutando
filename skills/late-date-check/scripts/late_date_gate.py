@@ -4,6 +4,7 @@
 What the owner alone reads is asked about any time well ahead (late_date.ahead), the rest by the narrower
 late_date.late. The callers:
   check(path, text)          this skill's `result_gate`, run by src/result_publish.py
+  check_message(room, thread, text, workspace)    this skill's `message_gate`, run by the room command line
   late_date_gate.py hook     PreToolUse: a `room.message.send` made through the room tools
   late_date_gate.py ask --where <room or thread> < body    any other sender; exit 4 and the question
   late_date_gate.py report [--days 7]                      what was asked, and what became of it
@@ -206,6 +207,14 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     return ask(name, text, kind="task", workspace=workspace, to_owner=owners), text
 
 
+def check_message(room_id, thread_root, text: str, workspace: Optional[Path] = None) -> str:
+    """The question for a message into a room, or "". Every path that sends one shares the record."""
+    def owners(ws: Path) -> bool:
+        import connections  # noqa: PLC0415
+        return connections.is_owner_dm(room_id, ws)
+    return ask(f"{room_id}\0{thread_root or ''}", text, kind="room", workspace=workspace, to_owner=owners)
+
+
 def hook(payload, workspace: Optional[Path] = None) -> str:
     """The question for a PreToolUse payload that sends a room message, else ""."""
     call = payload.get("tool_input") if isinstance(payload, dict) else None
@@ -217,12 +226,7 @@ def hook(payload, workspace: Optional[Path] = None) -> str:
     body = args.get("body")
     if not isinstance(body, str):
         return ""
-
-    def owners(ws: Path) -> bool:
-        import connections  # noqa: PLC0415
-        return connections.is_owner_dm(call.get("room_id"), ws)
-    where = f"{call.get('room_id')}\0{args.get('thread_root') or ''}"
-    return ask(where, body, kind="room", workspace=workspace, to_owner=owners)
+    return check_message(call.get("room_id"), args.get("thread_root"), body, workspace)
 
 
 def report(workspace: Path, days: float, now: Optional[float] = None) -> str:

@@ -12,6 +12,7 @@
   },
   "result_gate": "scripts/late_date_gate.py",
   "result_gate_results": ["task", "proactive"],
+  "message_gate": "scripts/late_date_gate.py",
   "hooks": [
     {
       "event": "PreToolUse",

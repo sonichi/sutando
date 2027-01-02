@@ -17,9 +17,9 @@ skill asks the same when one is written in a message.
   it sooner. These are results only the owner reads (his own DM's tasks, and proactive results that
   name no other room) and room messages to his DM. When that can't be told, the text counts as not his.
 - **In any other text it looks for** "by", "due" or "no later than" with such a time, and stays silent
-  when the same or the next sentence names what the work waits for.
-- **In both it leaves out** quotes, code and links, and sentences with a word that reports history
-  ("merged", "was", "promised").
+  when the same or the next sentence names what the work waits for, or the sentence has a word that
+  reports history ("merged", "was", "promised").
+- **In both it leaves out** quotes, code and links.
 - **It asks once.** The first send is turned back with the question. The next send to the same place
   goes out, changed or not. Nothing is rewritten.
 - **Any fault of its own lets the text go out.** A question is asked only after it is on record.
@@ -30,10 +30,13 @@ skill asks the same when one is written in a message.
   comes as the gate's refusal (exit 4); publish again.
 - **Messages sent straight into a room** through the room tools (`room.message.send`): as a
   PreToolUse hook. Claude Code only; not tried with Codex.
+- **Messages to the owner's DM from the command line** (`room_ops.py say` and `mention`): as a
+  `message_gate` (skills/MANIFEST.md). Nothing is sent and the exit is 4; run the same command again. A
+  text asked about here isn't asked about again through the room tools, or the other way round.
 - **Any other sender** can call `late_date_gate.py ask --where <room or thread> < body`.
 
 A script that publishes results by itself can't answer a question. Machine notices already pass
-`--machine-notice`, which skips every gate. Look for others before turning this on.
+`--machine-notice`, which skips every gate; `room_ops.py` has the same flag. Look for others before turning this on.
 
 ## Turning it on
 
@@ -62,8 +65,7 @@ It reads English only. It can't tell whether "waits for" is true, and it doesn't
 In texts for the owner:
 
 - It finds a time, it doesn't understand the sentence. A weekday is read as the next one, so "on Monday
-  it failed" is asked about. A history word silences its whole sentence, so "it was approved and comes
-  on Monday" is not.
+  it failed" is asked about.
 - A weekday that is today's name means today, unless "next" stands before it. A clock with no day
   means today, so "at 9 AM" written in the afternoon counts as past.
 - It doesn't read "in three days", "next week", "January 2nd", "2 p.m.", "17:00" or "2027-01-05".
