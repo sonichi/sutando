@@ -2961,13 +2961,48 @@ def _vault_sync_declared() -> bool:
                for c in (crons if isinstance(crons, list) else []))
 
 
-def _vault_fetched_lately() -> bool:
-    """A download into the workspace was seen; any git fetch moves it, so it is no proof the sync ran."""
+def _vault_last_run() -> "tuple[float, str, float] | None":
+    """(age in s of the latest backup run, how it ended, age in s of the last clean one), from the
+    line sync-workspace.sh writes; None when there is no usable line (an older sync wrote none)."""
     try:
-        age_s = time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
+        started, ended, clean = (WORKSPACE_DIR / ".git" / "sutando-last-backup").read_text().split()
+        now = time.time()
+        ages = now - int(started), now - int(clean)
+    except (OSError, ValueError):
+        return None
+    # A minute of slack for the clock; a later time is no usable line.
+    return (ages[0], ended, ages[1]) if min(ages) > -60 else None
+
+
+def _vault_last_seen() -> "tuple[str, float | None]":
+    """(what was seen, its age in s): the sync's own record, else the latest download, which any
+    git fetch moves, so it is no proof the sync ran."""
+    run = _vault_last_run()
+    if run:
+        return "backup run", run[0]
+    try:
+        return "download", time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
     except OSError:
-        return False
-    return age_s <= VAULT_FETCH_STALE_H * 3600
+        return "download", None
+
+
+def _vault_seen_lately() -> bool:
+    age_s = _vault_last_seen()[1]
+    return age_s is not None and age_s <= VAULT_FETCH_STALE_H * 3600
+
+
+def _vault_run_status(run: "tuple[float, str, float]") -> "tuple[str, str]":
+    """(status, detail) from the sync's own record of its runs."""
+    age_h, ended, clean_h = run[0] / 3600, run[1], run[2] / 3600
+    if age_h > VAULT_FETCH_STALE_H:
+        return "warn", f"last workspace backup run was {age_h:.0f}h ago (stale)"
+    if clean_h > VAULT_FETCH_STALE_H:
+        how = {"running": "the latest never finished",
+               "4": "the latest sent its backup, but what other computers sent did not fully arrive"}.get(
+                   ended, f"the latest ended with exit code {ended}")
+        return "warn", (f"no workspace backup run has ended cleanly for {clean_h / 24:.0f}d ({how}); "
+                        f"run bash scripts/sync-workspace.sh to see why")
+    return "ok", f"last workspace backup run {age_h:.1f}h ago"
 
 
 def _vault_git(*args) -> "list[str] | None":
@@ -3016,8 +3051,8 @@ def _vault_job_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
 
 def _vault_schedule_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
     """(status, detail) when crons.json schedules the sync here, no installed job runs it, and no
-    recent download was seen on a host that backed up before; else None."""
-    if job == "on" or vault.get("_opted_out", True) or not _vault_sync_declared() or _vault_fetched_lately():
+    recent run was seen on a host that backed up before; else None."""
+    if job == "on" or vault.get("_opted_out", True) or not _vault_sync_declared() or _vault_seen_lately():
         return None
     before = _backed_up_before()
     if before is None:
@@ -3025,12 +3060,9 @@ def _vault_schedule_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
                       "computer backed up before")
     if not before:
         return None
-    try:
-        age_s = time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
-        seen = f"for {age_s / 86400:.0f}d"
-    except OSError:
-        seen = "at all"
-    return ("warn", f"backup is scheduled in this computer's cron list, but no download was seen {seen}, so it has "
+    what, age_s = _vault_last_seen()
+    seen = "at all" if age_s is None else f"for {age_s / 86400:.0f}d"
+    return ("warn", f"backup is scheduled in this computer's cron list, but no {what} was seen {seen}, so it has "
                     f"probably stopped; run bash scripts/sync-workspace.sh to see. If no backup is wanted here, "
                     f"remove the sync-workspace entry from {WORKSPACE_DIR / 'hosts' / _host_label() / 'crons.json'}")
 
@@ -3106,7 +3138,7 @@ def check_memory_sync() -> dict:
     # An entry in crons.json never outranks the owner's own "off"; a loaded job does, because
     # backups do leave this host.
     scheduled = job == "on" or (not vault.get("_opted_out", True) and _vault_sync_declared()
-                                and _vault_fetched_lately())
+                                and _vault_seen_lately())
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
     if vault.get("_explicit_disable") and not scheduled:
@@ -3126,17 +3158,22 @@ def check_memory_sync() -> dict:
     # lingers on disk abandoned and would otherwise read as permanently stale.
     ws_git_fetch = WORKSPACE_DIR / ".git" / "FETCH_HEAD"
     if (WORKSPACE_DIR / ".git").exists():
-        if ws_git_fetch.exists():
+        run = _vault_last_run()
+        if run:
+            status, detail = _vault_run_status(run)
+        elif ws_git_fetch.exists():
             age_h = (time.time() - ws_git_fetch.stat().st_mtime) / 3600
+            status, detail = "ok", f"workspace vault last fetched {age_h:.1f}h ago"
             if age_h > VAULT_FETCH_STALE_H:
-                # No word on other computers: without a download, silence says nothing about them.
-                detail = f"workspace vault last fetched {age_h:.0f}h ago (stale)"
-                return {"name": name, "status": "warn", "detail": "; ".join(filter(None, [detail, problem]))}
-            # A quiet computer cannot be fixed from here, so it is told but never warns.
-            detail = problem or f"workspace vault last fetched {age_h:.1f}h ago"
-            return {"name": name, "status": "warn" if problem else "ok",
-                    "detail": "; ".join([detail, *_vault_quiet_peers()])}
-        return {"name": name, "status": "ok", "detail": "workspace git repo, never fetched"}
+                status, detail = "warn", f"workspace vault last fetched {age_h:.0f}h ago (stale)"
+        else:
+            return {"name": name, "status": "ok", "detail": "workspace git repo, never fetched"}
+        if status != "ok":
+            # No word on other computers: without a download, silence says nothing about them.
+            return {"name": name, "status": status, "detail": "; ".join(filter(None, [detail, problem]))}
+        # A quiet computer cannot be fixed from here, so it is told but never warns.
+        return {"name": name, "status": "warn" if problem else "ok",
+                "detail": "; ".join([problem or detail, *_vault_quiet_peers()])}
     # Legacy memory-sync clone dir: PR #764 renamed legacy ~/.sutando-memory-sync/
     # → ~/.sutando/memory-sync/. Check new path first; fall back to legacy
     # for installs that haven't migrated yet (sync-memory.sh auto-migrates
