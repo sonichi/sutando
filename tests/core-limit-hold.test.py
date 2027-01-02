@@ -27,6 +27,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
@@ -2159,6 +2160,77 @@ class QuotaAllowed(unittest.TestCase):
 
     def test_a_fable_cap_after_a_sonnet_turn_holds_fable_not_sonnet(self):
         self._fable_cap_holds_fable_only("claude-sonnet-5")
+
+
+class HeldUntil(unittest.TestCase):
+    """When a limit last held the core, for clocks that must not run while it does."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        (self.ws / "state").mkdir()
+
+    def test_now_while_it_holds_then_when_it_ended(self):
+        self.assertIsNone(clh.held_until(self.ws, 500))
+        clh._write_hold(self.ws, {"status": "held", "until": 1000})
+        self.assertEqual([clh.held_until(self.ws, at) for at in (500, 999, 1000, 5000)], [500, 999, 1000, 1000])
+        for released in (700, 1300):
+            clh._write_hold(self.ws, {"status": "cleared", "until": 1000, "released_at": released})
+            self.assertEqual(clh.held_until(self.ws, 5000), released, "lifted before or after its reset")
+        self.assertIsNone(clh.held_until(self.ws, 600), "an end still ahead is no end")
+
+    def left(self, hold, identity, now):
+        clh._write_hold(self.ws, hold)
+        with mock.patch.object(clh, "launch_identity", return_value=identity), \
+                mock.patch.object(clh, "_launch_config_dir", return_value=str(self.ws)):
+            return [clh.held_until(self.ws, at) for at in now]
+
+    def switched(self, path, model, at, **over):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+        path.write_text(json.dumps({"model": model, "accepted": True, "ts": stamp, **over}))
+
+    HELD = {"status": "held", "until": 9000, "set_at": 100, "model": "opus", "account": "a"}
+
+    def test_a_limit_counts_up_to_the_switch_away_from_it_and_not_after(self):
+        self.switched(self.ws / "state" / "model-switch.json", "claude-sonnet-5-6", 4000)
+        (self.ws / "state" / clh.SWITCH_FILE).write_text(json.dumps(
+            {clh._folder_key(str(self.ws)): {"account": "b", "gen": 1, "since": 5000.0}}))
+        for identity, want in ((("claude-opus-5-6", "a"), [6000, 9000]), (("claude-sonnet-5-6", "a"), [4000, 4000]),
+                               (("claude-opus-5-6", "b"), [5000, 5000]), (("claude-sonnet-5-6", "b"), [4000, 4000])):
+            self.assertEqual(self.left(self.HELD, identity, (6000, 50000)), want, identity)
+        self.assertEqual(self.left(dict(self.HELD, until=3000), ("claude-sonnet-5-6", "a"), (6000,)), [3000],
+                         "a limit that ended before the switch ended then")
+
+    def test_a_switch_with_no_time_of_its_own_counts_the_limit_from_when_it_was_set(self):
+        record, away = self.ws / "state" / "model-switch.json", ("claude-sonnet-5-6", "a")
+        self.assertEqual(self.left(self.HELD, away, (6000,)), [100], "no record")
+        for model, at, over in (("claude-haiku-5-5", 4000, {}), ("claude-sonnet-5-6", 50, {}),
+                                ("claude-sonnet-5-6", 4000, {"accepted": False}), ("claude-sonnet-5-6", 0, {"ts": "x"})):
+            self.switched(record, model, at, **over)
+            self.assertEqual(self.left(self.HELD, away, (6000,)), [100], (model, at, over))
+        self.assertEqual(self.left(dict(self.HELD, set_at=None), away, (6000,)), [None])
+
+    def test_a_hold_lifted_by_the_switch_counts_to_when_it_was_lifted(self):
+        lifted = dict(self.HELD, status="released", released_at=5500, released_by="switch")
+        self.assertEqual(self.left(lifted, ("claude-sonnet-5-6", "b"), (6000,)), [5500])
+
+    def test_a_worker_that_switched_model_is_held_only_up_to_its_switch(self):
+        clh._write_hold(self.ws, self.HELD, "seat-1")
+        self.switched(self.ws / "state" / "workers" / "w1" / "model-switch.json", "claude-sonnet-5-6", 4000)
+        for model, want in (("claude-sonnet-5-6", 4000), ("claude-opus-5-6", 6000), (None, 6000)):
+            with mock.patch.object(clh, "worker_model_in_use", return_value=(model, None, None)):
+                self.assertEqual(clh.held_until(self.ws, 6000, "seat-1", "w1"), want, model)
+        self.assertEqual(clh.held_until(self.ws, 6000, "seat-1"), 6000, "a seat of no known worker")
+
+    def test_a_seat_reads_its_own_record_and_damage_reads_as_none(self):
+        clh._write_hold(self.ws, {"status": "held", "until": 1000}, "w1")
+        self.assertEqual((clh.held_until(self.ws, 500), clh.held_until(self.ws, 500, "w1")), (None, 500))
+        for bad in ({"status": "held", "until": "x"}, {"status": "cleared", "released_at": True}, {}):
+            clh._write_hold(self.ws, bad)
+            self.assertIsNone(clh.held_until(self.ws, 500), bad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

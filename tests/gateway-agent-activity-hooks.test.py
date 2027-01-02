@@ -121,6 +121,9 @@ class Hooks(unittest.TestCase):
         self.addCleanup(self.ledger_left_intact)
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(gw, "_log", self.logs.append).start()
+        for name, value in (("_limit_seen_at", None), ("_limit_saved_at", None), ("_limit_seen_loaded", False)):
+            mock.patch.object(gw, name, value).start()
+        gw._LIMIT_SEEN_FILE.unlink(missing_ok=True)
 
     def ledger_left_intact(self):
         """Every test leaves the shared ledger readable and this process its owner."""
@@ -2109,6 +2112,149 @@ class Hooks(unittest.TestCase):
         gw._post_ready_results({tid})                # the drain reads the file it posts
         post = fake.posted("/v1/results")[0]
         self.assertEqual((post["status"], post["no_send"]), ("failed", True))
+
+    def test_a_half_done_task_outlives_a_five_hour_limit_and_then_gets_its_whole_window(self):
+        tid = "task-half-done-at-the-limit"
+        _, clock = self.held_in_queue(tid)
+        self.row(tid, clock[0] + 5, "working")
+        start, limit = clock[0], clock[0] + 5 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: min(clock[0], limit) if clock[0] > start else None).start()
+        for minutes in range(10, 301, 10):
+            clock[0] = start + minutes * 60
+            self.assertTrue(self.beat(tid), f"{minutes} min into the limit")
+        clock[0] = limit + gw.task_attempts.STALLED_S - 1
+        self.assertTrue(self.beat(tid), "the core has only just been let back")
+        self.assertFalse((gw.RESULTS_DIR / f"{tid}.txt").exists(), "nothing closed it")
+        clock[0] += 1
+        self.assertFalse(self.beat(tid), "and one it then leaves is still found")
+
+    def test_a_switch_out_of_a_limit_keeps_a_half_done_task_for_its_whole_window(self):
+        for after in (None, "long ago"):             # what the record says once the core has moved on
+            with self.subTest(after=after):
+                gw._LIMIT_SEEN_FILE.unlink(missing_ok=True)
+                self.bridge_restarts()
+                tid = f"task-half-done-at-the-switch-{after and 1}"
+                _, clock = self.held_in_queue(tid)
+                self.row(tid, clock[0] + 5, "working")
+                start = clock[0]
+                switch = start + 4 * 3600
+                told = None if after is None else start
+                mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] <= switch else told).start()
+                for minutes in range(10, 241, 10):
+                    clock[0] = start + minutes * 60
+                    self.assertTrue(self.beat(tid))
+                for later in (60, gw.task_attempts.STALLED_S - 1):
+                    clock[0] = switch + later
+                    self.assertTrue(self.beat(tid), f"{later} s after the switch")
+                clock[0] = switch + gw.task_attempts.STALLED_S
+                self.assertFalse(self.beat(tid), "and one it then leaves is still found")
+
+    def bridge_restarts(self):
+        """What a new bridge process starts with: nothing in memory."""
+        gw._limit_seen_at = gw._limit_saved_at = None
+        gw._limit_seen_loaded = False
+
+    def test_a_restart_after_a_switch_no_record_shows_keeps_the_whole_window(self):
+        tid = "task-half-done-at-the-restart"
+        _, clock = self.held_in_queue(tid)
+        self.row(tid, clock[0] + 5, "working")
+        start = clock[0]
+        switch = start + 4 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] <= switch else None).start()
+        for minutes in range(10, 241, 10):
+            clock[0] = start + minutes * 60
+            self.assertTrue(self.beat(tid))
+        self.bridge_restarts()
+        clock[0] = switch + gw.task_attempts.STALLED_S - 1
+        self.assertTrue(self.beat(tid), "the new process knows the limit held until the switch")
+        clock[0] += 1
+        self.assertFalse(self.beat(tid), "and one it then leaves is still found")
+
+    def test_the_saved_time_is_written_now_and_then_not_on_every_beat(self):
+        clock = [1_000_000.0]
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0]).start()
+        with mock.patch.object(gw, "_durable_write", wraps=gw._durable_write) as write:
+            for _ in range(int(gw.LIMIT_SEEN_WRITE_S)):
+                gw._limit_held_until()
+                clock[0] += 1
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(gw._limit_held_until(), clock[0])
+            self.assertEqual(write.call_count, 2)
+        self.bridge_restarts()
+        self.assertEqual(gw._load_limit_seen(), clock[0])
+
+    def test_a_saved_time_that_cannot_be_true_is_ignored(self):
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: None).start()
+        for text in (json.dumps({"at": True}), '{"at": "soon"}', "[]", "{", ""):
+            with self.subTest(text=text):
+                gw._LIMIT_SEEN_FILE.write_text(text)
+                self.bridge_restarts()
+                self.assertIsNone(gw._limit_held_until())
+
+    def test_a_clock_set_back_across_the_restart_costs_one_window_at_most(self):
+        for back in (1, 5, 3600):
+            with self.subTest(back=back):
+                gw._LIMIT_SEEN_FILE.unlink(missing_ok=True)
+                self.bridge_restarts()
+                tid = f"task-clock-set-back-{back}"
+                _, clock = self.held_in_queue(tid)
+                self.row(tid, clock[0] + 5, "working")
+                clock[0] += 4 * 3600
+                switch = clock[0]
+                mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] == switch else None).start()
+                self.assertTrue(self.beat(tid))
+                self.bridge_restarts()
+                clock[0] = started = switch - back
+                self.assertTrue(self.beat(tid), "a saved time just ahead still counts")
+                clock[0] = started + gw.task_attempts.STALLED_S - 1
+                self.assertTrue(self.beat(tid))
+                clock[0] += 1
+                self.assertFalse(self.beat(tid), "and it never stops the clock until it comes")
+
+    def test_a_task_out_of_the_queue_keeps_its_window_across_a_restart(self):
+        tid = "task-archived-at-the-restart"
+        _, clock = self.held_then_archived(tid)
+        self.beat(tid)
+        switch = clock[0] + 4 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] <= switch else None).start()
+        clock[0] = switch
+        self.assertTrue(self.beat(tid))
+        self.bridge_restarts()
+        clock[0] = switch + gw.task_attempts.DISPATCH_LOST_S - 1
+        self.assertTrue(self.beat(tid))
+        clock[0] += 1
+        self.assertFalse(self.beat(tid))
+
+    def test_a_time_that_cannot_be_saved_still_counts(self):
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: 1_000_000.0).start()
+        with mock.patch.object(gw, "_durable_write", return_value=False):
+            self.assertEqual(gw._limit_held_until(), 1_000_000.0)
+            self.assertEqual(gw._limit_held_until(), 1_000_000.0)
+
+    def test_a_task_out_of_the_queue_is_not_lost_while_a_limit_holds(self):
+        tid = "task-archived-at-the-limit"
+        _, clock = self.held_then_archived(tid)
+        self.beat(tid)
+        limit = clock[0] + 5 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: min(clock[0], limit)).start()
+        clock[0] = limit + gw.task_attempts.DISPATCH_LOST_S - 1
+        self.assertTrue(self.beat(tid))
+        clock[0] += 1
+        self.assertFalse(self.beat(tid))
+
+    def test_a_limit_never_makes_an_untouched_task_look_taken_up(self):
+        tid = "task-waiting-at-the-limit"
+        _, clock = self.held_in_queue(tid)
+        self.row(tid, clock[0] - 60, "done")
+        limit = clock[0] + 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: min(clock[0], limit)).start()
+        clock[0] = limit + 4 * gw.task_attempts.STALLED_S
+        self.assertTrue(self.beat(tid))
+
+    def test_an_unreadable_hold_leaves_the_clocks_as_they_were(self):
+        for reader in (mock.Mock(side_effect=OSError("no")), lambda: "soon", lambda: True, None):
+            with mock.patch.object(gw, "_LIMIT_HELD_READER", reader):
+                self.assertIsNone(gw._limit_held_until())
 
     def test_a_core_mid_turn_on_a_long_tool_call_is_never_stalled(self):
         tid = "task-long-tool"
